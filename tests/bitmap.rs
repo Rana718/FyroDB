@@ -81,7 +81,7 @@ fn bitcount_missing_key() {
 fn bitpos_find_first_set() {
    let s = store();
    s.setbit("k", 10, true).unwrap();
-   assert_eq!(s.bitpos("k", 1, 0, -1, false, false), Ok(10));
+   assert_eq!(s.bitpos("k", true, 0, -1, false, false), Ok(10));
 }
 
 #[test]
@@ -90,33 +90,42 @@ fn bitpos_find_first_clear() {
    for i in 0..8 {
       s.setbit("k", i, true).unwrap();
    }
-   assert_eq!(s.bitpos("k", 0, 0, -1, false, false), Ok(8));
+   assert_eq!(s.bitpos("k", false, 0, -1, false, false), Ok(8));
 }
 
 #[test]
 fn bitpos_not_found() {
    let s = store();
-   assert_eq!(s.bitpos("k", 1, 0, -1, false, false), Ok(-1));
+   assert_eq!(s.bitpos("k", true, 0, -1, false, false), Ok(-1));
+}
+
+#[test]
+fn bitpos_zero_on_empty_string_returns_minus_one() {
+   let s = store();
+   s.set_string("empty", "", 0);
+
+   assert_eq!(s.bitpos("empty", false, 0, -1, false, false), Ok(-1));
+   assert_eq!(s.bitpos("missing", false, 0, -1, false, false), Ok(0));
 }
 
 #[test]
 fn bitpos_bounded_final_byte_mask() {
    let s = store();
    s.setbit("k", 0, true).unwrap();
-   assert_eq!(s.bitpos("k", 1, 0, 0, true, true), Ok(0));
-   assert_eq!(s.bitpos("k", 0, 0, 0, true, true), Ok(-1));
+   assert_eq!(s.bitpos("k", true, 0, 0, true, true), Ok(0));
+   assert_eq!(s.bitpos("k", false, 0, 0, true, true), Ok(-1));
 
    s.setbit("k", 15, true).unwrap();
-   assert_eq!(s.bitpos("k", 1, 8, 15, true, true), Ok(15));
-   assert_eq!(s.bitpos("k", 0, 8, 15, true, true), Ok(8));
+   assert_eq!(s.bitpos("k", true, 8, 15, true, true), Ok(15));
+   assert_eq!(s.bitpos("k", false, 8, 15, true, true), Ok(8));
 
    for bit in [1, 6, 10] {
       s.setbit("bounded", bit, true).unwrap();
    }
-   assert_eq!(s.bitpos("bounded", 1, 2, 5, true, true), Ok(-1));
-   assert_eq!(s.bitpos("bounded", 1, 2, 10, true, true), Ok(6));
-   assert_eq!(s.bitpos("bounded", 0, 1, 1, true, true), Ok(-1));
-   assert_eq!(s.bitpos("bounded", 0, 2, 5, true, true), Ok(2));
+   assert_eq!(s.bitpos("bounded", true, 2, 5, true, true), Ok(-1));
+   assert_eq!(s.bitpos("bounded", true, 2, 10, true, true), Ok(6));
+   assert_eq!(s.bitpos("bounded", false, 1, 1, true, true), Ok(-1));
+   assert_eq!(s.bitpos("bounded", false, 2, 5, true, true), Ok(2));
 }
 
 #[test]
@@ -403,7 +412,7 @@ fn bitop_vector_sized_sources_and_destination_aliases() {
 }
 
 #[test]
-fn bitop_not_wrong_type_precedes_arity_error() {
+fn bitop_not_arity_precedes_source_validation() {
    let s = store();
    s.setbit("dst", 0, true).unwrap();
    s.sadd("wrong", &["member"]).unwrap();
@@ -415,7 +424,7 @@ fn bitop_not_wrong_type_precedes_arity_error() {
 
    assert_eq!(
       s.bitop(BitOp::Not, "dst", &["missing", "wrong"]),
-      Err("WRONGTYPE")
+      Err("ERR BITOP NOT must be called with a single source key.")
    );
    assert_eq!(
       s.bitop(BitOp::Not, "dst", &["missing", "long"]),
