@@ -1,5 +1,6 @@
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, SmallStr, StoreValue};
+use std::mem::MaybeUninit;
 
 #[inline]
 pub fn count_ones_fast(slice: &[u8]) -> usize {
@@ -139,8 +140,8 @@ impl BitField {
 }
 
 /// Offset of the first `bit` in `bytes`.
-fn first_bit(bytes: &[u8], bit: u8) -> Option<usize> {
-   let skip = if bit == 1 { 0u8 } else { 0xFF };
+fn first_bit(bytes: &[u8], bit: bool) -> Option<usize> {
+   let skip = if bit { 0u8 } else { 0xFF };
    let (chunks, _) = bytes.as_chunks::<64>();
    let plain = chunks
       .iter()
@@ -280,11 +281,7 @@ impl Store {
                let byte_idx = (offset / 8) as usize;
                let bit_idx = 7 - (offset % 8) as u8;
                let bytes = s.as_bytes();
-               if byte_idx >= bytes.len() {
-                  Ok(0)
-               } else {
-                  Ok((bytes[byte_idx] >> bit_idx) & 1)
-               }
+               Ok(bytes.get(byte_idx).map_or(0, |b| (b >> bit_idx) & 1))
             }
             None => Err("WRONGTYPE"),
          },
@@ -339,10 +336,7 @@ impl Store {
                   } else {
                      end.min(len - 1)
                   } as usize;
-                  if s_idx > e_idx {
-                     return Ok(0);
-                  }
-                  let count = count_ones_fast(&bytes[s_idx..=e_idx]);
+                  let count = bytes.get(s_idx..=e_idx).map_or(0, count_ones_fast);
                   Ok(count)
                }
             }
@@ -354,32 +348,20 @@ impl Store {
    pub fn bitpos(
       &self,
       key: &str,
-      bit: u8,
+      bit: bool,
       start: i64,
       end: i64,
       has_end: bool,
       use_bit: bool,
    ) -> Result<i64, &'static str> {
       match self.data.get_ref(key) {
-         None => {
-            if bit == 0 {
-               Ok(0)
-            } else {
-               Ok(-1)
-            }
-         }
-         Some(e) if e.is_expired() => {
-            if bit == 0 {
-               Ok(0)
-            } else {
-               Ok(-1)
-            }
-         }
+         None => Ok(if bit { -1 } else { 0 }),
+         Some(e) if e.is_expired() => Ok(if bit { -1 } else { 0 }),
          Some(e) => match e.value.as_string() {
             Some(s) => {
                let bytes = s.as_bytes();
                if bytes.is_empty() {
-                  return Ok(if bit == 0 { 0 } else { -1 });
+                  return Ok(if bit { -1 } else { 0 });
                }
                if use_bit {
                   let bit_len = bytes.len() * 8;
@@ -390,7 +372,7 @@ impl Store {
                   }
                   let (s_byte, e_byte) = (s_idx / 8, e_idx / 8);
                   let edge = |i: usize, mask: u8| {
-                     let hit = (if bit == 1 { bytes[i] } else { !bytes[i] }) & mask;
+                     let hit = (if bit { bytes[i] } else { !bytes[i] }) & mask;
                      (hit != 0).then(|| i * 8 + hit.leading_zeros() as usize)
                   };
                   let (from, to) = (0xFF_u8 >> (s_idx % 8), 0xFF_u8 << (7 - e_idx % 8));
@@ -424,11 +406,11 @@ impl Store {
                   if let Some(pos) = window.and_then(|w| first_bit(w, bit)) {
                      return Ok((s_idx * 8 + pos) as i64);
                   }
-                  if bit == 0 && !has_end {
-                     Ok((bytes.len() * 8) as i64)
+                  Ok(if !bit && !has_end {
+                     (bytes.len() * 8) as i64
                   } else {
-                     Ok(-1)
-                  }
+                     -1
+                  })
                }
             }
             None => Err("WRONGTYPE"),
@@ -437,72 +419,66 @@ impl Store {
    }
 
    pub fn bitop(&self, op: BitOp, dest: &str, keys: &[&str]) -> Result<usize, &'static str> {
-      let mut max_len = 0usize;
-      let _guard = customhash::pin();
-      let mut refs = Vec::with_capacity(keys.len());
-      for &k in keys {
-         let r = self.data.get_ref_pinned(k, &_guard);
-         if let Some(ref e) = r {
-            if e.is_expired() {
-               refs.push(None);
-            } else if e.value.as_string().is_none() {
-               return Err("WRONGTYPE");
-            } else {
-               refs.push(r);
-            }
-         } else {
-            refs.push(None);
-         }
-      }
-
-      let mut slices: Vec<&[u8]> = Vec::with_capacity(keys.len());
-      for r in &refs {
-         if let Some(e) = r {
-            let b = e.value.as_string().unwrap().as_bytes();
-            max_len = max_len.max(b.len());
-            slices.push(b);
-         } else {
-            slices.push(&[][..]);
-         }
-      }
-
-      if slices.is_empty() {
+      let guard = customhash::pin();
+      if keys.is_empty() {
          self.data.insert_str(dest, StoreValue::string_str(""));
          return Ok(0);
       }
 
-      let mut result = Vec::with_capacity(max_len);
-      result.extend_from_slice(slices[0]);
-      result.resize(max_len, 0);
-      match op {
-         BitOp::And => {
-            for other in &slices[1..] {
-               let common = other.len().min(max_len);
-               combine(&mut result[..common], other, |a, b| a & b);
-               result[common..].fill(0);
-            }
-         }
-         BitOp::Or => {
-            for other in &slices[1..] {
-               combine(&mut result, other, |a, b| a | b);
-            }
-         }
-         BitOp::Xor => {
-            for other in &slices[1..] {
-               combine(&mut result, other, |a, b| a ^ b);
-            }
-         }
-         BitOp::Not => {
-            if slices.len() != 1 {
-               return Err("ERR BITOP NOT must be called with a single source key.");
-            }
-            result.iter_mut().for_each(|b| *b = !*b);
-         }
-      }
+      let refs: Vec<_> = keys
+         .iter()
+         .map(|&key| self.data.get_ref_pinned(key, &guard))
+         .collect();
+      let mut max_len = 0;
+      let slices = refs
+         .iter()
+         .map(|entry| {
+            let bytes = match entry {
+               None => &[][..],
+               Some(e) if e.is_expired() => &[][..],
+               Some(e) => e.value.as_string().ok_or("WRONGTYPE")?.as_bytes(),
+            };
+            max_len = max_len.max(bytes.len());
+            Ok(bytes)
+         })
+         .collect::<Result<Vec<_>, &'static str>>()?;
 
-      let len = result.len();
+      let result = if matches!(op, BitOp::Not) {
+         if keys.len() != 1 {
+            return Err("ERR BITOP NOT must be called with a single source key.");
+         }
+         combine::<{ BitOp::Not as u8 }>(Vec::new(), slices[0])
+      } else {
+         let mut result = Vec::with_capacity(max_len);
+         result.extend_from_slice(slices[0]);
+         result.resize(max_len, 0);
+         match op {
+            BitOp::And => {
+               let mut min_processed = max_len;
+               for buf in &slices[1..] {
+                  min_processed = min_processed.min(result.len().min(buf.len()));
+                  result = combine::<{ BitOp::And as u8 }>(result, buf);
+               }
+               result[min_processed..].fill(0);
+            }
+            BitOp::Or => {
+               for buf in &slices[1..] {
+                  result = combine::<{ BitOp::Or as u8 }>(result, buf);
+               }
+            }
+            BitOp::Xor => {
+               for buf in &slices[1..] {
+                  result = combine::<{ BitOp::Xor as u8 }>(result, buf);
+               }
+            }
+            BitOp::Not => unreachable!(),
+         }
+         result
+      };
+
       drop(slices);
       drop(refs);
+      let len = result.len();
       self
          .data
          .insert_str(dest, StoreValue::string_small(SmallStr::from_bytes(result)));
@@ -510,19 +486,186 @@ impl Store {
    }
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum BitOp {
+   And = 0,
+   Or = 1,
+   Xor = 2,
+   Not = 3,
+}
+
 #[inline(always)]
-fn combine(into: &mut [u8], other: &[u8], op: impl Fn(u8, u8) -> u8) {
-   for (a, &b) in into.iter_mut().zip(other) {
-      *a = op(*a, b);
+fn combine<const OP: u8>(mut result: Vec<u8>, buf: &[u8]) -> Vec<u8> {
+   let common = if OP == BitOp::Not as u8 {
+      debug_assert!(result.is_empty());
+      result.reserve(buf.len());
+      buf.len()
+   } else {
+      result.len().min(buf.len())
+   };
+   {
+      let output: &mut [MaybeUninit<u8>] = if OP == BitOp::Not as u8 {
+         &mut result.spare_capacity_mut()[..common]
+      } else {
+         // SAFETY: The result vector is initialized for all of its current length.
+         unsafe { std::slice::from_raw_parts_mut(result.as_mut_ptr().cast(), common) }
+      };
+      let mut processed = 0;
+
+      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      {
+         if common >= 64 && std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F was detected; both slices cover the requested byte range.
+            processed = unsafe { combine_avx512f::<OP>(output, buf) };
+         }
+         if common - processed >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected; both remaining slices cover the requested range.
+            processed += unsafe { combine_avx2::<OP>(&mut output[processed..], &buf[processed..]) };
+         }
+      }
+      #[cfg(target_arch = "aarch64")]
+      if common >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+         // SAFETY: NEON was detected; both slices cover the requested byte range.
+         processed = unsafe { combine_neon::<OP>(output, buf) };
+      }
+
+      combine_scalar::<OP>(&mut output[processed..], &buf[processed..]);
+   }
+   if OP == BitOp::Not as u8 {
+      // SAFETY: SIMD and scalar paths initialized every byte in `0..common`.
+      unsafe { result.set_len(common) };
+   }
+   result
+}
+
+#[inline(always)]
+fn combine_scalar<const OP: u8>(result: &mut [MaybeUninit<u8>], buf: &[u8]) {
+   let (r_words, r_tail) = result.as_chunks_mut::<8>();
+   let (b_words, b_tail) = buf.as_chunks::<8>();
+   for i in 0..r_words.len().min(b_words.len()) {
+      let b = u64::from_ne_bytes(b_words[i]);
+      let value = match OP {
+         x if x == BitOp::Not as u8 => !b,
+         _ => {
+            let a = unsafe { std::ptr::read_unaligned(r_words[i].as_ptr().cast::<u64>()) };
+            match OP {
+               x if x == BitOp::And as u8 => a & b,
+               x if x == BitOp::Or as u8 => a | b,
+               x if x == BitOp::Xor as u8 => a ^ b,
+               _ => unreachable!(),
+            }
+         }
+      };
+      for (dst, byte) in r_words[i].iter_mut().zip(value.to_ne_bytes()) {
+         dst.write(byte);
+      }
+   }
+   for i in 0..r_tail.len().min(b_tail.len()) {
+      let value = match OP {
+         x if x == BitOp::Not as u8 => !b_tail[i],
+         _ => match OP {
+            x if x == BitOp::And as u8 => unsafe { r_tail[i].assume_init() & b_tail[i] },
+            x if x == BitOp::Or as u8 => unsafe { r_tail[i].assume_init() | b_tail[i] },
+            x if x == BitOp::Xor as u8 => unsafe { r_tail[i].assume_init() ^ b_tail[i] },
+            _ => unreachable!(),
+         },
+      };
+      r_tail[i].write(value);
    }
 }
 
-#[derive(Clone, Copy)]
-pub enum BitOp {
-   And,
-   Or,
-   Xor,
-   Not,
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn combine_avx512f<const OP: u8>(result: &mut [MaybeUninit<u8>], buf: &[u8]) -> usize {
+   #[cfg(target_arch = "x86")]
+   use std::arch::x86::*;
+   #[cfg(target_arch = "x86_64")]
+   use std::arch::x86_64::*;
+
+   let end = result.len().min(buf.len()) & !63;
+   let result_ptr = result.as_mut_ptr().cast::<u8>();
+   for i in (0..end).step_by(64) {
+      // SAFETY: Each unaligned load/store accesses 64 bytes within both slices.
+      unsafe {
+         let b = _mm512_loadu_si512(buf.as_ptr().add(i).cast());
+         let value = match OP {
+            x if x == BitOp::Not as u8 => _mm512_xor_si512(b, _mm512_set1_epi32(-1)),
+            _ => {
+               let a = _mm512_loadu_si512(result_ptr.add(i).cast());
+               match OP {
+                  x if x == BitOp::And as u8 => _mm512_and_si512(a, b),
+                  x if x == BitOp::Or as u8 => _mm512_or_si512(a, b),
+                  x if x == BitOp::Xor as u8 => _mm512_xor_si512(a, b),
+                  _ => unreachable!(),
+               }
+            }
+         };
+         _mm512_storeu_si512(result_ptr.add(i).cast(), value);
+      }
+   }
+   end
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn combine_avx2<const OP: u8>(result: &mut [MaybeUninit<u8>], buf: &[u8]) -> usize {
+   #[cfg(target_arch = "x86")]
+   use std::arch::x86::*;
+   #[cfg(target_arch = "x86_64")]
+   use std::arch::x86_64::*;
+
+   let end = result.len().min(buf.len()) & !31;
+   let result_ptr = result.as_mut_ptr().cast::<u8>();
+   for i in (0..end).step_by(32) {
+      // SAFETY: Each unaligned load/store accesses 32 bytes within both slices.
+      unsafe {
+         let b = _mm256_loadu_si256(buf.as_ptr().add(i).cast());
+         let value = match OP {
+            x if x == BitOp::Not as u8 => _mm256_xor_si256(b, _mm256_set1_epi8(-1)),
+            _ => {
+               let a = _mm256_loadu_si256(result_ptr.add(i).cast());
+               match OP {
+                  x if x == BitOp::And as u8 => _mm256_and_si256(a, b),
+                  x if x == BitOp::Or as u8 => _mm256_or_si256(a, b),
+                  x if x == BitOp::Xor as u8 => _mm256_xor_si256(a, b),
+                  _ => unreachable!(),
+               }
+            }
+         };
+         _mm256_storeu_si256(result_ptr.add(i).cast(), value);
+      }
+   }
+   end
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn combine_neon<const OP: u8>(result: &mut [MaybeUninit<u8>], buf: &[u8]) -> usize {
+   use std::arch::aarch64::*;
+
+   let end = result.len().min(buf.len()) & !15;
+   let result_ptr = result.as_mut_ptr().cast::<u8>();
+   for i in (0..end).step_by(16) {
+      // SAFETY: Each unaligned load/store accesses 16 bytes within both slices.
+      unsafe {
+         let b = vld1q_u8(buf.as_ptr().add(i));
+         let value = match OP {
+            x if x == BitOp::Not as u8 => vmvnq_u8(b),
+            _ => {
+               let a = vld1q_u8(result_ptr.add(i));
+               match OP {
+                  x if x == BitOp::And as u8 => vandq_u8(a, b),
+                  x if x == BitOp::Or as u8 => vorrq_u8(a, b),
+                  x if x == BitOp::Xor as u8 => veorq_u8(a, b),
+                  _ => unreachable!(),
+               }
+            }
+         };
+         vst1q_u8(result_ptr.add(i), value);
+      }
+   }
+   end
 }
 
 #[inline]
