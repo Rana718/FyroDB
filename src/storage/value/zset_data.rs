@@ -952,10 +952,12 @@ impl ZSetData {
          let lo = start.saturating_sub(r).min(clen);
          let hi = (end - r).min(clen);
          if lo < hi {
-            for e in c.drain(lo..hi) {
-               if let Some(ix) = &mut self.index {
+            if let Some(ix) = &mut self.index {
+               for e in c.drain(lo..hi) {
                   ix.remove(e.member.as_str());
                }
+            } else {
+               c.drain(lo..hi).for_each(drop);
             }
             removed += hi - lo;
          }
@@ -1195,8 +1197,8 @@ mod tests {
       check(&z, &model);
       for step in 0..58_000u64 {
          match next(4) {
-            0 => drop(model.remove(z.pop_min().unwrap().member.as_str())),
-            1 => drop(model.remove(z.pop_max().unwrap().member.as_str())),
+            0 => { let _ = model.remove(z.pop_min().unwrap().member.as_str()); },
+            1 => { let _ = model.remove(z.pop_max().unwrap().member.as_str()); },
             2 => {
                let m = z
                   .get(next(z.len() as u64) as usize)
