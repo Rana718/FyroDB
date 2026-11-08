@@ -790,10 +790,12 @@ impl ZSetData {
          let lo = start.saturating_sub(r).min(clen);
          let hi = (end - r).min(clen);
          if lo < hi {
-            for e in c.drain(lo..hi) {
-               if let Some(ix) = &mut self.index {
+            if let Some(ix) = &mut self.index {
+               for e in c.drain(lo..hi) {
                   ix.remove(e.member.as_str());
                }
+            } else {
+               c.drain(lo..hi).for_each(drop);
             }
             removed += hi - lo;
          }
@@ -882,6 +884,23 @@ impl ZSetData {
       if let Some(ix) = &mut self.index {
          ix.shrink_to_fit();
       }
+   }
+
+   pub fn retain(&mut self, f: impl Fn(&str) -> bool) {
+      let mut removed = 0;
+      for c in self.chunks.iter_mut() {
+         c.retain(|m| {
+            let retain = f(m.member.as_str());
+            if !retain {
+               removed += 1;
+               if let Some(ix) = &mut self.index {
+                  ix.remove(m.member.as_str());
+               }
+            }
+            retain
+         });
+      }
+      self.finish_bulk_remove(removed);
    }
 }
 
@@ -1101,6 +1120,137 @@ mod tests {
       assert_eq!(zset.len(), 1000);
       let scores: Vec<f64> = zset.iter().map(|e| e.score).collect();
       assert!(scores.windows(2).all(|w| w[0] <= w[1]));
+   }
+
+   #[test]
+   fn retain_without_removals_preserves_members_and_index() {
+      let mut zset = ZSetData::new();
+      for i in 0..200 {
+         zset.insert(i as f64, &format!("m{i}"));
+      }
+      assert!(zset.index.is_some());
+
+      zset.retain(|_| true);
+
+      assert_eq!(zset.len(), 200);
+      assert_eq!(zset.iter().len(), 200);
+      assert!(zset.index.is_some());
+      assert_eq!(zset.get_score("m199"), Some(199.0));
+   }
+
+   #[test]
+   fn retain_partial_removal_updates_count_index_and_mutations() {
+      let mut zset = ZSetData::new();
+      for i in 0..200 {
+         zset.insert(i as f64, &format!("m{i}"));
+      }
+
+      zset.retain(|member| {
+         member
+            .strip_prefix('m')
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|i| i < 50)
+      });
+
+      assert_eq!(zset.len(), 50);
+      assert_eq!(zset.iter().len(), 50);
+      assert!(zset.index.is_none());
+      for i in 0..50 {
+         assert_eq!(zset.get_score(&format!("m{i}")), Some(i as f64));
+      }
+      assert_eq!(zset.get_score("m50"), None);
+
+      assert!(zset.insert(201.0, "new"));
+      assert_eq!(zset.remove("m0"), Some(0.0));
+      assert_eq!(zset.len(), 50);
+      assert_eq!(zset.iter().len(), 50);
+      assert_eq!(zset.get_score("new"), Some(201.0));
+   }
+
+   #[test]
+   fn retain_all_removes_members_and_allows_reuse() {
+      let mut zset = ZSetData::new();
+      for i in 0..200 {
+         zset.insert(i as f64, &format!("m{i}"));
+      }
+
+      zset.retain(|_| false);
+
+      assert_eq!(zset.len(), 0);
+      assert!(zset.is_empty());
+      assert_eq!(zset.iter().len(), 0);
+      assert!(zset.index.is_none());
+      assert!(zset.insert(1.0, "reused"));
+      assert_eq!(zset.get_score("reused"), Some(1.0));
+   }
+
+   #[test]
+   fn retain_rebuilds_large_rank_blocks_and_clones_own_their_keys() {
+      let mut zset = ZSetData::new();
+      let mut model = BTreeMap::new();
+      for i in 0..12_000 {
+         let member = format!("long-member-for-owned-index-{i:05}");
+         zset.insert(i as f64, &member);
+         if i % 3 != 0 {
+            model.insert(member, i as f64);
+         }
+      }
+      assert!(!zset.sums().is_empty());
+
+      zset.retain(|member| {
+         member.rsplit_once('-').unwrap().1.parse::<usize>().unwrap() % 3 != 0
+      });
+      assert!(!zset.sums().is_empty());
+      check(&zset, &model);
+
+      let mut cloned = zset.clone();
+      drop(zset);
+      check(&cloned, &model);
+      let member = "long-member-for-owned-index-00001";
+      assert_eq!(cloned.remove(member), Some(1.0));
+      model.remove(member);
+      assert!(cloned.insert(12_001.0, member));
+      model.insert(member.to_owned(), 12_001.0);
+      check(&cloned, &model);
+   }
+
+   #[test]
+   fn retain_without_index_updates_members_and_allows_reuse() {
+      let mut zset = ZSetData::new();
+      for i in 0..20 {
+         zset.insert(i as f64, &format!("m{i}"));
+      }
+      zset.retain(|member| member == "m10");
+      assert!(zset.index.is_none());
+      assert_eq!(zset.len(), 1);
+      assert_eq!(zset.rank("m10"), Some(0));
+      assert_eq!(zset.get_score("m0"), None);
+      assert!(zset.insert(21.0, "new"));
+      assert_eq!(zset.rank("new"), Some(1));
+   }
+
+   #[test]
+   fn retain_repairs_metadata_when_predicate_panics() {
+      let mut zset = ZSetData::new();
+      let mut model = BTreeMap::new();
+      for i in 0..500 {
+         let member = format!("m{i}");
+         zset.insert(i as f64, &member);
+         if i >= 250 || i % 2 != 0 {
+            model.insert(member, i as f64);
+         }
+      }
+      let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         zset.retain(|member| {
+            let i = member[1..].parse::<usize>().unwrap();
+            assert_ne!(i, 250);
+            i % 2 != 0
+         });
+      }));
+      assert!(result.is_err());
+      check(&zset, &model);
+      assert!(zset.insert(501.0, "new"));
+      assert_eq!(zset.rank("new"), Some(model.len()));
    }
 
    #[test]
