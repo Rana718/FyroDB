@@ -501,6 +501,8 @@ impl Store {
       }
 
       let len = result.len();
+      drop(slices);
+      drop(refs);
       self
          .data
          .insert_str(dest, StoreValue::string_small(SmallStr::from_bytes(result)));
