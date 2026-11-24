@@ -23,7 +23,7 @@ pub struct FanEntry {
 }
 
 impl FanEntry {
-   pub(crate) fn new(channel: Arc<str>, frame: Arc<[u8]>, generation: u64, pattern: bool) -> Self {
+   pub fn new(channel: Arc<str>, frame: Arc<[u8]>, generation: u64, pattern: bool) -> Self {
       assert_eq!(generation & PATTERN_FLAG, 0);
       Self {
          channel,
