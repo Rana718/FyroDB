@@ -67,13 +67,14 @@ pub(crate) struct Subscriber {
 }
 
 type Members = SmallVec<[Subscriber; 1]>;
-/// `RandomState` prevents offline hash-flooding collisions on client-chosen
-/// channel names.
+/// Channel names are client-chosen. A hasher seeded with a constant from the
+/// source lets anyone compute colliding names offline and degrade lookups to
+/// linear probing (hash flooding); `RandomState` seeds from the process's
+/// random seed instead.
 type SubMap = HashMap<Arc<str>, Members, RandomState>;
 const SUB_SHARDS: usize = 64;
+const SUB_PROMOTION_THRESHOLD: usize = 64;
 
-/// A subscription map split into shared shards: a change clones one shard and
-/// the shard pointers, not every subscription on the worker.
 #[derive(Clone)]
 pub(crate) struct Subscriptions {
    hasher: RandomState,
@@ -90,49 +91,214 @@ impl Subscriptions {
          len: 0,
       }
    }
+
    fn shard_of(&self, name: &str) -> usize {
       std::hash::BuildHasher::hash_one(&self.hasher, name) as usize % SUB_SHARDS
    }
+
    pub(crate) fn get(&self, name: &str) -> Option<&Members> {
       self.shards[self.shard_of(name)].get(name)
    }
-   fn is_empty(&self) -> bool {
-      self.len == 0
-   }
+
    fn get_mut(&mut self, name: &str) -> Option<&mut Members> {
-      let shard = self.shard_of(name);
-      self.shards[shard].contains_key(name).then(|| {
-         Arc::make_mut(&mut self.shards[shard])
-            .get_mut(name)
-            .unwrap()
-      })
-   }
-   fn entry_or_default(&mut self, name: Arc<str>) -> &mut Members {
-      let shard = self.shard_of(&name);
-      let map = Arc::make_mut(&mut self.shards[shard]);
-      if !map.contains_key(&name) {
-         self.len += 1;
+      let index = self.shard_of(name);
+      if !self.shards[index].contains_key(name) {
+         return None;
       }
-      map.entry(name).or_default()
+      Arc::make_mut(&mut self.shards[index]).get_mut(name)
    }
+
+   fn entry_or_default(&mut self, name: Arc<str>) -> &mut Members {
+      let index = self.shard_of(name.as_ref());
+      let shards = &mut self.shards;
+      let len = &mut self.len;
+      match Arc::make_mut(&mut shards[index]).entry(name) {
+         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+         std::collections::hash_map::Entry::Vacant(entry) => {
+            *len += 1;
+            entry.insert(Members::new())
+         }
+      }
+   }
+
    fn remove(&mut self, name: &str) {
-      let shard = self.shard_of(name);
-      if self.shards[shard].contains_key(name) {
-         Arc::make_mut(&mut self.shards[shard]).remove(name);
+      let index = self.shard_of(name);
+      if self.shards[index].contains_key(name) {
+         Arc::make_mut(&mut self.shards[index]).remove(name);
          self.len -= 1;
       }
    }
+
+   fn remove_member(&mut self, name: &str, token: usize) {
+      let index = self.shard_of(name);
+      if !self.shards[index]
+         .get(name)
+         .is_some_and(|members| members.iter().any(|member| member.token == token))
+      {
+         return;
+      }
+      let remove = {
+         let map = Arc::make_mut(&mut self.shards[index]);
+         map.get_mut(name).is_some_and(|members| {
+            members.retain(|member| member.token != token);
+            members.is_empty()
+         })
+      };
+      if remove {
+         self.remove(name);
+      }
+   }
+
+   fn is_empty(&self) -> bool {
+      self.len == 0
+   }
+
+   #[cfg(test)]
+   fn len(&self) -> usize {
+      self.len
+   }
 }
+
+#[derive(Clone)]
+pub(crate) enum LocalSubscriptionMap {
+   Empty,
+   One(Arc<str>, Members),
+   Small(Arc<SubMap>),
+   Sharded(Box<Subscriptions>),
+}
+impl LocalSubscriptionMap {
+   fn new() -> Self {
+      Self::Empty
+   }
+
+   pub(crate) fn get(&self, name: &str) -> Option<&Members> {
+      match self {
+         Self::Empty => None,
+         Self::One(key, members) => (key.as_ref() == name).then_some(members),
+         Self::Small(map) => map.get(name),
+         Self::Sharded(map) => map.get(name),
+      }
+   }
+
+   fn get_mut(&mut self, name: &str) -> Option<&mut Members> {
+      match self {
+         Self::Empty => None,
+         Self::One(key, members) => (key.as_ref() == name).then_some(members),
+         Self::Small(map) => {
+            if !map.contains_key(name) {
+               return None;
+            }
+            Arc::make_mut(map).get_mut(name)
+         }
+         Self::Sharded(map) => map.get_mut(name),
+      }
+   }
+
+   fn entry(&mut self, name: Arc<str>) -> &mut Members {
+      if matches!(self, Self::Empty) {
+         *self = Self::One(name, Members::new());
+         let Self::One(_, members) = self else {
+            unreachable!()
+         };
+         return members;
+      }
+      if matches!(self, Self::One(key, _) if key.as_ref() != name.as_ref()) {
+         let Self::One(key, members) = std::mem::replace(self, Self::Empty) else {
+            unreachable!()
+         };
+         let mut map = HashMap::with_hasher(RandomState::default());
+         map.insert(key, members);
+         *self = Self::Small(Arc::new(map));
+      }
+      let promote = match self {
+         Self::Small(map) if map.len() >= SUB_PROMOTION_THRESHOLD => {
+            !map.contains_key(name.as_ref())
+         }
+         _ => false,
+      };
+      if promote {
+         self.promote();
+      }
+      match self {
+         Self::Empty => unreachable!(),
+         Self::One(_, members) => members,
+         Self::Small(map) => Arc::make_mut(map).entry(name).or_default(),
+         Self::Sharded(map) => map.entry_or_default(name),
+      }
+   }
+
+   fn remove_member(&mut self, name: &str, token: usize) {
+      match self {
+         Self::Empty => {}
+         Self::One(key, members) => {
+            if key.as_ref() == name {
+               members.retain(|member| member.token != token);
+               if members.is_empty() {
+                  *self = Self::Empty;
+               }
+            }
+         }
+         Self::Small(map) => {
+            if !map
+               .get(name)
+               .is_some_and(|members| members.iter().any(|member| member.token == token))
+            {
+               return;
+            }
+            let map = Arc::make_mut(map);
+            let remove = map.get_mut(name).is_some_and(|members| {
+               members.retain(|member| member.token != token);
+               members.is_empty()
+            });
+            if remove {
+               map.remove(name);
+            }
+         }
+         Self::Sharded(map) => map.remove_member(name, token),
+      }
+   }
+
+   fn is_empty(&self) -> bool {
+      match self {
+         Self::Empty => true,
+         Self::One(_, _) => false,
+         Self::Small(map) => map.is_empty(),
+         Self::Sharded(map) => map.is_empty(),
+      }
+   }
+
+   #[cfg(test)]
+   fn len(&self) -> usize {
+      match self {
+         Self::Empty => 0,
+         Self::One(_, _) => 1,
+         Self::Small(map) => map.len(),
+         Self::Sharded(map) => map.len(),
+      }
+   }
+
+   fn promote(&mut self) {
+      let Self::Small(map) = self else {
+         return;
+      };
+      let mut sharded = Subscriptions::new();
+      for (name, members) in Arc::make_mut(map).drain() {
+         *sharded.entry_or_default(name) = members;
+      }
+      *self = Self::Sharded(Box::new(sharded));
+   }
+}
+
 #[derive(Clone)]
 pub(crate) struct LocalSubscriptions {
-   pub channels: Subscriptions,
-   pub patterns: Subscriptions,
+   pub channels: LocalSubscriptionMap,
+   pub patterns: LocalSubscriptionMap,
 }
 impl LocalSubscriptions {
    fn new() -> Self {
       Self {
-         channels: Subscriptions::new(),
-         patterns: Subscriptions::new(),
+         channels: LocalSubscriptionMap::new(),
+         patterns: LocalSubscriptionMap::new(),
       }
    }
 }
@@ -309,13 +475,10 @@ impl WorkerNotifier {
             });
          }
       } else {
-         subs
-            .channels
-            .entry_or_default(Arc::from(channel))
-            .push(Subscriber {
-               token,
-               generation: 0,
-            });
+         subs.channels.entry(Arc::from(channel)).push(Subscriber {
+            token,
+            generation: 0,
+         });
       }
       self.local_subs.store(Some(Arc::new(subs)));
    }
@@ -339,7 +502,7 @@ impl WorkerNotifier {
       } else {
          &mut subs.channels
       };
-      let members = map.entry_or_default(name);
+      let members = map.entry(name);
       if let Some(member) = members.iter_mut().find(|member| member.token == token) {
          member.generation = generation;
       } else {
@@ -363,12 +526,7 @@ impl WorkerNotifier {
       } else {
          &mut subs.channels
       };
-      if let Some(members) = map.get_mut(name) {
-         members.retain(|member| member.token != token);
-         if members.is_empty() {
-            map.remove(name);
-         }
-      }
+      map.remove_member(name, token);
       if subs.channels.is_empty() && subs.patterns.is_empty() {
          self.local_subs.store(None);
       } else {
@@ -549,5 +707,217 @@ mod tests {
       notifier.drain_fanout(|_| {});
       assert_eq!(notifier.fanout_bytes.load(Ordering::Acquire), 0);
       assert_eq!(Arc::strong_count(&payload), 1);
+   }
+
+   #[test]
+   fn inline_map_promotes_without_changing_old_snapshot() {
+      let mut subscriptions = LocalSubscriptionMap::new();
+      subscriptions.entry(Arc::from("first")).push(Subscriber {
+         token: 1,
+         generation: 1,
+      });
+      assert!(matches!(&subscriptions, LocalSubscriptionMap::One(_, _)));
+      let old_snapshot = subscriptions.clone();
+      subscriptions.remove_member("first", 2);
+      assert_eq!(subscriptions.len(), 1);
+      subscriptions.entry(Arc::from("second")).push(Subscriber {
+         token: 2,
+         generation: 2,
+      });
+      assert!(matches!(&subscriptions, LocalSubscriptionMap::Small(_)));
+      assert_eq!(subscriptions.len(), 2);
+      assert!(old_snapshot.get("second").is_none());
+      subscriptions.remove_member("first", 1);
+      assert_eq!(old_snapshot.get("first").unwrap()[0].generation, 1);
+      assert!(subscriptions.get("first").is_none());
+      assert_eq!(subscriptions.get("second").unwrap()[0].generation, 2);
+   }
+
+   #[test]
+   fn local_subscription_maps_promote_and_track_distinct_names() {
+      let mut subscriptions = LocalSubscriptionMap::new();
+      for token in 0..SUB_PROMOTION_THRESHOLD {
+         subscriptions
+            .entry(Arc::from(format!("channel:{token}")))
+            .push(Subscriber {
+               token,
+               generation: 1,
+            });
+      }
+      assert!(matches!(&subscriptions, LocalSubscriptionMap::Small(_)));
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD);
+
+      let old_snapshot = subscriptions.clone();
+      subscriptions
+         .entry(Arc::from("channel:0"))
+         .push(Subscriber {
+            token: 0,
+            generation: 2,
+         });
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD);
+      subscriptions
+         .entry(Arc::from("channel:64"))
+         .push(Subscriber {
+            token: 64,
+            generation: 1,
+         });
+      assert!(matches!(&subscriptions, LocalSubscriptionMap::Sharded(_)));
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD + 1);
+      assert!(old_snapshot.get("channel:64").is_none());
+      assert_eq!(old_snapshot.len(), SUB_PROMOTION_THRESHOLD);
+
+      subscriptions.remove_member("channel:0", 0);
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD);
+      subscriptions.remove_member("channel:0", 0);
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD);
+      for token in 1..SUB_PROMOTION_THRESHOLD {
+         subscriptions.remove_member(&format!("channel:{token}"), token);
+      }
+      subscriptions.remove_member("channel:64", 64);
+      assert!(subscriptions.is_empty());
+      assert_eq!(subscriptions.len(), 0);
+      assert_eq!(old_snapshot.get("channel:0").unwrap()[0].generation, 1);
+   }
+
+   #[test]
+   fn missing_keys_and_members_do_not_clone_shared_subscription_maps() {
+      let mut small = LocalSubscriptionMap::new();
+      small.entry(Arc::from("small:existing")).push(Subscriber {
+         token: 1,
+         generation: 1,
+      });
+      small.entry(Arc::from("small:other")).push(Subscriber {
+         token: 2,
+         generation: 1,
+      });
+      let small_snapshot = small.clone();
+      let LocalSubscriptionMap::Small(small_map) = &small else {
+         panic!("expected a small map");
+      };
+      let shared_small_map = Arc::clone(small_map);
+
+      assert!(small.get_mut("small:missing").is_none());
+      small.remove_member("small:missing", 1);
+      small.remove_member("small:existing", 2);
+      let LocalSubscriptionMap::Small(small_map) = &small else {
+         panic!("expected a small map");
+      };
+      assert!(Arc::ptr_eq(&shared_small_map, small_map));
+      assert!(small_snapshot.get("small:existing").is_some());
+
+      let mut sharded = LocalSubscriptionMap::new();
+      for token in 0..=SUB_PROMOTION_THRESHOLD {
+         sharded
+            .entry(Arc::from(format!("sharded:{token}")))
+            .push(Subscriber {
+               token,
+               generation: 1,
+            });
+      }
+      let sharded_snapshot = sharded.clone();
+      let LocalSubscriptionMap::Sharded(sharded_map) = &sharded else {
+         panic!("expected a sharded map");
+      };
+      let missing_index = sharded_map.shard_for("sharded:missing");
+      let existing_index = sharded_map.shard_for("sharded:0");
+      let shared_shard = Arc::clone(&sharded_map.shards[missing_index]);
+      let shared_existing_shard = Arc::clone(&sharded_map.shards[existing_index]);
+
+      assert!(sharded.get_mut("sharded:missing").is_none());
+      sharded.remove_member("sharded:missing", 1);
+      sharded.remove_member("sharded:0", usize::MAX);
+      let LocalSubscriptionMap::Sharded(sharded_map) = &sharded else {
+         panic!("expected a sharded map");
+      };
+      assert!(Arc::ptr_eq(
+         &shared_shard,
+         &sharded_map.shards[missing_index]
+      ));
+      assert!(Arc::ptr_eq(
+         &shared_existing_shard,
+         &sharded_map.shards[existing_index]
+      ));
+      assert!(sharded_snapshot.get("sharded:0").is_some());
+   }
+
+   #[test]
+   fn sharded_map_snapshots_are_isolated_across_insert_and_remove() {
+      let mut subscriptions = LocalSubscriptionMap::new();
+      for token in 0..=SUB_PROMOTION_THRESHOLD {
+         subscriptions
+            .entry(Arc::from(format!("channel:{token}")))
+            .push(Subscriber {
+               token,
+               generation: 1,
+            });
+      }
+      assert!(matches!(&subscriptions, LocalSubscriptionMap::Sharded(_)));
+
+      let before_insert = subscriptions.clone();
+      subscriptions
+         .entry(Arc::from("channel:new"))
+         .push(Subscriber {
+            token: 100,
+            generation: 1,
+         });
+      assert!(before_insert.get("channel:new").is_none());
+      assert_eq!(before_insert.len(), SUB_PROMOTION_THRESHOLD + 1);
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD + 2);
+
+      let before_remove = subscriptions.clone();
+      subscriptions.remove_member("channel:0", 0);
+      assert!(subscriptions.get("channel:0").is_none());
+      assert_eq!(before_remove.get("channel:0").unwrap()[0].token, 0);
+      assert!(before_insert.get("channel:0").is_some());
+      assert_eq!(before_remove.len(), SUB_PROMOTION_THRESHOLD + 2);
+      assert_eq!(subscriptions.len(), SUB_PROMOTION_THRESHOLD + 1);
+   }
+
+   #[test]
+   fn channel_and_pattern_registrations_preserve_generations_in_old_snapshots() {
+      let notifier = notifier();
+      for (name, pattern) in [("channel", false), ("pattern", true)] {
+         notifier.register_subscription(Arc::from(name), 7, 10, pattern);
+         let old_snapshot = notifier.with_local_subs(|subs| subs.unwrap().clone());
+
+         notifier.register_subscription(Arc::from(name), 7, 11, pattern);
+         notifier.register_subscription(Arc::from(name), 7, 12, pattern);
+         notifier.with_local_subs(|subs| {
+            let map = if pattern {
+               &subs.unwrap().patterns
+            } else {
+               &subs.unwrap().channels
+            };
+            let members = map.get(name).unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].generation, 12);
+         });
+
+         notifier.register_subscription(Arc::from(name), 8, 13, pattern);
+         notifier.unregister_subscription(name, 7, pattern);
+         notifier.with_local_subs(|subs| {
+            let map = if pattern {
+               &subs.unwrap().patterns
+            } else {
+               &subs.unwrap().channels
+            };
+            let members = map.get(name).unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].token, 8);
+            assert_eq!(members[0].generation, 13);
+         });
+         notifier.unregister_subscription(name, 8, pattern);
+         assert!(notifier.with_local_subs(|subs| subs.is_none()));
+
+         let old_map = if pattern {
+            &old_snapshot.patterns
+         } else {
+            &old_snapshot.channels
+         };
+         let old_members = old_map.get(name).unwrap();
+         assert_eq!(old_members.len(), 1);
+         assert_eq!(old_members[0].token, 7);
+         assert_eq!(old_members[0].generation, 10);
+      }
    }
 }
