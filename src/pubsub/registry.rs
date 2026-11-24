@@ -418,7 +418,7 @@ impl PatternIndex {
       let bucket = first.map_or(&[][..], |b| &self.buckets[b as usize]);
       self.wildcard.iter().chain(bucket)
          .filter(|entry| glob_match_bytes(entry.pattern.as_bytes(), channel.as_bytes()))
-        .collect()
+         .collect()
    }
 }
 
@@ -569,12 +569,7 @@ impl PubSub {
    pub fn numsub<'a>(&self, channels: &[&'a str]) -> Vec<(&'a str, usize)> {
       channels
          .iter()
-         .map(|&channel| {
-            (
-               channel,
-               self.shard_for(channel).count_for(channel),
-            )
-         })
+         .map(|&channel| (channel, self.shard_for(channel).count_for(channel)))
          .collect()
    }
    pub fn numpat(&self) -> usize {
@@ -584,7 +579,7 @@ impl PubSub {
 
 #[cfg(test)]
 mod tests {
-   use super::{ChannelShard, Refs};
+   use super::{ChannelShard, ChannelSnapshot, Refs};
    use crate::pubsub::slot::{SubSlot, WorkerNotifier};
    use std::sync::Arc;
 
@@ -602,7 +597,10 @@ mod tests {
       let first = Arc::new(SubSlot::new(1, WorkerNotifier::new(Arc::clone(&waker), 0)));
       let second = Arc::new(SubSlot::new(2, WorkerNotifier::new(Arc::clone(&waker), 1)));
       let third = Arc::new(SubSlot::new(3, WorkerNotifier::new(Arc::clone(&waker), 2)));
-      let shard = ChannelShard::new();
+      let shard = ChannelShard::new(&Arc::new(ChannelSnapshot {
+         generation: 0,
+         channels: Vec::new(),
+      }));
 
       let name = shard.subscribe("shared", Arc::clone(&first));
       let same_name = shard.subscribe("shared", Arc::clone(&second));
