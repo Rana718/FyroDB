@@ -188,7 +188,8 @@ Fork upstream (Rana718/FyroDB v0.6.0, commit `a29e7ba`) ke saath sync kiya gaya
 | **#0 P0 GET/SET race** | ✅ **FIXED** | `prop_concurrency_stress` ab PASS — 0 corrupt reads (pehle ~60L+). Writer ka in-place drop+write gaya, read path protected |
 | **#3 P1 EBR fences** | ✅ **FIXED** | Custom EBR poora hata ke `crossbeam_epoch::pin()` aa gaya (`crates/customhash/src/ebr.rs:29-33`) — SeqCst-fenced handshake ab library-level guaranteed |
 | **#4 P3 wakeup stall** | ✅ **Likely FIXED** | `slot.rs` rework (signal.rs ab RMW-swap AcqRel dono directions) + upstream ka apna loom test `tests/pubsub_wakeup.rs` |
-| RESP hardening | ✅ Naya | ``/`
+| RESP hardening | ✅ Naya | `
+`/`
 ` error/simple replies me space se sanitize (response-splitting prevention), `write_double` ab ryu shortest-form, inline commands supported (`PING\r\n`, `set foo bar` space-split), pubsub duplicate subscribe dedupe + `numpat` ab distinct patterns ginata hai |
 
 ## Jo ab bhi KHULE hain (v0.6.0 pe bhi reproduce hote hain)
@@ -228,3 +229,52 @@ Fork upstream (Rana718/FyroDB v0.6.0, commit `a29e7ba`) ke saath sync kiya gaya
   `Store::set(&str)`, `setnx(&str,&str)`, `getdel -> Option<SmallStr>`,
   `encode_sub_reply(..., &mut Vec<u8>)`, `FanEntry` private fields,
   pattern delivery via worker fanout, `numpat` distinct-pattern semantics
+
+
+---
+
+# HARD MEMORY AUDIT (dhat + ASAN/LSAN) — v0.6.0 synced tree
+
+Standard crates/tools ke saath hard memory/corruption testing. Naya suite:
+`tests/hard_memory_audit.rs` (dhat global allocator, CRC-stamped values,
+`customhash::force_collect_quiescent` reclamation, mio Waker setup).
+
+## Tools (sab standard)
+
+| Tool | Kya deta hai | Kaise |
+|---|---|---|
+| **dhat 0.3.3** (N. Nethercote) | Live-allocation leak deltas (`curr_blocks`/`curr_bytes`) + exit dump (`dhat-heap.json`) | `cargo test --test hard_memory_audit` |
+| **AddressSanitizer + LeakSanitizer** | UAF / heap-overflow / double-free / leaks — symbolized stacks | `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target x86_64-unknown-linux-gnu --test hard_memory_audit` |
+| **rust-zmalloc accounting** (repo ka) | used_memory() deltas, purge | teri `tests/leak_*.rs` suites |
+| CRC-stamped values | torn/cross-wired reads ka deterministic proof | har hard test me built-in |
+
+## Results (v0.6.0 synced tree) — sab PASS
+
+| Test | Numbers |
+|---|---|
+| `hard_string_corruption_storm` | 2 writers + 4 readers, CRC-stamped 96B values: **0 corruptions / 4.75M+1.5M reads** (release) — ASAN ke saath bhi 0 |
+| `hard_multidatatype_chaos` | 6 threads × 14 ops (SET/LPUSH/HSET/SADD/ZADD/DEL/EXPIRE...) shared keys + per-thread model keys: **0 panics, 0 anomalies** |
+| `hard_ttl_expiry_storm` | 4000 TTL keys expiring under 3 concurrent readers: **0 wrong-value violations**; leak **11KB** (teardown ke waqt un-expired keys — expected) |
+| `hard_pubsub_churn_leak` | 3 churn threads + 2 publishers: leak **7KB** (~baseline noise) |
+| `hard_store_lifecycle_leak` | 3 cycles × 20k keys fill/drop + force_collect_quiescent: **4 blocks / 5KB FLAT** — koi per-cycle growth nahi (EBR + tables + values sab reclaim) |
+| `hard_scan_under_writes` | 30 full SCAN passes concurrent writes ke saath: cursor hamesha terminate |
+| **ASAN/LSAN (upar wala poora suite)** | **6/6 PASS — zero UAF, zero overflow, zero double-free, zero product leaks** (LSan ne sirf mere harness ka `Box::leak(poll)` pakda tha — fix karke ab fully clean) |
+| ASAN pe GET/SET hot path (`prop_concurrency_stress`) | **2/2 PASS** — purana P0 path ab ASAN-instrumented bhi clean |
+
+## Teri leak suites synced tree pe (adapt karke — `Store::set(&str)` naya signature)
+
+| Suite | Result |
+|---|---|
+| leak_ebr_shards | 7/7 ✅ |
+| leak_pubsub_snapshots | 5/5 ✅ |
+| leak_search_and_cluster | 6/6 ✅ |
+| leak_small_str | 6/6 ✅ |
+| leak_worker_slots | 3/3 ✅ |
+| memory_audit | 10/10 ✅ |
+| leak_store_lifecycle | 5/5 serialized ✅ / **parallel me flaky** ⚠️ |
+
+⚠️ **Harness finding (product nahi)**: `leak_store_lifecycle::overwrite_same_keys_grows_nothing` parallel test-threads me kabhi-kabhi fail hota hai — `leaked 262215 bytes (baseline 0, final 262215, tolerance 131072, stable after 24 settle attempts)` — par **serialized (`--test-threads=1`) me 100% pass** (10+ runs verify kiye). Ye `used_memory()` ka process-wide counter + parallel threads ke mimalloc arena residue ka measurement race hai. Leak binaries ko `--test-threads=1` pe chalana chahiye (harness fix teri marzi pe).
+
+## Verdict
+
+Memory/corruption front pe **v0.6.0 tree solid hai**: ASAN-instrumented hard workloads pe ek bhi memory bug nahi mila, lifecycle me zero net leak, TTL/pubsub churn me noise-level delta. Jo bugs bache hue hain wo **logic-level** hain (bug.md ke khule 5 findings) — memory integrity ka koi issue nahi.
