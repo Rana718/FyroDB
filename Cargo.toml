@@ -66,6 +66,7 @@ pprof = { version = "0.15", optional = true, default-features = false, features 
 
 [dev-dependencies]
 loom = "0.7.3"
+ryu = "1.0.23"
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1.12"
 

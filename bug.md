@@ -172,3 +172,59 @@ Sab ~30 test binaries pass, **except**: `zset_data::tests::member_ops_stay_subli
 - Loom ka two-reader model state space itna bada hai ki normal machine pe exhaust nahi hota — use safety-only + bounded kiya (single-reader model dono properties prove karta hai, wahi evidence hai)
 - Fail wale tests **jaan-boojh ke failing** hain (rule hi ye tha) — isliye `cargo test` in binaries pe red dikhega, ye expected hai
 - `.proptest-regressions` files bhi save hui hain (minimal failing inputs) — jis directory me test hai wahan
+
+
+---
+
+# POST-SYNC STATUS (upstream v0.6.0 ke baad — 2026-11-28)
+
+Fork upstream (Rana718/FyroDB v0.6.0, commit `a29e7ba`) ke saath sync kiya gaya
+(merge `1956705`). Synced tree pe sab suites dobara chale — nichhe updated status:
+
+## Upstream ne FIX kar diye (v0.6.0 me)
+
+| Finding | Status | Evidence |
+|---|---|---|
+| **#0 P0 GET/SET race** | ✅ **FIXED** | `prop_concurrency_stress` ab PASS — 0 corrupt reads (pehle ~60L+). Writer ka in-place drop+write gaya, read path protected |
+| **#3 P1 EBR fences** | ✅ **FIXED** | Custom EBR poora hata ke `crossbeam_epoch::pin()` aa gaya (`crates/customhash/src/ebr.rs:29-33`) — SeqCst-fenced handshake ab library-level guaranteed |
+| **#4 P3 wakeup stall** | ✅ **Likely FIXED** | `slot.rs` rework (signal.rs ab RMW-swap AcqRel dono directions) + upstream ka apna loom test `tests/pubsub_wakeup.rs` |
+| RESP hardening | ✅ Naya | ``/`
+` error/simple replies me space se sanitize (response-splitting prevention), `write_double` ab ryu shortest-form, inline commands supported (`PING\r\n`, `set foo bar` space-split), pubsub duplicate subscribe dedupe + `numpat` ab distinct patterns ginata hai |
+
+## Jo ab bhi KHULE hain (v0.6.0 pe bhi reproduce hote hain)
+
+| Finding | Test (still failing) |
+|---|---|
+| **#1 P1** — 18 write commands misclassified (replica READONLY bypass + write-fence bypass) | `prop_cluster::strict_all_redis_write_commands_are_classified_as_writes` |
+| **#2 P1** — FT.SEARCH top-level `|` AND ban jata hai | `prop_search::query_shapes_parse_to_expected_conds` |
+| **#5 P3** — `fast_parse_f64` 20+ digit integers pe wrap (ryu refactor se ye path nahi chheda) | `prop_resp_encode::fast_parse_f64_matches_std_parse` |
+| **#6 P3** — ZRANGE positive out-of-range last element deta hai | `prop_store::strict_zrange_positive_out_of_range_is_empty` |
+| **#7 P3** — INCRBYFLOAT NaN/inf accept karke persist karta hai | `prop_store::strict_incrbyfloat_rejects_nan_and_infinity` |
+
+## Post-sync results matrix
+
+| Suite | Result |
+|---|---|
+| prop_resp_parser | 9/9 ✅ (inline-command characterization added) |
+| prop_cluster | 20 pass, **1 fail** (#1) |
+| prop_pubsub | 12/12 ✅ (fanout-based pattern delivery + dedupe model pe adapt) |
+| prop_search | 15 pass, **1 fail** (#2) |
+| prop_store | 10 pass, **2 fail** (#6, #7) |
+| prop_resp_encode | 13 pass, **1 fail** (#5) |
+| prop_concurrency_stress | 2/2 ✅ (P0 fixed upstream) |
+| shuttle | 4/4 ✅ |
+| turmoil | 3/3 ✅ |
+| loom | Models pre-0.6.0 protocols document karte hain (header note added); EBR/wakeup ab crossbeam + signal.rs pe |
+
+## Sync ke technical notes
+
+- Local `main` ka duplicate lineage (15bb6ed/af19c8f — same kaam jo upstream me
+  f395d99/ed96361 hash se tha) discard kiya gaya; backup: `backup/main-dup-15bb6ed`
+- `fork/main` = upstream `a29e7ba`; `fork/dev` = merge `1956705`
+- Cargo.toml merge: upstream 0.6.0 + test-harness deps (proptest dev-dep;
+  shuttle/turmoil/tokio optional deps; loom upstream ka non-optional dev-dep,
+  feature `loom = []` sirf cfg gate ke liye)
+- Test adaptations (API changes, sirf tests badle — product code nahi):
+  `Store::set(&str)`, `setnx(&str,&str)`, `getdel -> Option<SmallStr>`,
+  `encode_sub_reply(..., &mut Vec<u8>)`, `FanEntry` private fields,
+  pattern delivery via worker fanout, `numpat` distinct-pattern semantics

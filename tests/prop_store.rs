@@ -15,7 +15,7 @@ mod common {
       Arc::new(Store::new())
    }
    pub fn set_str(s: &Arc<Store>, key: &str, val: &str) {
-      s.set(key.to_string(), StoreValue::string(val.to_string()));
+      s.set(key, StoreValue::string(val.to_string()));
    }
 }
 
@@ -446,7 +446,7 @@ proptest! {
          let key = keyname(key_i);
          match op % 6 {
             0 => {
-               s.set(key.clone(), StoreValue::string(payload.clone()));
+               s.set(&key, StoreValue::string(payload.clone()));
                model.insert(key.clone(), payload.clone().into_bytes());
             }
             1 => {
@@ -486,7 +486,7 @@ proptest! {
             }
             4 => {
                let expected_absent = !model.contains_key(&key);
-               let got = s.setnx(key.clone(), payload.clone());
+               let got = s.setnx(&key, &payload);
                prop_assert_eq!(got, expected_absent, "setnx key");
                if expected_absent {
                   model.insert(key.clone(), payload.clone().into_bytes());
@@ -494,7 +494,7 @@ proptest! {
             }
             _ => {
                let expected = model.remove(&key).map(|b| String::from_utf8_lossy(&b).to_string());
-               prop_assert_eq!(s.getdel(&key), expected, "getdel key");
+               prop_assert_eq!(s.getdel(&key).map(|v| v.into_string()), expected, "getdel key");
             }
          }
       }

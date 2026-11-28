@@ -1,5 +1,13 @@
 //! Loom models of FyroDB's core concurrency protocols.
 //!
+//! POST-SYNC NOTE (upstream v0.6.0): the product has since replaced the
+//! hand-rolled EBR with `crossbeam_epoch::pin()` (crates/customhash/src/ebr.rs)
+//! and reworked the notifier wake signal into an RMW-based `signal.rs` with its
+//! own loom test (tests/pubsub_wakeup.rs). The EBR and re-arm models below
+//! describe the PRE-0.6.0 protocols and are kept as the historical evidence
+//! that motivated those migrations; the seqlock model still describes
+//! `read_consistent` as-is.
+//!
 //! The production types use concrete `std::sync::atomic` and `thread_local!`,
 //! which loom cannot instrument (see report). These models therefore encode
 //! the exact protocols — same operation order, same memory orderings — with
