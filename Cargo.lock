@@ -392,6 +392,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fyro-semcache"
+version = "0.6.0"
+dependencies = [
+ "fyro-vector",
+ "io-uring",
+ "libc",
+ "mio",
+ "native-tls",
+ "parking_lot",
+ "serde_json",
+]
+
+[[package]]
 name = "fyro-vector"
 version = "0.6.0"
 dependencies = [
@@ -414,6 +427,7 @@ dependencies = [
  "customhash",
  "foldhash",
  "fyro-dbcache",
+ "fyro-semcache",
  "fyro-vector",
  "io-uring",
  "libc",

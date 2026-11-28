@@ -41,7 +41,7 @@ pub fn route_command_with_topology<'a>(
    let Some(pattern) = key_pattern(command) else {
       return RouteDecision::Local;
    };
-   let mut indices = pattern.indices(args.len());
+   let mut indices = pattern.indices(args);
    let Some(first_index) = indices.next() else {
       return RouteDecision::Local;
    };
@@ -185,7 +185,7 @@ pub fn route_command_with_snapshot(
    let Some(pattern) = key_pattern(command) else {
       return RouteDecision::Local;
    };
-   let mut indices = pattern.indices(args.len());
+   let mut indices = pattern.indices(args);
    let Some(first_index) = indices.next() else {
       return RouteDecision::Local;
    };
@@ -202,17 +202,63 @@ enum KeyPattern {
    EveryOther,
    FirstTwo,
    First,
+   /// `numkeys key [key ...] ...`
+   NumKeys,
+   /// `dest numkeys key [key ...] ...`
+   DestNumKeys,
+}
+
+/// Key argument positions: an optional leading index, then a strided range.
+struct KeyIndices {
+   lead: Option<usize>,
+   rest: std::iter::StepBy<std::ops::Range<usize>>,
+}
+
+impl Iterator for KeyIndices {
+   type Item = usize;
+   #[inline]
+   fn next(&mut self) -> Option<usize> {
+      self.lead.take().or_else(|| self.rest.next())
+   }
+}
+
+fn count_arg(arg: Option<&&[u8]>) -> usize {
+   arg.and_then(|a| std::str::from_utf8(a).ok())
+      .and_then(|s| s.parse::<usize>().ok())
+      .unwrap_or(0)
 }
 
 impl KeyPattern {
-   fn indices(self, len: usize) -> impl Iterator<Item = usize> {
-      let (take, step) = match self {
-         Self::All => (len, 1),
-         Self::EveryOther => (len, 2),
-         Self::FirstTwo => (len.min(2), 1),
-         Self::First => (len.min(1), 1),
+   fn indices(self, args: &[&[u8]]) -> KeyIndices {
+      let len = args.len();
+      let range = |start: usize, end: usize, step: usize| (start..end.max(start)).step_by(step);
+      let (lead, rest) = match self {
+         Self::All => (None, range(0, len, 1)),
+         Self::EveryOther => (None, range(0, len, 2)),
+         Self::FirstTwo => (None, range(0, len.min(2), 1)),
+         Self::First => (None, range(0, len.min(1), 1)),
+         Self::NumKeys => {
+            let n = count_arg(args.first());
+            (None, range(1, (1 + n).min(len), 1))
+         }
+         Self::DestNumKeys => {
+            let n = count_arg(args.get(1));
+            ((len > 0).then_some(0), range(2, (2 + n).min(len), 1))
+         }
       };
-      (0..take).step_by(step)
+      KeyIndices { lead, rest }
+   }
+}
+
+/// Key pattern of an extension command, from its registry entry.
+fn extension_pattern(command: &[u8]) -> Option<KeyPattern> {
+   use crate::commands::registry::Keys;
+   match crate::commands::registry::lookup(command)?.keys {
+      Keys::None => None,
+      Keys::First => Some(KeyPattern::First),
+      Keys::FirstTwo => Some(KeyPattern::FirstTwo),
+      Keys::NumKeys => Some(KeyPattern::NumKeys),
+      Keys::DestNumKeys => Some(KeyPattern::DestNumKeys),
    }
 }
 
@@ -261,11 +307,18 @@ fn key_pattern(command: &[u8]) -> Option<KeyPattern> {
          .then_some(KeyPattern::FirstTwo),
       _ => None,
    };
-   multi_key.or_else(|| is_single_key(command).then_some(KeyPattern::First))
+   multi_key
+      .or_else(|| is_single_key(command).then_some(KeyPattern::First))
+      .or_else(|| extension_pattern(command))
+}
+
+/// Writes are refused on replicas and under memory pressure.
+pub fn is_write_command(command: &[u8]) -> bool {
+   is_builtin_write(command) || crate::commands::registry::is_write(command)
 }
 
 /// Uses a (len, first_byte) match so the compiler emits a jump table
-pub fn is_write_command(command: &[u8]) -> bool {
+fn is_builtin_write(command: &[u8]) -> bool {
    let Some(&first) = command.first() else {
       return false;
    };

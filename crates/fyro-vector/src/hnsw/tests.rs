@@ -900,9 +900,7 @@ fn pruned_flat_scan_stays_exact_for_concurrent_batches() {
    }
 }
 
-/// Rows without a finite bound (non-finite components) are always re-scored,
-/// so they rank exactly where the plain scan puts them; updates rewrite the
-/// sketch row along with the vector.
+/// Unbounded rows (non-finite components) are re-scored like plain scan; updates rewrite sketches.
 #[test]
 fn pruned_flat_scan_handles_unbounded_rows_and_updates() {
    for metric in [
@@ -951,9 +949,7 @@ fn reordered_flat_graph_keeps_its_sketch() {
    assert_eq!(keyed(reordered.brute_search(q, 10)), keyed(want));
 }
 
-/// Bounded reranking of an Int8 graph returns what scoring every candidate
-/// returns, while scoring fewer of them; missing documents are skipped as
-/// `rerank_by` skips them.
+/// Bounded reranking on Int8 equals full reranking while scoring fewer candidates.
 #[test]
 fn bounded_rerank_equals_full_rerank_with_fewer_scores() {
    use std::cell::Cell;

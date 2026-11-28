@@ -91,30 +91,28 @@ pub unsafe fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
    unsafe {
       let n = a.len().min(b.len());
       let (pa, pb) = (a.as_ptr(), b.as_ptr());
-      let mut acc0 = _mm512_setzero_si512();
-      let mut acc1 = _mm512_setzero_si512();
+      // vpdpbusd computes u8 * i8; flip MSB of `a` (a + 128) and subtract 128 * sum(b).
+      let msb = _mm512_set1_epi8(0x80u8 as i8);
+      let ones = _mm512_set1_epi8(1);
+      let mut acc = _mm512_setzero_si512();
+      let mut sum_b = _mm512_setzero_si512();
       let mut i = 0usize;
       while i + 64 <= n {
-         let a0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pa.add(i) as *const __m256i));
-         let b0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pb.add(i) as *const __m256i));
-         let a1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pa.add(i + 32) as *const __m256i));
-         let b1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pb.add(i + 32) as *const __m256i));
-         acc0 = _mm512_dpwssd_epi32(acc0, a0, b0);
-         acc1 = _mm512_dpwssd_epi32(acc1, a1, b1);
+         let va = _mm512_xor_si512(_mm512_loadu_si512(pa.add(i) as *const _), msb);
+         let vb = _mm512_loadu_si512(pb.add(i) as *const _);
+         acc = _mm512_dpbusd_epi32(acc, va, vb);
+         sum_b = _mm512_dpbusd_epi32(sum_b, ones, vb);
          i += 64;
       }
-      while i + 32 <= n {
-         let a0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pa.add(i) as *const __m256i));
-         let b0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pb.add(i) as *const __m256i));
-         acc0 = _mm512_dpwssd_epi32(acc0, a0, b0);
-         i += 32;
+      if i < n {
+         let rem = n - i;
+         let m = if rem == 64 { u64::MAX } else { (1u64 << rem) - 1 };
+         let va = _mm512_xor_si512(_mm512_maskz_loadu_epi8(m, pa.add(i)), msb);
+         let vb = _mm512_maskz_loadu_epi8(m, pb.add(i));
+         acc = _mm512_dpbusd_epi32(acc, va, vb);
+         sum_b = _mm512_dpbusd_epi32(sum_b, ones, vb);
       }
-      let mut sum = _mm512_reduce_add_epi32(_mm512_add_epi32(acc0, acc1));
-      while i < n {
-         sum += *pa.add(i) as i32 * *pb.add(i) as i32;
-         i += 1;
-      }
-      sum
+      _mm512_reduce_add_epi32(_mm512_sub_epi32(acc, _mm512_slli_epi32(sum_b, 7)))
    }
 }
 

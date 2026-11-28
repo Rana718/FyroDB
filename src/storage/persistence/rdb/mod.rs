@@ -9,6 +9,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
+mod ext;
 mod format;
 mod index;
 mod load;
@@ -16,6 +17,7 @@ mod meta;
 mod save;
 mod stream;
 
+use ext::*;
 use format::*;
 use index::*;
 pub use load::{decode_single_value, load, load_strict};

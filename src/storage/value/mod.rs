@@ -1,4 +1,5 @@
 mod collections;
+mod hash_volatile;
 mod json_value;
 mod list;
 mod quicklist;
@@ -6,6 +7,7 @@ mod small_str;
 mod zset_data;
 
 pub use collections::{HashInner, HashIter, SetInner, SetIter, SetMemberRef, canonical_i64};
+pub use hash_volatile::{FieldTtl, VolatileHash};
 pub use list::ListValue;
 pub use quicklist::QuickList;
 pub type ListInner = ListValue;
@@ -25,15 +27,16 @@ pub enum FyroDB {
    ZSet(Box<ZSetData>),
    Json(Box<str>),
    Stream(Box<crate::storage::stream::StreamData>),
+   /// Native vector set (`VADD` / `VSIM`).
+   VectorSet(Box<crate::storage::vset::VectorSet>),
+   /// Bloom / Cuckoo / Count-Min / Top-K.
+   Sketch(Box<crate::storage::sketch::Sketch>),
 }
 
 impl FyroDB {
    pub fn compact_allocations(&mut self) {
       match self {
-         FyroDB::Hash(inner) => match inner.as_mut() {
-            HashInner::Compact(v) => v.shrink_to_fit(),
-            HashInner::Full(m) => m.shrink_to_fit(),
-         },
+         FyroDB::Hash(inner) => inner.shrink_to_fit(),
          FyroDB::List(inner) => inner.shrink_to_fit(),
          FyroDB::Set(inner) => match inner.as_mut() {
             SetInner::Integers(v) => v.shrink_to_fit(),
@@ -44,6 +47,8 @@ impl FyroDB {
          FyroDB::Stream(s) => {
             s.groups.shrink_to_fit();
          }
+         FyroDB::VectorSet(v) => v.compact(),
+         FyroDB::Sketch(s) => s.shrink_to_fit(),
          FyroDB::String(_) | FyroDB::Json(_) => {}
       }
    }
@@ -57,6 +62,8 @@ impl FyroDB {
          Self::ZSet(_) => "zset",
          Self::Json(_) => "ReJSON-RL",
          Self::Stream(_) => "stream",
+         Self::VectorSet(_) => "vectorset",
+         Self::Sketch(s) => s.type_name(),
       }
    }
 
@@ -182,6 +189,8 @@ impl FyroDB {
          Self::ZSet(z) => z.iter().map(|e| e.member.len() + 32).sum(),
          Self::Json(j) => j.len() + 16,
          Self::Stream(s) => s.memory_bytes(),
+         Self::VectorSet(v) => v.memory_bytes(),
+         Self::Sketch(s) => s.memory_bytes(),
       }
    }
 }

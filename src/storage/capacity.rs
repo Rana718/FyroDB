@@ -25,7 +25,7 @@ fn frees_memory(command: &[u8]) -> bool {
             || command.eq_ignore_ascii_case(b"PERSIST")
       }
       b'G' => command.eq_ignore_ascii_case(b"GETDEL"),
-      b'H' => command.eq_ignore_ascii_case(b"HDEL"),
+      b'H' => command.eq_ignore_ascii_case(b"HDEL") || command.eq_ignore_ascii_case(b"HGETDEL"),
       b'S' => command.eq_ignore_ascii_case(b"SREM") || command.eq_ignore_ascii_case(b"SPOP"),
       b'Z' => {
          command.eq_ignore_ascii_case(b"ZREM")
@@ -39,12 +39,25 @@ fn frees_memory(command: &[u8]) -> bool {
       }
       b'R' => command.eq_ignore_ascii_case(b"RPOP"),
       b'X' => command.eq_ignore_ascii_case(b"XDEL") || command.eq_ignore_ascii_case(b"XTRIM"),
+      b'V' => command.eq_ignore_ascii_case(b"VREM"),
+      b'C' => command.eq_ignore_ascii_case(b"CF.DEL"),
       b'J' => {
          command.eq_ignore_ascii_case(b"JSON.DEL")
             || command.eq_ignore_ascii_case(b"JSON.FORGET")
             || command.eq_ignore_ascii_case(b"JSON.CLEAR")
             || command.eq_ignore_ascii_case(b"JSON.ARRPOP")
             || command.eq_ignore_ascii_case(b"JSON.ARRTRIM")
+      }
+      b'A' => {
+         command.eq_ignore_ascii_case(b"AI.SCHEMA.DEL")
+            || command.eq_ignore_ascii_case(b"AI.MEMORY.FORGET")
+            || command.eq_ignore_ascii_case(b"AI.MEMORY.CLEAR")
+            || command.eq_ignore_ascii_case(b"AI.IDEMPOTENT.RELEASE")
+            || command.eq_ignore_ascii_case(b"AI.TASK.ACK")
+            || command.eq_ignore_ascii_case(b"AI.THROTTLE.RESET")
+            || command.eq_ignore_ascii_case(b"AI.CACHE.INVALIDATE")
+            || command.eq_ignore_ascii_case(b"AI.CACHE.BLOCK")
+            || command.eq_ignore_ascii_case(b"AI.CACHE.FLUSH")
       }
       _ => false,
    }

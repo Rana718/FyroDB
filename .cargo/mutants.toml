@@ -1,0 +1,2 @@
+# Configuration for cargo-mutants (see https://mutants.rs)
+gitignore = true

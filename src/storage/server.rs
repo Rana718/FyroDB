@@ -196,6 +196,8 @@ impl Store {
       self.data.clear();
       self.search.invalidate_graphs();
       self.reset_ttl_count();
+      self.hash_field_index().clear();
+      self.ai().clear();
       // Give EBR multiple rounds to advance epochs and reclaim retired
       // entries before asking the allocator to return pages to the OS.
       for _ in 0..4 {

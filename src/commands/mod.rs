@@ -249,6 +249,14 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
    }
 
    let cmd = ComdType::from(parts[0]);
+   // Names outside the core table fall through to the extension registry,
+   // which takes its own guard.
+   if cmd == ComdType::Exec
+      && !parts[0].eq_ignore_ascii_case("EXEC")
+      && registry::execute(parts, store, out)
+   {
+      return;
+   }
    let _guard = if matches!(
       cmd,
       ComdType::EVAL
@@ -509,19 +517,28 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
    }
 }
 
+pub mod ai;
+pub mod args;
+pub mod batch;
 pub mod bitmap;
 pub mod connection;
+pub mod counter;
 pub mod ft;
 pub mod geo;
 pub mod hash;
+pub mod hash_ttl;
 pub mod hll;
 pub mod json;
 pub mod keys;
 pub mod list;
+pub mod probabilistic;
+pub mod registry;
 pub mod scan;
 pub mod script;
 pub mod set;
 pub mod stream;
 pub mod string;
 pub mod transaction;
+pub mod vset;
+pub mod xnack;
 pub mod zset;

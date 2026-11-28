@@ -5,7 +5,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::cell::{RefCell, UnsafeCell};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -135,81 +136,107 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
    })
 }
 
+const MIN_CHUNK: usize = 16;
+
 pub(crate) struct Inner {
    dims: usize,
    quant: Quant,
-   /// u32 words of payload (encoded vector + scalars) before the links.
    pay: usize,
-   /// u32 words per level-0 block (multiple of 16: whole cache lines).
    stride: usize,
-   /// Chunked node arena to allow incremental growth without full realloc.
    blocks: Vec<Box<[Line]>>,
-   /// nodes per arena chunk (>= 1)
-   nodes_per_chunk: usize,
-   /// Node slots allocated (ids `0..len`).
+   chunk_cap: usize,
+   cap_shift: usize,
    len: usize,
    flags: Vec<AtomicU8>,
    levels: Vec<u8>,
    locks: Vec<Mutex<()>>,
-   /// Levels 1..=level, each `[count, M × id]`; empty for level-0 nodes.
-   upper: Vec<Box<[AtomicU32]>>,
-   /// Compacted ids ready for reuse (no edge points at them).
+   upper: HashMap<u32, Box<[AtomicU32]>>,
    free: Vec<u32>,
-   /// Exact vectors for nodes being linked in quantized graphs;
-   /// released once linked so only codes stay resident.
    raw: Vec<Option<Box<[f32]>>>,
-   /// u32 words per sketch row; 0 when the graph keeps no sketch (see
-   /// `sketch`). Only FLAT graphs keep one.
    sketch_words: usize,
-   /// Int8 sketch rows, chunked like `blocks` (`nodes_per_chunk` rows each).
    sketch: Vec<Box<[u32]>>,
 }
 
 impl Inner {
    #[inline(always)]
-   fn nodes_per_chunk_for(stride: usize) -> usize {
-      // ~1 MiB per chunk: at least 64 nodes, power of two
-      (16384 / (stride / 16)).max(64).next_power_of_two()
+   fn chunk_cap_for(stride: usize) -> usize {
+      (16384 / (stride / 16).max(1)).clamp(32, 512).next_power_of_two()
+   }
+
+   fn set_stride(&mut self, stride: usize) {
+      let cap = Self::chunk_cap_for(stride);
+      self.stride = stride;
+      self.chunk_cap = cap;
+      self.cap_shift = cap.trailing_zeros() as usize;
+   }
+
+   #[inline(always)]
+   fn locate(&self, id: usize) -> (usize, usize) {
+      if id < MIN_CHUNK {
+         return (0, id);
+      }
+      let cap = self.chunk_cap;
+      if id < cap {
+         let b = (usize::BITS - 1 - id.leading_zeros()) as usize;
+         return (b - 3, id - (1 << b));
+      }
+      let base = self.cap_shift - 4;
+      (base + (id >> self.cap_shift), id & (cap - 1))
+   }
+
+   #[inline(always)]
+   fn chunk_len(&self, chunk: usize) -> usize {
+      if chunk == 0 {
+         return MIN_CHUNK;
+      }
+      let cap_chunks = self.cap_shift - 3;
+      if chunk < cap_chunks {
+         MIN_CHUNK << (chunk - 1)
+      } else {
+         self.chunk_cap
+      }
+   }
+
+   #[inline(always)]
+   fn chunks_for(&self, n: usize) -> usize {
+      if n == 0 { 0 } else { self.locate(n - 1).0 + 1 }
    }
 
    #[inline(always)]
    fn base(&self, id: u32) -> *mut u32 {
       debug_assert!((id as usize) < self.len);
-      // SAFETY: ids < len; chunk (id / nodes_per_chunk) exists and holds
-      // at least one node's stride words at the node's offset.
-      let np = self.nodes_per_chunk;
-      let chunk = id as usize / np;
-      let off = (id as usize % np) * self.stride;
+      // SAFETY: ids < len ensure the mapped chunk and slot offset exist.
+      let (chunk, slot) = self.locate(id as usize);
+      let off = slot * self.stride;
       unsafe { self.blocks[chunk].as_ptr().cast::<u32>().add(off) as *mut u32 }
    }
 
-   /// Append zeroed chunks until the arena holds `n` nodes. Growth is
-   /// O(new chunk) — no copy of existing blocks, no giant realloc.
+   /// Append geometric chunks up to `chunk_cap` to cover `n` nodes without full realloc.
    fn ensure_chunks(&mut self, n: usize) {
-      let needed = n.div_ceil(self.nodes_per_chunk);
-      let chunk_lines = self.nodes_per_chunk * (self.stride / 16);
+      let needed = self.chunks_for(n);
       while self.blocks.len() < needed {
+         let chunk_lines = self.chunk_len(self.blocks.len()) * (self.stride / 16);
          self
             .blocks
             .push((0..chunk_lines).map(|_| Line::zero()).collect());
       }
       while self.sketch_words != 0 && self.sketch.len() < needed {
+         let rows = self.chunk_len(self.sketch.len());
          self
             .sketch
-            .push(vec![0u32; self.nodes_per_chunk * self.sketch_words].into_boxed_slice());
+            .push(vec![0u32; rows * self.sketch_words].into_boxed_slice());
       }
    }
 
-   /// Sketch row of `id` (graphs with a sketch only).
    #[inline(always)]
    fn sketch_row(&self, id: u32) -> *mut u32 {
       debug_assert!(self.sketch_words != 0 && (id as usize) < self.len);
-      let np = self.nodes_per_chunk;
-      // SAFETY: as `base`; sketch chunks are allocated with the blocks.
+      let (chunk, slot) = self.locate(id as usize);
+      // SAFETY: as `base`; sketch chunks are allocated alongside blocks.
       unsafe {
-         self.sketch[id as usize / np]
+         self.sketch[chunk]
             .as_ptr()
-            .add((id as usize % np) * self.sketch_words) as *mut u32
+            .add(slot * self.sketch_words) as *mut u32
       }
    }
 
@@ -273,7 +300,7 @@ impl Inner {
             );
          }
       }
-      let u = &self.upper[id as usize];
+      let u = self.upper.get(&id).expect("missing upper level links");
       let off = (level - 1) * (m + 1);
       (&u[off], &u[off + 1..off + 1 + m])
    }
@@ -359,18 +386,12 @@ pub(crate) struct Query<'a> {
 
 static NO_ENC: QEnc = QEnc::None;
 
-/// Which traversed nodes may enter a layer's result set, while all reachable
-/// nodes maintain graph connectivity during traversal.
+/// Traversed nodes eligible for a layer's result set (`Build` includes in-flight inserts).
 #[derive(Clone, Copy)]
 pub(crate) enum Collect<'a> {
-   /// Construction: anything not deleted — in-flight inserts included, so
-   /// concurrently inserted neighbors can link to each other.
    Build,
-   /// Queries: linked, live nodes.
    Query,
-   /// Queries restricted to ids the predicate accepts.
-   Filtered(&'a (dyn Fn(usize) -> bool + Sync)),
-   /// Queries restricted to members of an id bitset (one AND per test).
+   /// Restricts hits to IDs in `IdSet` with O(1) bitset tests.
    Set(&'a IdSet),
 }
 
@@ -433,7 +454,6 @@ impl Collect<'_> {
       match self {
          Collect::Build => f & F_DELETED == 0,
          Collect::Query => f == 0,
-         Collect::Filtered(p) => f == 0 && p(id as usize),
          Collect::Set(s) => f == 0 && s.contains(id as usize),
       }
    }
@@ -491,13 +511,11 @@ fn splitmix(mut z: u64) -> u64 {
 /// kernel calls inline directly into the hot loop.
 macro_rules! isa_dispatch {
     ($vis:vis fn $name:ident => $generic:ident ($($arg:ident : $ty:ty),*) -> $ret:ty) => {
-        #[allow(clippy::too_many_arguments)]
         $vis fn $name(&self, $($arg: $ty),*) -> $ret {
             match kernels::isa() {
                 #[cfg(target_arch = "x86_64")]
                 Isa::Avx2(k) => {
                     #[target_feature(enable = "avx2,fma")]
-                    #[allow(clippy::too_many_arguments)]
                     unsafe fn avx2(this: &HnswGraph, k: kernels::Avx2, $($arg: $ty),*) -> $ret {
                         this.$generic(k, $($arg),*)
                     }
@@ -507,7 +525,6 @@ macro_rules! isa_dispatch {
                 #[cfg(target_arch = "x86_64")]
                 Isa::Avx512(k) => {
                     #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vpopcntdq,avx2,fma")]
-                    #[allow(clippy::too_many_arguments)]
                     unsafe fn avx512(this: &HnswGraph, k: kernels::Avx512, $($arg: $ty),*) -> $ret {
                         this.$generic(k, $($arg),*)
                     }
@@ -530,19 +547,29 @@ impl HnswGraph {
 
    /// Vector-only arena: FLAT queries need no neighbor slots or upper layers.
    pub fn new_flat(metric: DistanceMetric, dims: usize) -> Self {
-      let mut graph = Self::new(metric, dims, 2, 1);
-      graph.m0 = 0;
-      graph.ml = 0.0;
-      let inner = graph.inner.get_mut();
-      inner.stride = (inner.pay + 1).div_ceil(16) * 16;
+      let mut graph = Self::new_flat_unsketched(metric, dims, Quant::None);
       if dims >= sketch::MIN_DIMS {
-         inner.sketch_words = sketch::words(dims);
+         graph.inner.get_mut().sketch_words = sketch::words(dims);
       }
       graph
    }
 
-   /// Creates a graph with `quant`-encoded traversal payloads; search returns
-   /// approximate candidates intended to be reranked with exact vectors.
+   /// Unsketched vector-only arena used for small collections before HNSW promotion.
+   pub fn new_flat_unsketched(metric: DistanceMetric, dims: usize, quant: Quant) -> Self {
+      let mut graph = Self::with_quant(metric, dims, 2, 1, quant);
+      graph.m0 = 0;
+      graph.ml = 0.0;
+      let inner = graph.inner.get_mut();
+      let pay = inner.pay;
+      inner.set_stride((pay + 1).div_ceil(16) * 16);
+      graph
+   }
+
+   #[inline]
+   pub fn is_flat(&self) -> bool {
+      self.m0 == 0
+   }
+
    pub fn with_quant(
       metric: DistanceMetric,
       dims: usize,
@@ -555,6 +582,7 @@ impl HnswGraph {
       let m0 = m * 2;
       let pay = quant::payload_words(quant, dims);
       let stride = (pay + 1 + m0).div_ceil(16) * 16;
+      let chunk_cap = Inner::chunk_cap_for(stride);
       Self {
          metric,
          quant,
@@ -570,12 +598,13 @@ impl HnswGraph {
             pay,
             stride,
             blocks: Vec::new(),
-            nodes_per_chunk: Inner::nodes_per_chunk_for(stride),
+            chunk_cap,
+            cap_shift: chunk_cap.trailing_zeros() as usize,
             len: 0,
             flags: Vec::new(),
             levels: Vec::new(),
             locks: Vec::new(),
-            upper: Vec::new(),
+            upper: HashMap::new(),
             free: Vec::new(),
             raw: Vec::new(),
             sketch_words: 0,
@@ -652,8 +681,8 @@ impl HnswGraph {
          + g.flags.capacity()
          + g.levels.capacity()
          + g.locks.capacity()
-         + g.upper.capacity() * 16
-         + g.upper.iter().map(|u| u.len() * 4).sum::<usize>()
+         + g.upper.capacity() * std::mem::size_of::<(u32, Box<[AtomicU32]>)>()
+         + g.upper.values().map(|u| u.len() * 4).sum::<usize>()
          + g.free.capacity() * 4
          + g.raw.capacity() * std::mem::size_of::<Option<Box<[f32]>>>()
          + g.raw.iter().flatten().map(|r| r.len() * 4).sum::<usize>()
@@ -688,6 +717,19 @@ impl HnswGraph {
       let g = self.inner.read();
       (self.quant == Quant::None && id < g.len && g.flag(id as u32) & F_DELETED == 0)
          .then(|| g.vector_of(id).to_vec())
+   }
+
+   /// Live node's exact (`None`) or dequantized (`Int8`) float vector.
+   pub fn vector_approx(&self, id: usize) -> Option<Vec<f32>> {
+      let g = self.inner.read();
+      if id >= g.len || g.flag(id as u32) & F_DELETED != 0 {
+         return None;
+      }
+      match self.quant {
+         Quant::None => Some(g.vector_of(id).to_vec()),
+         Quant::Int8 => Some(quant::decode_int8(g.payload(id as u32), g.dims)),
+         Quant::RaBitQ => None,
+      }
    }
 
    /// True when `id` is a live, linked (searchable) node.
@@ -818,8 +860,9 @@ impl HnswGraph {
       let extra = n.saturating_sub(g.flags.len());
       g.flags.reserve_exact(extra);
       g.levels.reserve_exact(extra);
-      g.locks.reserve_exact(extra);
-      g.upper.reserve_exact(extra);
+      if self.m0 != 0 {
+         g.locks.reserve_exact(extra);
+      }
    }
 
    fn grow(&self, g: &mut Inner, id: usize) {
@@ -827,22 +870,22 @@ impl HnswGraph {
          return;
       }
       let n = id + 1;
-      // chunked arena: append zeroed chunks — no copy of existing blocks
       g.ensure_chunks(n);
       while g.flags.len() < n {
          g.flags.push(AtomicU8::new(F_DELETED));
          g.levels.push(0);
-         g.locks.push(Mutex::new(()));
-         g.upper.push(Box::new([]));
+         if self.m0 != 0 {
+            g.locks.push(Mutex::new(()));
+         }
       }
       g.len = n;
    }
 
    pub fn prepare(&self, key_id: usize, vector: &[f32]) -> usize {
-      self.prepare_at_level(key_id, vector, None)
+      self.prepare_slot(key_id, vector, None, true)
    }
 
-   fn prepare_at_level(&self, key_id: usize, vector: &[f32], level: Option<usize>) -> usize {
+   fn prepare_slot(&self, key_id: usize, vector: &[f32], level: Option<usize>, store_raw: bool) -> usize {
       assert!(
          key_id < (u32::MAX >> 1) as usize,
          "vector id space exhausted"
@@ -865,7 +908,7 @@ impl HnswGraph {
          payload,
       );
       g.write_sketch(self.metric, id, vector);
-      if self.quant != Quant::None {
+      if store_raw && self.quant != Quant::None && self.m0 != 0 {
          if g.raw.len() <= key_id {
             g.raw.resize(key_id + 1, None);
          }
@@ -878,10 +921,13 @@ impl HnswGraph {
       let (cnt, _) = g.links(id, 0, self.m, self.m0);
       cnt.store(0, Ordering::Relaxed);
       g.levels[key_id] = lvl as u8;
-      g.upper[key_id] = (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect();
+      if lvl > 0 && self.m0 != 0 {
+         g.upper
+            .insert(id, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+      } else {
+         g.upper.remove(&id);
+      }
       if prev & F_TOMB != 0 {
-         // An uncompacted tombstone coming back: its old in-edges now
-         // lead to the new vector, which is harmless (they get re-pruned).
          self.deleted.fetch_sub(1, Ordering::AcqRel);
       } else if let Some(pos) = g.free.iter().position(|&f| f == id) {
          g.free.swap_remove(pos);
@@ -894,8 +940,7 @@ impl HnswGraph {
       lvl
    }
 
-   /// Batch variant of `prepare`: takes the write lock once to allocate all
-   /// slots, then encodes vectors in parallel on the thread pool.
+   /// Batch `prepare`: allocates all slots once under the write lock, then encodes in parallel.
    pub fn prepare_batch(&self, items: &[(usize, &[f32])]) {
       if items.is_empty() {
          return;
@@ -936,7 +981,12 @@ impl HnswGraph {
             let (cnt, _) = g.links(id, 0, self.m, self.m0);
             cnt.store(0, Ordering::Relaxed);
             g.levels[key_id] = lvl as u8;
-            g.upper[key_id] = (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect();
+            if lvl > 0 && self.m0 != 0 {
+               g.upper
+                  .insert(id, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+            } else {
+               g.upper.remove(&id);
+            }
             if prev & F_TOMB != 0 {
                self.deleted.fetch_sub(1, Ordering::AcqRel);
             } else if let Some(pos) = g.free.iter().position(|&f| f == id) {
@@ -946,7 +996,7 @@ impl HnswGraph {
             self.count.fetch_add(1, Ordering::AcqRel);
             self.pending.fetch_add(1, Ordering::AcqRel);
          }
-         if self.quant != Quant::None {
+         if self.quant != Quant::None && self.m0 != 0 {
             let max = max_id + 1;
             if g.raw.len() < max {
                g.raw.resize(max, None);
@@ -1036,7 +1086,7 @@ impl HnswGraph {
          let mut g = self.inner.write();
          self.grow(&mut g, id);
       }
-      self.prepare_at_level(id, vector, Some(level));
+      self.prepare_slot(id, vector, Some(level), false);
       let g = self.inner.read();
       let id32 = id as u32;
       for (lv, list) in links.iter().enumerate().take(level + 1) {
@@ -1049,8 +1099,6 @@ impl HnswGraph {
          cnt.store(n as u32, Ordering::Release);
       }
       self.finish_link(&g, id32);
-      drop(g);
-      self.release_raw(&[id]);
    }
 
    /// Point the entry at `id` (its stored level) after a restore, or at
@@ -1155,10 +1203,9 @@ impl HnswGraph {
          o.len = count;
          o.flags = (0..count).map(|_| AtomicU8::new(0)).collect();
          o.levels = vec![0; count];
-         o.locks = (0..count).map(|_| Mutex::new(())).collect();
-         o.upper = (0..count)
-            .map(|_| Box::new([]) as Box<[AtomicU32]>)
-            .collect();
+         if self.m0 != 0 {
+            o.locks = (0..count).map(|_| Mutex::new(())).collect();
+         }
          let mut remapped: Vec<u32> = Vec::new();
          for (new, &old) in order.iter().enumerate() {
             let new32 = new as u32;
@@ -1176,7 +1223,10 @@ impl HnswGraph {
                }
             }
             o.levels[new] = lvl as u8;
-            o.upper[new] = (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect();
+            if lvl > 0 && self.m0 != 0 {
+               o.upper
+                  .insert(new32, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+            }
             o.flags[new].store(g.flag(old) & !F_PENDING, Ordering::Relaxed);
             for level in 0..=lvl {
                self.read_links(&g, old, level, &mut links);
@@ -1220,8 +1270,13 @@ impl HnswGraph {
    }
 
    pub fn insert(&self, key_id: usize, vector: &[f32]) {
-      self.prepare(key_id, vector);
-      self.link_one(key_id);
+      self.prepare_slot(key_id, vector, None, false);
+      if self.m0 == 0 {
+         return;
+      }
+      let _m = self.maint.lock();
+      let g = self.inner.read();
+      with_scratch(|sc| self.link_one_direct(&g, sc, key_id as u32, vector));
    }
 
    pub fn link_one(&self, key_id: usize) {
@@ -1315,7 +1370,7 @@ impl HnswGraph {
             let mut g = self.inner.write();
             // Shrink with headroom to avoid immediate realloc on next insert.
             let slack_target = (count * 3 / 2).max(1024).next_power_of_two();
-            let keep_chunks = slack_target.div_ceil(g.nodes_per_chunk);
+            let keep_chunks = g.chunks_for(slack_target);
             if g.blocks.len() > keep_chunks {
                g.blocks.truncate(keep_chunks.max(1));
                let kept = g.blocks.len();
@@ -1328,15 +1383,10 @@ impl HnswGraph {
             if g.locks.capacity() > slack_target * 2 {
                g.locks.shrink_to(slack_target);
             }
-            if g.upper.capacity() > slack_target * 2 {
-               g.upper.shrink_to(slack_target);
-            }
          }
       }
    }
 
-   /// Drop the exact vectors of linked `ids` (quantized graphs keep only
-   /// codes resident).
    fn release_raw(&self, ids: &[usize]) {
       if self.quant == Quant::None {
          return;
@@ -1361,14 +1411,20 @@ impl HnswGraph {
    #[inline(always)]
    fn link_batch_gen<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, ids: &[usize]) {
       for &id in ids {
-         self.link_node(k, g, sc, id as u32);
+         self.link_node(k, g, sc, id as u32, None);
       }
    }
 
-   /// hnswlib `addPoint`: greedy descent to node level, then per-level beam
-   /// search, heuristic selection, own links, and reciprocal reverse links.
+   isa_dispatch!(fn link_one_direct => link_one_direct_gen(g: &Inner, sc: &mut Scratch, id: u32, raw: &[f32]) -> ());
+
    #[inline(always)]
-   fn link_node<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, id: u32) {
+   fn link_one_direct_gen<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, id: u32, raw: &[f32]) {
+      self.link_node(k, g, sc, id, Some(raw));
+   }
+
+   /// hnswlib `addPoint`: greedy descent, beam search, heuristic selection, and reciprocal links.
+   #[inline(always)]
+   fn link_node<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, id: u32, direct_raw: Option<&[f32]>) {
       if id as usize >= g.len || g.flag(id) != F_PENDING {
          return;
       }
@@ -1393,9 +1449,7 @@ impl HnswGraph {
             enc: &NO_ENC,
          }
       } else {
-         let Some(raw) = g.raw_of(id) else {
-            // No exact vector to link with (should not happen for a
-            // prepared node): leave it unlinked rather than guess.
+         let Some(raw) = direct_raw.or_else(|| g.raw_of(id)) else {
             return;
          };
          enc = self.encode_query(raw);
@@ -1422,13 +1476,13 @@ impl HnswGraph {
          } else {
             cur_d = self.dist(k, g, q, cur);
             for level in (1..=top).rev() {
-               (cur, cur_d) = self.greedy(k, g, sc, q, cur, cur_d, level);
+               (cur, cur_d) = self.greedy(k, g, sc, (q, cur, cur_d), level);
             }
          }
       } else {
          cur_d = self.dist(k, g, q, cur);
          for level in (lvl + 1..=top).rev() {
-            (cur, cur_d) = self.greedy(k, g, sc, q, cur, cur_d, level);
+            (cur, cur_d) = self.greedy(k, g, sc, (q, cur, cur_d), level);
          }
       }
       let mut w = std::mem::take(&mut sc.layer);
@@ -1439,11 +1493,8 @@ impl HnswGraph {
             k,
             g,
             sc,
-            q,
-            &[(cur_d, cur)],
-            ef,
-            level,
-            Collect::Build,
+            (q, &[(cur_d, cur)]),
+            (ef, level, Collect::Build),
             &mut w,
          );
          w.retain(|&(_, n)| n != id);
@@ -1461,7 +1512,7 @@ impl HnswGraph {
             cnt.store(sel.len().min(cap) as u32, Ordering::Release);
          }
          for &(d, n) in sel.iter() {
-            self.connect(k, g, sc, n, id, d, level, cap);
+            self.connect(k, g, sc, (n, id, d), level, cap);
          }
       }
       sc.layer = w;
@@ -1497,21 +1548,18 @@ impl HnswGraph {
       *self.entry_hints.lock() = hints;
    }
 
-   /// Add `new` to `n`'s list at `level`; on overflow re-select the list
-   /// with the heuristic over the existing edges plus `new`.
-   #[allow(clippy::too_many_arguments)]
+   /// Reciprocal neighbor insert on `level` with heuristic pruning on overflow.
    #[inline(always)]
    fn connect<K: Kernel>(
       &self,
       k: K,
       g: &Inner,
       sc: &mut Scratch,
-      n: u32,
-      new: u32,
-      d_new: f32,
+      edge: (u32, u32, f32),
       level: usize,
       cap: usize,
    ) {
+      let (n, new, d_new) = edge;
       if g.flag(n) & F_DELETED != 0 || g.level(n) < level {
          return;
       }
@@ -1584,18 +1632,16 @@ impl HnswGraph {
    }
 
    /// Greedy ef=1 walk on one level.
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn greedy<K: Kernel>(
       &self,
       k: K,
       g: &Inner,
       sc: &mut Scratch,
-      q: Query,
-      mut cur: u32,
-      mut cur_d: f32,
+      start: (Query, u32, f32),
       level: usize,
    ) -> (u32, f32) {
+      let (q, mut cur, mut cur_d) = start;
       let mut links = std::mem::take(&mut sc.links);
       loop {
          let mut changed = false;
@@ -1637,20 +1683,18 @@ impl HnswGraph {
    }
 
    /// Beam search on one level into `out` (ascending).
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn search_layer<K: Kernel>(
       &self,
       k: K,
       g: &Inner,
       sc: &mut Scratch,
-      q: Query,
-      eps: &[(f32, u32)],
-      ef: usize,
-      level: usize,
-      collect: Collect,
+      query: (Query, &[(f32, u32)]),
+      params: (usize, usize, Collect<'_>),
       out: &mut Vec<(f32, u32)>,
    ) {
+      let (q, eps) = query;
+      let (ef, level, collect) = params;
       let epoch = sc.begin(g.len);
       let mut cand = std::mem::take(&mut sc.cand);
       let mut res = std::mem::take(&mut sc.res);
@@ -1752,7 +1796,7 @@ impl HnswGraph {
          let (cnt, _) = g.links(id, 0, self.m, self.m0);
          cnt.store(0, Ordering::Relaxed);
          g.flags[id as usize].store(F_DELETED, Ordering::Release);
-         g.upper[id as usize] = Box::new([]);
+         g.upper.remove(&id);
          g.levels[id as usize] = 0;
          g.free.push(id);
       }

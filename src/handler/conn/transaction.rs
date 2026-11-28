@@ -37,6 +37,7 @@ pub(super) fn is_atomic(cmd: &[u8]) -> bool {
       || cmd.eq_ignore_ascii_case(b"CLUSTER")
       || cmd.eq_ignore_ascii_case(b"MSET")
       || cmd.eq_ignore_ascii_case(b"MSETNX")
+      || crate::commands::registry::lookup(cmd).is_some_and(|s| s.atomic)
 }
 
 fn session(mode: &mut ConnMode) -> &mut Transaction {
@@ -172,10 +173,12 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       _ => {}
    }
    let publish = cmd.eq_ignore_ascii_case(b"PUBLISH");
-   if !publish && !kind.as_str().as_bytes().eq_ignore_ascii_case(cmd) {
+   // Extension commands validate their own arguments when they run.
+   let extension = crate::commands::registry::lookup(cmd).is_some();
+   if !publish && !extension && !kind.as_str().as_bytes().eq_ignore_ascii_case(cmd) {
       return reject(conn, "unknown command");
    }
-   if (publish && raw.len() != 3) || (!publish && !valid_arity(kind, raw.len())) {
+   if (publish && raw.len() != 3) || (!publish && !extension && !valid_arity(kind, raw.len())) {
       return reject(
          conn,
          &format!(

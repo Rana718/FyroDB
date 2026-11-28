@@ -320,6 +320,39 @@ impl BlockingOp for Move {
    }
 }
 
+/// `BLMOVEM`: serves as soon as the source holds at least one element,
+/// moving up to `count` of them.
+struct MoveMany {
+   spec: crate::commands::batch::MoveSpec,
+}
+
+impl BlockingOp for MoveMany {
+   fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt {
+      let s = &self.spec;
+      match store.lmovem(&s.src, &s.dst, s.left_src, s.left_dst, s.count) {
+         Ok(moved) if moved.is_empty() => Attempt::Wait,
+         Ok(moved) => {
+            if store.has_replication() {
+               store.record_current_value(&s.src);
+               store.record_current_value(&s.dst);
+            }
+            crate::commands::batch::write_moved(out, &moved);
+            Attempt::Served
+         }
+         Err(e) => {
+            resp::write_store_err(out, e);
+            Attempt::Served
+         }
+      }
+   }
+   fn keys(&self) -> Vec<String> {
+      vec![self.spec.src.clone()]
+   }
+   fn timeout_reply(&self, out: &mut Vec<u8>) {
+      out.extend_from_slice(b"$-1\r\n");
+   }
+}
+
 struct ZPop {
    keys: Vec<String>,
    max: bool,
@@ -431,10 +464,11 @@ pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize
 
 /// Commands this module blocks for; everything else dispatches normally.
 pub(super) fn is_blocking_cmd(cmd: &[u8]) -> bool {
-   matches!(cmd.len(), 5 | 6 | 8 | 10)
+   matches!(cmd.len(), 5 | 6 | 7 | 8 | 10)
       && (cmd.eq_ignore_ascii_case(b"BLPOP")
          || cmd.eq_ignore_ascii_case(b"BRPOP")
          || cmd.eq_ignore_ascii_case(b"BLMOVE")
+         || cmd.eq_ignore_ascii_case(b"BLMOVEM")
          || cmd.eq_ignore_ascii_case(b"BZPOPMIN")
          || cmd.eq_ignore_ascii_case(b"BZPOPMAX")
          || cmd.eq_ignore_ascii_case(b"BRPOPLPUSH"))
@@ -493,6 +527,22 @@ pub(super) fn dispatch_blocking(conn: &mut Conn<'_>, raw: &[(*const u8, usize)])
             left_dst,
          });
          (op, &args[5])
+      }
+      "BLMOVEM" => {
+         if args.len() != 7 {
+            return wrong(out);
+         }
+         let spec = match crate::commands::batch::parse_move(&[
+            args[1].as_str(),
+            args[2].as_str(),
+            args[3].as_str(),
+            args[4].as_str(),
+            args[5].as_str(),
+         ]) {
+            Ok(spec) => spec,
+            Err(e) => return resp::write_store_err(out, e),
+         };
+         (Box::new(MoveMany { spec }) as Box<dyn BlockingOp>, &args[6])
       }
       "BRPOPLPUSH" => {
          if args.len() != 4 {

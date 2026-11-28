@@ -33,21 +33,23 @@ pub fn dbcache_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       resp::write_err(out, "dbcache is not enabled");
       return;
    };
-   match parts.get(1).map(|sub| sub.to_ascii_uppercase()).as_deref() {
-      Some("STATS") if parts.len() == 2 => {
-         let stats = manager.stats();
-         resp::write_array_header(out, stats.len() * 2);
-         for (name, value) in stats {
-            resp::write_bulk(out, name);
-            resp::write_integer(out, i64::try_from(value).unwrap_or(i64::MAX));
-         }
+   let Some(sub) = parts.get(1) else {
+      return resp::write_err(out, "unknown DBCACHE subcommand");
+   };
+   if sub.eq_ignore_ascii_case("STATS") && parts.len() == 2 {
+      let stats = manager.stats();
+      resp::write_array_header(out, stats.len() * 2);
+      for (name, value) in stats {
+         resp::write_bulk(out, name);
+         resp::write_integer(out, i64::try_from(value).unwrap_or(i64::MAX));
       }
-      Some("STATS") => resp::write_wrong_args(out, "dbcache stats"),
-      Some("PURGE") | Some("FLUSH") => {
-         let flushed = manager.flush_all("db:");
-         resp::write_integer(out, flushed as i64);
-      }
-      _ => resp::write_err(out, "unknown DBCACHE subcommand"),
+   } else if sub.eq_ignore_ascii_case("STATS") {
+      resp::write_wrong_args(out, "dbcache stats");
+   } else if sub.eq_ignore_ascii_case("PURGE") || sub.eq_ignore_ascii_case("FLUSH") {
+      let flushed = manager.flush_all("db:");
+      resp::write_integer(out, flushed as i64);
+   } else {
+      resp::write_err(out, "unknown DBCACHE subcommand");
    }
 }
 
@@ -154,7 +156,8 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
          resp::write_array_header(out, 0);
       }
       [_, sub] if sub.eq_ignore_ascii_case("COUNT") => {
-         resp::write_integer(out, 120);
+         let total = crate::commands::ComdType::COUNT + crate::commands::registry::command_count();
+         resp::write_integer(out, total as i64);
       }
       [_, sub, ..] if sub.eq_ignore_ascii_case("INFO") => {
          resp::write_array_header(out, 0);
@@ -521,9 +524,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             Some(id) => *id,
             None => return resp::write_wrong_args(out, "cluster setslot"),
          };
-         // Non-source nodes still need to record the new owner, otherwise
-         // they keep redirecting the slot to the old one. Peers learn the
-         // change from the bus, which pushes every new topology.
+         // Update non-source nodes with the new owner so routing matches bus topology.
          if store
             .cluster_state_ref()
             .commit_slot_migration(slot)
@@ -788,6 +789,8 @@ pub fn object_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
                }
                crate::storage::value::FyroDB::Json(_) => "raw",
                crate::storage::value::FyroDB::Stream(_) => "stream",
+               crate::storage::value::FyroDB::VectorSet(_) => "hnsw",
+               crate::storage::value::FyroDB::Sketch(s) => s.encoding(),
             };
             resp::write_bulk(out, encoding);
          }
