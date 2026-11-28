@@ -119,7 +119,7 @@ fn store_roundtrip_set_delete_small_and_large_values() {
          } else {
             format!("large-value-{}", "z".repeat(120 + (i % 64) as usize))
          };
-         store.set(k.clone(), StoreValue::string(val));
+         store.set(&k, StoreValue::string(val));
       }
       for i in 0..2048u32 {
          assert!(store.del(&format!("str:{i}")));
