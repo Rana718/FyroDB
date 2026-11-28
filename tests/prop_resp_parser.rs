@@ -192,14 +192,11 @@ fn deleted_body_byte_is_incomplete() {
 #[test]
 fn malformed_inputs_are_rejected() {
    let cases: Vec<Vec<u8>> = vec![
-      b"+PING\r\n".to_vec(),                     // wrong tag
-      b"PING\r\n".to_vec(),                     // inline (unsupported by this parser)
       b"*\r\n".to_vec(),                        // missing count
       b"*x\r\n".to_vec(),                       // non-numeric count
       b"*-1\r\n".to_vec(),                      // negative count
       b"*99999999999999999999\r\n".to_vec(),    // overflow
       b"*99999999\r\n".to_vec(),                // beyond MAX_ARRAY_ELEMENTS
-      b"$3\r\nGET\r\n".to_vec(),                // bulk outside multibulk
       b"*1\r\n+foo\r\n".to_vec(),               // non-bulk element
       b"*1\r\n$99999999999999999999\r\n".to_vec(), // bulk length overflow
       b"*1\r\n$536870913\r\n".to_vec(),         // bulk length beyond MAX_BULK_BYTES
@@ -246,4 +243,40 @@ fn empty_multibulk_is_complete_with_zero_parts() {
       }
    }
    assert_eq!(parts, Some(0), "*0\\r\\n must parse as a complete zero-element command");
+}
+
+
+/// CHARACTERIZATION (upstream v0.6.0): inline commands are now supported
+/// (Redis-compatible). Non-multibulk lines parse as space-split commands
+/// instead of Error; the leading `+` is kept as part of the first token.
+#[test]
+fn characterization_inline_commands_parse() {
+   let cases: Vec<(&[u8], Vec<&str>)> = vec![
+      (b"+PING\r\n".as_slice(), vec!["+PING"]),
+      (b"PING\r\n", vec!["PING"]),
+      (b"set foo bar\r\n", vec!["set", "foo", "bar"]),
+      // Even a stray bulk outside multibulk parses as an inline command —
+      // one line per command, so only "$3" lands here ("GET\r\n" stays
+      // buffered for the next parse).
+      (b"$3\r\nGET\r\n", vec!["$3"]),
+   ];
+   for (wire, expected) in cases {
+      let mut parser = RespParser::new();
+      let buf = parser.read_buf();
+      buf[..wire.len()].copy_from_slice(wire);
+      parser.did_fill(wire.len());
+      match parser.parse_one() {
+         ParseResult::Complete => {
+            let parts: Vec<String> = parser
+               .parts_raw
+               .iter()
+               .map(|&(p, l)| {
+                  String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, l) }).to_string()
+               })
+               .collect();
+            assert_eq!(parts, expected, "inline {:?}", String::from_utf8_lossy(wire));
+         }
+         _ => panic!("inline {:?} must parse as Complete", String::from_utf8_lossy(wire)),
+      }
+   }
 }

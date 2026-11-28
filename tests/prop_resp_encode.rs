@@ -78,11 +78,14 @@ proptest! {
 
       let mut out = Vec::new();
       write_simple(&mut out, &msg);
-      prop_assert_eq!(out, format!("+{}\r\n", msg).into_bytes());
+      // Upstream v0.6.0 hardening: CR/LF inside reply payloads are sanitized
+      // to spaces (response-splitting prevention).
+      let sanitized = msg.replace('\r', " ").replace('\n', " ");
+      prop_assert_eq!(out, format!("+{}\r\n", sanitized).into_bytes());
 
       let mut out = Vec::new();
       write_err(&mut out, &msg);
-      prop_assert_eq!(out, format!("-ERR {}\r\n", msg).into_bytes());
+      prop_assert_eq!(out, format!("-ERR {}\r\n", sanitized).into_bytes());
 
       let mut out = Vec::new();
       write_wrong_args(&mut out, &cmd);
@@ -104,15 +107,13 @@ proptest! {
       let err = format!("{} {}", code, suffix);
       let mut out = Vec::new();
       write_store_err(&mut out, &err);
-      prop_assert_eq!(out, format!("-{}\r\n", err).into_bytes());
+      let sanitized = err.replace('\r', " ").replace('\n', " ");
+      prop_assert_eq!(out, format!("-{}\r\n", sanitized).into_bytes());
 
       let mut out = Vec::new();
       write_store_err(&mut out, &suffix);
-      if suffix.is_empty() {
-         prop_assert_eq!(out, b"-ERR \r\n".to_vec());
-      } else {
-         prop_assert_eq!(out, format!("-ERR {}\r\n", suffix).into_bytes());
-      }
+      let sanitized = suffix.replace('\r', " ").replace('\n', " ");
+      prop_assert_eq!(out, format!("-ERR {}\r\n", sanitized).into_bytes());
    }
 
    /// Arrays and optional arrays.
@@ -175,7 +176,9 @@ proptest! {
 
       let mut out = Vec::new();
       write_double(&mut out, f);
-      prop_assert_eq!(out, format!(",{}\r\n", f).into_bytes());
+      // Upstream v0.6.0 formats doubles with ryu (shortest round-trip form).
+      let mut buffer = ryu::Buffer::new();
+      prop_assert_eq!(out, format!(",{}\r\n", buffer.format(f)).into_bytes());
       let mut out = Vec::new();
       write_double(&mut out, f64::INFINITY);
       prop_assert_eq!(out, b",inf\r\n".to_vec());

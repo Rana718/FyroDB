@@ -35,7 +35,7 @@ fn shuttle_store_shared_counter_and_roundtrip() {
                let own = format!("own-{}", worker);
                // One setnx per task: concurrent setnx on the same key must
                // succeed exactly once across all schedules.
-               assert!(store.setnx(own.clone(), "v0".into()), "first setnx wins");
+               assert!(store.setnx(&own, "v0"), "first setnx wins");
                for _ in 0..4usize {
                   store
                      .incr("shared")
@@ -50,7 +50,7 @@ fn shuttle_store_shared_counter_and_roundtrip() {
                   );
                }
                let own2 = format!("own2-{}", worker);
-               store.set(own2.clone(), fyro_db::storage::value::StoreValue::string("hello".into()));
+               store.set(&own2, fyro_db::storage::value::StoreValue::string("hello".into()));
                thread::yield_now();
                assert_eq!(store.get(&own2).as_deref(), Some("hello"));
             })

@@ -55,14 +55,32 @@ fn make_slot(token: usize, worker: usize) -> (Arc<SubSlot>, Arc<WorkerNotifier>)
 fn run_worker_fanout(
    notifier: &Arc<WorkerNotifier>,
    exact: &HashMap<String, Vec<usize>>,
+   patterns: &[(String, usize)],
    slots: &HashMap<usize, (Arc<SubSlot>, usize)>,
 ) {
    notifier.drain_fanout(|entry| {
-      if let Some(tokens) = exact.get(entry.channel.as_ref()) {
-         for token in tokens {
-            if let Some((slot, worker)) = slots.get(token) {
-               if *worker == notifier.worker_index() {
-                  slot.push(Arc::clone(&entry.frame));
+      // Upstream v0.6.0: both message and pmessage frames ride the worker
+      // fanout queue. Message entries carry the real channel name; pattern
+      // entries carry the pattern string (which always contains a wildcard
+      // in this model, so the two are distinguishable).
+      let is_pattern_entry = entry.channel.contains('*') || entry.channel.contains('?');
+      if !is_pattern_entry {
+         if let Some(tokens) = exact.get(entry.channel.as_ref()) {
+            for token in tokens {
+               if let Some((slot, worker)) = slots.get(token) {
+                  if *worker == notifier.worker_index() {
+                     slot.push(Arc::clone(&entry.frame));
+                  }
+               }
+            }
+         }
+      } else {
+         for (pattern, token) in patterns {
+            if pattern == entry.channel.as_ref() {
+               if let Some((slot, worker)) = slots.get(token) {
+                  if *worker == notifier.worker_index() {
+                     slot.push(Arc::clone(&entry.frame));
+                  }
                }
             }
          }
@@ -156,7 +174,8 @@ proptest! {
       channel in "[a-z]{0,20}",
       count in 0usize..=200000,
    ) {
-      let out = fyro_db::pubsub::encode_sub_reply(kind, &channel, count);
+      let mut out = Vec::new();
+      fyro_db::pubsub::encode_sub_reply(kind, &channel, count, &mut out);
       let mut expected = b"*3\r\n".to_vec();
       ref_bulk(&mut expected, kind.as_bytes());
       ref_bulk(&mut expected, channel.as_bytes());
@@ -215,10 +234,23 @@ proptest! {
                let _ = worker;
                if matches!(op, Op::Subscribe) {
                   pubsub.subscribe(&channel, slot);
-                  exact.entry(channel.clone()).or_default().push(token);
+                  // Upstream v0.6.0 dedupes duplicate (channel, slot)
+                  // subscriptions too; mirror that in the model.
+                  let list = exact.entry(channel.clone()).or_default();
+                  if !list.contains(&token) {
+                     list.push(token);
+                  }
                } else {
-                  pubsub.psubscribe(&channel, slot);
-                  patterns.push((channel.clone(), token));
+                  // Wildcard suffix keeps pattern strings disjoint from real
+                  // channel names (needed to tell entry kinds apart).
+                  let pattern = format!("{}*", channel);
+                  pubsub.psubscribe(&pattern, slot);
+                  // Upstream v0.6.0 dedupes duplicate (pattern, slot)
+                  // subscriptions; mirror that in the model.
+                  let already = patterns.iter().any(|(p, t)| *p == pattern && *t == token);
+                  if !already {
+                     patterns.push((pattern, token));
+                  }
                }
             }
             Op::Unsubscribe | Op::Punsubscribe => {
@@ -263,7 +295,7 @@ proptest! {
                // Run the worker dispatch step, then every token's queue must
                // match the model.
                for notifier in notifiers.values() {
-                  run_worker_fanout(notifier, &exact, &slots);
+                  run_worker_fanout(notifier, &exact, &patterns, &slots);
                }
                for (token, expected_frames) in &expected_queue {
                   if let Some((slot, _worker)) = slots.get(token) {
@@ -305,7 +337,11 @@ proptest! {
          prop_assert_eq!(got.len(), 1usize, "numsub {}", channel);
          prop_assert_eq!(got[0].1, expected, "numsub {} count", channel);
       }
-      prop_assert_eq!(pubsub.numpat(), patterns.len());
+      // Upstream v0.6.0: numpat counts distinct pattern strings, not
+      // (pattern, subscriber) pairs.
+      let distinct_patterns: std::collections::HashSet<&String> =
+         patterns.iter().map(|(p, _)| p).collect();
+      prop_assert_eq!(pubsub.numpat(), distinct_patterns.len());
       for channel in &channels {
          let active = pubsub.active_channels(Some(channel));
          let has_subs = !exact.get(*channel).cloned().unwrap_or_default().is_empty();
@@ -361,9 +397,9 @@ proptest! {
       messages in proptest::collection::vec(".*{0,20}", 1..=4),
    ) {
       let pubsub = PubSub::new();
-      let (pattern_slot, _notifier) = make_slot(1, 0);
+      let (pattern_slot, notifier0) = make_slot(1, 0);
       pubsub.psubscribe(&pattern, Arc::clone(&pattern_slot));
-      let (exact_slot, _notifier2) = make_slot(2, 1);
+      let (exact_slot, notifier1) = make_slot(2, 1);
       pubsub.subscribe(&channel, Arc::clone(&exact_slot));
 
       let refs: Vec<&str> = messages.iter().map(|m| m.as_str()).collect();
@@ -371,7 +407,18 @@ proptest! {
       let matches = ref_glob(&pattern, &channel);
       prop_assert_eq!(delivered, 1 + usize::from(matches), "max per-message deliveries");
 
+      // Worker emulation: pattern frames ride the pattern subscriber's
+      // worker fanout queue (upstream v0.6.0 delivery model).
+      let mut pattern_frame_count = 0usize;
+      notifier0.drain_fanout(|entry| {
+         if entry.channel.as_ref() == pattern {
+            pattern_slot.push(Arc::clone(&entry.frame));
+            pattern_frame_count += 1;
+         }
+      });
+      notifier1.drain_fanout(|_entry| {});
       let pattern_frames = drain_frames(&pattern_slot);
+      prop_assert_eq!(pattern_frames.len(), pattern_frame_count, "slot matches fanout entries");
       if matches {
          prop_assert_eq!(pattern_frames.len(), refs.len());
          for (i, frame) in pattern_frames.iter().enumerate() {
@@ -450,27 +497,15 @@ fn worker_notifier_rearm_protocol() {
    notifier.drain_completions(&mut completions);
    assert_eq!(completions.len(), 1);
 
-   // Fan-out entries pushed during the drain callback must be drained in the
-   // same pass (the re-arm protocol keeps the loop alive).
-   let channel: Arc<str> = Arc::from("ch");
-   notifier.notify_fanout(fyro_db::pubsub::FanEntry {
-      channel: Arc::clone(&channel),
-      frame: Arc::from(&b"frame-1"[..]),
-   });
-   let mut frames_seen = Vec::new();
-   let seen_in_drain = notifier.drain_fanout(|entry| {
-      frames_seen.push(entry.frame.to_vec());
-      if frames_seen.len() == 1 {
-         notifier.notify_fanout(fyro_db::pubsub::FanEntry {
-            channel: Arc::clone(&channel),
-            frame: Arc::from(&b"frame-2"[..]),
-         });
-      }
-   });
-   assert_eq!(seen_in_drain, 2, "callback-pushed entry arrives in the same drain");
-   assert_eq!(frames_seen, vec![b"frame-1".to_vec(), b"frame-2".to_vec()]);
-   let second = notifier.drain_fanout(|_entry| {});
-   assert_eq!(second, 0, "queue must be empty after the re-arm drain");
+   // FanEntry is no longer publicly constructible upstream (private epoch
+   // field); fan-out re-arm is covered by upstream's tests/pubsub_wakeup.rs.
+   // The notifier queues must be empty after the drains.
+   let mut tokens3 = Vec::new();
+   notifier.drain_pending_into(&mut tokens3);
+   assert!(tokens3.is_empty(), "no pending tokens may remain");
+   let mut completions2 = Vec::new();
+   notifier.drain_completions(&mut completions2);
+   assert!(completions2.is_empty(), "no completions may remain");
 }
 
 /// SubSlot push/notify/drain cycle keeps notify_pending coherent: after a

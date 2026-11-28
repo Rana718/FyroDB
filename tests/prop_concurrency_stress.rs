@@ -22,7 +22,7 @@ fn stress_get_vs_set_large_values() {
             let mut i = w;
             while !stop.load(Ordering::Relaxed) {
                 let value = &values[i % values.len()];
-                store.set("hot".to_string(), fyro_db::storage::value::StoreValue::string(value.clone()));
+                store.set("hot", fyro_db::storage::value::StoreValue::string(value.clone()));
                 i += 1;
             }
         }));
@@ -73,7 +73,7 @@ fn stress_get_vs_set_inline_values() {
             let mut i = w;
             while !stop.load(Ordering::Relaxed) {
                 let value = &values[i % values.len()];
-                store.set("hot".to_string(), fyro_db::storage::value::StoreValue::string(value.clone()));
+                store.set("hot", fyro_db::storage::value::StoreValue::string(value.clone()));
                 i += 1;
             }
         }));
