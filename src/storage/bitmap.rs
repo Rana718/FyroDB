@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, SmallStr, StoreValue};
+use crate::storage::value::{SmallStr, StoreValue};
 
 #[inline]
 pub fn count_ones_fast(slice: &[u8]) -> usize {
@@ -45,8 +45,7 @@ impl Store {
             if value {
                s.as_bytes_mut()[byte_idx] |= 1 << bit_idx;
             }
-            val.value = FyroDB::String(s);
-            val.expires_ms = 0;
+            *val = StoreValue::string_small(s);
             return Ok(0u8);
          }
          match val.value.as_string_mut() {

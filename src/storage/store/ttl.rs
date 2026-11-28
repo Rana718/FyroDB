@@ -128,6 +128,7 @@ impl Store {
       self.ttl.set_live(live_ttls);
    }
 
+   #[cfg(feature = "expiration")]
    #[cfg(test)]
    pub(super) fn ttl_live(&self) -> usize {
       self.ttl.live()

@@ -160,6 +160,7 @@ fn test_hscan_sscan_zscan_match_pattern() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn test_scan_expired_keys_skipped() {
    let s = store();
    // Insert live key and expired key (deadline in past)
@@ -169,4 +170,18 @@ fn test_scan_expired_keys_skipped() {
    let (_, keys) = s.scan(0, None, 100);
    assert!(keys.contains(&"live_key".to_string()));
    assert!(!keys.contains(&"expired_key".to_string()));
+}
+
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn test_scan_deadline_keys_when_expiration_disabled() {
+   let s = store();
+   s.set_string("live_key", "valid", 0);
+   s.set_string("deadline_key", "still-valid", 1);
+
+   let (_, keys) = s.scan(0, None, 100);
+   assert!(keys.contains(&"live_key".to_string()));
+   assert!(keys.contains(&"deadline_key".to_string()));
+   assert_eq!(s.get("deadline_key"), Some("still-valid".to_string()));
+   assert_eq!(s.ttl("deadline_key"), None);
 }

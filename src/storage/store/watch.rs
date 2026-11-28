@@ -18,13 +18,13 @@ pub struct WatchedKey {
    registry: Arc<WatchRegistry>,
    version: Arc<AtomicU64>,
    initial: u64,
-   expires_ms: u64,
+   expires_ms: Option<u64>,
 }
 
 impl WatchedKey {
    pub fn changed(&self) -> bool {
       self.version.load(Ordering::Acquire) != self.initial
-         || (self.expires_ms != 0 && now_ms() >= self.expires_ms)
+         || (self.expires_ms.is_some_and(|v| now_ms() >= v))
    }
 }
 
@@ -81,10 +81,10 @@ impl WriteObserver for StoreObserver {
 impl Store {
    pub fn watch_key(&self, key: &str) -> WatchedKey {
       let _guard = self.atomic_command_guard();
-      let expires_ms = self.data.get_ref(key).map_or(0, |v| v.expires_ms);
-      let expires_ms = if expires_ms != 0 && now_ms() >= expires_ms {
+      let expires_ms = self.data.get_ref(key).and_then(|v| v.expires_ms());
+      let expires_ms = if expires_ms.is_some_and(|v| now_ms() >= v) {
          self.del(key);
-         0
+         None
       } else {
          expires_ms
       };

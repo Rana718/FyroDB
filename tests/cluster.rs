@@ -202,6 +202,7 @@ fn routed_string_runs_recheck_each_slot_and_consume_asking_once() {
    let replies = send(&mut conn, commands);
    let moved = format!("-MOVED {} 127.0.0.1:8001\r\n", slot.value());
    assert_eq!(replies,format!("+OK\r\n{moved}+OK\r\n+OK\r\n{moved}$1\r\nx\r\n{moved}+OK\r\n$1\r\nz\r\n{moved}-CROSSSLOT Keys in request don't hash to the same slot\r\n").as_bytes());
+   #[cfg(feature = "expiration")]
    store.set_string("expired{bar}", "old", 1);
    let big = "a".repeat(65536);
    store.set_string("big{bar}", &big, 0);
@@ -224,32 +225,71 @@ fn routed_string_runs_recheck_each_slot_and_consume_asking_once() {
    assert_eq!(store.dbsize(), 3);
 
    use std::io::{Read, Write};
-   peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+   use std::time::Instant;
    let bulk_get = b"*2\r\n$3\r\nGET\r\n$8\r\nbig{bar}\r\n";
    let remote_get = b"*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n";
-   peer
-      .write_all(
-         &[
-            bulk_get.as_slice(),
-            remote_get,
-            bulk_get,
-            b"*1\r\n$4\r\nPING\r\n",
-         ]
-         .concat(),
-      )
-      .unwrap();
+   let requests = [
+      bulk_get.as_slice(),
+      remote_get,
+      bulk_get,
+      b"*1\r\n$4\r\nPING\r\n",
+   ]
+   .concat();
+   let split = b"*2\r\n$3\r\nGE".len();
+   peer.write_all(&requests[..split]).unwrap();
+   let prefix_deadline = Instant::now() + Duration::from_secs(5);
+   while conn.parser.filled < split && Instant::now() < prefix_deadline {
+      assert!(
+         conn.do_read(),
+         "connection closed while reading request prefix"
+      );
+      std::thread::yield_now();
+   }
+   assert!(
+      conn.parser.filled >= split,
+      "request prefix was not read before the deadline"
+   );
+   assert!(
+      conn.parser.wbuf.is_empty(),
+      "incomplete request produced a reply"
+   );
+   peer.write_all(&requests[split..]).unwrap();
+   peer.set_nonblocking(true).unwrap();
+
    let expected = format!("$65536\r\n{big}\r\n{moved}$65536\r\n{big}\r\n+PONG\r\n");
-   let reader = std::thread::spawn(move || {
-      let mut received = vec![0; expected.len()];
-      peer.read_exact(&mut received).unwrap();
-      assert!(received == expected.as_bytes());
-   });
-   assert!(conn.do_read());
-   while conn.has_pending_write() {
+   let deadline = Instant::now() + Duration::from_secs(5);
+   let mut received = Vec::with_capacity(expected.len());
+   while received.len() < expected.len() && Instant::now() < deadline {
+      assert!(
+         conn.do_read(),
+         "connection closed before all replies were written"
+      );
+      if conn.has_pending_write() {
+         assert!(conn.do_write(), "connection failed while writing replies");
+      }
+      loop {
+         let mut buffer = [0; 8192];
+         match peer.read(&mut buffer) {
+            Ok(0) => panic!("peer closed before all replies were received"),
+            Ok(n) => received.extend_from_slice(&buffer[..n]),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("failed to read replies from peer: {error}"),
+         }
+         if received.len() >= expected.len() {
+            break;
+         }
+      }
       assert!(conn.do_write());
       std::thread::yield_now();
    }
-   reader.join().unwrap();
+   assert_eq!(
+      received.len(),
+      expected.len(),
+      "timed out waiting for replies; pending output: {} bytes",
+      conn.parser.wbuf.len().saturating_sub(conn.write_offset)
+   );
+   assert_eq!(received, expected.as_bytes());
 }
 
 #[test]

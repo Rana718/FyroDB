@@ -15,6 +15,8 @@ pub use zset_data::{ZEntry, ZSetData};
 
 use foldhash::{HashMap, HashSet};
 use std::collections::VecDeque;
+#[cfg(feature = "expiration")]
+use std::num::NonZeroU64;
 
 #[derive(Clone)]
 pub enum FyroDB {
@@ -188,8 +190,9 @@ impl FyroDB {
 
 #[derive(Clone)]
 pub struct StoreValue {
-   pub value: FyroDB,
-   pub expires_ms: u64,
+   pub(crate) value: FyroDB,
+   #[cfg(feature = "expiration")]
+   expires_ms: Option<NonZeroU64>,
 }
 
 // 64-byte alignment eliminates false sharing on timer ticks.
@@ -258,61 +261,77 @@ pub fn approx_now_ms() -> u64 {
 }
 
 impl StoreValue {
+   #[inline(always)]
+   pub fn new(value: FyroDB) -> Self {
+      Self {
+         value,
+         #[cfg(feature = "expiration")]
+         expires_ms: None,
+      }
+   }
+
+   #[inline(always)]
+   pub fn with_expiry(value: FyroDB, expires_ms: u64) -> Self {
+      let mut result = Self::new(value);
+      result.set_expires_ms(expires_ms);
+      result
+   }
+
+   #[cfg(feature = "expiration")]
+   #[inline(always)]
+   pub fn expires_ms(&self) -> Option<u64> {
+      self.expires_ms.map(NonZeroU64::get)
+   }
+
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn expires_ms(&self) -> Option<u64> {
+      None
+   }
+
+   #[cfg(feature = "expiration")]
+   #[inline(always)]
+   pub fn set_expires_ms(&mut self, expires_ms: u64) {
+      self.expires_ms = NonZeroU64::new(expires_ms);
+   }
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn set_expires_ms(&mut self, _expires_ms: u64) {}
+
    pub fn compact_allocations(&mut self) {
       self.value.compact_allocations();
    }
    #[inline]
    pub fn string(s: String) -> Self {
-      Self {
-         value: FyroDB::String(SmallStr::from_string(s)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::String(SmallStr::from_string(s)))
    }
 
    #[inline]
    pub fn string_small(s: SmallStr) -> Self {
-      Self {
-         value: FyroDB::String(s),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::String(s))
    }
 
    #[inline]
    pub fn string_str(s: &str) -> Self {
-      Self {
-         value: FyroDB::String(SmallStr::new(s)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::String(SmallStr::new(s)))
    }
 
    #[inline]
-   pub fn string_str_with_expiry(s: &str, expires_at: Option<std::time::Instant>) -> Self {
-      let expires_ms = match expires_at {
-         None => 0,
-         Some(exp) => {
-            let remaining = exp.saturating_duration_since(std::time::Instant::now());
-            now_ms().saturating_add(remaining.as_millis() as u64)
-         }
+   pub fn string_str_with_expiry(s: &str, expires_at: std::time::Instant) -> Self {
+      let expires_ms = {
+         let remaining = expires_at.saturating_duration_since(std::time::Instant::now());
+         now_ms().saturating_add(remaining.as_millis() as u64)
       };
-      Self {
-         value: FyroDB::String(SmallStr::new(s)),
-         expires_ms,
-      }
+      Self::with_expiry(FyroDB::String(SmallStr::new(s)), expires_ms)
    }
 
    #[inline]
-   pub fn string_with_expiry(s: String, expires_at: Option<std::time::Instant>) -> Self {
-      let expires_ms = match expires_at {
-         None => 0,
-         Some(exp) => {
-            let remaining = exp.saturating_duration_since(std::time::Instant::now());
-            now_ms().saturating_add(remaining.as_millis() as u64)
-         }
+   pub fn string_with_expiry(s: String, expires_at: std::time::Instant) -> Self {
+      let expires_ms = {
+         let remaining = expires_at.saturating_duration_since(std::time::Instant::now());
+         now_ms().saturating_add(remaining.as_millis() as u64)
       };
-      Self {
-         value: FyroDB::String(SmallStr::from_string(s)),
-         expires_ms,
-      }
+      Self::with_expiry(FyroDB::String(SmallStr::from_string(s)), expires_ms)
    }
 
    #[inline]
@@ -321,110 +340,166 @@ impl StoreValue {
          .into_iter()
          .map(|(k, v)| (SmallStr::from_string(k), SmallStr::from_string(v)))
          .collect();
-      Self {
-         value: FyroDB::Hash(Box::new(HashInner::Full(Box::new(h)))),
-         expires_ms: 0,
-      }
+      Self::hash_inner(HashInner::Full(Box::new(h)))
+   }
+
+   #[inline]
+   pub fn hash_inner(h: HashInner) -> Self {
+      Self::new(FyroDB::Hash(Box::new(h)))
    }
 
    #[inline]
    pub fn list(l: VecDeque<String>) -> Self {
-      Self {
-         value: FyroDB::List(Box::new(ListValue::from_strs(l.iter().map(String::as_str)))),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::List(Box::new(ListValue::from_strs(
+         l.iter().map(String::as_str),
+      ))))
+   }
+
+   #[inline]
+   pub fn list_inner(l: ListInner) -> Self {
+      Self::new(FyroDB::List(Box::new(l)))
    }
 
    #[inline]
    pub fn set(s: HashSet<String>) -> Self {
-      Self {
-         value: FyroDB::Set(Box::new(SetInner::from_strings(s))),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Set(Box::new(SetInner::from_strings(s))))
    }
 
    #[inline]
    pub fn set_inner(s: SetInner) -> Self {
-      Self {
-         value: FyroDB::Set(Box::new(s)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Set(Box::new(s)))
    }
 
    #[inline]
    pub fn zset(z: ZSetData) -> Self {
-      Self {
-         value: FyroDB::ZSet(Box::new(z)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::ZSet(Box::new(z)))
    }
 
    #[inline]
    pub fn json(j: JsonValue) -> Self {
-      Self {
-         value: FyroDB::Json(j.to_resp_string().into_boxed_str()),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Json(j.to_resp_string().into_boxed_str()))
    }
 
    #[inline]
    pub fn json_str(s: &str) -> Self {
-      Self {
-         value: FyroDB::Json(Box::from(s)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Json(Box::from(s)))
    }
 
    #[inline]
    pub fn json_raw(s: String) -> Self {
-      Self {
-         value: FyroDB::Json(s.into_boxed_str()),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Json(s.into_boxed_str()))
    }
 
    #[inline]
    pub fn stream(s: crate::storage::stream::StreamData) -> Self {
-      Self {
-         value: FyroDB::Stream(Box::new(s)),
-         expires_ms: 0,
-      }
+      Self::new(FyroDB::Stream(Box::new(s)))
    }
 
+   #[cfg(feature = "expiration")]
    #[inline(always)]
    pub fn is_expired(&self) -> bool {
-      self.expires_ms != 0 && approx_now_ms() >= self.expires_ms
+      self.is_expired_at(approx_now_ms())
+   }
+
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn is_expired(&self) -> bool {
+      false
    }
 
    /// Same test with a caller-supplied clock, so bulk scans pay one clock
    /// read instead of one per key.
+   #[cfg(feature = "expiration")]
    #[inline(always)]
    pub fn is_expired_at(&self, now_ms: u64) -> bool {
-      self.expires_ms != 0 && now_ms >= self.expires_ms
+      self.expires_ms().is_some_and(|v| now_ms >= v)
    }
 
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn is_expired_at(&self, _now_ms: u64) -> bool {
+      false
+   }
+
+   #[cfg(feature = "expiration")]
    #[inline]
    pub fn is_expired_precise(&self) -> bool {
-      self.expires_ms != 0 && now_ms() >= self.expires_ms
+      self.is_expired_at(now_ms())
    }
 
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn is_expired_precise(&self) -> bool {
+      false
+   }
+
+   #[cfg(feature = "expiration")]
    #[inline]
    pub fn ttl_ms(&self) -> Option<u64> {
-      if self.expires_ms == 0 {
-         return None;
-      }
-      let now = now_ms();
-      if now >= self.expires_ms {
-         None
-      } else {
-         Some(self.expires_ms - now)
-      }
+      self
+         .expires_ms()
+         .and_then(|expires_ms| (now_ms() < expires_ms).then_some(expires_ms - now_ms()))
+   }
+
+   #[cfg(not(feature = "expiration"))]
+   #[inline(always)]
+   pub const fn ttl_ms(&self) -> Option<u64> {
+      None
    }
 }
 
 const _: () = assert!(std::mem::size_of::<SmallStr>() == 24);
 const _: () = assert!(std::mem::size_of::<FyroDB>() == 24);
+#[cfg(feature = "expiration")]
 const _: () = assert!(std::mem::size_of::<StoreValue>() == 32);
+#[cfg(feature = "expiration")]
 // 24-byte key + 8-byte state + 32-byte value: exactly one cache line.
 const _: () = assert!(std::mem::size_of::<customhash::Entry<StoreValue>>() == 64);
+#[cfg(feature = "expiration")]
 const _: () = assert!(customhash::entry_size::<StoreValue>() == 64);
+#[cfg(not(feature = "expiration"))]
+const _: () = assert!(std::mem::size_of::<StoreValue>() == 24);
+
+#[cfg(test)]
+mod expiration_feature_tests {
+   use super::*;
+
+   #[test]
+   fn persistent_values_have_no_expiry() {
+      let mut value = StoreValue::with_expiry(FyroDB::String(SmallStr::new("value")), 0);
+      let expires_ms: Option<u64> = value.expires_ms();
+      assert_eq!(expires_ms, None);
+      value.set_expires_ms(0);
+      assert_eq!(value.expires_ms(), None);
+      assert!(!value.is_expired_at(u64::MAX));
+   }
+
+   #[cfg(feature = "expiration")]
+   #[test]
+   fn deadline_is_stored_and_observed() {
+      let mut value = StoreValue::with_expiry(FyroDB::String(SmallStr::new("value")), 10);
+      assert_eq!(value.expires_ms(), Some(10));
+      assert!(!value.is_expired_at(9));
+      assert!(value.is_expired_at(10));
+      value.set_expires_ms(20);
+      assert_eq!(value.expires_ms(), Some(20));
+      assert!(!value.is_expired_at(19));
+      assert!(value.is_expired_at(20));
+      value.set_expires_ms(0);
+      assert_eq!(value.expires_ms(), None);
+      assert!(!value.is_expired_at(u64::MAX));
+      value.set_expires_ms(u64::MAX);
+      assert_eq!(value.expires_ms(), Some(u64::MAX));
+      assert!(!value.is_expired_at(u64::MAX - 1));
+      assert!(value.is_expired_at(u64::MAX));
+   }
+
+   #[cfg(not(feature = "expiration"))]
+   #[test]
+   fn setter_rejects_deadline_when_disabled() {
+      let mut value = StoreValue::string_str("value");
+      value.set_expires_ms(10);
+      assert_eq!(value.expires_ms(), None);
+      assert!(matches!(&value.value, FyroDB::String(_)));
+   }
+}

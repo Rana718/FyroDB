@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use fyro_db::storage::value::StoreValue;
+#[cfg(feature = "expiration")]
 use std::time::{Duration, Instant};
 
 fn hset(s: &fyro_db::storage::store::Store, key: &str, pairs: &[(&str, &str)]) {
@@ -23,12 +24,15 @@ fn hset_number_of_added_fields() {
    assert_eq!(s.hset("k", &[("a", "1"), ("b", "2")]), Ok(2)); // fresh insert, no duplicates
    assert_eq!(s.hset("l", &[("a", "1"), ("a", "3")]), Ok(1)); // fresh insert, one duplicate
    assert_eq!(s.hset("k", &[("a", "2"), ("b", "3"), ("c", "4")]), Ok(1)); // one field added
-   s.expire("k", Duration::from_millis(5));
-   let deadline = Instant::now() + Duration::from_millis(10);
-   while Instant::now() < deadline {
-      std::thread::yield_now();
+   #[cfg(feature = "expiration")]
+   {
+      s.expire("k", Duration::from_millis(5));
+      let deadline = Instant::now() + Duration::from_millis(10);
+      while Instant::now() < deadline {
+         std::thread::yield_now();
+      }
+      assert_eq!(s.hset("k", &[("a", "1"), ("b", "2")]), Ok(2)); // fresh insert, no duplicates
    }
-   assert_eq!(s.hset("k", &[("a", "1"), ("b", "2")]), Ok(2)); // fresh insert, no duplicates
 }
 
 #[test]
@@ -40,12 +44,15 @@ fn hset_bytes_number_of_added_fields() {
       s.hset_bytes("k", &[("a", b"2"), ("b", b"3"), ("c", b"4")]),
       Ok(1)
    ); // one field added
-   s.expire("k", Duration::from_millis(5));
-   let deadline = Instant::now() + Duration::from_millis(10);
-   while Instant::now() < deadline {
-      std::thread::yield_now();
+   #[cfg(feature = "expiration")]
+   {
+      s.expire("k", Duration::from_millis(5));
+      let deadline = Instant::now() + Duration::from_millis(10);
+      while Instant::now() < deadline {
+         std::thread::yield_now();
+      }
+      assert_eq!(s.hset_bytes("k", &[("a", b"1"), ("b", b"2")]), Ok(2)); // fresh insert, no duplicates
    }
-   assert_eq!(s.hset_bytes("k", &[("a", b"1"), ("b", b"2")]), Ok(2)); // fresh insert, no duplicates
 }
 
 #[test]
@@ -54,12 +61,15 @@ fn hset_fat_number_of_added_fields() {
    assert_eq!(s.hset_flat("k", &["a", "1", "b", "2"]), Ok(2)); // fresh insert, no duplicates
    assert_eq!(s.hset_flat("l", &["a", "1", "a", "3"]), Ok(1)); // fresh insert, one duplicate
    assert_eq!(s.hset_flat("k", &["a", "2", "b", "3", "c", "4"]), Ok(1)); // one field added
-   s.expire("k", Duration::from_millis(5));
-   let deadline = Instant::now() + Duration::from_millis(10);
-   while Instant::now() < deadline {
-      std::thread::yield_now();
+   #[cfg(feature = "expiration")]
+   {
+      s.expire("k", Duration::from_millis(5));
+      let deadline = Instant::now() + Duration::from_millis(10);
+      while Instant::now() < deadline {
+         std::thread::yield_now();
+      }
+      assert_eq!(s.hset_flat("k", &["a", "1", "b", "2"]), Ok(2)); // fresh insert after expiration
    }
-   assert_eq!(s.hset_flat("k", &["a", "1", "b", "2"]), Ok(2)); // fresh insert after expiration
 }
 
 #[test]

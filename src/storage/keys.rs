@@ -29,13 +29,14 @@ impl Store {
       matches!(self.data.get_ref(key), Some(e) if !e.is_expired_precise() && !e.value.is_drained_collection())
    }
 
+   #[cfg(feature = "expiration")]
    pub fn expire(&self, key: &str, duration: Duration) -> bool {
       let result = self.data.update_with(key, |val| {
          if val.is_expired() {
             return None;
          }
-         let was_persistent = val.expires_ms == 0;
-         val.expires_ms = now_ms() + duration.as_millis() as u64;
+         let was_persistent = val.expires_ms().is_none();
+         val.set_expires_ms(now_ms() + duration.as_millis() as u64);
          Some(was_persistent)
       });
       let Some(was_persistent) = result.flatten() else {
@@ -49,11 +50,17 @@ impl Store {
       was_persistent
    }
 
+   #[cfg(not(feature = "expiration"))]
+   pub const fn expire(&self, _key: &str, _duration: Duration) -> bool {
+      panic!("expiration feature is disabled");
+   }
+
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
       self.expire_ms_bytes(key.as_bytes(), abs_ms)
    }
 
    /// Bytes-key twin of `expire_ms` (audit S-2).
+   #[cfg(feature = "expiration")]
    pub fn expire_ms_bytes(&self, key: &[u8], abs_ms: u64) -> bool {
       let ok = self
          .data
@@ -61,8 +68,8 @@ impl Store {
             if val.is_expired() {
                return false;
             }
-            let was_persistent = val.expires_ms == 0;
-            val.expires_ms = abs_ms;
+            let was_persistent = val.expires_ms().is_none();
+            val.set_expires_ms(abs_ms);
             was_persistent
          })
          .unwrap_or(false);
@@ -74,14 +81,19 @@ impl Store {
       ok
    }
 
+   #[cfg(not(feature = "expiration"))]
+   pub const fn expire_ms_bytes(&self, _key: &[u8], _abs_ms: u64) -> bool {
+      panic!("expiration feature is disabled");
+   }
+
    pub fn persist(&self, key: &str) -> bool {
       let ok = self
          .data
          .update_with(key, |val| {
-            if val.is_expired() || val.expires_ms == 0 {
+            if val.is_expired() || val.expires_ms().is_none() {
                return false;
             }
-            val.expires_ms = 0;
+            val.set_expires_ms(0);
             true
          })
          .unwrap_or(false);

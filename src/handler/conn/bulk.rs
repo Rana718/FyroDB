@@ -227,7 +227,7 @@ pub(super) unsafe fn try_stream_get_run(
             break;
          }
          let val = unsafe { (*entry.value.get()).assume_init_ref() };
-         if val.expires_ms != 0 && val.is_expired() {
+         if val.is_expired() {
             valid = false;
             break;
          }
@@ -357,9 +357,6 @@ mod tests {
       fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
          self.write_vectored(&[IoSlice::new(bytes)])
       }
-      fn flush(&mut self) -> io::Result<()> {
-         Ok(())
-      }
       fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
          if std::mem::take(&mut self.interrupt) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -376,6 +373,9 @@ mod tests {
          }
          assert_eq!(self.wire.len() - before, written);
          Ok(written)
+      }
+      fn flush(&mut self) -> io::Result<()> {
+         Ok(())
       }
    }
 

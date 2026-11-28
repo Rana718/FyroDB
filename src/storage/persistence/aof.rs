@@ -317,11 +317,13 @@ pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
          return Ok(());
       }
       match rec.value() {
-         Some(bytes) => {
-            if let Ok(v) = decode_single_value(bytes) {
+         Some(bytes) => match decode_single_value(bytes) {
+            Ok(v) => {
                store.data.insert_str(rec.key(), v);
             }
-         }
+            Err(err) if !cfg!(feature = "expiration") => return Err(err),
+            Err(_) => {}
+         },
          None => {
             store.data.remove(rec.key());
          }
@@ -575,6 +577,37 @@ pub fn flush_local() {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[cfg(not(feature = "expiration"))]
+   #[test]
+   fn replay_rejects_deadlines_instead_of_retaining_stale_values() {
+      let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("target")
+         .join(format!("aof-expiration-feature-{}", std::process::id()));
+      fs::create_dir(&dir).unwrap();
+      let path = dir.join(file_name(1, 0));
+      let mut records = Vec::new();
+      encode(
+         &mut records,
+         1,
+         "key",
+         Some(&crate::storage::rdb::encode_string_value(b"old", 0)),
+      );
+      encode(
+         &mut records,
+         2,
+         "key",
+         Some(&crate::storage::rdb::encode_string_value(b"new", u64::MAX)),
+      );
+      fs::write(&path, records).unwrap();
+      let store = Store::new();
+      assert_eq!(
+         replay(&store, &dir).unwrap_err().kind(),
+         io::ErrorKind::InvalidData
+      );
+      fs::remove_file(path).unwrap();
+      fs::remove_dir(dir).unwrap();
+   }
 
    #[test]
    fn successive_writes_get_distinct_sequence_numbers() {

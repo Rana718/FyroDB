@@ -103,6 +103,8 @@ fn main() {
 
    if let Err(e) = rdb::load(&store, &config.rdb_path) {
       eprintln!("fyrodb: failed to load snapshot: {e}");
+      #[cfg(not(feature = "expiration"))]
+      std::process::exit(1);
    }
    open_aof(&store, &config.rdb_path);
    // Vector fields without a persisted graph (or from a v2 snapshot)

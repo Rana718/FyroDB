@@ -99,6 +99,7 @@ fn rdb_mixed_types_roundtrip() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn rdb_ttl_preserved() {
    let path = tmp_path("ttl_preserved");
    cleanup(&path);
@@ -137,6 +138,7 @@ fn strict_rdb_load_rejects_truncated_snapshot() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn rdb_expired_keys_not_loaded() {
    let path = tmp_path("expired_not_loaded");
    cleanup(&path);
@@ -153,6 +155,29 @@ fn rdb_expired_keys_not_loaded() {
    assert_eq!(count, 1);
    assert_eq!(s2.get("live"), Some("yes".into()));
    assert_eq!(s2.get("dead"), None);
+
+   cleanup(&path);
+}
+
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn rdb_expiration_metadata_ignored_when_disabled() {
+   let path = tmp_path("expiration_disabled");
+   cleanup(&path);
+
+   let s = store();
+   set_expiring(&s, "live", "yes", 100);
+   set_expired(&s, "dead", "no");
+   rdb::save(&s, &path).unwrap();
+
+   let s2 = store();
+   let count = rdb::load(&s2, &path).unwrap();
+   assert_eq!(count, 2);
+   assert_eq!(s2.get("live"), Some("yes".into()));
+   assert_eq!(s2.get("dead"), Some("no".into()));
+   assert_eq!(s2.ttl("live"), None);
+   assert_eq!(s2.ttl("dead"), None);
+   assert!(!s2.has_ttl_keys());
 
    cleanup(&path);
 }

@@ -51,11 +51,23 @@ fn type_of_missing_key() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn type_of_expired_key_returns_none() {
    let s = store();
    set_expired(&s, "k", "v");
    std::thread::sleep(std::time::Duration::from_millis(5));
    assert_eq!(s.type_of("k"), "none");
+}
+
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn type_of_deadline_key_when_expiration_disabled() {
+   let s = store();
+   set_expired(&s, "k", "v");
+
+   assert_eq!(s.type_of("k"), "string");
+   assert_eq!(s.get("k"), Some("v".to_string()));
+   assert_eq!(s.ttl("k"), None);
 }
 
 // CONNECTED CLIENTS
@@ -74,6 +86,7 @@ fn client_counter_increments_and_decrements() {
 // CLEANUP EXPIRED
 
 #[test]
+#[cfg(feature = "expiration")]
 fn cleanup_expired_removes_stale_keys() {
    let s = store();
    set_str(&s, "live", "v");
@@ -82,4 +95,21 @@ fn cleanup_expired_removes_stale_keys() {
    s.cleanup_expired();
    assert_eq!(s.dbsize(), 1);
    assert!(s.exists("live"));
+}
+
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn cleanup_retains_deadline_keys_when_expiration_disabled() {
+   let s = store();
+   set_str(&s, "live", "v");
+   set_expired(&s, "deadline", "stale");
+
+   s.cleanup_expired();
+
+   assert_eq!(s.dbsize(), 2);
+   assert!(s.exists("live"));
+   assert!(s.exists("deadline"));
+   assert_eq!(s.get("live"), Some("v".to_string()));
+   assert_eq!(s.get("deadline"), Some("stale".to_string()));
+   assert_eq!(s.ttl("deadline"), None);
 }

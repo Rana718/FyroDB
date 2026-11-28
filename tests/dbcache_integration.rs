@@ -39,11 +39,22 @@ fn test_cross_protocol_dbcache_and_store_sharing() {
       rows_affected: 1,
    };
 
-   manager.store_cached_query("db:", &parsed.tables, parsed.fingerprint, &result, 60_000);
+   let ttl_ms = if cfg!(feature = "expiration") {
+      60_000
+   } else {
+      0
+   };
+   manager.store_cached_query("db:", &parsed.tables, parsed.fingerprint, &result, ttl_ms);
 
    // Redis port 8000 access: read raw key directly from Store
    let cache_key = make_cache_key("db:", "users", parsed.fingerprint);
    let redis_val = store.get(&cache_key).expect("key must exist in Store");
+   let ttl = store.ttl_value_ms(&cache_key);
+   if cfg!(feature = "expiration") {
+      assert!((1..=60_000).contains(&ttl));
+   } else {
+      assert_eq!(ttl, -1);
+   }
 
    assert_eq!(
       redis_val,

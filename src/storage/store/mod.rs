@@ -351,6 +351,7 @@ mod tests {
    use super::Store;
    use crate::storage::value::StoreValue;
    use std::sync::atomic::Ordering;
+   #[cfg(feature = "expiration")]
    use std::time::{Duration, Instant};
 
    #[test]
@@ -358,7 +359,9 @@ mod tests {
       let store = Store::with_config(2, usize::MAX);
       let keys: [&[u8]; 5] = [b"key", b"absent", b"expired", b"list", b"\xff"];
       store.set_string("key", "v", 0);
-      store.set_string("expired", "old", 1);
+      if cfg!(feature = "expiration") {
+         store.set_string("expired", "old", 1);
+      }
       store.set("list", StoreValue::list(Default::default()));
       store.set_string_auto_bytes(b"\xff", None, std::ptr::null(), b"\x00\xff", 0);
       let keys = keys.repeat(15);
@@ -378,10 +381,21 @@ mod tests {
       let store = Store::with_config(2, usize::MAX);
       let key = b"\xffkey".as_slice();
       let batch = [key; 65];
+      let later_expiry = if cfg!(feature = "expiration") {
+         u64::MAX
+      } else {
+         0
+      };
+      let gone_expiry = if cfg!(feature = "expiration") { 1 } else { 0 };
+      let gone_reply = if cfg!(feature = "expiration") {
+         &b"$-1\r\n"[..]
+      } else {
+         &b"$4\r\ngone\r\n"[..]
+      };
       for (bytes, expiry, expected) in [
          (&b"\x00v"[..], 0, &b"$2\r\n\x00v\r\n"[..]),
-         (b"later", u64::MAX, b"$5\r\nlater\r\n"),
-         (b"gone", 1, b"$-1\r\n"),
+         (b"later", later_expiry, b"$5\r\nlater\r\n"),
+         (b"gone", gone_expiry, gone_reply),
       ] {
          store.set_string_auto_bytes(key, None, std::ptr::null(), bytes, expiry);
          let mut out = b"+OK\r\n".to_vec();
@@ -537,15 +551,16 @@ mod tests {
       );
    }
 
+   #[cfg(feature = "expiration")]
    #[test]
    fn replica_replace_and_delete_keep_ttl_accounting_exact() {
       let store = Store::with_config(1, 16);
       let key = b"ttl-key";
       let slot = crate::cluster::hash_slot(key);
-      let expiring = StoreValue {
-         value: crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new("one")),
-         expires_ms: u64::MAX,
-      };
+      let expiring = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new("one")),
+         u64::MAX,
+      );
       let persistent = StoreValue::string("two".to_owned());
 
       let replace = |offset, value: &StoreValue| crate::cluster::MutationRecord {
@@ -585,10 +600,11 @@ mod tests {
       assert_eq!(store.ttl_live(), 0);
    }
 
+   #[cfg(feature = "expiration")]
    #[test]
    fn ttl_scan_repairs_overcount_after_overwrite_and_delete() {
       let store = Store::with_config(1, 16);
-      let expires_at = Some(Instant::now() + Duration::from_secs(60));
+      let expires_at = Instant::now() + Duration::from_secs(60);
 
       store.set(
          "key",
@@ -626,6 +642,7 @@ mod tests {
       assert!(!store.has_ttl_keys());
    }
 
+   #[cfg(feature = "expiration")]
    #[test]
    fn getex_updates_ttl_accounting() {
       let store = Store::with_config(1, 16);

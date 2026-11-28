@@ -524,6 +524,7 @@ fn long_mixed_pipelines_do_not_recurse_per_coalesced_run() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn protected_get_batches_defer_expiry_cleanup_and_end_before_scripts() {
    let store = Arc::new(Store::with_config(2, usize::MAX));
    store.set_string("expired", "old", 1);
@@ -561,6 +562,7 @@ fn json_set_batch_emits_one_ordered_reply_per_command() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn protected_json_batches_defer_expiry_cleanup_and_end_before_writes() {
    let store = Arc::new(Store::with_config(2, usize::MAX));
    store
@@ -785,9 +787,12 @@ fn deep_set_admission_preserves_expire_pairs_and_large_value_boundaries() {
    let prefix = command(&[b"SET", b"prefix:000000000000", &[b'p'; 64]]).repeat(1024);
    let mut wire = prefix.clone();
    let mut expected = b"+OK\r\n".repeat(1024);
-   wire.extend(command(&[b"SET", b"expiring", b"value"]));
-   wire.extend(command(&[b"EXPIRE", b"expiring", b"60"]));
-   expected.extend(b"+OK\r\n:1\r\n");
+   #[cfg(feature = "expiration")]
+   {
+      wire.extend(command(&[b"SET", b"expiring", b"value"]));
+      wire.extend(command(&[b"EXPIRE", b"expiring", b"60"]));
+      expected.extend(b"+OK\r\n:1\r\n");
+   }
    for size in [257, 4096, 10240] {
       wire.extend_from_slice(&prefix);
       expected.extend(b"+OK\r\n".repeat(1024));
@@ -798,9 +803,12 @@ fn deep_set_admission_preserves_expire_pairs_and_large_value_boundaries() {
       expected.extend(bulk(&value));
    }
    check_pipeline(Arc::clone(&store), wire, &expected);
-   let remaining = store.ttl("expiring").unwrap();
-   assert!(remaining > std::time::Duration::ZERO);
-   assert!(remaining <= std::time::Duration::from_secs(60));
+   #[cfg(feature = "expiration")]
+   {
+      let remaining = store.ttl("expiring").unwrap();
+      assert!(remaining > std::time::Duration::ZERO);
+      assert!(remaining <= std::time::Duration::from_secs(60));
+   }
 }
 
 #[test]
@@ -821,11 +829,14 @@ fn binary_keys_round_trip_through_the_string_core() {
    assert!(store.get_to_buf_auto_bytes(counter_key, None, std::ptr::null(), &mut out));
    assert_eq!(&out, b"$1\r\n1\r\n");
 
-   // EXPIRE on the binary key
-   let exp = fyro_db::storage::value::expiry_from_secs(60).unwrap();
-   assert!(store.expire_ms_bytes(binary_key, exp));
-   // ttl accounting verified via the store unit tests; here we
-   // assert the observable protocol behavior
+   #[cfg(feature = "expiration")]
+   {
+      // EXPIRE on the binary key
+      let exp = fyro_db::storage::value::expiry_from_secs(60).unwrap();
+      assert!(store.expire_ms_bytes(binary_key, exp));
+      // ttl accounting verified via the store unit tests; here we
+      // assert the observable protocol behavior
+   }
 
    // DEL removes it
    assert!(store.del_bytes(binary_key));
@@ -866,7 +877,10 @@ fn repeated_get_pipeline_preserves_binary_keys() {
 #[test]
 fn repeated_set_on_existing_key_clears_ttl_and_preserves_reply_order() {
    let store = Arc::new(Store::with_config_workers(8, usize::MAX, 6));
+   #[cfg(feature = "expiration")]
    store.set_string("hot", "old", fyro_db::storage::value::now_ms() + 60_000);
+   #[cfg(not(feature = "expiration"))]
+   store.set_string("hot", "old", 0);
    with_connection(store, |conn| {
       let mut wire = Vec::new();
       for i in 0..32 {
@@ -911,8 +925,11 @@ fn point_get_cache_observes_replacement_deletion_expiry_and_flush() {
       expect(Some(b"other"));
       store.del("point");
       expect(None);
-      store.set_string("point", "expired", 1);
-      expect(None);
+      #[cfg(feature = "expiration")]
+      {
+         store.set_string("point", "expired", 1);
+         expect(None);
+      }
       store.set_string("point", "back", 0);
       expect(Some(b"back"));
       store.flush();

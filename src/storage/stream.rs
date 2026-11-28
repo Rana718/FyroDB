@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, SmallStr, StoreValue, now_ms};
+use crate::storage::value::{SmallStr, StoreValue, now_ms};
 use foldhash::{HashMap, HashMapExt};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1189,8 +1189,7 @@ impl Store {
             if val.is_expired() {
                let mut s = StreamData::new();
                let out = f(&mut s)?;
-               val.value = FyroDB::Stream(Box::new(s));
-               val.expires_ms = 0;
+               *val = StoreValue::stream(s);
                return Ok(out);
             }
             match val.value.as_stream_mut() {

@@ -415,6 +415,7 @@ mod tests {
       assert!(store.data.try_read_epoch().is_some());
    }
 
+   #[cfg(feature = "expiration")]
    fn frame(parts: &[&[u8]]) -> Vec<u8> {
       let mut out = format!("*{}\r\n", parts.len()).into_bytes();
       for part in parts {
@@ -425,6 +426,7 @@ mod tests {
       out
    }
 
+   #[cfg(feature = "expiration")]
    fn run(store: &Arc<Store>, wire: Vec<u8>) -> (bool, Vec<u8>) {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -451,6 +453,7 @@ mod tests {
 
    /// SET+EXPIRE pairs are binary-safe: a non-UTF-8 key or value used to
    /// close the connection.
+   #[cfg(feature = "expiration")]
    #[test]
    fn binary_set_expire_pairs_keep_the_connection_and_apply_ttls() {
       let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
@@ -476,12 +479,13 @@ mod tests {
       assert_eq!(out, expected);
       for key in &keys {
          let value = store.data.get_ref_bytes(key).expect("key stored");
-         assert!(value.expires_ms != 0, "TTL applied");
+         assert!(value.expires_ms().is_some(), "TTL applied");
       }
    }
 
    /// A TTL the pair path cannot express exactly (sign, overflow) is left to
    /// the generic EXPIRE, which owns the error replies.
+   #[cfg(feature = "expiration")]
    #[test]
    fn unusual_expire_arguments_fall_back_to_the_generic_command() {
       let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));

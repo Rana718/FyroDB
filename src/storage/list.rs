@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, ListInner, StoreValue};
+use crate::storage::value::{ListInner, StoreValue};
 
 impl Store {
    fn list_push(
@@ -24,8 +24,7 @@ impl Store {
             if val.is_expired() {
                let mut l = ListInner::new();
                let n = push(&mut l);
-               val.value = FyroDB::List(Box::new(l));
-               val.expires_ms = 0;
+               *val = StoreValue::list_inner(l);
                return Ok(n);
             }
             match val.value.as_list_mut() {
@@ -44,10 +43,7 @@ impl Store {
          }
          let mut l = ListInner::new();
          let n = push(&mut l);
-         let v = StoreValue {
-            value: FyroDB::List(Box::new(l)),
-            expires_ms: 0,
-         };
+         let v = StoreValue::list_inner(l);
          if self.data.insert_if_absent_str(key, v) {
             if signal {
                self.blocking.signal_many(key, values.len());
@@ -76,7 +72,7 @@ impl Store {
             return Ok(R::default());
          }
          match val.value.as_list_mut() {
-            Some(l) => Ok((f.take().expect("once"))(l)),
+            Some(l) => Ok(f.take().expect("once")(l)),
             None => Err("WRONGTYPE"),
          }
       });

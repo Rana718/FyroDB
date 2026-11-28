@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, SetInner, SmallStr, StoreValue};
+use crate::storage::value::{SetInner, SmallStr, StoreValue};
 use foldhash::{HashSet, HashSetExt};
 
 impl Store {
@@ -18,8 +18,7 @@ impl Store {
                let added = set.insert_str(m);
                out.extend_from_slice(if added { b":1\r\n" } else { b":0\r\n" });
             }
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
+            *val = StoreValue::set_inner(set);
             return Ok(());
          }
          match val.value.as_set_mut() {
@@ -43,13 +42,7 @@ impl Store {
                let added = set.insert_str(m);
                out.extend_from_slice(if added { b":1\r\n" } else { b":0\r\n" });
             }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
+            self.data.insert_str(key, StoreValue::set_inner(set));
             Ok(())
          }
       }
@@ -62,8 +55,7 @@ impl Store {
          if val.is_expired() {
             let mut set = SetInner::new();
             let flags: Vec<bool> = members.iter().map(|m| set.insert_str(m)).collect();
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
+            *val = StoreValue::set_inner(set);
             return Ok(flags);
          }
          match val.value.as_set_mut() {
@@ -77,13 +69,7 @@ impl Store {
          None => {
             let mut set = SetInner::new();
             let flags: Vec<bool> = members.iter().map(|m| set.insert_str(m)).collect();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
+            self.data.insert_str(key, StoreValue::set_inner(set));
             Ok(flags)
          }
       }
@@ -94,8 +80,7 @@ impl Store {
          if val.is_expired() {
             let mut set = SetInner::new();
             let added = members.iter().filter(|m| set.insert_str(m)).count();
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
+            *val = StoreValue::set_inner(set);
             return Ok(added);
          }
          match val.value.as_set_mut() {
@@ -117,13 +102,7 @@ impl Store {
          None => {
             let mut set = SetInner::new();
             let added = members.iter().filter(|m| set.insert_str(m)).count();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
+            self.data.insert_str(key, StoreValue::set_inner(set));
             Ok(added)
          }
       }
@@ -321,7 +300,7 @@ impl Store {
                   let mut out = Vec::with_capacity(n);
                   let seed = crate::storage::value::now_ms();
                   for i in 0..n {
-                     let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
+                     let idx = seed.wrapping_add(i as u64).wrapping_mul(0x9e3779b97f4a7c15)
                         as usize
                         % members.len();
                      out.push(members[idx].to_string());
@@ -390,7 +369,7 @@ impl Store {
                   let seed = crate::storage::value::now_ms();
                   let members: Vec<_> = s.iter().collect();
                   for i in 0..n {
-                     let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
+                     let idx = seed.wrapping_add(i as u64).wrapping_mul(0x9e3779b97f4a7c15)
                         as usize
                         % members.len();
                      members[idx].write_bulk_to(out);
@@ -425,8 +404,7 @@ impl Store {
          if val.is_expired() {
             let mut set = SetInner::new();
             set.insert_str(member);
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
+            *val = StoreValue::set_inner(set);
             return Ok(());
          }
          match val.value.as_set_mut() {
@@ -444,13 +422,7 @@ impl Store {
          None => {
             let mut set = SetInner::new();
             set.insert_str(member);
-            self.data.insert_str(
-               dst,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
+            self.data.insert_str(dst, StoreValue::set_inner(set));
             Ok(true)
          }
       }
