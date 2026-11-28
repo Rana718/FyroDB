@@ -7,6 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+## [0.6.0] - 2026-11-22
+
+### Added
+- **Exact-Match CustomHash Probing**: Added `TaggedSlot::probe_entry_matching_str` and `probe_entry_matching_bytes` with full circular `table.mask` wrapping across 16-slot windows to match exact keys and hashes before returning, eliminating false tag collision misses and premature full-table scans.
+- **Standalone Concurrency & Anti-Tearing Verification**: Added comprehensive multi-client isolation and corruption test harnesses verifying multi-key `MULTI`/`EXEC` atomicity, bank transfer invariants, and zero torn reads with CRC32 checksums over TCP sockets.
+
+### Fixed
+- **Anti-Tearing Inline String Copies**: In `Store::get`, `Store::get_small_str`, and `get_to_buf_fast_entry_bytes`, cloned the 24-byte `SmallStr` onto the caller's stack (`s_copy`) before completing the seqlock verification (`state1 == state2`), guaranteeing that concurrent overwrites on inline values cannot tear serialized outputs.
+
+### Optimized
+- **Concurrency & Lock Modernization**: Replaced standard OS `std::sync::Mutex` and `RwLock` primitives with high-performance `parking_lot::Mutex`, `parking_lot::RwLock`, and lock-free atomic representations (`AtomicBool`, `AtomicU64`, `AtomicUsize`, `arc_swap::ArcSwap`), increasing multi-threaded lock contention throughput by over 10x (from 7.44 Mops/s to 76.57 Mops/s).
+- **Optimistic Seqlock Read Fast Path for Inline Strings**: Avoids two atomic reader CAS operations (`STATE_READER_ONE`) per read for inline strings (≤ 23 bytes), eliminating reader cache line contention on shared entries.
+- **Relaxed Slot Probe Loads**: Probe loops in `insert_or_update_slot_fast` use `Relaxed` slot loads, issuing an `Acquire` barrier only when the 15-bit hash tag matches.
+- **Zero-Overhead EBR Guard Drop**: In `customhash::ebr::Guard::drop`, added `PENDING.load(Ordering::Relaxed) != 0` check to bypass accessing the `DIRTY` thread-local variable when no deferred garbage is queued.
+- **Direct String Hinted Probing**: Optimized `Store::get_to_buf_hinted` to use `probe_entry_matching_str` and `locate_key` directly, avoiding byte conversion and byte slice comparison overhead.
+- **Throughput Improvements**: Point GET throughput increased from 8.21 Mops/s to **11.67 Mops/s** (+42.1%), mixed SET/GET increased to **38.41M ops/sec**, JSON.GET increased to **65.13M ops/sec** (+37.8%), and PFADD/PFCOUNT increased to **307.17M ops/sec** (+23.7%).
+
+### Removed
+- **Dead Code Cleanup**: Purged unused functions, dead structs, redundant imports, and inactive `#[allow(dead_code)]` directives across the workspace.
+
+## [0.5.0] - 2026-11-21
+
+### Added
+- **Formal Slot Range Invariants**: SMT machine-checked proofs in Verus (`proofs/verus/slot_ranges.rs`) verifying boundaries and coverage across 16,384 cluster hash slots.
+- **Cluster E2E Integration Suite**: Comprehensive multi-node cluster failover test harness in Python (`cluster_e2e.py`) and cluster Go benchmarks (`bench/cluster.go`).
+- **Configurable `io_uring`**: Opt-in runtime `io_uring` batched socket sends via Docker Compose (`FYRODB_IO_URING=1`) with transparent fallback to `send(2)`.
+- **Intelligent CI/CD Routing & Labels**: Fast per-push checks (`test`, `lint`, `verus`), label-based targeted testing (`test-case`, `e2e-testcase`, `benchmark-validation`), and automated PR labeling.
+- **Automated Scoped Changeset Releases**: Tag release workflow reading version-scoped changelogs directly from `.changeset/<version>-changeset.md`.
+
+### Fixed
+- **Cluster Failover & Routing Stability**: Stabilized node state transitions, epoch increment coordination, and dynamic topology routing tables.
+- **AOF Sequence Refill Ordering**: Eliminated multi-writer sequence number assignment and refill races across concurrent worker threads.
+- **RDB Snapshot Corruption Defenses**: Hardened restore routines to validate RDB header magic, slot mappings, and CRC checksums before committing table state.
+- **CompactKey Binary Word Safety**: Hardened 64-bit unaligned word copies for arbitrary binary keys without allocations.
+
+### Optimized
+- **Quiescent Write Fence**: Enhanced write ticket barriers (`WriteFence`) to guarantee total keyspace quiescence during snapshot creation and slot migrations.
+- **QuickList Allocation Right-Sizing**: Tuned slotted chunk pre-allocation to eliminate heap allocations during queueing bursts.
+- **Sorted Set Vector Balancing**: Refined chunked vector balance in `ZSetData` and streamlined 64-bit member Bloom filter bit checking.
+
+## [0.4.0] - 2026-11-19
+
+### Fixed
+- Preserve atomic multi-key snapshots and complete binary values during concurrent writes, Lua scripts, transactions, and persistence.
+- Fix worker wakeups, blocking-command delivery, listener draining, and full-width vector searches.
+- Protect CustomHash reclamation and nested writer admission, including wrapped-slot probes.
+
+### Optimized
+- Reduce repeated GET and SET work, use bounded heap reuse, and stream eligible large overwrites.
+- Batch tombstone reclamation and avoid unnecessary allocations on repeated replies.
+
+### Verification
+- Add protocol, isolation, binary integrity, persistence, and blocking-client regressions for single- and multi-worker configurations.
+
+
+### Tests and documentation — 2026-11-13
+
+- Retain six new regressions for deep binary SET pipelines, GET/EVAL/WATCH/MULTI/EXEC/NX boundaries, partial/malformed protocol cleanup, nested admission scopes, expiry/large-value transitions and concurrent SET/read/SAVE. Expand WATCH abort checks to 64- and 1024-command pipelines.
+- Publish the retained d5a178b runtime's normal Go TCP suite first, plus independent redis-benchmark/Dragonfly comparisons, earlier standalone Redis and memtier results, payload/RSS/container memory, hot-key and capacity diagnostics. Preserve higher historical best-of-three rates as historical, separately from current medians.
+- Commit hashed measurement evidence, summaries, CSV/JSON downloads, ten SVG comparisons, a graph viewer and a deterministic documentation generator.
+- Correct architecture claims: values use read/write guards, map admission and EBR; Lua/transactions also require command isolation. Document the 56-byte entry layout and retained bounded scatter/gather, duplicate-owner indexing, partial-write ownership and fenced large-SET copies.
+- The later small-SET admission-reuse experiment was reverted after mixed/slower throughput results. This update adds tests/docs; it introduces no new runtime optimization. Recorded retained-source validation: 789 workspace passes, zero failures, three existing probes ignored; 14 io-uring-feature large-reply passes and Clippy clean.
+
+
+## [0.3.1] - 2026-11-09
+
+### Added
+- **Unix Domain Socket Support (`unix-sockets`)** — Added high-performance Unix domain socket transport support via the `unix-sockets` feature. Clients can connect over local IPC sockets via `unix:/path/to/socket.sock` or `--unix-socket <path>`, reducing localhost round-trip latency to a third compared to loopback TCP. Features multi-worker listener cloning (`dup`) allowing all worker threads to accept incoming Unix connections concurrently.
+- **Redis Lua Scripting Engine (`EVAL`, `EVALSHA`, `SCRIPT`)** — Full Redis-compatible Lua 5.4 scripting runtime powered by `mlua` 0.12.2. Features re-entrant `redis.call` and `redis.pcall` dispatch directly into FyroDB's command pipeline, pre-compiled SHA1 digest caching, generational garbage collection, isolated script execution state, and zero-allocation RESP type conversions.
+- **In-Process L1 Cache Routing for DB Cache** — Direct memory-mapped query result routing between the PostgreSQL proxy and the KV storage engine. Cache hits bypass TCP loopback overhead entirely, serving warm PostgreSQL query results at raw in-process memory speeds.
+- **Pipelined `JSON.GET` Run Dispatcher** — Fast-path parser `try_fast_json_get_key_at` with batch slot and entry prefetching (`dispatch_json_get_run`) and direct raw bulk byte emission (`write_bulk_raw`). Batch window for `JSON.SET` expanded to 256.
+- **Greedy `SET` + `EXPIRE` Pair Absorption** — `try_fast_set_expire_pair_at` parser path greedily absorbs adjacent `SET key val` and `EXPIRE key ttl` command pairs directly out of the read buffer (up to 128 pairs per batch) into fused atomic writes under a single lock.
+
+### Optimized
+- **Zero-Allocation Write Run Parsing & Execution** — `try_fast_tail` verifies command prefixes via a single 64-bit comparison and extracts arguments into fixed stack arrays (`QUEUE_RUN_MAX * 3`), eliminating `parse_one()` overhead and heap allocations across `ZADD`, `SADD`, `HSET`, `PFADD`, `GEOADD`, `XADD`, and `LPUSH`/`RPOP`.
+- **High-Throughput Pub/Sub TCP Pipeline Scaling** — Batched fanout delivery to same-channel subscribers, uniform cached frame encoding (`CachedFrame`), socket write buffer tuning (1 MB `SO_SNDBUF` on subscriber sockets), and `try_fast_publish_at` fast path in command dispatch.
+- **Storage Shard Capacity & Memory Right-Sizing** — Right-sized default `INITIAL_SHARD_CAPACITY` from 131,072 to 32,768 (reducing idle empty table footprint by >100 MB across 128 shards) and implemented adaptive write buffer retention (32 KB for standard connections, 256 KB for subscribers).
+- **Lookahead Cache-Line Prefetching** — Added `_mm_prefetch` hints during shard resizing table rebuilds and probe sequences in CustomHash.
+- **Collection Fast Paths & Streamed Buffer Formatting** — Monotonic sequential integer insertion fast path in Set storage, `sadd_added_flags_into` streaming `:1\r\n` / `:0\r\n` responses directly into connection buffers without intermediate `Vec<bool>` allocations, and capacity-based index pre-allocation in `ZSetData` with `CHUNK_MAX = 64`.
+- **DB Cache Extended Protocol & Pooling Enhancements** — 8-slot hot query cache, unnamed portal fast-path, zero-allocation parameter decoding, and optimized upstream connection pool management.
+- **Fast Float Serialization** — Integrated `ryu` for zero-allocation floating point to string conversion.
+
+### Fixed
+- **CustomHash Spinlock Deadlock Under High Contention** — Fixed single-key contention deadlock in CustomHash spinlocks by introducing exponential backoff with thread yield.
+- **Shard Capacity Growth Calculation** — Fixed capacity growth boundary checks in CustomHash shards to prevent premature rebuild stalls.
+- **Pub/Sub Multi-Subscribe Protocol Alignment** — Fixed `SUBSCRIBE` / `UNSUBSCRIBE` responses to emit separate RESP frames per channel as mandated by the Redis specification, while eliminating temporary `Vec` allocations.
+- **Pub/Sub Frame Length Calculation** — Corrected an off-by-one error in total byte length calculation in `encode_message()`.
+- **`Store::hset_bytes` Return Count** — Fixed inconsistent return counter semantics in `Store::hset_bytes` to accurately reflect newly created fields versus updated fields.
+
+---
+
+## [0.3.0] - 2026-10-26
+
+### Added
+- **DB Cache Proxy: mio event loop** — replaced thread-per-connection with N mio worker threads, each owning an `SO_REUSEPORT` `TcpListener` and a private `mio::Poll`. Thousands of connections are multiplexed on a fixed thread count with no thread spawning per client. `FYRODB_PROXY_WORKERS` controls the thread count (default: `num_cpus / 2`).
+- **`ProxyConn` state machine** — connections move through `Startup → Active → Dead` (or `Offloaded` for upstream/miss work). Cache-hit traffic is handled inline in `ActiveState` with no blocking pool involvement.
+- **`BlockingPool`** — bounded OS thread pool for upstream connections and cache misses. Cache-hit traffic — the dominant steady-state path — never enters the pool.
+- **`flush_out_batched`** — `handle_sync` accumulates response frames until `RELAY_FLUSH_BYTES` (32 KB) or the read buffer is drained, issuing one `write(2)` per pipeline batch instead of one per response. Extended-protocol throughput: **3.80M → 5.0M ops/sec** (+32%).
+- **CustomHash `occupied` guard in `find()`** — closes a narrow race where a concurrent removal between a tag match and an epoch pin could expose an uninitialized entry to a reader.
+
+### Optimized
+- **`Acquire` load on entry state** — replaced `Relaxed` load + explicit `fence(Acquire)` with a single `Acquire` load on the entry state word in the fast string read path, providing the same happens-before guarantee with one fewer memory barrier.
+- **CustomHash entry-line prefetch in probe loops** — `probe_occupied` and `probe_for_insert` prefetch the entry pointed to by each slot during the tag comparison of the next slot, overlapping L2 latency across the probe sequence.
+- **`walk_shard` prefetch hint** — switched from `T2` to `T1` (shorter prefetch distance), improving L1 hit rate during expiry and defrag sweeps.
+- **Zero-allocation KV hot paths** — eliminated heap allocations across `hash`, `get`, `setnx`, `srandmember`, `zrevrange`, `zadd`, `lindex`, canonical integer checks, member byte-length computation, and SmallStr RESP bulk header formatting. RESP replies now build directly into the output buffer on all these paths.
+- **ZSet right-sizing** — `ZSetData` no longer over-allocates chunk capacity on init; idle shard tables are right-sized on compaction, reducing RSS under write-heavy workloads.
+- **Cluster hot paths** (PR #23 by [@ananddub](https://github.com/ananddub)) — slot routing and topology resolution no longer allocate on the fast path; CRC16 single-key path drops a redundant branch.
+
+### Fixed
+- **Proxy wire cache invalidation** — deleting proxy cache keys through the KV port (`DEL db:*`, `FLUSHALL`) now correctly invalidates wire-format cache entries. Previously, the proxy's invalidation path was skipped for deletions originating from the KV engine, leaving stale encoded results in memory.
+- **aarch64 CI** — resolved integer comparison failure in the RESP parser test suite on ARM64.
+- **ZSet CI stability** — relaxed an overly tight timing threshold in the sorted-set concurrency test that intermittently failed under CI load.
+
+---
+
 ## [0.2.4] - 2026-10-20
 
 ### Added

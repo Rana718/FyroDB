@@ -10,15 +10,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const MIX_PIPE = 500
 
 var (
-	MIX_OPS_CLIENT = 20_000
-	MIX_HOTKEY_OPS = 100_000
-	MIX_QUEUE_OPS  = 20_000
+	MIX_OPS_CLIENT  = 20_000
+	MIX_HOTKEY_OPS  = 100_000
+	MIX_QUEUE_OPS   = 20_000
+	HOTKEY_DURATION time.Duration
 )
 
 var (
@@ -43,9 +45,9 @@ var (
 	jsonSetCmdHdr = []byte("*4\r\n$8\r\nJSON.SET\r\n$")
 	jsonGetCmdHdr = []byte("*3\r\n$8\r\nJSON.GET\r\n$")
 	// $27\r\n + 27-byte doc + \r\n  (path="."; value stored verbatim)
-	jsonDocPart  = []byte("\r\n$1\r\n.\r\n$27\r\n{\"name\":\"test\",\"score\":100}\r\n")
-	jsonGetPath  = []byte("\r\n$1\r\n.\r\n")
-	jsonKeyPfx   = []byte("json:")
+	jsonDocPart = []byte("\r\n$1\r\n.\r\n$27\r\n{\"name\":\"test\",\"score\":100}\r\n")
+	jsonGetPath = []byte("\r\n$1\r\n.\r\n")
+	jsonKeyPfx  = []byte("json:")
 )
 
 type benchResult struct {
@@ -70,7 +72,7 @@ func clientKey(prefix string, id int, scratch []byte) []byte {
 }
 
 func sharedClusterKey(name string) []byte {
-	if len(addrs) == 1 {
+	if len(addrs) < 2 {
 		return []byte(name)
 	}
 	key := append([]byte(nil), clusterHashTags()[0]...)
@@ -178,7 +180,6 @@ func printSummaryTable() {
 	}
 	fmt.Println()
 }
-
 
 func runBenchMixed() {
 	if len(addrs) > 1 {
@@ -329,6 +330,9 @@ func runBenchHash() {
 				hsets := (batch + 1) / 2
 				hgets := batch / 2
 				totalBytes := hsets*len(singleHset) + hgets*len(singleHget)
+				if batch < MIX_PIPE {
+					copy(fullBatch[hsets*len(singleHset):totalBytes], hgetBatch[:hgets*len(singleHget)])
+				}
 				writeFull(conn, fullBatch[:totalBytes])
 				skipLines(r, hsets)
 				skipGetReplies(r, hgets)
@@ -377,6 +381,9 @@ func runBenchList() {
 				pushes := (batch + 1) / 2
 				pops := batch / 2
 				totalBytes := pushes*len(singleLpush) + pops*len(singleRpop)
+				if batch < MIX_PIPE {
+					copy(fullBatch[pushes*len(singleLpush):totalBytes], rpopBatch[:pops*len(singleRpop)])
+				}
 				writeFull(conn, fullBatch[:totalBytes])
 				skipLines(r, pushes)
 				skipGetReplies(r, pops)
@@ -517,9 +524,10 @@ func runBenchExpire() {
 func runBenchHotKey() {
 	conns := preDialTo(CLIENTS, 0)
 	defer closeAll(conns)
-	total := int64(CLIENTS * MIX_HOTKEY_OPS)
+	var completed int64
 
 	start := time.Now()
+	deadline := start.Add(HOTKEY_DURATION)
 	var wg sync.WaitGroup
 	hotkey := sharedClusterKey("hot")
 	for _, conn := range conns {
@@ -532,19 +540,36 @@ func runBenchHotKey() {
 			getBatch := bytes.Repeat(singleGet, halfPipe)
 			fullBatch := append(append([]byte(nil), setBatch...), getBatch...)
 
-			for sent := 0; sent < MIX_HOTKEY_OPS; {
+			sent := 0
+			for {
 				batch := min(MIX_PIPE, MIX_HOTKEY_OPS-sent)
+				if HOTKEY_DURATION > 0 {
+					if !time.Now().Before(deadline) {
+						break
+					}
+					batch = MIX_PIPE
+				} else if sent >= MIX_HOTKEY_OPS {
+					break
+				}
 				sets := (batch + 1) / 2
 				gets := batch / 2
 				totalBytes := sets*len(singleSet) + gets*len(singleGet)
+				if batch < MIX_PIPE {
+					copy(fullBatch[sets*len(singleSet):totalBytes], getBatch[:gets*len(singleGet)])
+				}
 				writeFull(conn, fullBatch[:totalBytes])
 				discardN(r, sets*5+gets*11)
 				sent += batch
 			}
+			atomic.AddInt64(&completed, int64(sent))
 		})
 	}
 	wg.Wait()
-	recordResult("Hot Key (1 key, contention)", total, time.Since(start))
+	label := "Hot Key (1 key, contention)"
+	if HOTKEY_DURATION > 0 {
+		label += " sustained"
+	}
+	recordResult(label, atomic.LoadInt64(&completed), time.Since(start))
 }
 
 func runBenchQueue() {
@@ -608,10 +633,10 @@ func runBenchQueue() {
 	recordResult("Producer/Consumer (50+50)", total, time.Since(start))
 }
 
-func buildJsonSetBatch(base, count int, out []byte) []byte {
+func buildJsonSetBatch(prefix []byte, base, count int, out []byte) []byte {
 	var kb [32]byte
 	for i := range count {
-		kn := appendLen(append(kb[:0], jsonKeyPfx...), base+i)
+		kn := appendLen(append(kb[:0], prefix...), base+i)
 		out = append(out, jsonSetCmdHdr...)
 		out = appendLen(out, len(kn))
 		out = append(out, crlfB...)
@@ -621,10 +646,10 @@ func buildJsonSetBatch(base, count int, out []byte) []byte {
 	return out
 }
 
-func buildJsonGetBatch(base, count int, out []byte) []byte {
+func buildJsonGetBatch(prefix []byte, base, count int, out []byte) []byte {
 	var kb [32]byte
 	for i := range count {
-		kn := appendLen(append(kb[:0], jsonKeyPfx...), base+i)
+		kn := appendLen(append(kb[:0], prefix...), base+i)
 		out = append(out, jsonGetCmdHdr...)
 		out = appendLen(out, len(kn))
 		out = append(out, crlfB...)
@@ -636,27 +661,14 @@ func buildJsonGetBatch(base, count int, out []byte) []byte {
 
 func runBenchJson() {
 	supported := false
-	for _, addr := range addrs {
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			continue
+	conn, err := net.Dial("tcp", addrs[nodeForKey([]byte("__probe"))])
+	if err == nil {
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write([]byte("*4\r\n$8\r\nJSON.SET\r\n$7\r\n__probe\r\n$1\r\n.\r\n$4\r\nnull\r\n")); err == nil {
+			reply, err := bufio.NewReader(conn).ReadString('\n')
+			supported = err == nil && reply == "+OK\r\n"
 		}
-		conn.Write([]byte("*4\r\n$8\r\nJSON.SET\r\n$7\r\n__probe\r\n$1\r\n.\r\n$4\r\nnull\r\n"))
-		probe := make([]byte, 256)
-		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, _ := conn.Read(probe)
 		conn.Close()
-		if n > 0 && (probe[0] == '+' || probe[0] == ':') {
-			supported = true
-			break
-		}
-		if n > 0 && probe[0] == '-' {
-			reply := string(probe[:n])
-			if strings.Contains(reply, "MOVED") || strings.Contains(reply, "ASK") {
-				supported = true
-				break
-			}
-		}
 	}
 	if !supported {
 		fmt.Println("── JSON.SET/GET (documents)\n   (skipped — JSON module not loaded)")
@@ -667,6 +679,16 @@ func runBenchJson() {
 	defer closeAll(conns)
 	total := int64(CLIENTS * MIX_OPS_CLIENT)
 
+	prefixes := make([][]byte, len(addrs))
+	for i := range prefixes {
+		prefixes[i] = jsonKeyPfx
+	}
+	if len(addrs) > 1 {
+		for i, tag := range clusterHashTags() {
+			prefixes[i] = append(tag, jsonKeyPfx...)
+		}
+	}
+
 	var wg sync.WaitGroup
 
 	setStart := time.Now()
@@ -675,7 +697,7 @@ func runBenchJson() {
 			base := i * MIX_OPS_CLIENT
 			runAsyncPipeline(conns[i], MIX_OPS_CLIENT,
 				func(offset, count int, out []byte) []byte {
-					return buildJsonSetBatch(base+offset, count, out)
+					return buildJsonSetBatch(prefixes[i%len(addrs)], base+offset, count, out)
 				}, 5)
 		})
 	}
@@ -688,7 +710,7 @@ func runBenchJson() {
 			base := i * MIX_OPS_CLIENT
 			runAsyncPipeline(conns[i], MIX_OPS_CLIENT,
 				func(offset, count int, out []byte) []byte {
-					return buildJsonGetBatch(base+offset, count, out)
+					return buildJsonGetBatch(prefixes[i%len(addrs)], base+offset, count, out)
 				}, 34)
 		})
 	}

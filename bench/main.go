@@ -71,14 +71,33 @@ func humanCount(n int64) string {
 
 func main() {
 	port := flag.Int("p", 8000, "server port (single-node mode)")
-	mode := flag.String("m", "all", "mode: all | key | pub | mix | vec | lat | mem | ann")
+	mode := flag.String("m", "all", "mode: all | bench | key | pub | mix | vec | lat | mem | ann | pgcache")
+	pgPort := flag.Int("pgport", 15433, "pgcache: dbcache proxy port")
 	cluster := flag.String("cluster", "", "comma-separated list of cluster master addrs")
 	pid := flag.Int("pid", 0, "server PID for resource monitoring (auto-detect if 0)")
 	dockerName := flag.String("docker", "", "docker container name/ID to monitor (auto-detect if empty)")
+	var clusterPIDs []int
+	flag.Func("cluster-pids", "comma-separated server PIDs in -cluster address order for local resource monitoring", func(raw string) error {
+		seen := make(map[int]bool)
+		for _, part := range strings.Split(raw, ",") {
+			pid, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || pid < 1 || seen[pid] {
+				return fmt.Errorf("invalid or duplicate server PID %q", part)
+			}
+			seen[pid] = true
+			clusterPIDs = append(clusterPIDs, pid)
+		}
+		return nil
+	})
 	noFlush := flag.Bool("f", false, "skip FLUSHALL between phases; keyspace accumulates so peak RSS measures true steady-state memory")
 	jsonOut := flag.String("json", "", "write all results (throughput, latency, memory) as JSON to this path")
 
 	flag.IntVar(&PUB_SUBSCRIBERS, "pub-subs", PUB_SUBSCRIBERS, "pub/sub subscribers")
+	flag.IntVar(&CLIENTS, "clients", CLIENTS, "concurrent clients for throughput modes")
+	flag.IntVar(&OPS_CLIENT, "ops", OPS_CLIENT, "KV operations per client")
+	flag.IntVar(&MIX_OPS_CLIENT, "mix-ops", MIX_OPS_CLIENT, "mixed operations per client")
+	flag.IntVar(&MIX_HOTKEY_OPS, "hotkey-ops", MIX_HOTKEY_OPS, "hot-key operations per client")
+	flag.DurationVar(&HOTKEY_DURATION, "hotkey-duration", 0, "measure hot-key throughput for this duration instead of a fixed count")
 	flag.IntVar(&PUB_PUBLISHERS, "pub-pubs", PUB_PUBLISHERS, "pub/sub publishers")
 	flag.IntVar(&PUB_MSGS_EACH, "pub-msgs", PUB_MSGS_EACH, "pub/sub messages per publisher")
 
@@ -107,6 +126,10 @@ func main() {
 	conc := flag.String("ann-conc", "1,8,32", "ann: concurrency sweep")
 	filters := flag.String("ann-filters", "1,10,50", "ann: filter selectivity sweep (percent)")
 	flag.Parse()
+	if CLIENTS < 1 || OPS_CLIENT < 1 || MIX_OPS_CLIENT < 1 || MIX_HOTKEY_OPS < 1 || HOTKEY_DURATION < 0 {
+		fmt.Fprintln(os.Stderr, "client and operation counts must be positive")
+		os.Exit(2)
+	}
 	annCfg.efs = parseIntList(*efs)
 	annCfg.conc = parseIntList(*conc)
 	annCfg.filters = parseIntList(*filters)
@@ -136,16 +159,26 @@ func main() {
 	if len(addrs) == 1 {
 		fmt.Printf("connected to %s\n\n", addrs[0])
 	} else {
+		var err error
+		slotOwners, err = discoverSlotOwners(addrs)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cluster discovery:", err)
+			os.Exit(1)
+		}
 		fmt.Printf("connected to Redis Cluster (%d masters): %s\n\n",
 			len(addrs), strings.Join(addrs, ", "))
 	}
 
 	serverPID := *pid
-	var clusterPIDs []int
 	var dockerContainers []string
 	useDocker := false
 
-	if len(addrs) > 1 {
+	if len(clusterPIDs) > 0 {
+		if len(addrs) < 2 || len(clusterPIDs) != len(addrs) || *pid != 0 || *dockerName != "" {
+			fmt.Fprintln(os.Stderr, "-cluster-pids requires one PID per cluster node and is exclusive with -pid and -docker")
+			os.Exit(1)
+		}
+	} else if len(addrs) > 1 {
 		// Cluster mode: prefer Docker containers, fall back to native PIDs.
 		if *dockerName != "" {
 			dockerContainers = []string{*dockerName}
@@ -220,7 +253,9 @@ func main() {
 
 	// Warmup: one small pipelined round-trip per connection so the first timed
 	// phase skips connection setup, page faults, and cold code paths.
-	warmup()
+	if *mode != "pgcache" {
+		warmup()
+	}
 
 	switch *mode {
 	case "key":
@@ -237,6 +272,12 @@ func main() {
 		runMemory()
 	case "ann":
 		runANN()
+	case "bench":
+		runKV()
+		fmt.Println()
+		runPubSub(addrs[0])
+		fmt.Println()
+		runMix()
 	case "all":
 		runKV()
 		fmt.Println()
@@ -245,8 +286,11 @@ func main() {
 		runMix()
 		fmt.Println()
 		runVector()
+	case "pgcache":
+		pgAddr := fmt.Sprintf("127.0.0.1:%d", *pgPort)
+		runPGCache(pgAddr, CLIENTS, OPS_CLIENT)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown -m value %q (want: all | key | pub | mix | vec | lat | mem | ann)\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown -m value %q (want: all | bench | key | pub | mix | vec | lat | mem | ann | pgcache)\n", *mode)
 		os.Exit(1)
 	}
 

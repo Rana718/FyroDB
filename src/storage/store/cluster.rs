@@ -41,42 +41,95 @@ impl Store {
       self.replication.is_some() || crate::storage::persistence::aof::enabled()
    }
 
-   #[inline]
-   pub(crate) fn aof_capture(&self, key: &str) {
-      if let Some(aof) = crate::storage::persistence::aof::get() {
-         aof.record(key, || {
-            self
-               .data
-               .get_ref(key)
-               .and_then(|v| crate::storage::persistence::aof::encode_live(&v))
-         });
+   /// Log `key`'s current state to the AOF and the replication log.
+   ///
+   /// Writers call this after releasing the entry lock, so two writers of one
+   /// key can reach it in either order. Each call therefore logs the state it
+   /// observes, and takes its AOF sequence number and replication offset at a
+   /// point where that state cannot change:
+   /// - a present key: while holding the entry read guard, which excludes
+   ///   writers until both numbers are assigned;
+   /// - an absent key: after taking both numbers, it re-checks that the key is
+   ///   still absent. An insert after the re-check is logged by its own writer
+   ///   with later numbers; an insert before it fails the re-check and the
+   ///   call starts over.
+   ///
+   /// Per key, log order therefore matches apply order and the last record is
+   /// the key's latest state, so replay and replicas converge on the live value.
+   pub fn record_current_value_bytes(&self, key: &[u8]) {
+      let aof = crate::storage::persistence::aof::get();
+      let log = self.replication.as_ref();
+      if aof.is_none() && log.is_none() {
+         return;
+      }
+      loop {
+         if let Some(value) = self.data.get_ref_bytes(key) {
+            let mut encoded: Option<Vec<u8>> = None;
+            let mut expire_at_ms: Option<u64> = None;
+            let live = !value.is_expired();
+            if live {
+               if aof.is_some() {
+                  encoded = crate::storage::persistence::aof::encode_live(&value);
+               }
+               expire_at_ms = Some(value.expires_ms).filter(|expiry| *expiry != 0);
+               if log.is_some() && encoded.is_none() {
+                  encoded = crate::storage::rdb::encode_single_value(&value).ok();
+               }
+            }
+            if let Some(aof) = aof {
+               aof.record_encoded_bytes(key, encoded.as_deref());
+            }
+            if let Some(log) = log {
+               let _ = log.append(Self::mutation_record(
+                  key,
+                  if live { encoded } else { None },
+                  expire_at_ms,
+               ));
+            }
+            // The read guard is released only after both numbers are assigned.
+            drop(value);
+            return;
+         }
+         let seq = aof.map(|aof| aof.reserve_seq());
+         let mut appender = log.map(|log| log.lock_append());
+         if self.data.get_ref_bytes(key).is_some() {
+            // Inserted meanwhile. The reserved AOF number becomes a gap.
+            continue;
+         }
+         if let (Some(aof), Some(seq)) = (aof, seq) {
+            aof.record_reserved_bytes(seq, key, None);
+         }
+         if let Some(appender) = appender.as_mut() {
+            let _ = appender.append(Self::mutation_record(key, None, None));
+         }
+         return;
       }
    }
 
+   #[inline]
    pub fn record_current_value(&self, key: &str) {
-      self.aof_capture(key);
-      let Some(log) = &self.replication else { return };
-      let slot = crate::cluster::hash_slot(key.as_bytes());
-      let Some(value) = self.data.get_ref(key).filter(|value| !value.is_expired()) else {
-         let _ = log.append(crate::cluster::MutationRecord {
+      self.record_current_value_bytes(key.as_bytes());
+   }
+
+   fn mutation_record(
+      key: &[u8],
+      encoded: Option<Vec<u8>>,
+      expire_at_ms: Option<u64>,
+   ) -> crate::cluster::MutationRecord {
+      let slot = crate::cluster::hash_slot(key);
+      match encoded {
+         Some(encoded) => {
+            crate::cluster::MutationRecord::replace(slot, key.to_vec(), encoded, expire_at_ms)
+         }
+         None => crate::cluster::MutationRecord {
             offset: 0,
             slot,
             kind: crate::cluster::MutationKind::Delete,
-            key: key.as_bytes().to_vec(),
+            key: key.to_vec(),
             value: Vec::new(),
             expire_at_ms: None,
-         });
-         return;
-      };
-      let Ok(encoded) = crate::storage::rdb::encode_single_value(&value) else {
-         return;
-      };
-      let _ = log.append(crate::cluster::MutationRecord::replace(
-         slot,
-         key.as_bytes().to_vec(),
-         encoded,
-         Some(value.expires_ms).filter(|expiry| *expiry != 0),
-      ));
+         },
+      }
    }
 
    pub fn cluster_topology(&self) -> crate::cluster::Topology {
@@ -100,7 +153,7 @@ impl Store {
          }
          let _ = self.cluster_state.replace_topology(topology);
       }
-      *self.cluster_meta_path.lock().unwrap() = Some(path);
+      self.cluster_meta_path.store(Some(Arc::new(path)));
       let _ = self.persist_cluster_metadata();
       if let Some(log) = &self.replication {
          let journal_path = format!("{rdb_path}.repllog");
@@ -118,21 +171,41 @@ impl Store {
       }
    }
 
+   /// Writes the replication journal's buffered entries; called by workers
+   /// once per event-loop pass, just before the AOF flush.
+   #[inline]
+   pub fn write_replication_journal(&self) {
+      if let Some(log) = &self.replication {
+         log.write_journal_buffer();
+      }
+   }
+
+   /// Installs a topology learned from a peer (newer, or merged with a
+   /// concurrent change) and persists whatever ended up installed.
    pub fn install_cluster_topology(&self, topology: crate::cluster::Topology) -> bool {
-      if !self.cluster_state.replace_topology(topology.clone()) {
+      if !self.cluster_state.replace_topology(topology) {
          return false;
       }
+      self.persist_cluster_topology();
+      true
+   }
+
+   /// Persists the installed topology. Local changes (failover, SETSLOT,
+   /// migration commit) are applied to the cluster state in place, so
+   /// `install_cluster_topology` would reject them as "not newer" and they
+   /// were never written to nodes.conf or the epoch metadata.
+   pub fn persist_cluster_topology(&self) {
+      let topology = self.cluster_state.topology_arc();
       let _ = self.persist_cluster_metadata();
       let _ = crate::cluster::save_nodes_conf(
          &self.cluster.nodes_config_file,
          &topology,
          &self.cluster.local_id,
       );
-      true
    }
 
    fn persist_cluster_metadata(&self) -> std::io::Result<()> {
-      let Some(path) = self.cluster_meta_path.lock().unwrap().clone() else {
+      let Some(path) = self.cluster_meta_path.load_full() else {
          return Ok(());
       };
       crate::storage::rdb::save_cluster_metadata(
@@ -148,6 +221,7 @@ impl Store {
       &self,
       record: &crate::cluster::MutationRecord,
    ) -> Result<(), crate::cluster::ApplyError> {
+      let _guard = self.command_guard(usize::MAX);
       let key =
          std::str::from_utf8(&record.key).map_err(|_| crate::cluster::ApplyError::InvalidKey)?;
       if crate::cluster::hash_slot(record.key.as_slice()) != record.slot {
@@ -250,7 +324,7 @@ impl Store {
    pub fn set_replica_identity(&self, identity: [u8; 16]) {
       if self.replica_identity() != Some(identity) {
          self.replica_applied_offset.store(0, Ordering::Release);
-         if let Some(path) = self.replica_meta_path.lock().unwrap().as_ref() {
+         if let Some(path) = self.replica_meta_path.load().as_ref() {
             let _ = crate::storage::rdb::save_replication_metadata(
                path,
                self.cluster_state.topology().epoch,
@@ -258,14 +332,14 @@ impl Store {
             );
          }
       }
-      *self.replica_identity.lock().unwrap() = Some(identity);
-      if let Some(path) = self.replica_meta_path.lock().unwrap().as_ref() {
+      self.replica_identity.store(Some(Arc::new(identity)));
+      if let Some(path) = self.replica_meta_path.load().as_ref() {
          let _ = std::fs::write(format!("{path}.id"), identity);
       }
    }
 
    pub fn replica_identity(&self) -> Option<[u8; 16]> {
-      *self.replica_identity.lock().unwrap()
+      self.replica_identity.load().as_ref().map(|id| **id)
    }
 
    /// Visit live values in one hash slot. The callback receives an owned
@@ -311,50 +385,17 @@ impl Store {
 
    pub fn count_keys_in_slot(&self, slot: crate::cluster::Slot) -> usize {
       let now = crate::storage::value::approx_now_ms();
-      self
-         .scan_slot_parallel(usize::MAX, |key, value| {
-            (!value.is_expired_at(now) && crate::cluster::hash_slot(key.as_bytes()) == slot)
-               .then_some(())
-         })
-         .len()
-   }
-
-   pub fn keys_in_slot(&self, slot: crate::cluster::Slot, limit: usize) -> Vec<String> {
-      let now = crate::storage::value::approx_now_ms();
-      let mut keys = self.scan_slot_parallel(limit, |key, value| {
-         if value.is_expired_at(now) || crate::cluster::hash_slot(key.as_bytes()) != slot {
-            return None;
-         }
-         Some(key.to_owned())
-      });
-      keys.truncate(limit);
-      keys
-   }
-
-   /// Shards are independent, so admin slot scans fan out across them instead
-   /// of walking the whole keyspace on one thread. Each thread stops
-   /// materializing items past `cap`, so a hot slot cannot blow up a bounded
-   /// GETKEYSINSLOT into a full copy of the slot.
-   fn scan_slot_parallel<T, F>(&self, cap: usize, scan: F) -> Vec<T>
-   where
-      T: Send,
-      F: Fn(&str, &StoreValue) -> Option<T> + Sync,
-   {
-      // A shard is the unit of work; more threads than shards only adds
-      // spawn cost, since a single shard's table is scanned sequentially.
-      const MAX_SCAN_THREADS: usize = 16;
       let shards = self.data.shard_count();
-      if shards < 2 || cap == 0 {
-         let mut found = Vec::new();
+      if shards < 2 {
+         let mut count = 0usize;
          self.data.for_each(|key, value| {
-            if found.len() < cap
-               && let Some(item) = scan(key, value)
-            {
-               found.push(item);
+            if !value.is_expired_at(now) && crate::cluster::hash_slot(key.as_bytes()) == slot {
+               count += 1;
             }
          });
-         return found;
+         return count;
       }
+      const MAX_SCAN_THREADS: usize = 16;
       let threads = std::thread::available_parallelism()
          .map_or(1, |count| count.get())
          .min(MAX_SCAN_THREADS)
@@ -370,14 +411,70 @@ impl Store {
                continue;
             }
             let data = &self.data;
-            let scan = &scan;
+            handles.push(scope.spawn(move || {
+               let mut local = 0usize;
+               data.for_each_shard_range(from, to, |key, value| {
+                  if !value.is_expired_at(now) && crate::cluster::hash_slot(key.as_bytes()) == slot
+                  {
+                     local += 1;
+                  }
+               });
+               local
+            }));
+         }
+         handles
+            .into_iter()
+            .map(|handle| handle.join().expect("slot count thread panicked"))
+            .sum()
+      })
+   }
+
+   pub fn keys_in_slot(&self, slot: crate::cluster::Slot, limit: usize) -> Vec<String> {
+      if limit == 0 {
+         return Vec::new();
+      }
+      let now = crate::storage::value::approx_now_ms();
+      let shards = self.data.shard_count();
+      if shards < 2 {
+         let mut keys = Vec::with_capacity(limit.min(1024));
+         self.data.for_each(|key, value| {
+            if keys.len() < limit
+               && !value.is_expired_at(now)
+               && crate::cluster::hash_slot(key.as_bytes()) == slot
+            {
+               keys.push(key.to_owned());
+            }
+         });
+         return keys;
+      }
+      const MAX_SCAN_THREADS: usize = 16;
+      let threads = std::thread::available_parallelism()
+         .map_or(1, |count| count.get())
+         .min(MAX_SCAN_THREADS)
+         .min(shards)
+         .max(1);
+      let per = shards.div_ceil(threads);
+      let global_found = std::sync::atomic::AtomicUsize::new(0);
+      let mut keys = std::thread::scope(|scope| {
+         let mut handles = Vec::with_capacity(threads);
+         for index in 0..threads {
+            let from = index * per;
+            let to = (from + per).min(shards);
+            if from >= to {
+               continue;
+            }
+            let data = &self.data;
+            let global = &global_found;
             handles.push(scope.spawn(move || {
                let mut found = Vec::new();
                data.for_each_shard_range(from, to, |key, value| {
-                  if found.len() < cap
-                     && let Some(item) = scan(key, value)
+                  if global.load(Ordering::Relaxed) >= limit {
+                     return;
+                  }
+                  if !value.is_expired_at(now) && crate::cluster::hash_slot(key.as_bytes()) == slot
                   {
-                     found.push(item);
+                     found.push(key.to_owned());
+                     global.fetch_add(1, Ordering::Relaxed);
                   }
                });
                found
@@ -386,13 +483,13 @@ impl Store {
          handles
             .into_iter()
             .flat_map(|handle| handle.join().expect("slot scan thread panicked"))
-            .collect()
-      })
+            .collect::<Vec<String>>()
+      });
+      keys.truncate(limit);
+      keys
    }
 
-   /// Hot-path update: one atomic store. Callers checkpoint to disk with
-   /// [`Store::persist_replica_offset`]; replays are idempotent, so a shorter
-   /// checkpoint interval only costs re-application, not correctness.
+   /// Updates the replica applied offset in memory.
    #[inline]
    pub fn set_replica_applied_offset(&self, offset: u64) {
       self.replica_applied_offset.store(offset, Ordering::Release);
@@ -400,7 +497,7 @@ impl Store {
 
    pub fn persist_replica_offset(&self) {
       let offset = self.replica_applied_offset();
-      if let Some(path) = self.replica_meta_path.lock().unwrap().as_deref() {
+      if let Some(path) = self.replica_meta_path.load().as_deref() {
          let _ = crate::storage::rdb::save_replication_metadata(
             path,
             self.cluster_state.topology_arc().epoch,
@@ -419,9 +516,11 @@ impl Store {
       if let Ok(bytes) = std::fs::read(format!("{path}.id"))
          && bytes.len() == 16
       {
-         *self.replica_identity.lock().unwrap() = Some(bytes.try_into().unwrap());
+         self
+            .replica_identity
+            .store(Some(Arc::new(bytes.try_into().unwrap())));
       }
-      *self.replica_meta_path.lock().unwrap() = Some(path);
+      self.replica_meta_path.store(Some(Arc::new(path)));
    }
 
    pub fn update_cluster_health(&self, total: usize, healthy: usize, suspect: usize) {

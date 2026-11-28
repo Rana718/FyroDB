@@ -4,7 +4,7 @@ use crate::search::{IndexDef, Resolved};
 use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use crate::utils::resp;
-use std::collections::{HashMap, HashSet};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 type Row = Vec<(String, Option<Vec<u8>>)>;
 type ListMap = HashMap<usize, Vec<(String, Vec<Vec<u8>>)>>;
@@ -92,7 +92,10 @@ impl Acc {
    }
 
    fn finish(&self) -> Value {
-      let f = |x: f64| Value::Bulk(crate::utils::util::format_float(x).into_bytes());
+      let f = |x: f64| {
+         let mut buffer = ryu::Buffer::new();
+         Value::Bulk(buffer.format(x).as_bytes().to_vec())
+      };
       match self {
          Acc::Count(n) => f(*n as f64),
          Acc::Distinct(s) => f(s.len() as f64),

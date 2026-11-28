@@ -44,11 +44,11 @@ pub fn hash_slot(key: &[u8]) -> Slot {
 
 #[inline]
 fn hashtag(key: &[u8]) -> &[u8] {
-   let Some(open) = key.iter().position(|&byte| byte == b'{') else {
+   let Some(open) = memchr::memchr(b'{', key) else {
       return key;
    };
    let start = open + 1;
-   let Some(relative_end) = key[start..].iter().position(|&byte| byte == b'}') else {
+   let Some(relative_end) = memchr::memchr(b'}', &key[start..]) else {
       return key;
    };
    let end = start + relative_end;
@@ -57,9 +57,7 @@ fn hashtag(key: &[u8]) -> &[u8] {
 
 #[inline]
 fn crc16(bytes: &[u8]) -> u16 {
-   // Slicing-by-8: `TABLES[n][i]` is the state after byte `i` followed by
-   // `n` zero bytes, so eight input bytes resolve as eight independent
-   // lookups instead of an eight-link dependency chain.
+   // Slicing-by-8 lookup table processing 8 bytes per iteration.
    let mut crc = 0u16;
    let (chunks, remainder) = bytes.as_chunks::<8>();
    for chunk in chunks {
@@ -80,7 +78,7 @@ fn crc16(bytes: &[u8]) -> u16 {
    crc
 }
 
-const CRC16_TABLES: [[u16; 256]; 8] = build_crc16_tables();
+static CRC16_TABLES: [[u16; 256]; 8] = build_crc16_tables();
 
 const fn build_crc16_tables() -> [[u16; 256]; 8] {
    let mut tables = [[0u16; 256]; 8];

@@ -16,7 +16,14 @@ redis-cli -p 8000 DEBUG POPULATE 100000
 redis-cli -p 8000 FLUSHALL
 ```
 
-Or insert your expected key count at deployment time before routing traffic. After pre-warming, Pipeline-64 SET throughput improves from ~9M to ~17M ops/sec.
+Or insert your expected key count at deployment time before routing traffic. Benchmark the first-load and preloaded phases separately; the current suite reports insertion and overwrite rates as different metrics. FLUSHALL may release/replace warmed tables, so verify retained capacity rather than assuming that dummy insertion followed by a flush preserves it.
+
+## Choose workers from measurements
+
+Physical cores, SMT threads and client CPU time are different resources. Sweep the worker count with a dedicated client CPU allocation first, and measure any shared-client/all-core case separately. The normal TCP results show gains from one to three physical cores, a smaller incremental GET gain with six workers on those cores plus SMT, and a different twelve-worker result when clients share all CPUs.
+
+
+More workers can increase shared-counter traffic, cache/memory pressure and allocator footprint. Keep the value guards and Lua/transaction isolation enabled; reducing coordination is useful only when matched end-to-end tests improve. [All benchmark methods, ranges and raw evidence](/docs/benchmarks).
 
 ## Recommended Configuration
 
@@ -58,7 +65,7 @@ services:
       - FYRODB_WORKERS=0
       - FYRODB_MAX_KEYS=5000000
       - FYRODB_RDB_PATH=/data/fyrodb.rdb
-      - MIMALLOC_PURGE_DELAY=0
+      - FYRODB_MALLOC_PURGE_DELAY_MS=0
     volumes:
       - fyrodb-data:/data
     deploy:
@@ -67,7 +74,7 @@ services:
           memory: 2G
 ```
 
-Setting `MIMALLOC_PURGE_DELAY=0` ensures freed memory is returned to the OS immediately, keeping container RSS accurate.
+FyroDB sets its allocator options at startup, which overrides `MIMALLOC_PURGE_DELAY`. Use `FYRODB_MALLOC_PURGE_DELAY_MS=0` instead to return freed memory to the OS immediately; this keeps container RSS close to live data at the cost of more page faults when memory is reused. The default is 3,000 ms. Independently, a worker that has been idle for one second returns its freed allocator memory.
 
 ## Memory Behavior
 
@@ -139,3 +146,93 @@ Key metrics:
 - `mem_fragmentation_ratio` — RSS / allocated (close to 1.0 is ideal)
 - `connected_clients` — active connections
 - `total_keys` — live key count
+
+---
+
+## DB Cache Proxy in Production
+
+### Proxy Connections
+
+Each proxy client connection is served by its own thread, separate from the KV engine's workers. `FYRODB_PROXY_MAX_CONNECTIONS` caps how many are accepted at once (default `4096`, `0` = unlimited); clients over the cap get PostgreSQL's `53300 sorry, too many clients already`. Size it to the sum of your applications' connection pools plus headroom.
+
+```bash
+FYRODB_PROXY_MAX_CONNECTIONS=512   # e.g. 8 app instances x 32-connection pools, doubled
+```
+
+### TTL Tuning
+
+Start conservative and tighten based on your staleness tolerance:
+
+```bash
+FYRODB_PROXY_CACHE_TTL_MS=30000     # 30 s — good default
+FYRODB_PROXY_CACHE_TTL_MS=5000      # 5 s — for fast-changing tables
+FYRODB_PROXY_CACHE_TTL_JITTER=10    # 10% jitter to spread expiry
+```
+
+`FYRODB_PROXY_CACHE_TTL_JITTER` spreads cache entry expiry across a ±10% window so a large cohort of entries doesn't expire simultaneously and hammer the database (thundering herd).
+
+### Trust Auth
+
+Set `FYRODB_PROXY_TRUST_AUTH=true` on internal container networks where network-level isolation is already in place. This eliminates the SCRAM round-trip on every new connection, reducing connection setup latency from ~5 ms to under 1 ms.
+
+```bash
+FYRODB_PROXY_TRUST_AUTH=true   # safe inside Docker Compose / Kubernetes pod network
+```
+
+### Upstream Pool
+
+Cache hits never touch the upstream pool — only cache misses and new connections use it. The default of 4 idle connections per proxy worker is enough for most workloads. Increase only if you see upstream connection wait times in your query logs.
+
+```bash
+FYRODB_PROXY_UPSTREAM_POOL=8   # for workloads with sustained high miss rates
+```
+
+### Health Checks
+
+The proxy speaks full PostgreSQL wire protocol. Use standard PostgreSQL health tools:
+
+```bash
+pg_isready -h fyrodb-host -p 5432
+# or from psql
+psql -h fyrodb-host -p 5432 -c "SELECT 1"
+```
+
+### Cache-Only vs Dual Mode
+
+| Mode | When to use |
+| ---- | ----------- |
+| `dual` (default) | App connects cold; first query per pattern goes to Postgres, results are cached automatically |
+| `cache-only` | App pre-warms the cache at startup; misses return an explicit error — predictable latency, no surprise database calls |
+
+```bash
+FYRODB_PROXY_MODE=dual        # default — automatic cache population
+FYRODB_PROXY_MODE=cache-only  # app controls what is cached; misses are errors
+```
+
+### Recommended Proxy Configuration
+
+#### High-throughput (8+ core server)
+
+```bash
+FYRODB_PROXY_UPSTREAM_POOL=32
+FYRODB_PROXY_CACHE_MAX_KEYS=500000
+FYRODB_PROXY_CACHE_TTL_MS=60000
+FYRODB_PROXY_TRUST_AUTH=true
+```
+
+#### Low-latency reads (small dataset, sub-ms response target)
+
+```bash
+FYRODB_PROXY_CACHE_TTL_MS=5000
+FYRODB_PROXY_CACHE_TTL_JITTER=5
+FYRODB_PROXY_MODE=cache-only
+FYRODB_PROXY_TRUST_AUTH=true
+```
+
+#### Memory-constrained container
+
+```bash
+FYRODB_PROXY_CACHE_MAX_KEYS=10000
+FYRODB_PROXY_UPSTREAM_POOL=2
+FYRODB_PROXY_MAX_CONNECTIONS=256
+```

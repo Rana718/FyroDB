@@ -26,6 +26,52 @@ pub fn info(store: &Store, out: &mut Vec<u8>) {
    resp::write_bulk(out, &store.info());
 }
 
+// DBCACHE STATS exposes the PostgreSQL proxy's cache counters over RESP.
+// DBCACHE PURGE drops all cached database query entries and index markers.
+pub fn dbcache_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let Some(manager) = store.dbcache_manager() else {
+      resp::write_err(out, "dbcache is not enabled");
+      return;
+   };
+   match parts.get(1).map(|sub| sub.to_ascii_uppercase()).as_deref() {
+      Some("STATS") if parts.len() == 2 => {
+         let stats = manager.stats();
+         resp::write_array_header(out, stats.len() * 2);
+         for (name, value) in stats {
+            resp::write_bulk(out, name);
+            resp::write_integer(out, i64::try_from(value).unwrap_or(i64::MAX));
+         }
+      }
+      Some("STATS") => resp::write_wrong_args(out, "dbcache stats"),
+      Some("PURGE") | Some("FLUSH") => {
+         let flushed = manager.flush_all("db:");
+         resp::write_integer(out, flushed as i64);
+      }
+      _ => resp::write_err(out, "unknown DBCACHE subcommand"),
+   }
+}
+
+// PURGE DB purges all database query cache entries without affecting normal keys.
+pub fn purge_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let Some(manager) = store.dbcache_manager() else {
+      resp::write_err(out, "dbcache is not enabled");
+      return;
+   };
+   match parts {
+      [_, target]
+         if target.eq_ignore_ascii_case("DB") || target.eq_ignore_ascii_case("DBCACHE") =>
+      {
+         let flushed = manager.flush_all("db:");
+         resp::write_integer(out, flushed as i64);
+      }
+      [_] => {
+         let flushed = manager.flush_all("db:");
+         resp::write_integer(out, flushed as i64);
+      }
+      _ => resp::write_wrong_args(out, "purge db"),
+   }
+}
+
 pub fn flush(store: &Store, out: &mut Vec<u8>) {
    store.flush();
    resp::write_ok(out);
@@ -66,11 +112,13 @@ pub fn time(_parts: &[&str], out: &mut Vec<u8>) {
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default();
-   let secs = now.as_secs().to_string();
-   let micros = (now.subsec_micros()).to_string();
+   let mut buf1 = [0u8; 20];
+   let mut buf2 = [0u8; 20];
+   let secs = crate::utils::int_format::write_u64_to(&mut buf1, now.as_secs());
+   let micros = crate::utils::int_format::write_u64_to(&mut buf2, now.subsec_micros() as u64);
    resp::write_array_header(out, 2);
-   resp::write_bulk(out, &secs);
-   resp::write_bulk(out, &micros);
+   resp::write_bulk(out, secs);
+   resp::write_bulk(out, micros);
 }
 
 pub fn flushall(store: &Store, out: &mut Vec<u8>) {
@@ -202,7 +250,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("SLOTS") {
-      return write_cluster_slots(cluster, out);
+      return write_cluster_slots(&store.cluster_state_ref().topology_arc(), out);
    }
 
    if sub.eq_ignore_ascii_case("SHARDS") {
@@ -235,12 +283,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          epoch: 1,
          slots: Vec::new(),
       };
-      if let Some(topology) = store.cluster_state_ref().meet_node(new_node) {
-         let _ = crate::cluster::save_nodes_conf(
-            &cluster.nodes_config_file,
-            &topology,
-            &cluster.local_id,
-         );
+      if store.cluster_state_ref().meet_node(new_node).is_some() {
+         store.persist_cluster_topology();
       }
       return resp::write_ok(out);
    }
@@ -263,12 +307,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
       {
-         Some(topology) => {
-            let _ = crate::cluster::save_nodes_conf(
-               &cluster.nodes_config_file,
-               &topology,
-               &cluster.local_id,
-            );
+         Some(_) => {
+            store.persist_cluster_topology();
             return resp::write_ok(out);
          }
          None => return resp::write_err(out, "Slot already assigned or node not found"),
@@ -302,12 +342,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
       {
-         Some(topology) => {
-            let _ = crate::cluster::save_nodes_conf(
-               &cluster.nodes_config_file,
-               &topology,
-               &cluster.local_id,
-            );
+         Some(_) => {
+            store.persist_cluster_topology();
             return resp::write_ok(out);
          }
          None => return resp::write_err(out, "Slot already assigned or node not found"),
@@ -328,15 +364,12 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             Err(_) => return resp::write_err(out, "Invalid slot number"),
          }
       }
-      if let Some(topology) = store
+      if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
+         .is_some()
       {
-         let _ = crate::cluster::save_nodes_conf(
-            &cluster.nodes_config_file,
-            &topology,
-            &cluster.local_id,
-         );
+         store.persist_cluster_topology();
       }
       return resp::write_ok(out);
    }
@@ -363,15 +396,12 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          }
          i += 2;
       }
-      if let Some(topology) = store
+      if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
+         .is_some()
       {
-         let _ = crate::cluster::save_nodes_conf(
-            &cluster.nodes_config_file,
-            &topology,
-            &cluster.local_id,
-         );
+         store.persist_cluster_topology();
       }
       return resp::write_ok(out);
    }
@@ -384,12 +414,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if node_id == cluster.local_id {
          return resp::write_err(out, "Can't forget myself");
       }
-      if let Some(topology) = store.cluster_state_ref().forget_node(node_id) {
-         let _ = crate::cluster::save_nodes_conf(
-            &cluster.nodes_config_file,
-            &topology,
-            &cluster.local_id,
-         );
+      if store.cluster_state_ref().forget_node(node_id).is_some() {
+         store.persist_cluster_topology();
       }
       return resp::write_ok(out);
    }
@@ -399,9 +425,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if hard {
          store.flush();
       }
-      let topology = store.cluster_state_ref().reset_slots(&cluster.local_id);
-      let _ =
-         crate::cluster::save_nodes_conf(&cluster.nodes_config_file, &topology, &cluster.local_id);
+      store.cluster_state_ref().reset_slots(&cluster.local_id);
+      store.persist_cluster_topology();
       return resp::write_ok(out);
    }
 
@@ -496,22 +521,19 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             Some(id) => *id,
             None => return resp::write_wrong_args(out, "cluster setslot"),
          };
-         if let Some(topology) = store.cluster_state_ref().commit_slot_migration(slot) {
-            let _ = crate::cluster::save_nodes_conf(
-               &cluster.nodes_config_file,
-               &topology,
-               &cluster.local_id,
-            );
-            let _ = store.install_cluster_topology(topology);
-         } else if let Some(topology) = store.cluster_state_ref().assign_slot(slot, target) {
-            // Non-source nodes still need to record the new owner,
-            // otherwise they keep redirecting the slot to the old one.
-            let _ = crate::cluster::save_nodes_conf(
-               &cluster.nodes_config_file,
-               &topology,
-               &cluster.local_id,
-            );
-            let _ = store.install_cluster_topology(topology);
+         // Non-source nodes still need to record the new owner, otherwise
+         // they keep redirecting the slot to the old one. Peers learn the
+         // change from the bus, which pushes every new topology.
+         if store
+            .cluster_state_ref()
+            .commit_slot_migration(slot)
+            .is_some()
+            || store
+               .cluster_state_ref()
+               .assign_slot(slot, target)
+               .is_some()
+         {
+            store.persist_cluster_topology();
          }
       }
       return resp::write_ok(out);
@@ -534,9 +556,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("FLUSHSLOTS") {
-      let topology = store.cluster_state_ref().reset_slots(&cluster.local_id);
-      let _ =
-         crate::cluster::save_nodes_conf(&cluster.nodes_config_file, &topology, &cluster.local_id);
+      store.cluster_state_ref().reset_slots(&cluster.local_id);
+      store.persist_cluster_topology();
       return resp::write_ok(out);
    }
 
@@ -546,16 +567,14 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    )
 }
 
-fn write_cluster_slots(cluster: &crate::cluster::ClusterConfig, out: &mut Vec<u8>) {
-   let ranges: Vec<_> = cluster
-      .topology
+fn write_cluster_slots(topology: &crate::cluster::Topology, out: &mut Vec<u8>) {
+   let primaries = topology
       .nodes
       .iter()
-      .filter(|node| node.role == crate::cluster::NodeRole::Primary)
-      .flat_map(|node| node.slots.iter().map(move |range| (node, range)))
-      .collect();
-   resp::write_array_header(out, ranges.len());
-   for (node, range) in ranges {
+      .filter(|n| n.role == crate::cluster::NodeRole::Primary);
+   resp::write_array_header(out, primaries.clone().map(|n| n.slots.len()).sum());
+   for (node, range) in primaries.flat_map(|node| node.slots.iter().map(move |range| (node, range)))
+   {
       let (host, port) = split_advertised_address(&node.address);
       resp::write_array_header(out, 3);
       resp::write_integer(out, range.start.value() as i64);
@@ -568,35 +587,29 @@ fn write_cluster_slots(cluster: &crate::cluster::ClusterConfig, out: &mut Vec<u8
 }
 
 fn write_cluster_shards(store: &Store, out: &mut Vec<u8>) {
-   let topology = store.cluster_topology();
-   let primaries: Vec<_> = topology
+   let topology = store.cluster_state_ref().topology_arc();
+   let primaries = topology
       .nodes
       .iter()
-      .filter(|n| n.role == crate::cluster::NodeRole::Primary)
-      .collect();
-   resp::write_array_header(out, primaries.len());
+      .filter(|n| n.role == crate::cluster::NodeRole::Primary);
+   resp::write_array_header(out, primaries.clone().count());
    for node in primaries {
-      let replicas: Vec<_> = topology
+      let replicas = topology
          .nodes
          .iter()
-         .filter(|n| n.replica_of.as_deref() == Some(node.id.as_str()))
-         .collect();
-      let slots_flat: Vec<u16> = node
-         .slots
-         .iter()
-         .flat_map(|r| [r.start.value(), r.end.value()])
-         .collect();
-      resp::write_array_header(out, 2);
+         .filter(|n| n.replica_of.as_deref() == Some(node.id.as_str()));
+      resp::write_array_header(out, 4);
       resp::write_bulk(out, "slots");
-      resp::write_array_header(out, slots_flat.len());
-      for s in &slots_flat {
-         resp::write_integer(out, *s as i64);
+      resp::write_array_header(out, node.slots.len() * 2);
+      for r in &node.slots {
+         resp::write_integer(out, r.start.value() as i64);
+         resp::write_integer(out, r.end.value() as i64);
       }
       resp::write_bulk(out, "nodes");
-      resp::write_array_header(out, 1 + replicas.len());
+      resp::write_array_header(out, 1 + replicas.clone().count());
       for n in std::iter::once(node).chain(replicas) {
          let (host, port) = split_advertised_address(&n.address);
-         resp::write_array_header(out, 4);
+         resp::write_array_header(out, 8);
          resp::write_bulk(out, "id");
          resp::write_bulk(out, &n.id);
          resp::write_bulk(out, "endpoint");
@@ -664,8 +677,12 @@ pub fn select(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-pub fn auth(_parts: &[&str], out: &mut Vec<u8>) {
-   resp::write_ok(out);
+pub fn auth(parts: &[&str], out: &mut Vec<u8>) {
+   if parts.len() == 2 || parts.len() == 3 {
+      resp::write_ok(out);
+   } else {
+      resp::write_wrong_args(out, "auth");
+   }
 }
 
 pub fn reset(out: &mut Vec<u8>) {
@@ -828,13 +845,15 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
-   let mut items: Vec<String> = match store.data.get_ref(key) {
+   let mut items: Vec<crate::storage::value::SmallStr> = match store.data.get_ref(key) {
       None => vec![],
       Some(e) if e.is_expired() => vec![],
       Some(e) => match &e.value {
-         crate::storage::value::FyroDB::List(l) => l.iter().map(|v| v.to_string()).collect(),
-         crate::storage::value::FyroDB::Set(s) => s.iter().map(|m| m.to_string()).collect(),
-         crate::storage::value::FyroDB::ZSet(z) => z.members().map(|m| m.to_string()).collect(),
+         crate::storage::value::FyroDB::List(l) => {
+            l.iter().map(crate::storage::value::SmallStr::new).collect()
+         }
+         crate::storage::value::FyroDB::Set(s) => s.iter().map(|m| m.to_small_str()).collect(),
+         crate::storage::value::FyroDB::ZSet(z) => z.members().cloned().collect(),
          _ => {
             return resp::write_err(out, "WRONGTYPE");
          }
@@ -845,8 +864,8 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       items.sort();
    } else {
       items.sort_by(|a, b| {
-         let fa = a.parse::<f64>().unwrap_or(0.0);
-         let fb = b.parse::<f64>().unwrap_or(0.0);
+         let fa = a.as_str().parse::<f64>().unwrap_or(0.0);
+         let fb = b.as_str().parse::<f64>().unwrap_or(0.0);
          fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
       });
    }
@@ -855,22 +874,31 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       items.reverse();
    }
 
-   if limit_count > 0 {
-      items = items
-         .into_iter()
-         .skip(limit_offset)
-         .take(limit_count)
-         .collect();
+   if limit_offset > 0 || limit_count > 0 {
+      if limit_offset >= items.len() {
+         items.clear();
+      } else {
+         if limit_offset > 0 {
+            items.drain(..limit_offset);
+         }
+         if limit_count > 0 && items.len() > limit_count {
+            items.truncate(limit_count);
+         }
+      }
    }
 
    if let Some(dst) = store_dst {
       let len = items.len();
-      let l: std::collections::VecDeque<String> = items.into_iter().collect();
+      let l: std::collections::VecDeque<String> =
+         items.into_iter().map(|s| s.into_string()).collect();
       store
          .data
-         .insert(dst.to_string(), crate::storage::value::StoreValue::list(l));
+         .insert_str(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
    } else {
-      resp::write_array(out, &items);
+      resp::write_array_header(out, items.len());
+      for item in &items {
+         item.write_resp(out);
+      }
    }
 }

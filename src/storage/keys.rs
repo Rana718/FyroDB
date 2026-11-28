@@ -5,19 +5,22 @@ use std::time::Duration;
 
 impl Store {
    pub fn del(&self, key: &str) -> bool {
-      let removed = self.data.remove_no_clone(key);
+      self.del_bytes(key.as_bytes())
+   }
+
+   /// Bytes-key twin of `del` (audit S-2). Non-UTF-8 keys skip the
+   /// PG-proxy invalidation (that cache's key domain is UTF-8).
+   pub fn del_bytes(&self, key: &[u8]) -> bool {
+      let removed = self.data.remove_no_clone_bytes(key);
       if removed {
-         self.aof_capture(key);
-      }
-      if removed && let Some(log) = &self.replication {
-         let _ = log.append(crate::cluster::MutationRecord {
-            offset: 0,
-            slot: crate::cluster::hash_slot(key.as_bytes()),
-            kind: crate::cluster::MutationKind::Delete,
-            key: key.as_bytes().to_vec(),
-            value: Vec::new(),
-            expire_at_ms: None,
-         });
+         // Logs the post-removal state (a delete unless a concurrent writer
+         // re-created the key, in which case that value is what survives).
+         self.record_current_value_bytes(key);
+         if let Ok(key_str) = std::str::from_utf8(key)
+            && let Some(mgr) = self.dbcache_manager()
+         {
+            mgr.invalidate_key(key_str);
+         }
       }
       removed
    }
@@ -27,40 +30,34 @@ impl Store {
    }
 
    pub fn expire(&self, key: &str, duration: Duration) -> bool {
-      // The closure returns the new deadline so the replication payload
-      // needs no second hash lookup to read it back.
       let result = self.data.update_with(key, |val| {
          if val.is_expired() {
             return None;
          }
          let was_persistent = val.expires_ms == 0;
          val.expires_ms = now_ms() + duration.as_millis() as u64;
-         Some((was_persistent, val.expires_ms))
+         Some(was_persistent)
       });
-      let Some((was_persistent, expires_ms)) = result.flatten() else {
+      let Some(was_persistent) = result.flatten() else {
          return false;
       };
       if was_persistent {
          self.add_ttl();
       }
-      self.aof_capture(key);
-      if let Some(log) = &self.replication {
-         let _ = log.append(crate::cluster::MutationRecord {
-            offset: 0,
-            slot: crate::cluster::hash_slot(key.as_bytes()),
-            kind: crate::cluster::MutationKind::Expire,
-            key: key.as_bytes().to_vec(),
-            value: Vec::new(),
-            expire_at_ms: Some(expires_ms),
-         });
-      }
+      // The logged value carries the new deadline.
+      self.record_current_value(key);
       was_persistent
    }
 
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
+      self.expire_ms_bytes(key.as_bytes(), abs_ms)
+   }
+
+   /// Bytes-key twin of `expire_ms` (audit S-2).
+   pub fn expire_ms_bytes(&self, key: &[u8], abs_ms: u64) -> bool {
       let ok = self
          .data
-         .update_with(key, |val| {
+         .update_with_hinted_bytes(key, None, |val| {
             if val.is_expired() {
                return false;
             }
@@ -71,17 +68,8 @@ impl Store {
          .unwrap_or(false);
       if ok {
          self.add_ttl();
-         self.aof_capture(key);
-         if let Some(log) = &self.replication {
-            let _ = log.append(crate::cluster::MutationRecord {
-               offset: 0,
-               slot: crate::cluster::hash_slot(key.as_bytes()),
-               kind: crate::cluster::MutationKind::Expire,
-               key: key.as_bytes().to_vec(),
-               value: Vec::new(),
-               expire_at_ms: Some(abs_ms),
-            });
-         }
+         // The logged value carries the new deadline.
+         self.record_current_value_bytes(key);
       }
       ok
    }
@@ -134,7 +122,7 @@ impl Store {
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
-            self.data.insert(new_key.to_string(), entry);
+            self.data.insert_str(new_key, entry);
             true
          }
          _ => false,
@@ -147,13 +135,10 @@ impl Store {
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
-            if self
-               .data
-               .insert_if_absent(new_key.to_string(), entry.clone())
-            {
+            if self.data.insert_if_absent_str(new_key, entry.clone()) {
                true
             } else {
-               self.data.insert(old_key.to_string(), entry);
+               self.data.insert_str(old_key, entry);
                false
             }
          }
@@ -169,10 +154,10 @@ impl Store {
       let entry: crate::storage::value::StoreValue = (*vref).clone();
       drop(vref);
       if replace {
-         self.data.insert(dst.to_string(), entry);
+         self.data.insert_str(dst, entry);
          true
       } else {
-         self.data.insert_if_absent(dst.to_string(), entry)
+         self.data.insert_if_absent_str(dst, entry)
       }
    }
 
@@ -224,5 +209,18 @@ impl Store {
          }
       });
       keys
+   }
+
+   pub fn keys_matching_to_buf(&self, pattern: &str, out: &mut Vec<u8>) {
+      let mut keys = Vec::new();
+      self.data.for_each(|key, val| {
+         if !val.is_expired() && glob_match(pattern, key) {
+            keys.push(crate::storage::value::SmallStr::new(key));
+         }
+      });
+      crate::utils::resp::write_array_header(out, keys.len());
+      for k in &keys {
+         k.write_resp(out);
+      }
    }
 }

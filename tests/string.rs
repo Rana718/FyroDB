@@ -73,7 +73,7 @@ fn getset_on_missing_returns_none() {
 #[test]
 fn setnx_sets_when_absent() {
    let s = store();
-   assert!(s.setnx("k".into(), "v".into()));
+   assert!(s.setnx("k", "v"));
    assert_eq!(s.get("k"), Some("v".into()));
 }
 
@@ -81,7 +81,7 @@ fn setnx_sets_when_absent() {
 fn setnx_does_not_overwrite() {
    let s = store();
    set_str(&s, "k", "original");
-   assert!(!s.setnx("k".into(), "new".into()));
+   assert!(!s.setnx("k", "new"));
    assert_eq!(s.get("k"), Some("original".into()));
 }
 
@@ -136,7 +136,7 @@ fn append_to_missing_creates_key() {
 #[test]
 fn append_wrong_type_errors() {
    let s = store();
-   s.set("k".into(), StoreValue::hash(HashMap::new()));
+   s.set("k", StoreValue::hash(HashMap::new()));
    assert!(s.append("k", "x").is_err());
 }
 
@@ -251,7 +251,7 @@ fn incr_errors_on_non_integer() {
 #[test]
 fn incr_errors_on_wrong_type() {
    let s = store();
-   s.set("k".into(), StoreValue::hash(HashMap::new()));
+   s.set("k", StoreValue::hash(HashMap::new()));
    assert!(s.incr("k").is_err());
 }
 

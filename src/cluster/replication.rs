@@ -1,8 +1,9 @@
 use super::Slot;
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationKind {
@@ -70,6 +71,11 @@ pub enum ReplicationMessage {
    /// Shared with the mutation log so fan-out to a replica does not clone the
    /// key/value buffers of a retained entry.
    Entry(Arc<MutationRecord>),
+   /// Consecutive log entries in one frame, acknowledged once. Sending one
+   /// request and one ack per mutation cost the primary ~2 µs of CPU per
+   /// write and capped SET throughput with a replica at about a third of the
+   /// replica-less rate.
+   Entries(Vec<Arc<MutationRecord>>),
    Ack {
       applied_offset: u64,
    },
@@ -147,6 +153,9 @@ impl ReplicationStream {
             epoch, from_offset, ..
          } => self.begin(*epoch, *from_offset),
          ReplicationMessage::Entry(record) => self.entry(record),
+         ReplicationMessage::Entries(records) => {
+            records.iter().try_for_each(|record| self.entry(record))
+         }
          ReplicationMessage::Ack { applied_offset } => self.ack(*applied_offset),
          ReplicationMessage::Finish { offset } => self.finish(*offset),
          ReplicationMessage::Snapshot { epoch, offset, .. } => {
@@ -170,6 +179,12 @@ impl Default for ReplicationStream {
 }
 
 const MAX_FIELD: usize = 16 * 1024 * 1024;
+
+/// Set by a replica on its reply to `ReplicationBegin` when it accepts
+/// `ReplicationMessage::Entries` batches. Older nodes ignore unknown flag bits
+/// and older replicas never set it, so a new primary falls back to one entry
+/// per frame for them: nodes can be upgraded in any order.
+pub const FLAG_REPLICATION_BATCHES: u16 = 1 << 8;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -191,7 +206,25 @@ pub fn encode_replication_message(
       }
       ReplicationMessage::Entry(record) => {
          out.push(2);
-         out.extend_from_slice(&encode_mutation(record)?);
+         encode_mutation_to_buf(record, &mut out)?;
+      }
+      ReplicationMessage::Entries(records) => {
+         out.reserve(
+            5 + records
+               .iter()
+               .map(|r| 4 + MUTATION_HEADER_LEN + r.key.len() + r.value.len())
+               .sum::<usize>(),
+         );
+         out.push(6);
+         out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+         for record in records {
+            if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
+               return Err(ReplicationCodecError::TooLarge);
+            }
+            let record_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
+            out.extend_from_slice(&(record_len as u32).to_be_bytes());
+            encode_mutation_to_buf(record, &mut out)?;
+         }
       }
       ReplicationMessage::Ack { applied_offset } => {
          out.push(3);
@@ -251,6 +284,12 @@ pub fn decode_replication_message(
       5 if input.len() == 9 => Ok(ReplicationMessage::Finish {
          offset: u64::from_be_bytes(input[1..9].try_into().unwrap()),
       }),
+      6 => Ok(ReplicationMessage::Entries(
+         decode_mutation_batch(&input[1..])?
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
+      )),
       _ => Err(ReplicationCodecError::Invalid),
    }
 }
@@ -295,130 +334,279 @@ pub struct MutationLog {
    next_offset: u64,
    capacity: usize,
    bytes: usize,
-   /// Entries are shared rather than cloned on read: replication reads the
-   /// tail on every mutation, and each entry can fan out to several replicas.
+   /// Shared records avoiding deep buffer copies on replication fan-out.
    records: VecDeque<Arc<MutationRecord>>,
+}
+
+/// Lightweight spinlock with yield fallback for uncontended per-thread logging.
+pub struct SpinMutex<T> {
+   state: AtomicU64,
+   data: std::cell::UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SpinMutex<T> {}
+unsafe impl<T: Send> Send for SpinMutex<T> {}
+
+impl<T> SpinMutex<T> {
+   pub fn new(data: T) -> Self {
+      SpinMutex {
+         state: AtomicU64::new(0),
+         data: std::cell::UnsafeCell::new(data),
+      }
+   }
+   #[inline]
+   pub fn lock(&self) -> SpinGuard<'_, T> {
+      let mut backoff = 1u32;
+      loop {
+         if self
+            .state
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+         {
+            return SpinGuard { lock: self };
+         }
+         while self.state.load(Ordering::Relaxed) != 0 {
+            for _ in 0..backoff {
+               std::hint::spin_loop();
+            }
+            if backoff < 64 {
+               backoff <<= 1;
+            } else {
+               std::thread::yield_now();
+               backoff = 1;
+            }
+         }
+      }
+   }
+}
+
+pub struct SpinGuard<'a, T: 'a> {
+   lock: &'a SpinMutex<T>,
+}
+
+impl<T> std::ops::Deref for SpinGuard<'_, T> {
+   type Target = T;
+   #[inline]
+   fn deref(&self) -> &T {
+      unsafe { &*self.lock.data.get() }
+   }
+}
+
+impl<T> std::ops::DerefMut for SpinGuard<'_, T> {
+   #[inline]
+   fn deref_mut(&mut self) -> &mut T {
+      unsafe { &mut *self.lock.data.get() }
+   }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+   #[inline]
+   fn drop(&mut self) {
+      self.lock.state.store(0, Ordering::Release);
+   }
 }
 
 #[derive(Clone)]
 pub struct ReplicationCoordinator {
-   log: Arc<Mutex<MutationLog>>,
-   next_offset: Arc<AtomicU64>,
-   appended: Arc<AtomicU64>,
-   journal: Arc<Mutex<Option<ReplicationJournal>>>,
+   state: Arc<Mutex<CoordinatorState>>,
+   /// Set when the journal buffer holds entries; lets the per-loop flush
+   /// skip the lock when nothing was appended.
+   journal_dirty: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct CoordinatorState {
+   log: MutationLog,
+   journal: Option<ReplicationJournal>,
 }
 
 struct ReplicationJournal {
    file: std::fs::File,
    identity: [u8; 16],
+   /// Encoded entries not yet written to `file`. Writing each mutation with
+   /// its own syscall, under the log lock every writer shares, cost a write
+   /// path with a replica ~4x the CPU of one without. Entries are written in
+   /// bulk before any of them is handed to a replica (see `record_at`), so a
+   /// replica never holds an entry the journal lacks.
+   pending: Vec<u8>,
+   /// Highest offset whose entry is in `pending`.
+   pending_through: u64,
+}
+
+/// Write the buffer out once it holds this much, regardless of readers.
+const JOURNAL_BUFFER_BYTES: usize = 1 << 20;
+
+impl ReplicationJournal {
+   fn new(file: std::fs::File, identity: [u8; 16]) -> Self {
+      Self {
+         file,
+         identity,
+         pending: Vec::new(),
+         pending_through: 0,
+      }
+   }
+
+   fn write_pending(&mut self) {
+      if self.pending.is_empty() {
+         return;
+      }
+      let _ = self.file.write_all(&self.pending);
+      self.pending.clear();
+      if self.pending.capacity() > 4 * JOURNAL_BUFFER_BYTES {
+         self.pending.shrink_to(JOURNAL_BUFFER_BYTES);
+      }
+   }
+}
+
+impl Drop for ReplicationJournal {
+   fn drop(&mut self) {
+      self.write_pending();
+   }
 }
 
 /// Wire length of [`encode_mutation`]'s fixed prefix.
 const MUTATION_HEADER_LEN: usize = 27;
 
-/// Appends one journal record as `u32 length || mutation || key || value`.
-/// The mutation header is built on the stack and the key/value buffers are
-/// passed through as IoSlices, avoiding a per-append payload allocation.
+/// Appends journal record as `u32 length || mutation || key || value` to the
+/// journal's buffer.
 fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord) {
    if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
       return;
    }
    let encoded_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
-   let mut prefix = [0u8; 4 + MUTATION_HEADER_LEN];
-   prefix[..4].copy_from_slice(&(encoded_len as u32).to_le_bytes());
-   prefix[4..12].copy_from_slice(&record.offset.to_be_bytes());
-   prefix[12..14].copy_from_slice(&record.slot.value().to_be_bytes());
-   prefix[14] = record.kind as u8;
-   prefix[15..19].copy_from_slice(&(record.key.len() as u32).to_be_bytes());
-   prefix[19..23].copy_from_slice(&(record.value.len() as u32).to_be_bytes());
-   prefix[23..31].copy_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
-   let mut slices = [
-      std::io::IoSlice::new(&prefix),
-      std::io::IoSlice::new(&record.key),
-      std::io::IoSlice::new(&record.value),
-   ];
-   let _ = super::transport::codec::write_all_slices(&mut journal.file, &mut slices);
+   let out = &mut journal.pending;
+   out.reserve(4 + encoded_len);
+   out.extend_from_slice(&(encoded_len as u32).to_le_bytes());
+   out.extend_from_slice(&record.offset.to_be_bytes());
+   out.extend_from_slice(&record.slot.value().to_be_bytes());
+   out.push(record.kind as u8);
+   out.extend_from_slice(&(record.key.len() as u32).to_be_bytes());
+   out.extend_from_slice(&(record.value.len() as u32).to_be_bytes());
+   out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
+   out.extend_from_slice(&record.key);
+   out.extend_from_slice(&record.value);
+   journal.pending_through = record.offset;
+   if journal.pending.len() >= JOURNAL_BUFFER_BYTES {
+      journal.write_pending();
+   }
+}
+
+/// The replication log held for appending; offsets are assigned in append order.
+pub struct AppendGuard<'a> {
+   state: parking_lot::MutexGuard<'a, CoordinatorState>,
+   journal_dirty: &'a std::sync::atomic::AtomicBool,
+}
+
+impl AppendGuard<'_> {
+   pub fn append(&mut self, mut record: MutationRecord) -> Result<u64, LogError> {
+      record.offset = self.state.log.next_offset();
+      if let Some(journal) = self.state.journal.as_mut() {
+         write_journal_entry(journal, &record);
+         self.journal_dirty.store(true, Ordering::Release);
+      }
+      self.state.log.append(record)
+   }
 }
 
 impl ReplicationCoordinator {
    pub fn new(capacity: usize) -> Self {
       Self {
-         log: Arc::new(Mutex::new(MutationLog::new(capacity))),
-         next_offset: Arc::new(AtomicU64::new(1)),
-         appended: Arc::new(AtomicU64::new(0)),
-         journal: Arc::new(Mutex::new(None)),
+         state: Arc::new(Mutex::new(CoordinatorState {
+            log: MutationLog::new(capacity),
+            journal: None,
+         })),
+         journal_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       }
    }
+
    pub fn append(&self, record: MutationRecord) -> Result<u64, LogError> {
-      let mut log = self.log.lock().expect("replication log poisoned");
-      let mut record = record;
-      // The offset is assigned from the log under its own lock, so the journal
-      // entry below always carries the same offset the running log will hold.
-      record.offset = log.next_offset();
-
-      // One critical section covers encode-free journaling and the log push;
-      // the journal entry is built from the record's own buffers as IoSlice
-      // segments, so no intermediate payload Vec is allocated.
-      if let Some(journal) = self.journal.lock().unwrap().as_mut() {
-         write_journal_entry(journal, &record);
-      }
-
-      let result = log.append(record);
-      if result.is_ok() {
-         self.next_offset.store(log.next_offset(), Ordering::Relaxed);
-         self.appended.fetch_add(1, Ordering::Relaxed);
-      }
-      result
+      self.lock_append().append(record)
    }
+
+   /// Hold the log while the caller decides what to append, so the offset is
+   /// assigned at a point where the caller's view of the key cannot change.
+   pub fn lock_append(&self) -> AppendGuard<'_> {
+      AppendGuard {
+         state: self.state.lock(),
+         journal_dirty: &self.journal_dirty,
+      }
+   }
+
    pub fn replay_from(&self, offset: u64) -> Result<Vec<MutationRecord>, LogError> {
-      self
-         .log
-         .lock()
-         .expect("replication log poisoned")
-         .replay_from(offset)
+      let records: Vec<_> = {
+         let mut state = self.state.lock();
+         if let Some(journal) = state.journal.as_mut() {
+            journal.write_pending();
+         }
+         let first = state.log.first_offset();
+         if offset != 0 && offset < first {
+            return Err(LogError::OffsetGap);
+         }
+         let skip = usize::try_from(offset.saturating_sub(first)).unwrap_or(usize::MAX);
+         state.log.records.iter().skip(skip).cloned().collect()
+      };
+      Ok(records
+         .into_iter()
+         .map(|record| (*record).clone())
+         .collect())
    }
+
    pub fn record_at(&self, offset: u64) -> Result<Option<Arc<MutationRecord>>, LogError> {
-      self
-         .log
-         .lock()
-         .expect("replication log poisoned")
-         .record_at(offset)
+      let mut state = self.state.lock();
+      // Entries leave for replicas only once they are in the journal file;
+      // the first read past the written prefix writes the whole buffer, so a
+      // batch costs one syscall instead of one per mutation.
+      if let Some(journal) = state.journal.as_mut()
+         && offset <= journal.pending_through
+         && !journal.pending.is_empty()
+      {
+         journal.write_pending();
+      }
+      if offset != 0 && offset < state.log.first_offset() {
+         return Err(LogError::OffsetGap);
+      }
+      state.log.record_at(offset)
    }
-   /// Returns the first retained offset, or the next offset when the log is empty.
    pub fn first_retained_offset(&self) -> u64 {
-      self
-         .log
-         .lock()
-         .expect("replication log poisoned")
-         .records
-         .front()
-         .map_or_else(|| self.next_offset(), |record| record.offset)
+      self.state.lock().log.first_offset()
    }
    pub fn next_offset(&self) -> u64 {
-      self.next_offset.load(Ordering::Relaxed)
+      self.state.lock().log.next_offset()
    }
    pub fn len(&self) -> usize {
-      self.log.lock().expect("replication log poisoned").len()
+      self.state.lock().log.len()
    }
    pub fn is_empty(&self) -> bool {
-      self.len() == 0
+      self.state.lock().log.is_empty()
    }
    pub fn appended_count(&self) -> u64 {
-      self.appended.load(Ordering::Relaxed)
+      self.next_offset() - 1
    }
    pub fn retained_capacity(&self) -> usize {
-      self.log.lock().expect("replication log poisoned").capacity
+      self.state.lock().log.capacity
    }
    pub fn retained_bytes(&self) -> usize {
-      self.log.lock().expect("replication log poisoned").bytes()
+      self.state.lock().log.bytes()
    }
    pub fn retained_byte_limit(&self) -> usize {
       MAX_LOG_BYTES
    }
 
+   /// Writes buffered journal entries to the file (no fsync). Workers call
+   /// this once per event-loop pass, right before the AOF writes its own
+   /// buffers, so the journal never lags the AOF after a process crash and
+   /// costs one syscall per batch of commands instead of one per mutation.
+   pub fn write_journal_buffer(&self) {
+      if self.journal_dirty.swap(false, Ordering::AcqRel)
+         && let Some(journal) = self.state.lock().journal.as_mut()
+      {
+         journal.write_pending();
+      }
+   }
+
    pub fn flush_journal(&self) {
       use std::os::unix::io::AsRawFd;
-      if let Some(journal) = self.journal.lock().unwrap().as_mut() {
+      if let Some(journal) = self.state.lock().journal.as_mut() {
+         journal.write_pending();
          let _ = journal.file.flush();
          unsafe { libc::fsync(journal.file.as_raw_fd()) };
       }
@@ -426,14 +614,14 @@ impl ReplicationCoordinator {
 
    pub fn identity(&self) -> Option<[u8; 16]> {
       self
-         .journal
+         .state
          .lock()
-         .unwrap()
+         .journal
          .as_ref()
          .map(|journal| journal.identity)
    }
 
-   pub fn open_journal(&self, path: &str, identity: [u8; 16]) -> std::io::Result<()> {
+   pub fn open_journal(&self, path: &str, mut identity: [u8; 16]) -> std::io::Result<()> {
       const MAGIC: &[u8; 4] = b"FLRJ";
       let mut restored = Vec::new();
       if std::path::Path::new(path).exists() {
@@ -447,7 +635,7 @@ impl ReplicationCoordinator {
             ));
          }
          let existing: [u8; 16] = header[5..21].try_into().unwrap();
-         let existing_identity = if identity == [0; 16] {
+         identity = if identity == [0; 16] {
             existing
          } else if existing != identity {
             return Err(std::io::Error::new(
@@ -457,7 +645,6 @@ impl ReplicationCoordinator {
          } else {
             identity
          };
-         let _ = existing_identity;
          loop {
             let mut length = [0u8; 4];
             match file.read_exact(&mut length) {
@@ -482,13 +669,6 @@ impl ReplicationCoordinator {
             })?);
          }
       }
-      if !restored.is_empty() {
-         let mut log = self.log.lock().unwrap();
-         for record in restored {
-            let _ = log.append(record);
-         }
-         self.next_offset.store(log.next_offset(), Ordering::Relaxed);
-      }
       let exists = std::path::Path::new(path).exists();
       let mut file = std::fs::OpenOptions::new()
          .create(true)
@@ -500,20 +680,33 @@ impl ReplicationCoordinator {
          file.write_all(&identity)?;
          file.flush()?;
       }
-      *self.journal.lock().unwrap() = Some(ReplicationJournal { file, identity });
+      restored.sort_by_key(|record| record.offset);
+      let mut state = self.state.lock();
+      for mut record in restored {
+         record.offset = 0;
+         state
+            .log
+            .append(record)
+            .expect("restore assigns fresh offsets");
+      }
+      state.journal = Some(ReplicationJournal::new(file, identity));
       Ok(())
    }
 }
 
 impl MutationLog {
+   fn first_offset(&self) -> u64 {
+      self
+         .records
+         .front()
+         .map_or(self.next_offset, |record| record.offset)
+   }
    pub fn new(capacity: usize) -> Self {
       let capacity = capacity.max(1);
       Self {
          next_offset: 1,
          capacity,
          bytes: 0,
-         // A 100k capacity would reserve MiB before the first write;
-         // VecDeque grows with retained data and stays bounded.
          records: VecDeque::new(),
       }
    }
@@ -561,10 +754,7 @@ impl MutationLog {
       if offset < first {
          return Ok(None);
       }
-      // Offsets are contiguous, so the slot index is arithmetic rather than
-      // a scan: replication reads the tail entry on every mutation. The
-      // returned handle shares the retained record, so this stays a
-      // refcount bump instead of copying key/value.
+      // O(1) arithmetic offset lookup sharing retained record Arc.
       Ok(self.records.get((offset - first) as usize).map(Arc::clone))
    }
    pub fn next_offset(&self) -> u64 {
@@ -585,16 +775,20 @@ impl MutationLog {
 fn record_memory_bytes(record: &MutationRecord) -> usize {
    record
       .key
-      .len()
-      .saturating_add(record.value.len())
+      .capacity()
+      .saturating_add(record.value.capacity())
       .saturating_add(std::mem::size_of::<MutationRecord>())
 }
 
-pub fn encode_mutation(record: &MutationRecord) -> Result<Vec<u8>, ReplicationCodecError> {
+#[inline]
+pub fn encode_mutation_to_buf(
+   record: &MutationRecord,
+   out: &mut Vec<u8>,
+) -> Result<(), ReplicationCodecError> {
    if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
       return Err(ReplicationCodecError::TooLarge);
    }
-   let mut out = Vec::with_capacity(32 + record.key.len() + record.value.len());
+   out.reserve(MUTATION_HEADER_LEN + record.key.len() + record.value.len());
    out.extend_from_slice(&record.offset.to_be_bytes());
    out.extend_from_slice(&record.slot.value().to_be_bytes());
    out.push(record.kind as u8);
@@ -603,18 +797,35 @@ pub fn encode_mutation(record: &MutationRecord) -> Result<Vec<u8>, ReplicationCo
    out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
    out.extend_from_slice(&record.key);
    out.extend_from_slice(&record.value);
+   Ok(())
+}
+
+/// Encoded size of one mutation, as carried in replication frames.
+pub fn mutation_wire_len(record: &MutationRecord) -> usize {
+   MUTATION_HEADER_LEN + record.key.len() + record.value.len()
+}
+
+pub fn encode_mutation(record: &MutationRecord) -> Result<Vec<u8>, ReplicationCodecError> {
+   if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
+      return Err(ReplicationCodecError::TooLarge);
+   }
+   let mut out = Vec::with_capacity(MUTATION_HEADER_LEN + record.key.len() + record.value.len());
+   encode_mutation_to_buf(record, &mut out)?;
    Ok(out)
 }
 
 /// Migration chunks carry a count followed by length-prefixed mutations, so a
 /// whole batch costs one network round trip instead of one per key.
 pub fn encode_mutation_batch(records: &[MutationRecord]) -> Result<Vec<u8>, ReplicationCodecError> {
-   let mut out = Vec::with_capacity(64 + records.len() * 32);
+   let total_len = records.iter().fold(4usize, |acc, r| {
+      acc + 4 + MUTATION_HEADER_LEN + r.key.len() + r.value.len()
+   });
+   let mut out = Vec::with_capacity(total_len);
    out.extend_from_slice(&(records.len() as u32).to_be_bytes());
    for record in records {
-      let encoded = encode_mutation(record)?;
-      out.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-      out.extend_from_slice(&encoded);
+      let record_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
+      out.extend_from_slice(&(record_len as u32).to_be_bytes());
+      encode_mutation_to_buf(record, &mut out)?;
    }
    Ok(out)
 }
@@ -624,9 +835,7 @@ pub fn decode_mutation_batch(input: &[u8]) -> Result<Vec<MutationRecord>, Replic
       return Err(ReplicationCodecError::Truncated);
    }
    let count = u32::from_be_bytes(input[..4].try_into().unwrap()) as usize;
-   // Each record costs at least a length prefix plus the fixed header, so a
-   // count larger than the frame allows is a corrupt or hostile batch, and
-   // pre-allocating from it would amplify a 16 MB frame into a huge Vec.
+   // Guard against corrupt or malicious batch length amplification.
    if count > (1 << 20) || count > (input.len() - 4) / (4 + MUTATION_HEADER_LEN) {
       return Err(ReplicationCodecError::Invalid);
    }
@@ -711,6 +920,103 @@ fn take<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8], ReplicationCo
 #[cfg(test)]
 mod tests {
    use super::*;
+   #[test]
+   fn interleaved_writers_return_the_requested_offsets() {
+      let log = ReplicationCoordinator::new(10);
+      let append = |value| {
+         log.append(MutationRecord::replace(Slot(0), vec![1], vec![value], None))
+            .unwrap()
+      };
+      assert_eq!(append(1), 1);
+      std::thread::scope(|s| assert_eq!(s.spawn(|| append(2)).join().unwrap(), 2));
+      assert_eq!(append(3), 3);
+      for i in 1..=3 {
+         let record = log.record_at(i).unwrap().unwrap();
+         assert_eq!((record.offset, record.value[0]), (i, i as u8));
+      }
+   }
+
+   #[test]
+   fn journal_is_written_in_bulk_before_any_entry_reaches_a_replica() {
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-journal-bulk-{}-{}.log",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let coordinator = ReplicationCoordinator::new(64);
+      coordinator.open_journal(&path_str, [3; 16]).unwrap();
+      let header = std::fs::metadata(&path).unwrap().len();
+      for i in 0..10u8 {
+         coordinator
+            .append(MutationRecord::replace(
+               Slot(1),
+               vec![b'k', i],
+               vec![i; 8],
+               None,
+            ))
+            .unwrap();
+      }
+      assert_eq!(
+         std::fs::metadata(&path).unwrap().len(),
+         header,
+         "appends are buffered, not one syscall each"
+      );
+      // The replication sender's first read writes every buffered entry.
+      assert!(coordinator.record_at(1).unwrap().is_some());
+      let entry = 4 + MUTATION_HEADER_LEN + 2 + 8;
+      assert_eq!(
+         std::fs::metadata(&path).unwrap().len(),
+         header + 10 * entry as u64
+      );
+      drop(coordinator);
+      let reopened = ReplicationCoordinator::new(64);
+      reopened.open_journal(&path_str, [3; 16]).unwrap();
+      assert_eq!(reopened.next_offset(), 11, "all ten entries replay");
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn entry_batches_round_trip_in_order_and_reject_corruption() {
+      let records: Vec<Arc<MutationRecord>> = (1..=300u64)
+         .map(|offset| {
+            let delete = offset % 3 == 0;
+            Arc::new(MutationRecord {
+               offset,
+               slot: Slot((offset % 16384) as u16),
+               kind: if delete {
+                  MutationKind::Delete
+               } else {
+                  MutationKind::Set
+               },
+               key: format!("key:{offset}").into_bytes(),
+               // Deletes carry no value on the wire.
+               value: if delete {
+                  Vec::new()
+               } else {
+                  vec![offset as u8; (offset % 7) as usize]
+               },
+               expire_at_ms: (!delete && offset % 5 == 0).then_some(offset * 1000),
+            })
+         })
+         .collect();
+      let bytes =
+         encode_replication_message(&ReplicationMessage::Entries(records.clone())).unwrap();
+      let Ok(ReplicationMessage::Entries(decoded)) = decode_replication_message(&bytes) else {
+         panic!("batch did not decode");
+      };
+      assert_eq!(decoded, records);
+      assert!(decode_replication_message(&bytes[..bytes.len() - 1]).is_err());
+      // A count that claims more records than the frame can hold is refused
+      // before anything is allocated.
+      let mut lying = bytes.clone();
+      lying[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
+      assert!(decode_replication_message(&lying).is_err());
+   }
+
    #[test]
    fn mutation_round_trip_and_validation() {
       let record = MutationRecord {

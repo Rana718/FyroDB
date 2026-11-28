@@ -46,15 +46,26 @@ pub fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
       .filter(|t| !is_stopword(t))
 }
 
-/// Size the vector pool from the environment before first use:
-/// `FYRODB_SEARCH_THREADS` (thread count) and `FYRODB_SEARCH_CORES` (CPU affinity).
-pub fn configure_pool(cores: Option<Vec<usize>>) {
-   let threads = std::env::var("FYRODB_SEARCH_THREADS")
+// Configures vector search pool threads and core pinning respecting worker/CPU limits.
+pub fn configure_pool(workers: Option<usize>, cores: Option<Vec<usize>>) {
+   let env_threads = std::env::var("FYRODB_SEARCH_THREADS")
+      .or_else(|_| std::env::var("FYRODB_WORKERS"))
       .ok()
       .and_then(|v| v.parse::<usize>().ok())
       .filter(|&t| t > 0)
+      .or(workers);
+
+   let cores = cores.or_else(|| {
+      std::env::var("FYRODB_SEARCH_CORES")
+         .or_else(|_| std::env::var("FYRODB_WORKER_CORES"))
+         .ok()
+         .map(|v| crate::utils::affinity::parse_cpu_list(&v))
+         .filter(|v| !v.is_empty())
+   });
+
+   let threads = env_threads
       .or_else(|| cores.as_ref().map(Vec::len))
-      .unwrap_or_else(num_cpus::get);
+      .unwrap_or_else(|| fyro_vector::pool::allowed_cores().len().max(1));
    fyro_vector::pool::configure(threads, cores);
 }
 
@@ -83,7 +94,7 @@ pub struct SearchState {
    registry: Mutex<IndexRegistry>,
    version: AtomicU64,
    cursors: Mutex<CursorTable>,
-   count_cache: Mutex<FxHashMap<String, (usize, u64)>>,
+   count_cache: parking_lot::RwLock<FxHashMap<String, (usize, u64)>>,
    graphs: parking_lot::RwLock<FxHashMap<(String, String), Arc<GraphEntry>>>,
    /// Per-index attribute postings, keyed by index name.
    filters: Mutex<FxHashMap<String, Arc<parking_lot::RwLock<FilterIndex>>>>,
@@ -146,7 +157,7 @@ impl SearchState {
          registry: Mutex::new(IndexRegistry::default()),
          version: AtomicU64::new(0),
          cursors: Mutex::new(CursorTable::default()),
-         count_cache: Mutex::default(),
+         count_cache: parking_lot::RwLock::default(),
          graphs: parking_lot::RwLock::default(),
          filters: Mutex::default(),
          filter_build: Mutex::default(),
@@ -182,7 +193,7 @@ impl SearchState {
       map_len: usize,
       recompute: impl FnOnce() -> u64,
    ) -> u64 {
-      if let Some(&(len, count)) = self.count_cache.lock().get(name)
+      if let Some(&(len, count)) = self.count_cache.read().get(name)
          && len == map_len
       {
          return count;
@@ -190,7 +201,7 @@ impl SearchState {
       let count = recompute();
       self
          .count_cache
-         .lock()
+         .write()
          .insert(name.to_string(), (map_len, count));
       count
    }
@@ -253,7 +264,7 @@ impl SearchState {
       reg.by_alias.retain(|_, v| *v != idx);
       drop(reg);
       self.hooks.unregister(&def.name);
-      self.count_cache.lock().remove(name);
+      self.count_cache.write().remove(name);
       self.drop_graphs(name);
       self.version.fetch_add(1, Ordering::Release);
       Ok(())
