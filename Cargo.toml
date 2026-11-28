@@ -31,6 +31,10 @@ rust-zmalloc = { path = "crates/rust-zmalloc" }
 num_cpus = "1.17.0"
 socket2 = { version = "0.6.5", features = ["all"] }
 mio = { version = "1.2.2", features = ["net", "os-poll"] }
+loom = { version = "0.7", optional = true }
+shuttle = { version = "0.9", optional = true }
+turmoil = { version = "0.7", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "net", "time", "io-util"], optional = true }
 memchr = "2.8.3"
 libc = "0.2.186"
 crossbeam-queue = "0.3.13"
@@ -59,9 +63,13 @@ required-features = ["bench-tools"]
 io-uring = ["dep:io-uring"]
 profiling = ["dep:pprof"]
 bench-tools = []
+loom = ["dep:loom"]
+shuttle = ["dep:shuttle"]
+turmoil = ["dep:turmoil", "dep:tokio"]
 
 [dev-dependencies]
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.12"
 
 [[bench]]
 name = "core"
@@ -69,6 +77,42 @@ harness = false
 
 [[bench]]
 name = "cluster_perf"
+harness = false
+
+[[bench]]
+name = "commands"
+harness = false
+
+[[bench]]
+name = "resp"
+harness = false
+
+[[bench]]
+name = "map"
+harness = false
+
+[[bench]]
+name = "vector"
+harness = false
+
+[[bench]]
+name = "store_ops"
+harness = false
+
+[[bench]]
+name = "values"
+harness = false
+
+[[bench]]
+name = "cluster"
+harness = false
+
+[[bench]]
+name = "pubsub"
+harness = false
+
+[[bench]]
+name = "search"
 harness = false
 
 [profile.bench]
