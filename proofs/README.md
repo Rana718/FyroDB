@@ -79,6 +79,59 @@ Two ordered atomic allocations below counter exhaustion issue distinct, increasi
 
 This model checks disjoint abstract reservations. AOF now assigns a shared atomic sequence to each record. The model does not establish end-to-end recovery order.
 
+### `hash_field_expiry.rs` — hash field TTLs (`src/storage/value/hash_volatile.rs`, `src/storage/hash_ttl/`)
+
+Invariants: **purging an expired field is unobservable** (readers already
+filter it by the clock) and **the field-expiry index never under-reports a
+deadline**. Proven: `purge_is_unobservable`, `expiry_is_permanent`, the
+`HEXPIRE` visibility window and past-deadline deletion, `HSET` discarding
+the TTL, and `sweep_finds_every_expired_field` — the active sweep visits
+every key holding an expired field.
+
+### `vset_cow.rs` — copy-on-write vector sets (`src/storage/vset/mod.rs`)
+
+Invariant: **a payload shared with a snapshot is never mutated in place.**
+The HNSW graph mutates through `&self`, so this protocol (not the borrow
+checker) is what isolates snapshots. Proven: `snapshot_isolation_theorem`
+and `in_place_only_when_unique`.
+
+### `stream_nack.rs` — `XNACK` and consumer-group delivery (`src/storage/stream/nack.rs`)
+
+Invariant: **an entry is in exactly one of {undelivered, PEL, NACK queue,
+acked}, and the group PEL agrees with the owner's consumer PEL.** Proven:
+only the owner can release (`nack_requires_ownership`), a released entry
+is deliverable at once with its count preserved, counts never decrease
+without `RETRYCOUNT`, only `XACK` finishes an entry, and acked is final.
+
+### `task_lease.rs` — `AI.TASK` blackboard leases (`src/ai/blackboard.rs`)
+
+Invariant: **a task has at most one live lease holder.** Proven:
+`no_double_claim`, holder-only ack / nack / extend, crash recovery after
+lease expiry (`expired_lease_is_reclaimable`), zero-lag NACK, done is final.
+
+### `token_bucket.rs` — `AI.THROTTLE` (`src/ai/throttle.rs`)
+
+Invariant: **admitted + balance ≤ capacity + refill granted.** Proven:
+`rate_limit_theorem` — total admitted cost never exceeds the burst plus
+`rate × elapsed`, the provider's RPM/TPM envelope — plus no partial charge
+on refusal, refunds staying inside the bound, and oversized requests never
+fitting (`retry_after_ms = -1`).
+
+### `semcache_event_loop.rs` — the semantic-cache proxy event loop (`crates/fyro-semcache/src/proxy/evented/`)
+
+Three invariants: **slot generations** — a late worker reply is dropped
+once its connection closed, even if the slot was reused
+(`stale_reply_is_dropped`); **one request in flight per connection**, so
+pipelined responses leave in request order; **io_uring buffer ownership**
+— a buffer the kernel reads (in flight or orphaned by a close) is never
+mutated or freed before its completion (`never_freed_while_kernel_owned`).
+
+### `sketch_monotonic.rs` — probabilistic structures (`src/storage/sketch/`)
+
+Proven: Bloom filters have **no false negatives** under any later inserts;
+the cuckoo kick-out **undo trail restores every displaced fingerprint**
+when an insert fails; Count-Min estimates **never undercount**.
+
 ## Running the proofs
 
 ```sh

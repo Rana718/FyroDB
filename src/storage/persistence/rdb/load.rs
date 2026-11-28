@@ -71,6 +71,10 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          read_vector_graph(&mut r, store)?;
          continue;
       }
+      if type_byte == TYPE_SEMCACHE {
+         read_semcache_record(&mut r, store)?;
+         continue;
+      }
 
       let ttl_ms = read_u64(&mut r)?;
       let key = read_string_bounded(&mut r)?;
@@ -109,6 +113,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
             TYPE_STREAM2 => {
                read_stream(&mut r)?;
             }
+            t if is_ext_type(t) => skip_ext_payload(&mut r, t)?,
             _ => {
                return Err(io::Error::new(
                   io::ErrorKind::InvalidData,
@@ -217,6 +222,10 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
                expires_ms: ttl_ms,
             }
          }
+         t if is_ext_type(t) => StoreValue {
+            value: read_ext_payload(&mut r, t)?,
+            expires_ms: ttl_ms,
+         },
          _ => {
             return Err(io::Error::new(
                io::ErrorKind::InvalidData,
@@ -228,6 +237,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
       if store_value.expires_ms != 0 {
          store.add_ttl();
       }
+      after_load(store, &key, &store_value.value);
       store.data.insert(key, store_value);
       count += 1;
    }
@@ -302,6 +312,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
       TYPE_JSON => FyroDB::Json(read_string_bounded(&mut reader)?.into_boxed_str()),
       TYPE_STREAM => FyroDB::Stream(Box::new(read_stream_v1(&mut reader, true)?)),
       TYPE_STREAM2 => FyroDB::Stream(Box::new(read_stream(&mut reader)?)),
+      t if is_ext_type(t) => read_ext_payload(&mut reader, t)?,
       _ => {
          return Err(io::Error::new(
             io::ErrorKind::InvalidData,

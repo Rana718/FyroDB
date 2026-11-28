@@ -12,6 +12,7 @@ members = [
     "crates/rust-zmalloc",
     "crates/fyro-vector",
     "crates/fyro-dbcache",
+    "crates/fyro-semcache",
 ]
 default-members = ["."]
 
@@ -36,6 +37,7 @@ overflow-checks = false
 customhash = { path = "crates/customhash" }
 fyro-vector = { path = "crates/fyro-vector" }
 fyro-dbcache = { path = "crates/fyro-dbcache" }
+fyro-semcache = { path = "crates/fyro-semcache" }
 rust-zmalloc = { path = "crates/rust-zmalloc" }
 
 libc = "0.2"
@@ -73,7 +75,7 @@ name = "fyro_db"
 path = "src/main.rs"
 
 [features]
-io-uring = ["dep:io-uring"]
+io-uring = ["dep:io-uring", "fyro-semcache/io-uring"]
 profiling = ["dep:pprof"]
 bench-tools = []
 unix-sockets = []
@@ -119,6 +121,11 @@ test = false
 
 [[bench]]
 name = "script_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "ext_ai_bench"
 harness = false
 test = false
 

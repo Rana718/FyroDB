@@ -2,6 +2,7 @@ pub(crate) const SMALL_STR_CAP: usize = 23;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
+// Enum niche (24..=254) keeps SmallStr = 24B, FyroDB = 24B, StoreValue = 32B.
 #[allow(dead_code)]
 pub(crate) enum Tag {
    L0,

@@ -1,0 +1,185 @@
+//! Argument parsing shared by the extension commands. Every helper
+//! returns a ready-to-send error string so handlers stay linear.
+
+use crate::storage::value::now_ms;
+
+macro_rules! tri {
+   ($out:expr, $e:expr) => {
+      match $e {
+         Ok(v) => v,
+         Err(e) => return $crate::utils::resp::write_store_err($out, &e),
+      }
+   };
+}
+pub(crate) use tri;
+
+pub const ERR_SYNTAX: &str = "ERR syntax error";
+pub const ERR_NOT_INT: &str = "ERR value is not an integer or out of range";
+pub const ERR_NOT_FLOAT: &str = "ERR value is not a valid float";
+
+#[inline]
+pub fn eq(a: &str, b: &str) -> bool {
+   a.eq_ignore_ascii_case(b)
+}
+
+pub fn int(s: &str) -> Result<i64, &'static str> {
+   s.parse().map_err(|_| ERR_NOT_INT)
+}
+
+pub fn uint(s: &str) -> Result<u64, &'static str> {
+   s.parse().map_err(|_| ERR_NOT_INT)
+}
+
+pub fn usize_arg(s: &str) -> Result<usize, &'static str> {
+   s.parse().map_err(|_| ERR_NOT_INT)
+}
+
+pub fn float(s: &str) -> Result<f64, &'static str> {
+   match s.parse::<f64>() {
+      Ok(f) if f.is_finite() => Ok(f),
+      _ => Err(ERR_NOT_FLOAT),
+   }
+}
+
+/// `FIELDS numfields f1 .. fn` → the field slice; the count must match.
+pub fn fields_block<'a>(rest: &'a [&'a str]) -> Result<&'a [&'a str], &'static str> {
+   let [kw, n, fields @ ..] = rest else {
+      return Err("ERR mandatory argument FIELDS is missing or not at the right position");
+   };
+   if !eq(kw, "FIELDS") {
+      return Err("ERR mandatory argument FIELDS is missing or not at the right position");
+   }
+   let n = usize_arg(n).map_err(|_| "ERR Parameter `numFields` should be greater than 0")?;
+   if n == 0 {
+      return Err("ERR Parameter `numFields` should be greater than 0");
+   }
+   if fields.len() != n {
+      return Err("ERR The `numfields` parameter must match the number of arguments");
+   }
+   Ok(fields)
+}
+
+/// Relative or absolute expiry option → absolute unix ms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeUnit {
+   Seconds,
+   Millis,
+   UnixSeconds,
+   UnixMillis,
+}
+
+impl TimeUnit {
+   /// Recognizes `EX | PX | EXAT | PXAT`.
+   pub fn from_option(s: &str) -> Option<Self> {
+      if eq(s, "EX") {
+         Some(Self::Seconds)
+      } else if eq(s, "PX") {
+         Some(Self::Millis)
+      } else if eq(s, "EXAT") {
+         Some(Self::UnixSeconds)
+      } else if eq(s, "PXAT") {
+         Some(Self::UnixMillis)
+      } else {
+         None
+      }
+   }
+
+   /// Absolute deadline; negative or zero relative times land in the past.
+   pub fn deadline(self, raw: &str) -> Result<u64, &'static str> {
+      let n = int(raw)?;
+      let now = now_ms() as i64;
+      let at = match self {
+         Self::Seconds => n.checked_mul(1000).and_then(|ms| now.checked_add(ms)),
+         Self::Millis => now.checked_add(n),
+         Self::UnixSeconds => n.checked_mul(1000),
+         Self::UnixMillis => Some(n),
+      }
+      .ok_or("ERR invalid expire time")?;
+      Ok(at.max(1) as u64)
+   }
+
+   /// Like `deadline`, but rejects non-positive values (`SET EX 0` rule).
+   pub fn positive_deadline(self, raw: &str) -> Result<u64, &'static str> {
+      if int(raw)? <= 0 {
+         return Err("ERR invalid expire time");
+      }
+      self.deadline(raw)
+   }
+}
+
+/// Seconds rounded the way `TTL` rounds them.
+#[inline]
+pub fn ms_to_secs_rounded(ms: u64) -> i64 {
+   (ms.saturating_add(500) / 1000) as i64
+}
+
+/// Parses `VALUES n f1..fn`, `FP32 <blob>`, comma/space list, or JSON `[f1, ...]`.
+/// Returns `(vector, args_consumed)`.
+pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
+   let Some(&first) = args.first() else {
+      return Err("ERR missing vector");
+   };
+   if eq(first, "VALUES") {
+      let n = args.get(1).ok_or("ERR VALUES requires a count")?;
+      let n = usize_arg(n)?;
+      if n == 0 {
+         return Err("ERR VALUES count must be positive");
+      }
+      let vals = args.get(2..2 + n).ok_or("ERR VALUES count exceeds arguments")?;
+      let v = vals
+         .iter()
+         .map(|s| s.parse::<f32>().map_err(|_| "ERR invalid vector component"))
+         .collect::<Result<Vec<f32>, _>>()?;
+      return Ok((v, 2 + n));
+   }
+   if eq(first, "FP32") {
+      let blob = args.get(1).ok_or("ERR FP32 requires a blob")?;
+      return Ok((fp32_blob(blob.as_bytes())?, 2));
+   }
+   Ok((float_list(first)?, 1))
+}
+
+/// Little-endian float32 blob (what `struct.pack('<Nf')` produces).
+pub fn fp32_blob(b: &[u8]) -> Result<Vec<f32>, &'static str> {
+   if b.is_empty() || !b.len().is_multiple_of(4) {
+      return Err("ERR FP32 blob length must be a positive multiple of 4");
+   }
+   Ok(b
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|&c| f32::from_le_bytes(c))
+      .collect())
+}
+
+/// `"0.1,0.2 0.3"` or `"[0.1, 0.2, 0.3]"`.
+pub fn float_list(s: &str) -> Result<Vec<f32>, &'static str> {
+   let trimmed = s.trim().trim_start_matches('[').trim_end_matches(']');
+   let v = trimmed
+      .split(|c: char| c == ',' || c.is_whitespace())
+      .filter(|t| !t.is_empty())
+      .map(|t| t.parse::<f32>().map_err(|_| "ERR invalid vector component"))
+      .collect::<Result<Vec<f32>, _>>()?;
+   if v.is_empty() {
+      return Err("ERR empty vector");
+   }
+   Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn parses_fields_blocks_and_vectors() {
+      assert_eq!(fields_block(&["FIELDS", "2", "a", "b"]).unwrap(), &["a", "b"]);
+      assert!(fields_block(&["FIELDS", "3", "a"]).is_err());
+      assert!(fields_block(&["NOPE", "1", "a"]).is_err());
+      assert_eq!(vector(&["VALUES", "2", "1", "2", "x"]).unwrap(), (vec![1.0, 2.0], 4));
+      assert_eq!(vector(&["[1, 2.5]"]).unwrap(), (vec![1.0, 2.5], 1));
+      assert_eq!(vector(&["1,2,3"]).unwrap().0.len(), 3);
+      let blob: Vec<u8> = [1.0f32, -1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+      assert_eq!(fp32_blob(&blob).unwrap(), vec![1.0, -1.0]);
+      assert!(TimeUnit::Seconds.positive_deadline("0").is_err());
+   }
+}

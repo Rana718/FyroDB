@@ -53,6 +53,10 @@ pub struct Store {
    pub(crate) script_epoch: std::sync::atomic::AtomicU64,
    isolation: isolation::Isolation,
    watches: Arc<watch::WatchRegistry>,
+   /// Hashes holding per-field deadlines, for active field expiry.
+   pub(crate) hash_field_ttl: crate::storage::hash_ttl::FieldExpiryIndex,
+   /// AI agent infrastructure: throttles, schemas, semantic cache handle.
+   pub(crate) ai: crate::ai::AiState,
 }
 
 impl Default for Store {
@@ -128,7 +132,19 @@ impl Store {
          script_epoch: std::sync::atomic::AtomicU64::new(0),
          isolation: isolation::Isolation::new(workers),
          watches,
+         hash_field_ttl: Default::default(),
+         ai: Default::default(),
       }
+   }
+
+   #[inline]
+   pub(crate) fn hash_field_index(&self) -> &crate::storage::hash_ttl::FieldExpiryIndex {
+      &self.hash_field_ttl
+   }
+
+   #[inline]
+   pub fn ai(&self) -> &crate::ai::AiState {
+      &self.ai
    }
 
    pub fn load_script(&self, script: &str) -> String {

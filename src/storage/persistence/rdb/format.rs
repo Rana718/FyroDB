@@ -3,7 +3,8 @@ use super::*;
 pub(super) const MAGIC: &[u8; 4] = b"FLDB";
 /// v3: index records carry M / EF_CONSTRUCTION / vector type, and
 /// `TYPE_VECTOR_GRAPH` records persist HNSW links.
-pub(super) const VERSION: u8 = 3;
+/// v4: hash field deadlines, vector sets, sketches, stream NACK queues.
+pub(super) const VERSION: u8 = 4;
 pub(super) const TYPE_STRING: u8 = 0;
 pub(super) const TYPE_HASH: u8 = 1;
 pub(super) const TYPE_LIST: u8 = 2;
@@ -14,6 +15,11 @@ pub(super) const TYPE_STREAM: u8 = 6;
 pub(super) const TYPE_INDEX: u8 = 7;
 pub(super) const TYPE_VECTOR_GRAPH: u8 = 8;
 pub(super) const TYPE_STREAM2: u8 = 9;
+pub(super) const TYPE_HASH_TTL: u8 = 10;
+pub(super) const TYPE_VSET: u8 = 11;
+pub(super) const TYPE_SKETCH: u8 = 12;
+pub(super) const TYPE_STREAM3: u8 = 13;
+pub(super) const TYPE_SEMCACHE: u8 = 14;
 pub(super) const TYPE_EOF: u8 = 0xFF;
 
 pub(super) const MAX_LOAD_STRING: u32 = 512 * 1024 * 1024;

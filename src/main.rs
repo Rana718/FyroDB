@@ -218,6 +218,8 @@ fn main() {
       }
    }
 
+   start_semantic_cache(&store);
+
    std::thread::scope(|scope| {
       let store_ref: &Arc<Store> = &store;
       let pubsub_ref: &PubSub = &pubsub;
@@ -282,6 +284,34 @@ fn main() {
             .expect("failed to spawn worker");
       }
    });
+}
+
+/// Starts the OpenAI-compatible HTTP semcache proxy only when configured;
+/// `AI.CACHE.*` commands initialize the in-process cache lazily on first use.
+fn start_semantic_cache(store: &Arc<Store>) {
+   let config = fyro_semcache::SemCacheConfig::from_env();
+   if !config.enabled {
+      return;
+   }
+   match fyro_semcache::start(config.clone()) {
+      Ok(cache) => {
+         store.ai().install_semcache(cache);
+         println!(
+            "  semcache=enabled io={:?} loops={} upstream_workers={} listen={} upstream={}://{}{} threshold={} ttl={}s embedder={:?}",
+            config.io_mode,
+            config.event_loops,
+            config.upstream_workers,
+            config.listen_addr,
+            if config.upstream.tls { "https" } else { "http" },
+            config.upstream.authority(),
+            config.upstream.base_path,
+            config.threshold,
+            config.ttl.as_secs(),
+            config.embedder,
+         );
+      }
+      Err(e) => eprintln!("fyrodb: failed to start semantic cache proxy: {e}"),
+   }
 }
 
 struct Config {
@@ -456,9 +486,7 @@ fn open_aof(store: &Store, rdb_path: &str) {
 fn expiry_loop(store: &Arc<Store>) {
    const TICK: Duration = Duration::from_millis(100);
    const TICK_BUDGET: Duration = Duration::from_millis(25);
-   // Slots per call. Each call holds the map write epoch (which blocks MGET's
-   // read epoch) only for its own chunk, so chunks stay small; a tick still
-   // covers TICK_SLOTS when nothing is expiring.
+   // Small chunks keep map write-epoch blocking short during reads.
    const CHUNK_SLOTS: usize = 1_024;
    const TICK_SLOTS: usize = 32_768;
    const DEFRAG_BUDGET: usize = 512;
@@ -492,6 +520,7 @@ fn expiry_loop(store: &Arc<Store>) {
       std::thread::sleep(TICK);
       tick += 1;
       rust_zmalloc::maybe_reserve_arenas();
+      store.background_maintenance(tick);
       if tick.is_multiple_of(10) {
          customhash::force_collect();
          rust_zmalloc::purge();
@@ -533,9 +562,7 @@ fn expiry_loop(store: &Arc<Store>) {
       }
       let started = Instant::now();
       let mut tick_slots = 0usize;
-      // At most one full pass per tick: on a small map 32 K slots cover the
-      // keyspace more than once, and continuing past the end repeated the
-      // end-of-cycle work and ignored the rest period it had just set.
+      // Cap to one full keyspace pass per tick so rest cooldowns take effect.
       let mut wrapped = false;
       loop {
          tick_slots += CHUNK_SLOTS;

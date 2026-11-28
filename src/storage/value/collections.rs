@@ -1,3 +1,4 @@
+use super::hash_volatile::{FieldTtl, VolatileHash};
 use super::small_str::SmallStr;
 use foldhash::{HashMap, HashSet};
 
@@ -33,6 +34,8 @@ mod allocation_tests {
 pub enum HashInner {
    Compact(Vec<SmallStr>),
    Full(Box<HashMap<SmallStr, SmallStr>>),
+   /// Some fields carry their own deadline (`HEXPIRE`).
+   Volatile(Box<VolatileHash>),
 }
 
 #[derive(Clone)]
@@ -137,6 +140,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => compact_find(v, field).ok().map(|i| &v[i * 2 + 1]),
          Self::Full(m) => m.get(field),
+         Self::Volatile(v) => v.get(field),
       }
    }
 
@@ -145,6 +149,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => compact_find(v, field).ok().map(|i| &mut v[i * 2 + 1]),
          Self::Full(m) => m.get_mut(field),
+         Self::Volatile(v) => v.get_mut(field),
       }
    }
 
@@ -185,6 +190,7 @@ impl HashInner {
                true
             }
          },
+         Self::Volatile(v) => v.insert_bytes(field, value),
       }
    }
 
@@ -213,6 +219,7 @@ impl HashInner {
                true
             }
          },
+         Self::Volatile(v) => v.insert_field(field, value),
       }
    }
 
@@ -232,6 +239,7 @@ impl HashInner {
             }
          },
          Self::Full(m) => m.insert(field, value).is_none(),
+         Self::Volatile(v) => v.insert_small(field, value),
       }
    }
 
@@ -259,6 +267,16 @@ impl HashInner {
             }
             out
          }
+         Self::Volatile(v) => v.remove_small(field),
+      }
+   }
+
+   #[inline]
+   pub fn len_at(&self, now: u64) -> usize {
+      match self {
+         Self::Compact(v) => v.len() / 2,
+         Self::Full(m) => m.len(),
+         Self::Volatile(v) => v.len_at(now),
       }
    }
 
@@ -267,6 +285,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => v.len() / 2,
          Self::Full(m) => m.len(),
+         Self::Volatile(v) => v.len(),
       }
    }
 
@@ -284,6 +303,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => v.iter().step_by(2).collect(),
          Self::Full(m) => m.keys().collect(),
+         Self::Volatile(v) => v.iter().map(|(k, _)| k).collect(),
       }
    }
 
@@ -291,6 +311,16 @@ impl HashInner {
       match self {
          Self::Compact(v) => v.iter().skip(1).step_by(2).collect(),
          Self::Full(m) => m.values().collect(),
+         Self::Volatile(v) => v.iter().map(|(_, val)| val).collect(),
+      }
+   }
+
+   #[inline]
+   pub fn iter_at(&self, now: u64) -> HashIter<'_> {
+      match self {
+         Self::Compact(v) => HashIter::Compact(v, 0),
+         Self::Full(m) => HashIter::Full(m.iter()),
+         Self::Volatile(v) => v.iter_at(now),
       }
    }
 
@@ -298,6 +328,92 @@ impl HashInner {
       match self {
          Self::Compact(v) => HashIter::Compact(v, 0),
          Self::Full(m) => HashIter::Full(m.iter()),
+         Self::Volatile(v) => v.iter(),
+      }
+   }
+
+   /// Shrinks every owned buffer; used by the defragmenter.
+   pub fn shrink_to_fit(&mut self) {
+      match self {
+         Self::Compact(v) => v.shrink_to_fit(),
+         Self::Full(m) => m.shrink_to_fit(),
+         Self::Volatile(v) => v.shrink_to_fit(),
+      }
+   }
+
+   /// True when at least one field carries a deadline.
+   #[inline]
+   pub fn has_field_ttls(&self) -> bool {
+      matches!(self, Self::Volatile(v) if v.has_ttls())
+   }
+
+   pub fn field_ttl(&self, field: &str) -> FieldTtl {
+      match self {
+         Self::Volatile(v) => v.ttl_of(field),
+         _ if self.get(field).is_some() => FieldTtl::Persistent,
+         _ => FieldTtl::Missing,
+      }
+   }
+
+   /// Sets an absolute unix-ms deadline on a live field, switching the
+   /// payload to its volatile representation on first use.
+   pub fn set_field_expiry(&mut self, field: &str, at_ms: u64) -> bool {
+      if self.get(field).is_none() {
+         return false;
+      }
+      if !matches!(self, Self::Volatile(_)) {
+         let plain = std::mem::take(self);
+         *self = Self::Volatile(Box::new(VolatileHash::wrap(plain)));
+      }
+      match self {
+         Self::Volatile(v) => v.set_expiry(field, at_ms),
+         _ => false,
+      }
+   }
+
+   /// Removes a field's deadline; true when it had one.
+   pub fn persist_field(&mut self, field: &str) -> bool {
+      let cleared = match self {
+         Self::Volatile(v) => v.clear_expiry(field),
+         _ => false,
+      };
+      self.normalize();
+      cleared
+   }
+
+   /// Physically drops fields whose deadline passed; returns how many.
+   pub fn purge_expired(&mut self, now_ms: u64) -> usize {
+      let purged = match self {
+         Self::Volatile(v) => v.purge(now_ms),
+         _ => 0,
+      };
+      self.normalize();
+      purged
+   }
+
+   /// Earliest field deadline, if any field has one.
+   pub fn next_field_deadline(&self) -> Option<u64> {
+      match self {
+         Self::Volatile(v) => v.next_deadline(),
+         _ => None,
+      }
+   }
+
+   /// Every `(field, deadline)` pair, expired ones included.
+   pub fn field_deadlines(&self) -> Vec<(&SmallStr, u64)> {
+      match self {
+         Self::Volatile(v) => v.ttl_entries().collect(),
+         _ => Vec::new(),
+      }
+   }
+
+   /// Back to a plain payload once no field carries a deadline.
+   pub(crate) fn normalize(&mut self) {
+      if matches!(self, Self::Volatile(v) if !v.has_ttls()) {
+         let Self::Volatile(v) = std::mem::take(self) else {
+            unreachable!()
+         };
+         *self = v.into_fields();
       }
    }
 
@@ -332,6 +448,8 @@ impl HashInner {
 pub enum HashIter<'a> {
    Compact(&'a Vec<SmallStr>, usize),
    Full(std::collections::hash_map::Iter<'a, SmallStr, SmallStr>),
+   /// Skips fields whose deadline is at or before the captured clock.
+   Volatile(Box<HashIter<'a>>, &'a HashMap<SmallStr, u64>, u64),
 }
 
 impl<'a> Iterator for HashIter<'a> {
@@ -347,6 +465,13 @@ impl<'a> Iterator for HashIter<'a> {
             Some(pair)
          }
          Self::Full(it) => it.next(),
+         Self::Volatile(inner, ttls, now) => loop {
+            let (k, v) = inner.next()?;
+            match ttls.get(k.as_str()) {
+               Some(&at) if *now >= at => continue,
+               _ => return Some((k, v)),
+            }
+         },
       }
    }
 }

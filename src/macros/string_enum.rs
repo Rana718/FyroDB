@@ -14,6 +14,8 @@ macro_rules! string_enum {
         }
 
         impl $name {
+            pub const COUNT: usize = 0 $(+ { let _ = stringify!($variant); 1 })*;
+
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $value),*

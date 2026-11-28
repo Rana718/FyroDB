@@ -432,6 +432,15 @@ fn capture_command_mutation(conn: &mut Conn, parts: &[&str]) {
       }
    };
 
+   if let Some(spec) = crate::commands::registry::lookup(command) {
+      if spec.capture {
+         for index in spec.key_indices(&parts[1..]) {
+            capture(conn, index + 1);
+         }
+      }
+      return;
+   }
+
    if command.eq_ignore_ascii_case(b"MSET") || command.eq_ignore_ascii_case(b"MSETNX") {
       for index in (1..parts.len()).step_by(2) {
          capture(conn, index);

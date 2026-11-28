@@ -16,10 +16,13 @@ impl Store {
          // Logs the post-removal state (a delete unless a concurrent writer
          // re-created the key, in which case that value is what survives).
          self.record_current_value_bytes(key);
-         if let Ok(key_str) = std::str::from_utf8(key)
-            && let Some(mgr) = self.dbcache_manager()
-         {
-            mgr.invalidate_key(key_str);
+         if let Ok(key_str) = std::str::from_utf8(key) {
+            if !self.hash_field_index().is_empty() {
+               self.hash_field_index().track(key_str, None);
+            }
+            if let Some(mgr) = self.dbcache_manager() {
+               mgr.invalidate_key(key_str);
+            }
          }
       }
       removed
@@ -122,10 +125,20 @@ impl Store {
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
+            let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
             self.data.insert_str(new_key, entry);
+            if !self.hash_field_index().is_empty() || dl.is_some() {
+               self.hash_field_index().track(old_key, None);
+               self.hash_field_index().track(new_key, dl);
+            }
             true
          }
-         _ => false,
+         _ => {
+            if !self.hash_field_index().is_empty() {
+               self.hash_field_index().track(old_key, None);
+            }
+            false
+         }
       }
    }
 
@@ -135,7 +148,12 @@ impl Store {
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
+            let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
             if self.data.insert_if_absent_str(new_key, entry.clone()) {
+               if !self.hash_field_index().is_empty() || dl.is_some() {
+                  self.hash_field_index().track(old_key, None);
+                  self.hash_field_index().track(new_key, dl);
+               }
                true
             } else {
                self.data.insert_str(old_key, entry);
@@ -153,12 +171,17 @@ impl Store {
       };
       let entry: crate::storage::value::StoreValue = (*vref).clone();
       drop(vref);
-      if replace {
+      let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
+      let copied = if replace {
          self.data.insert_str(dst, entry);
          true
       } else {
          self.data.insert_if_absent_str(dst, entry)
+      };
+      if copied && (!self.hash_field_index().is_empty() || dl.is_some()) {
+         self.hash_field_index().track(dst, dl);
       }
+      copied
    }
 
    pub fn randomkey(&self) -> Option<String> {

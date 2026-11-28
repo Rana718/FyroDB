@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Fields = Vec<(String, String)>;
 pub type StreamEntry = (String, Fields);
 
+mod nack;
+pub use nack::NackMode;
+
 const NODE_MAX_ENTRIES: u32 = 100;
 const NODE_MAX_BYTES: usize = 4096;
 
@@ -412,6 +415,9 @@ pub struct ConsumerGroup {
    pub entries_read: Option<u64>,
    pub pel: BTreeMap<StreamId, PelEntry>,
    pub consumers: HashMap<SmallStr, ConsumerData>,
+   /// Entries released by `XNACK`, redelivered by the next `XREADGROUP >`
+   /// ahead of new entries; value is the delivery count so far.
+   pub nacked: BTreeMap<StreamId, u64>,
 }
 
 impl ConsumerGroup {
@@ -421,6 +427,7 @@ impl ConsumerGroup {
          entries_read: None,
          pel: BTreeMap::new(),
          consumers: HashMap::new(),
+         nacked: BTreeMap::new(),
       }
    }
 
@@ -885,16 +892,21 @@ impl StreamData {
       noack: bool,
    ) -> Result<Claimed, &'static str> {
       let after = self.groups.get(group).ok_or(ERR_NOGROUP)?.last_delivered;
+      // Negatively-acknowledged entries go first, with zero idle lag.
+      let redelivered = self.take_nacked(group, count)?;
       let mut out: Claimed = Vec::new();
-      if let Some(start) = after.next() {
-         self.scan(start, StreamId::MAX, count, |r| {
+      let remaining = count.saturating_sub(redelivered.len());
+      if remaining > 0
+         && let Some(start) = after.next()
+      {
+         self.scan(start, StreamId::MAX, remaining, |r| {
             out.push((r.id, Some(r.owned())))
          });
       }
       let now = now_ms();
       let g = self.group_mut(group)?;
       let c = g.consumer(consumer, now);
-      if !out.is_empty() {
+      if !out.is_empty() || !redelivered.is_empty() {
          c.active_time = now;
       }
       if let Some(&(last, _)) = out.last() {
@@ -902,11 +914,22 @@ impl StreamData {
          g.entries_read = Some(g.entries_read.unwrap_or(0) + out.len() as u64);
       }
       if !noack {
+         for (id, _, prior) in &redelivered {
+            g.assign(*id, consumer, now, true);
+            if let Some(p) = g.pel.get_mut(id) {
+               p.delivery_count = prior + 1;
+            }
+         }
          for (id, _) in &out {
             g.assign(*id, consumer, now, true);
          }
       }
-      Ok(out)
+      let mut all: Claimed = redelivered
+         .into_iter()
+         .map(|(id, fields, _)| (id, Some(fields)))
+         .collect();
+      all.extend(out);
+      Ok(all)
    }
 
    pub fn read_group_history(
@@ -931,7 +954,10 @@ impl StreamData {
       let Some(g) = self.groups.get_mut(group) else {
          return 0;
       };
-      ids.iter().filter(|id| g.drop_pending(**id)).count()
+      // An acknowledged entry is done even if it was waiting for redelivery.
+      ids.iter()
+         .filter(|id| g.drop_pending(**id) | g.nacked.remove(*id).is_some())
+         .count()
    }
 
    pub fn pending_summary(&self, group: &str) -> Result<PendingSummary, &'static str> {

@@ -82,15 +82,7 @@ pub fn norm_sq_f32(a: &[f32]) -> f32 {
    dot_f32(a, a)
 }
 
-/// Squared Euclidean distance (no sqrt): ranking-equivalent to L2.
-#[inline(always)]
-pub fn l2sq_f32(a: &[f32], b: &[f32]) -> f32 {
-   // SAFETY: as in `dot_f32`.
-   unsafe { (KERNELS.l2)(a, b) }
-}
-
-/// Kernel set for monomorphized hot loops obtained via [`isa`], allowing
-/// generic loops over `K` to inline kernels instead of function pointers.
+/// Monomorphized kernel set via [`isa`] so hot loops inline instead of calling function pointers.
 pub trait Kernel: Copy + Send + Sync + 'static {
    fn dot(self, a: &[f32], b: &[f32]) -> f32;
    fn l2sq(self, a: &[f32], b: &[f32]) -> f32;
@@ -259,11 +251,16 @@ static ISA: std::sync::LazyLock<Isa> = std::sync::LazyLock::new(|| {
       if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
          return Isa::Avx2(Avx2(()));
       }
+      Isa::Scalar(Scalar)
    }
    #[cfg(target_arch = "aarch64")]
-   return Isa::Neon(Neon(()));
-   #[allow(unreachable_code)]
-   Isa::Scalar(Scalar)
+   {
+      Isa::Neon(Neon(()))
+   }
+   #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+   {
+      Isa::Scalar(Scalar)
+   }
 });
 
 #[inline(always)]
