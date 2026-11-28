@@ -1,7 +1,6 @@
 use crate::storage::store::Store;
 use crate::storage::zset::ZAggregate;
 use crate::utils::resp;
-use crate::utils::util::format_float;
 use crate::{parse_float, parse_int, store_ok, wt};
 
 pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -49,23 +48,27 @@ pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zadd");
    }
 
-   let mut members = Vec::with_capacity(score_members.len() / 2);
-   for chunk in score_members.chunks(2) {
-      let score = parse_float!(out, chunk[0]);
-      members.push((score, chunk[1]));
-   }
-
-   resp::write_integer(
-      out,
-      store_ok!(
+   let n = score_members.len() / 2;
+   let opts = crate::storage::zset::ZAddOptions { nx, xx, gt, lt, ch };
+   const STACK_MEMBERS: usize = 16;
+   if n <= STACK_MEMBERS {
+      let mut stack = [(0.0f64, ""); STACK_MEMBERS];
+      for (j, &[s_str, m_str]) in score_members.as_chunks::<2>().0.iter().enumerate() {
+         let score = parse_float!(out, s_str);
+         stack[j] = (score, m_str);
+      }
+      resp::write_integer(
          out,
-         store.zadd(
-            key,
-            &members,
-            crate::storage::zset::ZAddOptions { nx, xx, gt, lt, ch }
-         )
-      ) as i64,
-   );
+         store_ok!(out, store.zadd(key, &stack[..n], opts)) as i64,
+      );
+   } else {
+      let mut members = Vec::with_capacity(n);
+      for &[s_str, m_str] in score_members.as_chunks::<2>().0 {
+         let score = parse_float!(out, s_str);
+         members.push((score, m_str));
+      }
+      resp::write_integer(out, store_ok!(out, store.zadd(key, &members, opts)) as i64);
+   }
 }
 
 pub fn zrem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -80,7 +83,7 @@ pub fn zrem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 pub fn zscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, member] => match wt!(out, store.zscore(key, member)) {
-         Some(s) => resp::write_bulk(out, &format_float(s)),
+         Some(s) => resp::write_float(out, s),
          None => resp::write_nil(out),
       },
       _ => resp::write_wrong_args(out, "zscore"),
@@ -137,10 +140,7 @@ pub fn zincrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zincrby");
    };
    let by = parse_float!(out, incr);
-   resp::write_bulk(
-      out,
-      &format_float(store_ok!(out, store.zincrby(key, by, member))),
-   );
+   resp::write_float(out, store_ok!(out, store.zincrby(key, by, member)));
 }
 
 pub fn zrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -160,8 +160,45 @@ pub fn zrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let s = parse_int!(out, start);
    let e = parse_int!(out, stop);
    let withscores = rest.iter().any(|r| r.eq_ignore_ascii_case("WITHSCORES"));
-   let items = wt!(out, store.zrevrange(key, s, e));
-   write_zset_result(out, &items, withscores);
+   wt!(out, store.zrevrange_to_buf(key, s, e, withscores, out));
+}
+
+#[inline]
+fn parse_rangebyscore_options(
+   rest: &[&str],
+   withscores: &mut bool,
+   offset: &mut usize,
+   count: &mut usize,
+   out: &mut Vec<u8>,
+) -> bool {
+   let mut i = 0;
+   while i < rest.len() {
+      if rest[i].eq_ignore_ascii_case("WITHSCORES") {
+         *withscores = true;
+      } else if rest[i].eq_ignore_ascii_case("LIMIT") {
+         if i + 2 >= rest.len() {
+            resp::write_err(out, "syntax error");
+            return false;
+         }
+         match rest[i + 1].parse::<usize>() {
+            Ok(v) => *offset = v,
+            Err(_) => {
+               resp::write_err(out, "value is not an integer or out of range");
+               return false;
+            }
+         }
+         match rest[i + 2].parse::<usize>() {
+            Ok(v) => *count = v,
+            Err(_) => {
+               resp::write_err(out, "value is not an integer or out of range");
+               return false;
+            }
+         }
+         i += 2;
+      }
+      i += 1;
+   }
+   true
 }
 
 pub fn zrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -173,22 +210,13 @@ pub fn zrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let mut withscores = false;
    let mut offset = 0usize;
    let mut count = 0usize;
-   let mut i = 0;
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("WITHSCORES") {
-         withscores = true;
-      } else if rest[i].eq_ignore_ascii_case("LIMIT") {
-         if i + 2 >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         offset = parse_int!(out, rest[i + 1], usize);
-         count = parse_int!(out, rest[i + 2], usize);
-         i += 2;
-      }
-      i += 1;
+   if !parse_rangebyscore_options(rest, &mut withscores, &mut offset, &mut count, out) {
+      return;
    }
-   let items = wt!(out, store.zrangebyscore(key, mn, mx, offset, count));
-   write_zset_result(out, &items, withscores);
+   wt!(
+      out,
+      store.zrangebyscore_to_buf(key, mn, mx, offset, count, withscores, out)
+   );
 }
 
 pub fn zrevrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -200,22 +228,13 @@ pub fn zrevrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let mut withscores = false;
    let mut offset = 0usize;
    let mut count = 0usize;
-   let mut i = 0;
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("WITHSCORES") {
-         withscores = true;
-      } else if rest[i].eq_ignore_ascii_case("LIMIT") {
-         if i + 2 >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         offset = parse_int!(out, rest[i + 1], usize);
-         count = parse_int!(out, rest[i + 2], usize);
-         i += 2;
-      }
-      i += 1;
+   if !parse_rangebyscore_options(rest, &mut withscores, &mut offset, &mut count, out) {
+      return;
    }
-   let items = wt!(out, store.zrevrangebyscore(key, mx, mn, offset, count));
-   write_zset_result(out, &items, withscores);
+   wt!(
+      out,
+      store.zrevrangebyscore_to_buf(key, mx, mn, offset, count, withscores, out)
+   );
 }
 
 pub fn zpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -227,8 +246,7 @@ pub fn zpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
       _ => return resp::write_wrong_args(out, "zpopmin"),
    };
-   let items = wt!(out, store.zpopmin(key, count));
-   write_zset_result(out, &items, true);
+   wt!(out, store.zpopmin_to_buf(key, count, out));
 }
 
 pub fn zpopmax(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -240,8 +258,7 @@ pub fn zpopmax(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
       _ => return resp::write_wrong_args(out, "zpopmax"),
    };
-   let items = wt!(out, store.zpopmax(key, count));
-   write_zset_result(out, &items, true);
+   wt!(out, store.zpopmax_to_buf(key, count, out));
 }
 
 pub fn zunionstore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -275,28 +292,22 @@ pub fn zinterstore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn zrandmember(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let (key, count, withscores) = match parts {
-      [_, key] => (*key, 1i64, false),
+   let (key, count, withscores, single) = match parts {
+      [_, key] => (*key, 1i64, false, true),
       [_, key, cnt] => {
          let c = parse_int!(out, cnt);
-         (*key, c, false)
+         (*key, c, false, false)
       }
       [_, key, cnt, ws] if ws.eq_ignore_ascii_case("WITHSCORES") => {
          let c = parse_int!(out, cnt);
-         (*key, c, true)
+         (*key, c, true, false)
       }
       _ => return resp::write_wrong_args(out, "zrandmember"),
    };
-   let items = wt!(out, store.zrandmember(key, count));
-   if parts.len() == 2 {
-      if items.is_empty() {
-         resp::write_nil(out);
-      } else {
-         resp::write_bulk(out, &items[0].0);
-      }
-   } else {
-      write_zset_result(out, &items, withscores);
-   }
+   wt!(
+      out,
+      store.zrandmember_to_buf(key, count, withscores, single, out)
+   );
 }
 
 fn write_zset_result(out: &mut Vec<u8>, items: &[(String, f64)], withscores: bool) {
@@ -304,7 +315,7 @@ fn write_zset_result(out: &mut Vec<u8>, items: &[(String, f64)], withscores: boo
       resp::write_array_header(out, items.len() * 2);
       for (member, score) in items {
          resp::write_bulk(out, member);
-         resp::write_bulk(out, &format_float(*score));
+         resp::write_float(out, *score);
       }
    } else {
       resp::write_array_header(out, items.len());
@@ -405,8 +416,10 @@ pub fn zrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
       i += 1;
    }
-   let items = wt!(out, store.zrangebylex(key, min, max, offset, count));
-   resp::write_array(out, &items);
+   wt!(
+      out,
+      store.zrangebylex_to_buf(key, min, max, offset, count, out)
+   );
 }
 
 pub fn zdiff(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -497,36 +510,26 @@ pub fn zscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
-   match store.data.get_ref(key) {
-      None => {
-         out.extend_from_slice(b"*2\r\n");
-         resp::write_bulk(out, "0");
-         resp::write_array_header(out, 0);
-      }
-      Some(e) if e.is_expired() => {
-         out.extend_from_slice(b"*2\r\n");
-         resp::write_bulk(out, "0");
-         resp::write_array_header(out, 0);
-      }
-      Some(e) => match e.value.as_zset() {
-         Some(z) => {
-            let pairs: Vec<(&crate::storage::value::SmallStr, f64)> = z
-               .iter()
-               .map(|e| (&e.member, e.score))
-               .filter(|(m, _)| {
-                  pattern.is_none_or(|p| crate::utils::util::glob_match(p, m.as_str()))
-               })
-               .collect();
-            out.extend_from_slice(b"*2\r\n");
-            resp::write_bulk(out, "0");
-            resp::write_array_header(out, pairs.len() * 2);
-            for (m, s) in pairs {
-               resp::write_bulk(out, m);
-               resp::write_bulk(out, &format_float(s));
-            }
+   let Some(e) = store.data.get_ref(key) else {
+      return resp::write_scan_cursor_header(out, "0", 0);
+   };
+   if e.is_expired() {
+      return resp::write_scan_cursor_header(out, "0", 0);
+   }
+   match e.value.as_zset() {
+      Some(z) => {
+         let pairs: Vec<(&crate::storage::value::SmallStr, f64)> = z
+            .iter()
+            .map(|e| (&e.member, e.score))
+            .filter(|(m, _)| pattern.is_none_or(|p| crate::utils::util::glob_match(p, m.as_str())))
+            .collect();
+         resp::write_scan_cursor_header(out, "0", pairs.len() * 2);
+         for (m, s) in pairs {
+            resp::write_bulk(out, m);
+            resp::write_float(out, s);
          }
-         None => resp::write_wrong_type(out),
-      },
+      }
+      None => resp::write_wrong_type(out),
    }
 }
 
@@ -544,7 +547,7 @@ pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let count = z.len();
    store
       .data
-      .insert(dst.to_string(), crate::storage::value::StoreValue::zset(z));
+      .insert_str(dst, crate::storage::value::StoreValue::zset(z));
    resp::write_integer(out, count as i64);
 }
 
@@ -562,7 +565,7 @@ pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          resp::write_array_header(out, 3);
          resp::write_bulk(out, k);
          resp::write_bulk(out, &items[0].0);
-         resp::write_bulk(out, &format_float(items[0].1));
+         resp::write_float(out, items[0].1);
          return;
       }
    }
@@ -583,7 +586,7 @@ pub fn bzpopmax(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          resp::write_array_header(out, 3);
          resp::write_bulk(out, k);
          resp::write_bulk(out, &items[0].0);
-         resp::write_bulk(out, &format_float(items[0].1));
+         resp::write_float(out, items[0].1);
          return;
       }
    }

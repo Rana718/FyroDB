@@ -12,6 +12,8 @@ string_enum! {
         PING => "PING",
         ECHO => "ECHO",
         INFO => "INFO",
+        DBCACHE => "DBCACHE",
+        PURGE => "PURGE",
         FLUSH => "FLUSH",
         DBSIZE => "DBSIZE",
         TYPE => "TYPE",
@@ -65,6 +67,7 @@ string_enum! {
         PTTL => "PTTL",
         EXPIRE => "EXPIRE",
         PEXPIRE => "PEXPIRE",
+        PEXPIREAT => "PEXPIREAT",
         EXPIREAT => "EXPIREAT",
         EXPIRETIME => "EXPIRETIME",
         PEXPIRETIME => "PEXPIRETIME",
@@ -232,6 +235,10 @@ string_enum! {
         FTCURSOR => "FT.CURSOR",
         FTCONFIG => "FT.CONFIG",
         FTALIST => "FT._LIST",
+
+        EVAL => "EVAL",
+        EVALSHA => "EVALSHA",
+        SCRIPT => "SCRIPT",
     }
 }
 
@@ -242,10 +249,30 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
    }
 
    let cmd = ComdType::from(parts[0]);
+   let _guard = if matches!(
+      cmd,
+      ComdType::EVAL
+         | ComdType::EVALSHA
+         | ComdType::MSET
+         | ComdType::MSETNX
+         | ComdType::SAVE
+         | ComdType::BGSAVE
+         | ComdType::FLUSHALL
+         | ComdType::FLUSHDB
+         | ComdType::FLUSH
+         | ComdType::CLUSTER
+   ) {
+      store.atomic_command_guard()
+   } else {
+      store.command_guard(usize::MAX)
+   };
    match cmd {
+      ComdType::Exec if parts[0].eq_ignore_ascii_case("EXEC") => transaction::exec_empty(out),
       ComdType::PING => connection::ping(parts, out),
       ComdType::ECHO => connection::echo(parts, out),
       ComdType::INFO => connection::info(store, out),
+      ComdType::DBCACHE => connection::dbcache_cmd(parts, store, out),
+      ComdType::PURGE => connection::purge_cmd(parts, store, out),
       ComdType::FLUSH => connection::flush(store, out),
       ComdType::DBSIZE => connection::dbsize(store, out),
       ComdType::TYPE => connection::type_of(parts, store, out),
@@ -299,6 +326,7 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
       ComdType::PTTL => keys::pttl_check(parts, store, out),
       ComdType::EXPIRE => keys::expire(parts, store, out),
       ComdType::PEXPIRE => keys::pexpire(parts, store, out),
+      ComdType::PEXPIREAT => keys::pexpireat(parts, store, out),
       ComdType::EXPIREAT => keys::expireat(parts, store, out),
       ComdType::EXPIRETIME => keys::expiretime(parts, store, out),
       ComdType::PEXPIRETIME => keys::pexpiretime(parts, store, out),
@@ -473,6 +501,10 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
       | ComdType::FTCONFIG
       | ComdType::FTALIST => ft::execute_ft(parts, store, out),
 
+      ComdType::EVAL => script::eval(parts, store, out),
+      ComdType::EVALSHA => script::evalsha(parts, store, out),
+      ComdType::SCRIPT => script::script_cmd(parts, store, out),
+
       _ => out.extend_from_slice(b"-ERR unknown command\r\n"),
    }
 }
@@ -487,6 +519,7 @@ pub mod json;
 pub mod keys;
 pub mod list;
 pub mod scan;
+pub mod script;
 pub mod set;
 pub mod stream;
 pub mod string;

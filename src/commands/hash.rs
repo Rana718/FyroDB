@@ -1,13 +1,14 @@
 use crate::storage::store::Store;
 use crate::utils::resp;
-use crate::utils::util::format_float;
 use crate::{parse_float, parse_int, store_ok, wt};
 
 pub fn hset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
+      [_, key, f, v] => {
+         resp::write_integer(out, wt!(out, store.hset(key, &[(*f, *v)])) as i64);
+      }
       [_, key, pairs @ ..] if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-         let fields: Vec<(&str, &str)> = pairs.chunks(2).map(|c| (c[0], c[1])).collect();
-         resp::write_integer(out, wt!(out, store.hset(key, &fields)) as i64);
+         resp::write_integer(out, wt!(out, store.hset_flat(key, pairs)) as i64);
       }
       _ => resp::write_wrong_args(out, "hset"),
    }
@@ -15,9 +16,7 @@ pub fn hset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn hsetnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, field, value] => {
-         resp::write_boolean(out, wt!(out, store.hsetnx(key, field, value.to_string())))
-      }
+      [_, key, field, value] => resp::write_boolean(out, wt!(out, store.hsetnx(key, field, value))),
       _ => resp::write_wrong_args(out, "hsetnx"),
    }
 }
@@ -43,9 +42,12 @@ pub fn hmget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn hmset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
+      [_, key, f, v] => {
+         wt!(out, store.hset(key, &[(*f, *v)]));
+         resp::write_ok(out);
+      }
       [_, key, pairs @ ..] if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-         let fields: Vec<(&str, &str)> = pairs.chunks(2).map(|c| (c[0], c[1])).collect();
-         wt!(out, store.hset(key, &fields));
+         wt!(out, store.hset_flat(key, pairs));
          resp::write_ok(out);
       }
       _ => resp::write_wrong_args(out, "hmset"),
@@ -56,14 +58,10 @@ pub fn hset_raw(conn_key: &str, raw_pairs: &[(&[u8], &[u8])], store: &Store, out
    if raw_pairs.is_empty() {
       return resp::write_wrong_args(out, "hset");
    }
-   let mut fields: Vec<(&str, &[u8])> = Vec::with_capacity(raw_pairs.len());
-   for &(f, v) in raw_pairs {
-      let Some(name) = std::str::from_utf8(f).ok() else {
-         return resp::write_err(out, "invalid field name encoding");
-      };
-      fields.push((name, v));
-   }
-   resp::write_integer(out, wt!(out, store.hset_bytes(conn_key, &fields)) as i64);
+   resp::write_integer(
+      out,
+      wt!(out, store.hset_bytes_raw(conn_key, raw_pairs)) as i64,
+   );
 }
 
 pub fn hgetall(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -98,14 +96,18 @@ pub fn hlen(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn hkeys(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key] => resp::write_array(out, &wt!(out, store.hkeys(key))),
+      [_, key] => {
+         wt!(out, store.hkeys_to_buf(key, out));
+      }
       _ => resp::write_wrong_args(out, "hkeys"),
    }
 }
 
 pub fn hvals(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key] => resp::write_array(out, &wt!(out, store.hvals(key))),
+      [_, key] => {
+         wt!(out, store.hvals_to_buf(key, out));
+      }
       _ => resp::write_wrong_args(out, "hvals"),
    }
 }
@@ -123,10 +125,7 @@ pub fn hincrbyfloat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "hincrbyfloat");
    };
    let n = parse_float!(out, by);
-   resp::write_bulk(
-      out,
-      &format_float(store_ok!(out, store.hincrbyfloat(key, field, n))),
-   );
+   resp::write_float(out, store_ok!(out, store.hincrbyfloat(key, field, n)));
 }
 
 pub fn hrandfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -143,54 +142,49 @@ pub fn hrandfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       _ => return resp::write_wrong_args(out, "hrandfield"),
    };
 
+   let write_empty = |out: &mut Vec<u8>| {
+      if parts.len() == 2 {
+         resp::write_nil(out);
+      } else {
+         resp::write_array_header(out, 0);
+      }
+   };
+
    match store.data.get_ref(key) {
-      None => {
-         if parts.len() == 2 {
-            resp::write_nil(out);
-         } else {
-            resp::write_array_header(out, 0);
-         }
-      }
-      Some(e) if e.is_expired() => {
-         if parts.len() == 2 {
-            resp::write_nil(out);
-         } else {
-            resp::write_array_header(out, 0);
-         }
-      }
+      None => write_empty(out),
+      Some(e) if e.is_expired() => write_empty(out),
       Some(e) => match e.value.as_hash() {
          Some(h) => {
             if h.is_empty() {
-               if parts.len() == 2 {
-                  resp::write_nil(out);
-               } else {
-                  resp::write_array_header(out, 0);
-               }
-               return;
+               return write_empty(out);
             }
-            let fields: Vec<(
-               &crate::storage::value::SmallStr,
-               &crate::storage::value::SmallStr,
-            )> = h.iter().collect();
             if parts.len() == 2 {
-               resp::write_bulk(out, fields[0].0);
+               if let Some((f, _)) = h.iter().next() {
+                  resp::write_bulk(out, f);
+               } else {
+                  resp::write_nil(out);
+               }
                return;
             }
             if count >= 0 {
-               let n = (count as usize).min(fields.len());
+               let n = (count as usize).min(h.len());
                if withvalues {
                   resp::write_array_header(out, n * 2);
-                  for (f, v) in fields.iter().take(n) {
-                     resp::write_bulk(out, f);
-                     resp::write_bulk(out, v);
+                  for (f, v) in h.iter().take(n) {
+                     f.write_resp(out);
+                     v.write_resp(out);
                   }
                } else {
                   resp::write_array_header(out, n);
-                  for (f, _) in fields.iter().take(n) {
-                     resp::write_bulk(out, f);
+                  for (f, _) in h.iter().take(n) {
+                     f.write_resp(out);
                   }
                }
             } else {
+               let fields: Vec<(
+                  &crate::storage::value::SmallStr,
+                  &crate::storage::value::SmallStr,
+               )> = h.iter().collect();
                let n = (-count) as usize;
                let seed = crate::storage::value::now_ms();
                if withvalues {
@@ -199,8 +193,8 @@ pub fn hrandfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
                      let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
                         as usize
                         % fields.len();
-                     resp::write_bulk(out, fields[idx].0);
-                     resp::write_bulk(out, fields[idx].1);
+                     fields[idx].0.write_resp(out);
+                     fields[idx].1.write_resp(out);
                   }
                } else {
                   resp::write_array_header(out, n);
@@ -208,7 +202,7 @@ pub fn hrandfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
                      let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
                         as usize
                         % fields.len();
-                     resp::write_bulk(out, fields[idx].0);
+                     fields[idx].0.write_resp(out);
                   }
                }
             }
@@ -244,35 +238,35 @@ pub fn hscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
-   match store.data.get_ref(key) {
-      None => {
-         out.extend_from_slice(b"*2\r\n");
-         resp::write_bulk(out, "0");
-         resp::write_array_header(out, 0);
-      }
-      Some(e) if e.is_expired() => {
-         out.extend_from_slice(b"*2\r\n");
-         resp::write_bulk(out, "0");
-         resp::write_array_header(out, 0);
-      }
-      Some(e) => match e.value.as_hash() {
-         Some(h) => {
-            let pairs: Vec<(
-               &crate::storage::value::SmallStr,
-               &crate::storage::value::SmallStr,
-            )> = h
-               .iter()
-               .filter(|(k, _)| pattern.is_none_or(|p| crate::utils::util::glob_match(p, k)))
-               .collect();
-            out.extend_from_slice(b"*2\r\n");
-            resp::write_bulk(out, "0");
-            resp::write_array_header(out, pairs.len() * 2);
-            for (f, v) in pairs {
+   let Some(e) = store.data.get_ref(key) else {
+      return resp::write_scan_cursor_header(out, "0", 0);
+   };
+   if e.is_expired() {
+      return resp::write_scan_cursor_header(out, "0", 0);
+   }
+   match e.value.as_hash() {
+      Some(h) => {
+         if pattern.is_none() {
+            resp::write_scan_cursor_header(out, "0", h.len() * 2);
+            for (f, v) in h.iter() {
                resp::write_bulk(out, f);
                resp::write_bulk(out, v);
             }
+            return;
          }
-         None => resp::write_wrong_type(out),
-      },
+         let pairs: Vec<(
+            &crate::storage::value::SmallStr,
+            &crate::storage::value::SmallStr,
+         )> = h
+            .iter()
+            .filter(|(k, _)| pattern.is_none_or(|p| crate::utils::util::glob_match(p, k)))
+            .collect();
+         resp::write_scan_cursor_header(out, "0", pairs.len() * 2);
+         for (f, v) in pairs {
+            resp::write_bulk(out, f);
+            resp::write_bulk(out, v);
+         }
+      }
+      None => resp::write_wrong_type(out),
    }
 }

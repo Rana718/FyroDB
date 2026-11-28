@@ -1,20 +1,19 @@
+use arc_swap::ArcSwapOption;
 use crossbeam_queue::SegQueue;
-use std::collections::VecDeque;
+use parking_lot::{Condvar, Mutex};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-#[derive(Default)]
-struct Queues {
-   high: VecDeque<Job>,
-   low: VecDeque<Job>,
-}
-
+/// Thread pool with lock-free priority queues and condvar parking.
 pub struct Pool {
    tickets: SegQueue<Job>,
-   queues: Mutex<Queues>,
+   high: SegQueue<Job>,
+   low: SegQueue<Job>,
+   /// Condvar pairing gate for sleeping workers.
+   sleep_gate: Mutex<()>,
    cv: Condvar,
    threads: usize,
    busy: AtomicUsize,
@@ -22,22 +21,55 @@ pub struct Pool {
    sleepers: AtomicUsize,
 }
 
-const SPIN: std::time::Duration = std::time::Duration::from_micros(30);
-
-static CONFIG: OnceLock<(usize, Option<Vec<usize>>)> = OnceLock::new();
+static CONFIG: ArcSwapOption<(usize, Option<Vec<usize>>)> = ArcSwapOption::const_empty();
 static GLOBAL: OnceLock<Arc<Pool>> = OnceLock::new();
 
+// Configures search thread pool size and CPU core affinity.
 pub fn configure(threads: usize, cores: Option<Vec<usize>>) {
-   let _ = CONFIG.set((threads.max(1), cores.filter(|c| !c.is_empty())));
+   CONFIG.store(Some(Arc::new((
+      threads.max(1),
+      cores.filter(|c| !c.is_empty()),
+   ))));
+}
+
+// Queries process CPU affinity mask on Linux.
+pub fn allowed_cores() -> Vec<usize> {
+   #[cfg(target_os = "linux")]
+   unsafe {
+      let mut set: libc::cpu_set_t = std::mem::zeroed();
+      if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+         let mut cpus = Vec::new();
+         for c in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(c, &set) {
+               cpus.push(c);
+            }
+         }
+         if !cpus.is_empty() {
+            return cpus;
+         }
+      }
+   }
+   (0..num_cpus::get()).collect()
 }
 
 pub fn global() -> &'static Pool {
    GLOBAL.get_or_init(|| {
-      let (threads, cores) = CONFIG
-         .get()
-         .cloned()
-         .unwrap_or_else(|| (num_cpus::get().max(1), None));
-      Pool::start(threads, cores)
+      let configured = CONFIG.load().as_ref().map(|c| (**c).clone());
+      let (threads, cores) = configured.unwrap_or_else(|| {
+         let env_threads = std::env::var("FYRODB_SEARCH_THREADS")
+            .or_else(|_| std::env::var("FYRODB_WORKERS"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&t| t > 0);
+         let allowed = allowed_cores();
+         let count = env_threads.unwrap_or_else(|| allowed.len().max(1));
+         (count, None)
+      });
+      let final_cores = cores.or_else(|| {
+         let allowed = allowed_cores();
+         (threads < allowed.len()).then(|| allowed.into_iter().take(threads).collect())
+      });
+      Pool::start(threads, final_cores)
    })
 }
 
@@ -57,7 +89,9 @@ impl Pool {
    fn start(threads: usize, cores: Option<Vec<usize>>) -> Arc<Pool> {
       let pool = Arc::new(Pool {
          tickets: SegQueue::new(),
-         queues: Mutex::new(Queues::default()),
+         high: SegQueue::new(),
+         low: SegQueue::new(),
+         sleep_gate: Mutex::new(()),
          cv: Condvar::new(),
          threads,
          busy: AtomicUsize::new(0),
@@ -96,8 +130,7 @@ impl Pool {
       if self.queued.load(Ordering::Acquire) == 0 {
          return None;
       }
-      let mut q = self.queues.lock().unwrap();
-      let job = q.high.pop_front().or_else(|| q.low.pop_front());
+      let job = self.high.pop().or_else(|| self.low.pop());
       if job.is_some() {
          self.queued.fetch_sub(1, Ordering::AcqRel);
       }
@@ -105,17 +138,13 @@ impl Pool {
    }
 
    fn push(&self, job: Job, low: bool) {
-      let sleepers = {
-         let mut q = self.queues.lock().unwrap();
-         if low {
-            q.low.push_back(job);
-         } else {
-            q.high.push_back(job);
-         }
-         self.queued.fetch_add(1, Ordering::AcqRel);
-         self.sleepers.load(Ordering::Relaxed)
-      };
-      if sleepers > 0 {
+      if low {
+         self.low.push(job);
+      } else {
+         self.high.push(job);
+      }
+      self.queued.fetch_add(1, Ordering::SeqCst);
+      if self.sleepers.load(Ordering::SeqCst) > 0 {
          self.cv.notify_one();
       }
    }
@@ -143,30 +172,27 @@ impl Pool {
             self.run(job);
             continue;
          }
-         let start = std::time::Instant::now();
-         let mut i = 0u32;
-         loop {
-            if !self.tickets.is_empty() {
-               break;
-            }
-            if self.queued.load(Ordering::Acquire) != 0 {
+         let mut spins = 0u32;
+         while spins < 1024 {
+            if !self.tickets.is_empty() || self.queued.load(Ordering::Acquire) != 0 {
                break;
             }
             std::hint::spin_loop();
-            i = i.wrapping_add(1);
-            if i.is_multiple_of(64) && start.elapsed() >= SPIN {
-               break;
-            }
+            spins += 1;
          }
-         if !self.tickets.is_empty() || self.queued.load(Ordering::Acquire) != 0 {
+         // Dekker synchronization against push side to avoid lost wakes.
+         self.sleepers.fetch_add(1, Ordering::SeqCst);
+         let queued = self.queued.load(Ordering::SeqCst);
+         if queued != 0 {
+            self.sleepers.fetch_sub(1, Ordering::SeqCst);
             continue;
          }
-         let mut q = self.queues.lock().unwrap();
-         while self.tickets.is_empty() && q.high.is_empty() && q.low.is_empty() {
-            self.sleepers.fetch_add(1, Ordering::Relaxed);
-            q = self.cv.wait(q).unwrap();
-            self.sleepers.fetch_sub(1, Ordering::Relaxed);
-         }
+         let mut gate = self.sleep_gate.lock();
+         let _ = self
+            .cv
+            .wait_for(&mut gate, std::time::Duration::from_millis(2));
+         drop(gate);
+         self.sleepers.fetch_sub(1, Ordering::SeqCst);
       }
    }
 
@@ -198,9 +224,8 @@ impl Pool {
             .tickets
             .push(Box::new(move || shared.drain(tasks, f_static)));
       }
-      self.queued.fetch_add(tasks - 1, Ordering::AcqRel);
-      let sleepers = self.sleepers.load(Ordering::Relaxed);
-      if sleepers > 0 {
+      self.queued.fetch_add(tasks - 1, Ordering::SeqCst);
+      if self.sleepers.load(Ordering::SeqCst) > 0 {
          self.cv.notify_all();
       }
       shared.drain(tasks, f_static);

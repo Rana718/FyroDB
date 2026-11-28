@@ -206,11 +206,8 @@ impl FrameCodec {
    }
 }
 
-/// Eight slicing tables: `TABLES[n][i]` is the state after feeding byte `i`
-/// followed by `n` zero bytes. Processing eight bytes then costs eight
-/// independent lookups whose latency overlaps, instead of an eight-step
-/// dependent chain.
-const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
+/// Eight slicing-by-8 tables for IEEE 802.3 CRC32 calculation.
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
 const fn build_crc32_tables() -> [[u32; 256]; 8] {
    let mut tables = [[0u32; 256]; 8];

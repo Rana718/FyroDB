@@ -17,9 +17,7 @@ fn prefetch(ptr: *const u8) {
    }
 }
 
-/// Sequential walk of one shard. The dependent load into each entry makes a
-/// keyspace scan memory-latency bound, so the entry line (and the value line,
-/// when the entry spans two) is prefetched `LOOKAHEAD` slots early.
+/// Sequential walk of one shard with lookahead cacheline prefetching.
 #[inline(always)]
 fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl FnMut(&str, &V)) {
    const LOOKAHEAD: usize = 128;
@@ -28,11 +26,10 @@ fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl F
    let mut index = 0;
    while index < slots.len() {
       if let Some(ahead) = slots.get(index + LOOKAHEAD) {
-         let entry = ahead.load(Ordering::Acquire);
+         let entry = ahead.load(Ordering::Relaxed);
          if !entry.is_null() {
             prefetch(entry.cast::<u8>());
-            // Address-of computes a field offset without loading; the entry
-            // is EBR-pinned, so the derived address is always valid.
+            // EBR-pinned address-of computes field offset without dereferencing.
             let value = unsafe { std::ptr::addr_of!((*entry).value) };
             prefetch(value.cast::<u8>());
          }
@@ -44,10 +41,8 @@ fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl F
          continue;
       }
       let e = unsafe { &*p };
-      if state_occupied(&e.state, Ordering::Acquire) {
-         f(e.key.as_str(), unsafe {
-            (*e.value.get()).assume_init_ref()
-         });
+      if let Some(read) = e.read() {
+         f(e.key.as_str(), &read);
       }
    }
 }
@@ -76,6 +71,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       budget: usize,
       mut rebuild: impl FnMut(&mut V),
    ) -> Option<(usize, usize, usize)> {
+      let _write_epoch = self.write_epoch();
       let shard = self.shards.get(shard_idx)?;
       let _guard = ebr::pin();
       let t = shard.table();
@@ -115,6 +111,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn retain(&self, mut f: impl FnMut(&str, &V) -> bool) {
+      let _write_epoch = self.write_epoch();
       let mut removed = false;
       for shard in self.shards.iter() {
          let _guard = ebr::pin();
@@ -128,16 +125,19 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             if !state_occupied(&entry.state, Ordering::Acquire) {
                continue;
             }
-            if !f(entry.key.as_str(), unsafe {
-               (*entry.value.get()).assume_init_ref()
-            }) {
-               state_lock(&entry.state);
+            state_lock(&entry.state);
+            if state_occupied(&entry.state, Ordering::Relaxed)
+               && !f(entry.key.as_str(), unsafe {
+                  (*entry.value.get()).assume_init_ref()
+               })
+            {
                if state_occupied(&entry.state, Ordering::Relaxed) {
                   self.snap.before_write(entry);
                   write_begin(&entry.state);
                   unsafe { (*entry.value.get()).assume_init_drop() };
                   write_end(&entry.state, false);
                   shard.live.fetch_sub(1, Ordering::Relaxed);
+                  self.removed_one();
                   removed = true;
                   if self.observing.load(Ordering::Relaxed) {
                      self.notify(entry.key.as_str());
@@ -145,6 +145,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                } else {
                   state_unlock(&entry.state);
                }
+            } else {
+               state_unlock(&entry.state);
             }
          }
       }
@@ -162,6 +164,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       max_slots: usize,
       mut f: impl FnMut(&str, &V) -> bool,
    ) -> Option<(usize, usize)> {
+      let _write_epoch = self.write_epoch();
       let shard = self.shards.get(shard_idx)?;
       let _guard = ebr::pin();
       let t = shard.table();
@@ -177,18 +180,22 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          if !state_occupied(&entry.state, Ordering::Acquire) {
             continue;
          }
-         if f(entry.key.as_str(), unsafe {
-            (*entry.value.get()).assume_init_ref()
-         }) {
+         state_lock(&entry.state);
+         if !state_occupied(&entry.state, Ordering::Relaxed)
+            || f(entry.key.as_str(), unsafe {
+               (*entry.value.get()).assume_init_ref()
+            })
+         {
+            state_unlock(&entry.state);
             continue;
          }
-         state_lock(&entry.state);
          if state_occupied(&entry.state, Ordering::Relaxed) {
             self.snap.before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
             shard.live.fetch_sub(1, Ordering::Relaxed);
+            self.removed_one();
             if self.observing.load(Ordering::Relaxed) {
                self.notify(entry.key.as_str());
             }
@@ -206,6 +213,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       max_slots: usize,
       expired: impl Fn(&V) -> Option<bool>,
    ) -> Option<(usize, usize, usize, usize)> {
+      let _write_epoch = self.write_epoch();
       let shard = self.shards.get(shard_idx)?;
       let _guard = ebr::pin();
       let t = shard.table();
@@ -222,7 +230,12 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          if !state_occupied(&entry.state, Ordering::Acquire) {
             continue;
          }
-         match expired(unsafe { (*entry.value.get()).assume_init_ref() }) {
+         let Some(read) = entry.read() else {
+            continue;
+         };
+         let expiry = expired(&read);
+         drop(read);
+         match expiry {
             None => continue,
             Some(false) => {
                live += 1;
@@ -239,6 +252,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
             shard.live.fetch_sub(1, Ordering::Relaxed);
+            self.removed_one();
             removed += 1;
             if self.observing.load(Ordering::Relaxed) {
                self.notify(entry.key.as_str());
@@ -255,80 +269,75 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let Some(shard) = self.shards.get(shard_idx) else {
          return;
       };
-      let _lock = shard.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+      // Skip compaction if estimated tombstone count is low.
+      let live_hint = shard.live.load(Ordering::Relaxed);
+      let capacity_hint = shard.mask.load(Ordering::Relaxed) + 1;
+      let dead_hint = dead_estimate(shard.len.load(Ordering::Relaxed), live_hint);
+      if live_hint == 0 && dead_hint == 0 {
+         return;
+      }
+      if capacity_for(live_hint) >= capacity_hint && dead_hint < (capacity_hint / 4).max(16) {
+         return;
+      }
+
+      let _write_epoch = self.write_epoch();
+      let _lock = shard.grow_lock.lock();
       shard.insert_gate.fetch_or(GROWING, Ordering::AcqRel);
+      let mut spins: u32 = 0;
       while (shard.insert_gate.load(Ordering::Acquire) & !GROWING) != 0 {
-         std::hint::spin_loop();
+         spins += 1;
+         if spins <= 64 {
+            std::hint::spin_loop();
+         } else {
+            std::thread::yield_now();
+         }
       }
 
       let old_ptr = shard.table.load(Ordering::Acquire);
       let old_table = unsafe { &*old_ptr };
 
       let mut live_count: usize = 0;
-      for slot in old_table.slots().iter() {
-         let p = slot.load(Ordering::Acquire);
-         if !p.is_null() && state_occupied(&unsafe { &*p }.state, Ordering::Acquire) {
-            live_count += 1;
-         }
-      }
-
-      let new_cap = ((live_count * LOAD_DEN / LOAD_NUM) + 1)
-         .next_power_of_two()
-         .max(8);
-      if new_cap >= old_table.capacity() {
-         shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
-         return;
-      }
-
-      let new_table = SlotTable::<V>::new(new_cap);
+      let mut dead_count: usize = 0;
       for slot in old_table.slots().iter() {
          let p = slot.load(Ordering::Acquire);
          if p.is_null() {
             continue;
          }
-         let e = unsafe { &*p };
-         if !state_occupied(&e.state, Ordering::Acquire) {
-            unsafe { ebr::retire_raw(p.cast(), drop_raw_entry::<V>) };
-            continue;
-         }
-         let h = stored_hash(e.state.load(Ordering::Relaxed));
-         let mut i = (h as usize) & new_table.mask;
-         loop {
-            let new_slot = unsafe { new_table.slots().get_unchecked(i) };
-            if new_slot.load(Ordering::Relaxed).is_null() {
-               new_slot.store(p, h, Ordering::Relaxed);
-               break;
-            }
-            i = (i + 1) & new_table.mask;
+         if state_occupied(&unsafe { &*p }.state, Ordering::Acquire) {
+            live_count += 1;
+         } else {
+            dead_count += 1;
          }
       }
 
-      shard.len.store(live_count, Ordering::Relaxed);
-      let new_slots = new_table.slots;
-      let new_mask = new_table.mask;
-      let new_threshold = new_table.threshold;
-      let new_ptr = alloc_table(new_table);
-      shard.slots.store(new_slots, Ordering::Release);
-      shard.mask.store(new_mask, Ordering::Release);
-      shard.threshold.store(new_threshold, Ordering::Release);
-      let sf_ptr = shard.fast.load(Ordering::Relaxed);
-      if !sf_ptr.is_null() {
-         unsafe {
-            (*sf_ptr).slots.store(new_slots, Ordering::Release);
-            (*sf_ptr).mask.store(new_mask, Ordering::Release);
-         }
+      let target = capacity_for(live_count);
+      if target >= old_table.capacity() && dead_count < (old_table.capacity() / 4).max(16) {
+         shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
+         return;
       }
-      shard.table.store(new_ptr, Ordering::Release);
-      unsafe { ebr::retire_raw(old_ptr.cast(), drop_raw_table::<V>) };
+
+      // Shrink when sparse, otherwise rebuild at the same capacity to drop
+      // tombstones without increasing memory.
+      let new_cap = target.min(old_table.capacity());
+      shard.rebuild_to(old_ptr, new_cap);
       shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
    }
 
    pub fn clear(&self) {
+      let _write_epoch = self.write_epoch();
+      let mut retired = Vec::new();
+      let mut entries = 0usize;
       for shard in self.shards.iter() {
-         let _lock = shard.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+         let _lock = shard.grow_lock.lock();
          shard.insert_gate.fetch_or(GROWING, Ordering::AcqRel);
          while (shard.insert_gate.load(Ordering::Acquire) & !GROWING) != 0 {
             std::hint::spin_loop();
+         }
+         let occupied = shard.len.load(Ordering::Relaxed);
+         if occupied == 0 && shard.mask.load(Ordering::Relaxed) == shard.initial_capacity - 1 {
+            shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
+            continue;
          }
          let new_table = alloc_table(SlotTable::<V>::new(shard.initial_capacity));
          let old_ptr = shard.table.swap(new_table, Ordering::AcqRel);
@@ -341,19 +350,26 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          let sf_ptr = shard.fast.load(Ordering::Relaxed);
          if !sf_ptr.is_null() {
             unsafe {
-               (*sf_ptr).slots.store(new_slots, Ordering::Release);
-               (*sf_ptr).mask.store(new_mask, Ordering::Release);
+               (*sf_ptr).publish(new_slots, new_mask);
             }
          }
          shard.len.store(0, Ordering::Relaxed);
          if !old_ptr.is_null() {
-            unsafe { ebr::retire_raw(old_ptr.cast(), drop_raw_table_and_entries::<V>) };
+            retired.push(old_ptr);
+            entries = entries.saturating_add(occupied);
          }
          shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
+      }
+      if !retired.is_empty() {
+         // Every replaced table and its entries stay alive until readers of the last table quiesce.
+         unsafe {
+            ebr::retire_with(move || reclaim_cleared(retired, entries));
+         }
       }
       for shard in self.shards.iter() {
          shard.live.store(0, Ordering::Release);
       }
+      self.approx.store(0, Ordering::Release);
       if self.observing.load(Ordering::Relaxed)
          && let Some(o) = self.observer.get()
       {
@@ -430,6 +446,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn peek_slot(&self, shard: usize, slot: usize) -> Option<(String, V)> {
+      let _guard = ebr::pin();
       let s = &self.shards[shard];
       let t = s.table();
       if slot >= t.capacity {
@@ -441,12 +458,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let entry = unsafe { &*p };
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return None;
-      }
-      Some((entry.key.as_str().to_owned(), unsafe {
-         (*entry.value.get()).assume_init_ref().clone()
-      }))
+      let read = entry.read()?;
+      Some((entry.key.as_str().to_owned(), read.clone()))
    }
 
    pub fn peek_slot_with<R>(
@@ -455,6 +468,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       slot: usize,
       f: impl FnOnce(&str, &V) -> R,
    ) -> Option<R> {
+      let _guard = ebr::pin();
       let s = &self.shards[shard];
       let t = s.table();
       if slot >= t.capacity {
@@ -466,12 +480,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let entry = unsafe { &*p };
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return None;
-      }
-      Some(f(entry.key.as_str(), unsafe {
-         (*entry.value.get()).assume_init_ref()
-      }))
+      let read = entry.read()?;
+      Some(f(entry.key.as_str(), &read))
    }
 }
 

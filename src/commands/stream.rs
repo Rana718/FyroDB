@@ -77,6 +77,12 @@ pub fn xadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if field_parts.is_empty() || field_parts.len() % 2 != 0 {
       return resp::write_wrong_args(out, "xadd");
    }
+   let mut run_xadd =
+      |fields: &[(&str, &str)]| match store.xadd(key, id_str, fields, trim, nomkstream) {
+         Ok(Some(id)) => resp::write_bulk(out, &id),
+         Ok(None) => resp::write_nil(out),
+         Err(e) => resp::write_store_err(out, e),
+      };
    const STACK_FIELDS: usize = 16;
    let n_pairs = field_parts.len() / 2;
    if n_pairs <= STACK_FIELDS {
@@ -84,11 +90,7 @@ pub fn xadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       for (idx, c) in field_parts.as_chunks::<2>().0.iter().enumerate() {
          stack_fields[idx] = (c[0], c[1]);
       }
-      match store.xadd(key, id_str, &stack_fields[..n_pairs], trim, nomkstream) {
-         Ok(Some(id)) => resp::write_bulk(out, &id),
-         Ok(None) => resp::write_nil(out),
-         Err(e) => resp::write_store_err(out, e),
-      }
+      run_xadd(&stack_fields[..n_pairs]);
    } else {
       let fields: Vec<(&str, &str)> = field_parts
          .as_chunks::<2>()
@@ -96,11 +98,7 @@ pub fn xadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          .iter()
          .map(|c| (c[0], c[1]))
          .collect();
-      match store.xadd(key, id_str, &fields, trim, nomkstream) {
-         Ok(Some(id)) => resp::write_bulk(out, &id),
-         Ok(None) => resp::write_nil(out),
-         Err(e) => resp::write_store_err(out, e),
-      }
+      run_xadd(&fields);
    }
 }
 
@@ -132,9 +130,12 @@ fn parse_count(out: &mut Vec<u8>, rest: &[&str]) -> Option<usize> {
    Some(count)
 }
 
-pub fn xrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, key, start, end, rest @ ..] = parts else {
-      return resp::write_wrong_args(out, "xrange");
+fn stream_range_impl<F>(parts: &[&str], out: &mut Vec<u8>, cmd: &'static str, fetch: F)
+where
+   F: FnOnce(&str, &str, &str, usize) -> Result<Vec<StreamEntry>, &'static str>,
+{
+   let [_, key, a, b, rest @ ..] = parts else {
+      return resp::write_wrong_args(out, cmd);
    };
    let Some(count) = parse_count(out, rest) else {
       return;
@@ -142,22 +143,18 @@ pub fn xrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if rest.len() >= 2 && count == 0 {
       return resp::write_array_header(out, 0);
    }
-   let items = st!(out, store.xrange(key, start, end, count));
+   let items = st!(out, fetch(key, a, b, count));
    write_stream_entries(out, &items);
 }
 
+pub fn xrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   stream_range_impl(parts, out, "xrange", |k, s, e, c| store.xrange(k, s, e, c));
+}
+
 pub fn xrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, key, end, start, rest @ ..] = parts else {
-      return resp::write_wrong_args(out, "xrevrange");
-   };
-   let Some(count) = parse_count(out, rest) else {
-      return;
-   };
-   if rest.len() >= 2 && count == 0 {
-      return resp::write_array_header(out, 0);
-   }
-   let items = st!(out, store.xrevrange(key, end, start, count));
-   write_stream_entries(out, &items);
+   stream_range_impl(parts, out, "xrevrange", |k, e, s, c| {
+      store.xrevrange(k, e, s, c)
+   });
 }
 
 pub fn xtrim(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -267,13 +264,17 @@ pub fn xpending(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       resp::write_integer(out, n as i64);
       match bounds {
          Some((a, b)) => {
-            resp::write_bulk(out, &a.to_string());
-            resp::write_bulk(out, &b.to_string());
+            a.write_to_resp(out);
+            b.write_to_resp(out);
             resp::write_array_header(out, per.len());
             for (c, k) in per {
                resp::write_array_header(out, 2);
                resp::write_bulk(out, &c);
-               resp::write_bulk(out, &k.to_string());
+               let mut k_buf = [0u8; 20];
+               resp::write_bulk(
+                  out,
+                  crate::utils::int_format::write_u64_to(&mut k_buf, k as u64),
+               );
             }
          }
          None => {
@@ -315,7 +316,7 @@ pub fn xpending(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_array_header(out, rows.len());
    for p in rows {
       resp::write_array_header(out, 4);
-      resp::write_bulk(out, &p.id.to_string());
+      p.id.write_to_resp(out);
       resp::write_bulk(out, &p.consumer);
       resp::write_integer(out, p.idle as i64);
       resp::write_integer(out, p.deliveries as i64);
@@ -326,11 +327,11 @@ fn write_claimed(out: &mut Vec<u8>, items: &Claimed, justid: bool) {
    resp::write_array_header(out, items.len());
    for (id, fields) in items {
       if justid {
-         resp::write_bulk(out, &id.to_string());
+         id.write_to_resp(out);
          continue;
       }
       resp::write_array_header(out, 2);
-      resp::write_bulk(out, &id.to_string());
+      id.write_to_resp(out);
       match fields {
          Some(f) => write_fields(out, f),
          None => out.extend_from_slice(b"*-1\r\n"),
@@ -430,11 +431,11 @@ pub fn xautoclaim(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       store.xautoclaim(key, group, consumer, min_idle, start, count, justid)
    );
    resp::write_array_header(out, 3);
-   resp::write_bulk(out, &next.to_string());
+   next.write_to_resp(out);
    write_claimed(out, &items, justid);
    resp::write_array_header(out, deleted.len());
    for id in deleted {
-      resp::write_bulk(out, &id.to_string());
+      id.write_to_resp(out);
    }
 }
 
@@ -468,16 +469,13 @@ pub fn xinfo(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       resp::write_bulk(out, "radix-tree-nodes");
       resp::write_integer(out, i.nodes as i64);
       resp::write_bulk(out, "last-generated-id");
-      resp::write_bulk(out, &i.last_id.to_string());
+      i.last_id.write_to_resp(out);
       resp::write_bulk(out, "max-deleted-entry-id");
-      resp::write_bulk(out, &i.max_deleted.to_string());
+      i.max_deleted.write_to_resp(out);
       resp::write_bulk(out, "entries-added");
       resp::write_integer(out, i.entries_added as i64);
       resp::write_bulk(out, "recorded-first-entry-id");
-      resp::write_bulk(
-         out,
-         &i.first.as_ref().map_or("0-0".to_string(), |e| e.0.clone()),
-      );
+      resp::write_bulk(out, i.first.as_ref().map(|e| e.0.as_str()).unwrap_or("0-0"));
       resp::write_bulk(out, "groups");
       resp::write_integer(out, i.groups as i64);
       resp::write_bulk(out, "first-entry");
@@ -501,7 +499,7 @@ pub fn xinfo(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          resp::write_bulk(out, "pending");
          resp::write_integer(out, g.pending as i64);
          resp::write_bulk(out, "last-delivered-id");
-         resp::write_bulk(out, &g.last_delivered.to_string());
+         g.last_delivered.write_to_resp(out);
          resp::write_bulk(out, "entries-read");
          match g.entries_read {
             Some(v) => resp::write_integer(out, v as i64),

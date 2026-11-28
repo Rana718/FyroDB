@@ -1,6 +1,6 @@
 [package]
 name = "fyro-vector"
-version = "0.2.4"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "FyroDB vector engine: SIMD distance kernels, quantization, HNSW and exact (FLAT) search"
@@ -10,9 +10,9 @@ name = "fyro_vector"
 path = "src/lib.rs"
 
 [dependencies]
+arc-swap = "1.7"
 bytemuck = "1"
 parking_lot = "0.12"
-num_cpus = "1.17.0"
-crossbeam-queue = "0.3.13"
-crossbeam-utils = "0.8.22"
-libc = "0.2.186"
+num_cpus = "1.17"
+crossbeam-queue = "0.3"
+libc = "0.2"

@@ -14,8 +14,9 @@ pub(crate) struct FlatReq {
    q: Vec<f32>,
    k: usize,
    ready: AtomicBool,
-   result: Mutex<Option<Vec<(f32, usize)>>>,
+   result: std::cell::UnsafeCell<Option<Vec<(f32, usize)>>>,
 }
+unsafe impl Sync for FlatReq {}
 
 // Lock-free MPSC: CAS winner does the scan, others spin-yield on their ready flag.
 pub(crate) struct FlatBatch {
@@ -49,7 +50,45 @@ impl HnswGraph {
    }
 
    /// Re-scores approximate candidates using exact vectors from `fetch(id)`.
-   /// Returns the best `k` sorted by metric distance.
+   pub fn rerank_fast<F>(
+      &self,
+      q: &[f32],
+      cands: Vec<(f32, usize)>,
+      k: usize,
+      mut fetch: F,
+   ) -> Vec<(f32, usize)>
+   where
+      F: FnMut(usize, &mut [f32]) -> bool,
+   {
+      let mut scratch = vec![0.0f32; q.len()];
+      self.rerank_by_fn(cands, k, |id| {
+         if fetch(id, &mut scratch) {
+            Some(crate::distance::distance(self.metric, q, &scratch))
+         } else {
+            None
+         }
+      })
+   }
+
+   #[inline]
+   pub fn rerank_by_fn<F>(
+      &self,
+      cands: Vec<(f32, usize)>,
+      k: usize,
+      mut score: F,
+   ) -> Vec<(f32, usize)>
+   where
+      F: FnMut(usize) -> Option<f32>,
+   {
+      let mut out: Vec<(f32, usize)> = cands
+         .into_iter()
+         .filter_map(|(_, id)| score(id).map(|d| (d, id)))
+         .collect();
+      out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+      out.truncate(k);
+      out
+   }
+
    pub fn rerank(
       &self,
       q: &[f32],
@@ -57,15 +96,94 @@ impl HnswGraph {
       k: usize,
       fetch: &dyn Fn(usize) -> Option<Vec<f32>>,
    ) -> Vec<(f32, usize)> {
-      let mut out: Vec<(f32, usize)> = cands
-         .into_iter()
-         .filter_map(|(_, id)| {
-            fetch(id).map(|v| (crate::distance::distance(self.metric, q, &v), id))
-         })
-         .collect();
+      self.rerank_by(cands, k, &|id| {
+         fetch(id).map(|v| crate::distance::distance(self.metric, q, &v))
+      })
+   }
+
+   /// Scores candidates without requiring an owned vector per fetch.
+   pub fn rerank_by(
+      &self,
+      cands: Vec<(f32, usize)>,
+      k: usize,
+      score: &dyn Fn(usize) -> Option<f32>,
+   ) -> Vec<(f32, usize)> {
+      self.rerank_by_fn(cands, k, score)
+   }
+
+   /// `rerank_by` that scores as few candidates as it can. Candidates are
+   /// visited in order of a lower bound on their exact distance, and scoring
+   /// stops once the next bound exceeds the k-th exact distance found: no
+   /// remaining candidate can enter the top-`k`. The result equals
+   /// `rerank_by` over every candidate (up to the order of equal distances).
+   /// Graphs without bounds (f32, RaBitQ) score every candidate.
+   pub fn rerank_bounded(
+      &self,
+      q: &[f32],
+      cands: Vec<(f32, usize)>,
+      k: usize,
+      score: &dyn Fn(usize) -> Option<f32>,
+   ) -> Vec<(f32, usize)> {
+      if self.quant != Quant::Int8 || cands.len() <= k {
+         return self.rerank_by(cands, k, score);
+      }
+      let mut bounded = self.lower_bounds(q, &cands);
+      bounded.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+      // Max-heap of the k best exact distances so far.
+      let mut best: BinaryHeap<(Dist, usize)> = BinaryHeap::with_capacity(k + 1);
+      for (lower, id) in bounded {
+         if best.len() == k && best.peek().is_some_and(|top| lower > top.0.0) {
+            break;
+         }
+         let Some(d) = score(id) else { continue };
+         if best.len() < k {
+            best.push((Dist(d), id));
+         } else if best.peek().is_some_and(|top| d < top.0.0) {
+            best.pop();
+            best.push((Dist(d), id));
+         }
+      }
+      let mut out: Vec<(f32, usize)> = best.into_iter().map(|(Dist(d), id)| (d, id)).collect();
       out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-      out.truncate(k);
       out
+   }
+
+   /// (lower bound, id) per candidate; −∞ where no bound exists (an id that is
+   /// gone, or non-finite values), so those are always scored.
+   fn lower_bounds(&self, q: &[f32], cands: &[(f32, usize)]) -> Vec<(f32, usize)> {
+      let g = self.inner.read();
+      let enc = self.encode_query(q);
+      if q.len() != g.dims {
+         return cands
+            .iter()
+            .map(|&(_, id)| (f32::NEG_INFINITY, id))
+            .collect();
+      }
+      self.lower_bounds_with(&g, &enc, cands)
+   }
+
+   isa_dispatch!(fn lower_bounds_with => lower_bounds_gen(g: &Inner, enc: &QEnc, cands: &[(f32, usize)]) -> Vec<(f32, usize)>);
+
+   #[inline(always)]
+   fn lower_bounds_gen<K: Kernel>(
+      &self,
+      kern: K,
+      g: &Inner,
+      enc: &QEnc,
+      cands: &[(f32, usize)],
+   ) -> Vec<(f32, usize)> {
+      cands
+         .iter()
+         .map(|&(_, id)| {
+            let lower = (id < g.len && g.flag(id as u32) & F_DELETED == 0)
+               .then(|| {
+                  quant::int8_lower_bound(kern, self.metric, enc, g.payload(id as u32), g.dims)
+               })
+               .flatten()
+               .unwrap_or(f32::NEG_INFINITY);
+            (lower, id)
+         })
+         .collect()
    }
 
    /// Filtered graph search: traverses unfiltered graph while collecting only
@@ -292,9 +410,8 @@ impl HnswGraph {
       out: &mut Vec<(f32, u32)>,
    ) {
       out.clear();
-      // Small graphs: traversal overhead dominates — scan directly.
-      if g.len > 0 && g.len < 500 {
-         let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
+      if g.len < 500 || k >= self.len() {
+         let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k.min(g.len));
          for id in 0..g.len as u32 {
             if g.flag(id) & F_DELETED != 0 || !collect.accepts(g, id) {
                continue;
@@ -350,12 +467,12 @@ impl HnswGraph {
          q: q.to_vec(),
          k,
          ready: AtomicBool::new(false),
-         result: Mutex::new(None),
+         result: std::cell::UnsafeCell::new(None),
       });
       self.flat.queue.push(Arc::clone(&req));
       loop {
          if req.ready.load(Ordering::Acquire) {
-            return req.result.lock().take().unwrap_or_default();
+            return unsafe { (*req.result.get()).take().unwrap_or_default() };
          }
          // Try to become the scanner.
          if self
@@ -374,7 +491,7 @@ impl HnswGraph {
             if batch.is_empty() {
                self.flat.scanning.store(false, Ordering::Release);
                if req.ready.load(Ordering::Acquire) {
-                  return req.result.lock().take().unwrap_or_default();
+                  return unsafe { (*req.result.get()).take().unwrap_or_default() };
                }
                std::hint::spin_loop();
                continue;
@@ -384,7 +501,9 @@ impl HnswGraph {
                self.exact_batch(&g, &batch)
             };
             for (r, res) in batch.iter().zip(results) {
-               *r.result.lock() = Some(res);
+               unsafe {
+                  *r.result.get() = Some(res);
+               }
                r.ready.store(true, Ordering::Release);
             }
             self.flat.scanning.store(false, Ordering::Release);
@@ -394,7 +513,7 @@ impl HnswGraph {
                for _ in 0..32 {
                   std::hint::spin_loop();
                   if req.ready.load(Ordering::Acquire) {
-                     return req.result.lock().take().unwrap_or_default();
+                     return unsafe { (*req.result.get()).take().unwrap_or_default() };
                   }
                }
                std::thread::yield_now();
@@ -431,6 +550,9 @@ impl HnswGraph {
       } else {
          1
       };
+      if let Some(sketches) = self.sketch_queries(g, &queries, &valid, n) {
+         return self.exact_batch_sketched(g, &queries, &sketches, n, threads);
+      }
       let per = n.div_ceil(threads.max(1));
       type PartResults = Vec<Mutex<Vec<Vec<(f32, u32)>>>>;
       let parts: PartResults = (0..threads).map(|_| Mutex::new(Vec::new())).collect();
@@ -471,9 +593,6 @@ impl HnswGraph {
       lo: usize,
       hi: usize,
    ) -> Vec<Vec<(f32, u32)>> {
-      if self.quant == Quant::None && g.has_flat_int8() && (hi - lo) >= 2048 {
-         return self.scan_batch_two_pass(kern, g, queries, valid, lo, hi);
-      }
       let mut heaps: Vec<BinaryHeap<(Dist, u32)>> = queries
          .iter()
          .map(|(_, k)| BinaryHeap::with_capacity(k + 1))
@@ -539,6 +658,14 @@ impl HnswGraph {
       } else {
          1
       };
+      if let Some(Some(sq)) = self
+         .sketch_queries(g, &[(query, k)], &[true], n)
+         .map(|mut s| s.pop().flatten())
+      {
+         let out = self.exact_sketched(g, query, &sq, k, n, ids, threads);
+         BRUTE_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+         return out;
+      }
       let mut out: Vec<(f32, u32)> = if threads <= 1 {
          self.scan(g, query, k, 0, n, ids)
       } else {
@@ -574,13 +701,6 @@ impl HnswGraph {
       hi: usize,
       ids: Option<&[usize]>,
    ) -> Vec<(f32, u32)> {
-      let span = ids.map_or(hi - lo, |s| s.len());
-      if self.quant == Quant::None && g.has_flat_int8() && span >= 256 {
-         return match ids {
-            None => self.scan_two_pass(kern, g, q, k, lo, hi),
-            Some(id_slice) => self.scan_ids_two_pass(kern, g, q, k, &id_slice[lo..hi]),
-         };
-      }
       // Max-heap capped at k: the top is the current worst.
       let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
       let push = |heap: &mut BinaryHeap<(Dist, u32)>, id: u32| {
@@ -624,231 +744,215 @@ impl HnswGraph {
          .collect()
    }
 
-   /// Two-pass scan: first scan compact Int8 codes for top candidates,
-   /// then rerank against exact f32 vectors.
-   #[inline(always)]
-   fn scan_two_pass<K: Kernel>(
+   /// Sketch encodings for a batch of queries, when the graph keeps a sketch
+   /// and every valid query selects few enough rows for pruning to pay
+   /// (`k` at most an eighth of the scan). `None` takes the plain scan.
+   fn sketch_queries(
       &self,
-      kern: K,
-      g: &Inner,
-      q: Query,
-      k: usize,
-      lo: usize,
-      hi: usize,
-   ) -> Vec<(f32, u32)> {
-      let rerank_k = (k * 4).max(32).min(hi - lo);
-      let q_maxabs = q.v.iter().fold(0f32, |m, x| m.max(x.abs()));
-      let q_scale = if q_maxabs > 0.0 {
-         q_maxabs / 127.0
-      } else {
-         1.0
-      };
-      with_scratch(|sc| {
-         sc.q_int8.resize(q.v.len(), 0i8);
-         for (c, &x) in sc.q_int8.iter_mut().zip(q.v.iter()) {
-            *c = (x / q_scale).round().clamp(-127.0, 127.0) as i8;
-         }
-         let q_codes = &sc.q_int8[..q.v.len()];
-         let mut pre_heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(rerank_k + 1);
-         for id in lo..hi {
-            if id + 16 < hi {
-               g.prefetch_flat_int8((id + 16) as u32);
-            }
-            if g.flag(id as u32) & F_DELETED != 0 {
-               continue;
-            }
-            let stored = g.flat_int8_of(id as u32);
-            let dot = kern.dot_i8(q_codes, stored);
-            let approx = match self.metric {
-               DistanceMetric::Cosine => -(dot as f32 * q_scale * g.flat_scale(id as u32)),
-               DistanceMetric::Ip => -(dot as f32 * q_scale * g.flat_scale(id as u32)),
-               DistanceMetric::L2 => -(dot as f32 * q_scale * g.flat_scale(id as u32)),
-            };
-            let d = Dist(approx);
-            if pre_heap.len() < rerank_k {
-               pre_heap.push((d, id as u32));
-            } else if pre_heap.peek().is_some_and(|top| d < top.0) {
-               pre_heap.pop();
-               pre_heap.push((d, id as u32));
-            }
-         }
-         let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
-         for (_, id) in pre_heap.into_vec() {
-            g.prefetch(id);
-            let d = Dist(self.dist(kern, g, q, id));
-            if heap.len() < k {
-               heap.push((d, id));
-            } else if heap.peek().is_some_and(|top| d < top.0) {
-               heap.pop();
-               heap.push((d, id));
-            }
-         }
-         heap
-            .into_vec()
-            .into_iter()
-            .map(|(Dist(d), id)| (d, id))
-            .collect()
-      })
-   }
-
-   /// Two-pass batched scan: Int8 pre-filter for all queries in one arena sweep,
-   /// then per-query exact rerank of the shortlisted candidates.
-   #[allow(clippy::too_many_arguments)]
-   #[inline(always)]
-   fn scan_batch_two_pass<K: Kernel>(
-      &self,
-      kern: K,
       g: &Inner,
       queries: &[(Query, usize)],
       valid: &[bool],
-      lo: usize,
-      hi: usize,
-   ) -> Vec<Vec<(f32, u32)>> {
-      let nq = queries.len();
-      let rerank_ks: Vec<usize> = queries
+      n: usize,
+   ) -> Option<Vec<Option<sketch::SketchQuery>>> {
+      if g.sketch_words == 0 || self.quant != Quant::None {
+         return None;
+      }
+      queries
          .iter()
-         .map(|(_, k)| (k * 4).max(32).min(hi - lo))
-         .collect();
-      // Encode all query vectors to Int8 once.
-      let q_info: Vec<(Vec<i8>, f32)> = queries
-         .iter()
-         .zip(valid.iter())
-         .map(|((q, _), &v)| {
-            if !v {
-               return (Vec::new(), 0.0);
+         .zip(valid)
+         .map(|((q, k), &ok)| {
+            if !ok {
+               return Some(None);
             }
-            let q_maxabs = q.v.iter().fold(0f32, |m, x| m.max(x.abs()));
-            let q_scale = if q_maxabs > 0.0 {
-               q_maxabs / 127.0
-            } else {
-               1.0
-            };
-            let codes =
-               q.v.iter()
-                  .map(|&x| (x / q_scale).round().clamp(-127.0, 127.0) as i8)
-                  .collect();
-            (codes, q_scale)
+            if *k == 0 || k.saturating_mul(8) > n {
+               return None;
+            }
+            sketch::SketchQuery::new(self.metric, q.v, q.norm).map(Some)
          })
-         .collect();
-      // Pass 1: Int8 pre-filter — single pass over arena, all queries share each vector load.
-      let mut pre_heaps: Vec<BinaryHeap<(Dist, u32)>> = rerank_ks
-         .iter()
-         .map(|&rk| BinaryHeap::with_capacity(rk + 1))
-         .collect();
-      for id in lo..hi {
-         if id + 16 < hi {
-            g.prefetch_flat_int8((id + 16) as u32);
-         }
-         let id = id as u32;
-         if g.flag(id) & F_DELETED != 0 {
-            continue;
-         }
-         let stored = g.flat_int8_of(id);
-         let x_scale = g.flat_scale(id);
-         for i in 0..nq {
-            if !valid[i] {
-               continue;
-            }
-            let (ref q_codes, q_scale) = q_info[i];
-            let dot = kern.dot_i8(q_codes, stored);
-            let approx = Dist(-(dot as f32 * q_scale * x_scale));
-            let heap = &mut pre_heaps[i];
-            let rk = rerank_ks[i];
-            if heap.len() < rk {
-               heap.push((approx, id));
-            } else if heap.peek().is_some_and(|top| approx < top.0) {
-               heap.pop();
-               heap.push((approx, id));
-            }
+         .collect()
+   }
+
+   /// Exact top-`k` by pruned scan: bound every row from its sketch, then
+   /// score the survivors exactly. Same results as `scan`.
+   #[allow(clippy::too_many_arguments)]
+   fn exact_sketched(
+      &self,
+      g: &Inner,
+      query: Query,
+      sq: &sketch::SketchQuery,
+      k: usize,
+      n: usize,
+      ids: Option<&[usize]>,
+      threads: usize,
+   ) -> Vec<(f32, usize)> {
+      let parts: Vec<sketch::Partial> = if threads <= 1 {
+         vec![self.prune(g, sq, k, 0, n, ids)]
+      } else {
+         let per = n.div_ceil(threads);
+         let parts: Vec<Mutex<sketch::Partial>> = (0..threads)
+            .map(|_| Mutex::new(Default::default()))
+            .collect();
+         pool::global().parallel(threads, |t| {
+            let lo = (t * per).min(n);
+            let hi = ((t + 1) * per).min(n);
+            *parts[t].lock() = self.prune(g, sq, k, lo, hi, ids);
+         });
+         parts.into_iter().map(|p| p.into_inner()).collect()
+      };
+      let survivors = sketch::survivors(parts, k);
+      let mut out = self.refine_all(g, query, &survivors, threads);
+      out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+      out.truncate(k);
+      out.into_iter()
+         .map(|(d, id)| (self.report(d), id as usize))
+         .collect()
+   }
+
+   /// `exact_batch` by pruned scan: one pass over the sketch serves every
+   /// query in the batch.
+   fn exact_batch_sketched(
+      &self,
+      g: &Inner,
+      queries: &[(Query, usize)],
+      sketches: &[Option<sketch::SketchQuery>],
+      n: usize,
+      threads: usize,
+   ) -> Vec<Vec<(f32, usize)>> {
+      let ks: Vec<usize> = queries.iter().map(|(_, k)| *k).collect();
+      let threads = threads.max(1);
+      let per = n.div_ceil(threads);
+      let parts: Vec<Mutex<Vec<sketch::Partial>>> =
+         (0..threads).map(|_| Mutex::new(Vec::new())).collect();
+      pool::global().parallel(threads, |t| {
+         let lo = (t * per).min(n);
+         let hi = ((t + 1) * per).min(n);
+         *parts[t].lock() = self.prune_batch(g, sketches, &ks, lo, hi);
+      });
+      let mut per_query: Vec<Vec<sketch::Partial>> =
+         (0..queries.len()).map(|_| Vec::new()).collect();
+      for part in parts {
+         for (i, p) in part.into_inner().into_iter().enumerate() {
+            per_query[i].push(p);
          }
       }
-      // Pass 2: exact rerank per query.
-      pre_heaps
+      per_query
          .into_iter()
-         .zip(queries.iter().zip(valid.iter()))
-         .map(|(pre_heap, ((q, k), &v))| {
-            if !v {
+         .zip(queries)
+         .zip(sketches)
+         .map(|((parts, (query, k)), sq)| {
+            if sq.is_none() {
                return Vec::new();
             }
-            let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
-            for (_, id) in pre_heap.into_vec() {
-               g.prefetch(id);
-               let d = Dist(self.dist(kern, g, *q, id));
-               if heap.len() < *k {
-                  heap.push((d, id));
-               } else if heap.peek().is_some_and(|top| d < top.0) {
-                  heap.pop();
-                  heap.push((d, id));
-               }
-            }
-            heap
-               .into_vec()
-               .into_iter()
-               .map(|(Dist(d), id)| (d, id))
+            let survivors = sketch::survivors(parts, *k);
+            let mut out = self.refine_all(g, *query, &survivors, threads);
+            out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            out.truncate(*k);
+            out.into_iter()
+               .map(|(d, id)| (self.report(d), id as usize))
                .collect()
          })
          .collect()
    }
 
-   /// Two-pass scan over an explicit id subset: Int8 pre-filter then exact rerank.
+   /// Exact distances of `ids`, split across the pool when there are many.
+   fn refine_all(&self, g: &Inner, query: Query, ids: &[u32], threads: usize) -> Vec<(f32, u32)> {
+      const PARALLEL_REFINE_MIN: usize = 4096;
+      if threads <= 1 || ids.len() < PARALLEL_REFINE_MIN {
+         return self.refine(g, query, ids);
+      }
+      let per = ids.len().div_ceil(threads);
+      let parts: Vec<Mutex<Vec<(f32, u32)>>> =
+         (0..threads).map(|_| Mutex::new(Vec::new())).collect();
+      pool::global().parallel(threads, |t| {
+         let lo = (t * per).min(ids.len());
+         let hi = ((t + 1) * per).min(ids.len());
+         *parts[t].lock() = self.refine(g, query, &ids[lo..hi]);
+      });
+      parts.into_iter().flat_map(|p| p.into_inner()).collect()
+   }
+
+   isa_dispatch!(fn refine => refine_gen(g: &Inner, q: Query, ids: &[u32]) -> Vec<(f32, u32)>);
+
    #[inline(always)]
-   fn scan_ids_two_pass<K: Kernel>(
+   fn refine_gen<K: Kernel>(&self, kern: K, g: &Inner, q: Query, ids: &[u32]) -> Vec<(f32, u32)> {
+      ids.iter()
+         .enumerate()
+         .map(|(i, &id)| {
+            if let Some(&next) = ids.get(i + 2) {
+               g.prefetch(next);
+            }
+            (self.dist(kern, g, q, id), id)
+         })
+         .collect()
+   }
+
+   isa_dispatch!(fn prune => prune_gen(g: &Inner, sq: &sketch::SketchQuery, k: usize, lo: usize, hi: usize, ids: Option<&[usize]>) -> sketch::Partial);
+
+   #[allow(clippy::too_many_arguments)]
+   #[inline(always)]
+   fn prune_gen<K: Kernel>(
       &self,
       kern: K,
       g: &Inner,
-      q: Query,
+      sq: &sketch::SketchQuery,
       k: usize,
-      ids: &[usize],
-   ) -> Vec<(f32, u32)> {
-      let rerank_k = (k * 4).max(32).min(ids.len());
-      let q_maxabs = q.v.iter().fold(0f32, |m, x| m.max(x.abs()));
-      let q_scale = if q_maxabs > 0.0 {
-         q_maxabs / 127.0
-      } else {
-         1.0
+      lo: usize,
+      hi: usize,
+      ids: Option<&[usize]>,
+   ) -> sketch::Partial {
+      let mut pruner = sketch::Pruner::new(k);
+      let mut offer = |id: u32| {
+         if g.flag(id) & F_DELETED == 0 {
+            pruner.offer(
+               id,
+               sketch::bounds(kern, self.metric, sq, g.sketch_of(id), g.dims),
+            );
+         }
       };
-      with_scratch(|sc| {
-         sc.q_int8.resize(q.v.len(), 0i8);
-         for (c, &x) in sc.q_int8.iter_mut().zip(q.v.iter()) {
-            *c = (x / q_scale).round().clamp(-127.0, 127.0) as i8;
-         }
-         let q_codes = &sc.q_int8[..q.v.len()];
-         let mut pre_heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(rerank_k + 1);
-         for (i, &id) in ids.iter().enumerate() {
-            if id >= g.len || g.flag(id as u32) & F_DELETED != 0 {
-               continue;
-            }
-            if let Some(&next) = ids.get(i + 16)
-               && next < g.len
-            {
-               g.prefetch_flat_int8(next as u32);
-            }
-            let stored = g.flat_int8_of(id as u32);
-            let dot = kern.dot_i8(q_codes, stored);
-            let approx = Dist(-(dot as f32 * q_scale * g.flat_scale(id as u32)));
-            if pre_heap.len() < rerank_k {
-               pre_heap.push((approx, id as u32));
-            } else if pre_heap.peek().is_some_and(|top| approx < top.0) {
-               pre_heap.pop();
-               pre_heap.push((approx, id as u32));
+      match ids {
+         None => (lo..hi).for_each(|id| offer(id as u32)),
+         Some(ids) => {
+            for (i, &id) in ids[lo..hi].iter().enumerate() {
+               if let Some(&next) = ids.get(lo + i + 4)
+                  && next < g.len
+               {
+                  g.prefetch_sketch(next as u32);
+               }
+               if id < g.len {
+                  offer(id as u32);
+               }
             }
          }
-         let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
-         for (_, id) in pre_heap.into_vec() {
-            g.prefetch(id);
-            let d = Dist(self.dist(kern, g, q, id));
-            if heap.len() < k {
-               heap.push((d, id));
-            } else if heap.peek().is_some_and(|top| d < top.0) {
-               heap.pop();
-               heap.push((d, id));
+      }
+      pruner.finish()
+   }
+
+   isa_dispatch!(fn prune_batch => prune_batch_gen(g: &Inner, sketches: &[Option<sketch::SketchQuery>], ks: &[usize], lo: usize, hi: usize) -> Vec<sketch::Partial>);
+
+   #[inline(always)]
+   fn prune_batch_gen<K: Kernel>(
+      &self,
+      kern: K,
+      g: &Inner,
+      sketches: &[Option<sketch::SketchQuery>],
+      ks: &[usize],
+      lo: usize,
+      hi: usize,
+   ) -> Vec<sketch::Partial> {
+      let mut pruners: Vec<sketch::Pruner> = ks.iter().map(|&k| sketch::Pruner::new(k)).collect();
+      for id in lo..hi {
+         let id = id as u32;
+         if g.flag(id) & F_DELETED != 0 {
+            continue;
+         }
+         // The row stays in L1 while every query in the batch scores it.
+         let row = g.sketch_of(id);
+         for (pruner, sq) in pruners.iter_mut().zip(sketches) {
+            if let Some(sq) = sq {
+               pruner.offer(id, sketch::bounds(kern, self.metric, sq, row, g.dims));
             }
          }
-         heap
-            .into_vec()
-            .into_iter()
-            .map(|(Dist(d), id)| (d, id))
-            .collect()
-      })
+      }
+      pruners.into_iter().map(sketch::Pruner::finish).collect()
    }
 }

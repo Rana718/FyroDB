@@ -24,19 +24,20 @@ impl TtlCounters {
 
    #[inline(always)]
    pub(super) fn stripe(&self) -> usize {
-      #[cfg(target_os = "linux")]
-      {
-         let cpu = unsafe { libc::sched_getcpu() };
-         if cpu < 0 {
-            0
-         } else {
-            cpu as usize % self.adds.len()
+      thread_local! {
+         static STRIPE_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+      }
+      STRIPE_IDX.with(|cell| {
+         let mut idx = cell.get();
+         if idx == usize::MAX {
+            // A unique index per thread. The CPU number sampled once at
+            // thread start let unpinned workers share a stripe permanently.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            idx = NEXT.fetch_add(1, Ordering::Relaxed);
+            cell.set(idx);
          }
-      }
-      #[cfg(not(target_os = "linux"))]
-      {
-         0
-      }
+         idx & (self.adds.len() - 1)
+      })
    }
 
    #[inline]
@@ -55,7 +56,7 @@ impl TtlCounters {
       self
          .adds
          .iter()
-         .map(|stripe| stripe.load(Ordering::Acquire))
+         .map(|stripe| stripe.load(Ordering::Relaxed))
          .fold(0u64, u64::wrapping_add)
    }
 
@@ -63,7 +64,7 @@ impl TtlCounters {
       self
          .removes
          .iter()
-         .map(|stripe| stripe.load(Ordering::Acquire))
+         .map(|stripe| stripe.load(Ordering::Relaxed))
          .fold(0u64, u64::wrapping_add)
    }
 

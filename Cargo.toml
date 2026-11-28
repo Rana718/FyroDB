@@ -1,11 +1,19 @@
 [package]
 name = "fyro_db"
-version = "0.2.4"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
+autobins = false
 
 [workspace]
-members = [".", "crates/customhash", "crates/rust-zmalloc", "crates/fyro-vector"]
+members = [
+    ".",
+    "crates/customhash",
+    "crates/rust-zmalloc",
+    "crates/fyro-vector",
+    "crates/fyro-dbcache",
+]
+default-members = ["."]
 
 
 [profile.dev]
@@ -27,57 +35,101 @@ overflow-checks = false
 [dependencies]
 customhash = { path = "crates/customhash" }
 fyro-vector = { path = "crates/fyro-vector" }
+fyro-dbcache = { path = "crates/fyro-dbcache" }
 rust-zmalloc = { path = "crates/rust-zmalloc" }
-num_cpus = "1.17.0"
-socket2 = { version = "0.6.5", features = ["all"] }
-mio = { version = "1.2.2", features = ["net", "os-poll"] }
-loom = { version = "0.7", optional = true }
+
+libc = "0.2"
+mio = { version = "1.2", features = ["net", "os-poll"] }
+num_cpus = "1.17"
+socket2 = { version = "0.6", features = ["all"] }
+
+arc-swap = "1.9"
+smallvec = { version = "1.16", features = ["union"] }
+crossbeam-queue = "0.3"
+crossbeam-utils = "0.8"
+foldhash = "0.2"
+parking_lot = "0.12"
 shuttle = { version = "0.9", optional = true }
 turmoil = { version = "0.7", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "net", "time", "io-util"], optional = true }
-memchr = "2.8.3"
-libc = "0.2.186"
-crossbeam-queue = "0.3.13"
-crossbeam-utils = "0.8.22"
-foldhash = "0.2.0"
-parking_lot = { version = "0.12", features = ["arc_lock"] }
+
 bytemuck = "1"
+memchr = "2.8"
+
+mlua = { version = "0.12.2", features = ["lua54", "vendored", "serde"] }
+ryu = "1.0.23"
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+
 io-uring = { version = "0.7", optional = true }
 pprof = { version = "0.15", optional = true, default-features = false, features = ["frame-pointer"] }
+
+[dev-dependencies]
+loom = "0.7.3"
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1.12"
+
+[[test]]
+name = "verus_safety_invariants"
+path = "tests/verus_safety_invariants.rs"
 
 [[bin]]
 name = "fyro_db"
 path = "src/main.rs"
 
-[[bin]]
-name = "without_tcp"
-path = "src/bin/without_tcp.rs"
-required-features = ["bench-tools"]
-
-[[bin]]
-name = "tcp_proto_bench"
-path = "src/bin/tcp_proto_bench.rs"
-required-features = ["bench-tools"]
-
 [features]
 io-uring = ["dep:io-uring"]
 profiling = ["dep:pprof"]
 bench-tools = []
-loom = ["dep:loom"]
+unix-sockets = []
+unix = ["unix-sockets"]
+unix-socket = ["unix-sockets"]
+# Test-harness features (loom dep is a non-optional dev-dependency; the
+# feature only drives the cfg gate in tests/loom_protocols.rs).
+loom = []
 shuttle = ["dep:shuttle"]
 turmoil = ["dep:turmoil", "dep:tokio"]
-
-[dev-dependencies]
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
-proptest = "1.12"
 
 [[bench]]
 name = "core"
 harness = false
+test = false
 
 [[bench]]
 name = "cluster_perf"
 harness = false
+test = false
+
+[[bench]]
+name = "hashmap_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "without_tcp"
+harness = false
+test = false
+
+[[bench]]
+name = "tcp_proto_bench"
+harness = false
+required-features = ["bench-tools"]
+test = false
+
+[[bench]]
+name = "pg_cache_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "bench_all_v"
+harness = false
+test = false
+
+[[bench]]
+name = "script_bench"
+harness = false
+test = false
 
 [[bench]]
 name = "commands"

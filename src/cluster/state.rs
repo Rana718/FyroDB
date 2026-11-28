@@ -1,21 +1,26 @@
+use arc_swap::ArcSwap;
+use parking_lot::{Mutex, RwLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use super::{FailureReport, FailureTracker};
 
+struct PublishedTopology {
+   topology: Arc<super::Topology>,
+   routing: Arc<super::RoutingTable>,
+}
+
 #[derive(Clone)]
 pub struct ClusterState {
    failures: Arc<Mutex<FailureTracker>>,
-   topology: Arc<RwLock<Arc<super::Topology>>>,
-   /// Published under the same write lock so table and node list never
-   /// disagree across generations.
-   routing: Arc<RwLock<Arc<super::RoutingTable>>>,
-   /// Enables snapshot revalidation with one relaxed load instead of the
-   /// RwLock + Arc clone per command.
+   published: Arc<RwLock<PublishedTopology>>,
    version: Arc<AtomicU64>,
-   migrations: Arc<Mutex<std::collections::HashMap<u16, String>>>,
-   imports: Arc<Mutex<std::collections::HashMap<u16, String>>>,
+   /// Epoch of the installed topology, readable without the lock: every
+   /// outbound bus frame is stamped with it.
+   epoch: Arc<AtomicU64>,
+   migrations: Arc<ArcSwap<std::collections::HashMap<u16, String>>>,
+   imports: Arc<ArcSwap<std::collections::HashMap<u16, String>>>,
    has_imports: Arc<AtomicBool>,
    has_migrations: Arc<AtomicBool>,
 }
@@ -31,24 +36,42 @@ impl ClusterState {
 
    fn build(quorum: usize, retention: Duration, topology: super::Topology) -> Self {
       let routing = super::RoutingTable::build(&topology);
+      let epoch = topology.epoch;
       Self {
          failures: Arc::new(Mutex::new(FailureTracker::new(quorum, retention))),
-         topology: Arc::new(RwLock::new(Arc::new(topology))),
-         routing: Arc::new(RwLock::new(Arc::new(routing))),
+         published: Arc::new(RwLock::new(PublishedTopology {
+            topology: Arc::new(topology),
+            routing: Arc::new(routing),
+         })),
          version: Arc::new(AtomicU64::new(1)),
-         migrations: Arc::new(Mutex::new(std::collections::HashMap::new())),
-         imports: Arc::new(Mutex::new(std::collections::HashMap::new())),
+         epoch: Arc::new(AtomicU64::new(epoch)),
+         migrations: Arc::new(ArcSwap::default()),
+         imports: Arc::new(ArcSwap::default()),
          has_imports: Arc::new(AtomicBool::new(false)),
          has_migrations: Arc::new(AtomicBool::new(false)),
       }
    }
 
    pub fn topology(&self) -> super::Topology {
-      self.topology.read().unwrap().as_ref().clone()
+      self.topology_arc().as_ref().clone()
    }
 
    pub fn topology_arc(&self) -> Arc<super::Topology> {
-      Arc::clone(&*self.topology.read().unwrap())
+      Arc::clone(&self.published.read().topology)
+   }
+
+   pub fn topology_and_routing_arc(&self) -> (Arc<super::Topology>, Arc<super::RoutingTable>) {
+      let snapshot = self.published.read();
+      (
+         Arc::clone(&snapshot.topology),
+         Arc::clone(&snapshot.routing),
+      )
+   }
+
+   /// Epoch of the currently installed topology.
+   #[inline]
+   pub fn epoch(&self) -> u64 {
+      self.epoch.load(Ordering::Acquire)
    }
 
    /// Version of the currently installed topology.
@@ -66,18 +89,18 @@ impl ClusterState {
       if self.version.load(Ordering::Acquire) == cached {
          return None;
       }
-      let topology = self.topology.read().unwrap();
-      let routing = self.routing.read().unwrap();
-      let version = self.version.load(Ordering::Acquire);
-      Some((version, Arc::clone(&topology), Arc::clone(&routing)))
+      let snapshot = self.published.read();
+      Some((
+         self.topology_version(),
+         Arc::clone(&snapshot.topology),
+         Arc::clone(&snapshot.routing),
+      ))
    }
 
-   /// Publish a topology and advance the version so cached readers refresh.
-   fn install_topology(&self, topology: Arc<super::Topology>) {
-      let routing = Arc::new(super::RoutingTable::build(&topology));
-      let mut guard = self.topology.write().unwrap();
-      *self.routing.write().unwrap() = routing;
-      *guard = topology;
+   fn install_topology(&self, snapshot: &mut PublishedTopology, topology: Arc<super::Topology>) {
+      snapshot.routing = Arc::new(super::RoutingTable::build(&topology));
+      self.epoch.store(topology.epoch, Ordering::Release);
+      snapshot.topology = topology;
       self.version.fetch_add(1, Ordering::Release);
    }
 
@@ -85,33 +108,38 @@ impl ClusterState {
       if target.is_empty() || target.len() > 256 {
          return false;
       }
-      let topology = self.topology();
+      let snapshot = self.published.write();
+      let topology = &snapshot.topology;
       if topology.owner(slot).is_none() || !topology.nodes.iter().any(|node| node.id == target) {
          return false;
       }
-      self.migrations.lock().unwrap().insert(slot.value(), target);
+      let mut map = self.migrations.load_full();
+      Arc::make_mut(&mut map).insert(slot.value(), target);
+      self.migrations.store(map);
       self.has_migrations.store(true, Ordering::Release);
       true
    }
 
    pub fn finish_slot_migration(&self, slot: super::Slot) {
-      let mut guard = self.migrations.lock().unwrap();
-      guard.remove(&slot.value());
-      if guard.is_empty() {
+      let _update = self.published.write();
+      self.clear_migration(slot);
+   }
+
+   fn clear_migration(&self, slot: super::Slot) {
+      let mut map = self.migrations.load_full();
+      let map_mut = Arc::make_mut(&mut map);
+      map_mut.remove(&slot.value());
+      let empty = map_mut.is_empty();
+      self.migrations.store(map);
+      if empty {
          self.has_migrations.store(false, Ordering::Release);
       }
    }
 
    pub fn commit_slot_migration(&self, slot: super::Slot) -> Option<super::Topology> {
-      let target = {
-         let mut guard = self.migrations.lock().unwrap();
-         let t = guard.remove(&slot.value())?;
-         if guard.is_empty() {
-            self.has_migrations.store(false, Ordering::Release);
-         }
-         t
-      };
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let target = self.migrations.load().get(&slot.value()).cloned()?;
+      let mut topology = snapshot.topology.as_ref().clone();
       let source_index = topology.nodes.iter().position(|node| {
          node.role == super::NodeRole::Primary
             && node.slots.iter().any(|range| range.contains(slot))
@@ -126,7 +154,8 @@ impl ClusterState {
       topology.epoch = topology.epoch.saturating_add(1);
       topology.nodes[source_index].epoch = topology.epoch;
       topology.nodes[target_index].epoch = topology.epoch;
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
+      self.clear_migration(slot);
       Some(topology)
    }
 
@@ -134,22 +163,29 @@ impl ClusterState {
       if !self.has_migrations.load(Ordering::Acquire) {
          return None;
       }
-      self.migrations.lock().unwrap().get(&slot.value()).cloned()
+      self.migrations.load().get(&slot.value()).cloned()
    }
 
    pub fn begin_slot_import(&self, slot: super::Slot, source: String) -> bool {
       if source.is_empty() || source.len() > 256 {
          return false;
       }
-      self.imports.lock().unwrap().insert(slot.value(), source);
+      let _update = self.published.write();
+      let mut map = self.imports.load_full();
+      Arc::make_mut(&mut map).insert(slot.value(), source);
+      self.imports.store(map);
       self.has_imports.store(true, Ordering::Release);
       true
    }
 
    pub fn finish_slot_import(&self, slot: super::Slot) {
-      let mut guard = self.imports.lock().unwrap();
-      guard.remove(&slot.value());
-      if guard.is_empty() {
+      let _update = self.published.write();
+      let mut map = self.imports.load_full();
+      let map_mut = Arc::make_mut(&mut map);
+      map_mut.remove(&slot.value());
+      let empty = map_mut.is_empty();
+      self.imports.store(map);
+      if empty {
          self.has_imports.store(false, Ordering::Release);
       }
    }
@@ -158,39 +194,52 @@ impl ClusterState {
       if !self.has_imports.load(Ordering::Acquire) {
          return false;
       }
-      self.imports.lock().unwrap().contains_key(&slot.value())
+      self.imports.load().contains_key(&slot.value())
    }
 
    pub fn import_source(&self, slot: super::Slot) -> Option<String> {
       if !self.has_imports.load(Ordering::Acquire) {
          return None;
       }
-      self.imports.lock().unwrap().get(&slot.value()).cloned()
+      self.imports.load().get(&slot.value()).cloned()
    }
 
+   /// Installs a topology learned from a peer or from disk. A newer epoch
+   /// replaces ours; a different table at the same epoch means two nodes
+   /// changed it concurrently, so both versions are merged (see
+   /// `Topology::merge_concurrent`) instead of leaving the nodes split.
+   /// Returns whether the installed topology changed.
    pub fn replace_topology(&self, topology: super::Topology) -> bool {
-      let mut current = self.topology.write().unwrap();
-      if topology.epoch <= current.epoch || !topology.is_valid() {
+      if !topology.is_valid() {
          return false;
       }
-      let routing = Arc::new(super::RoutingTable::build(&topology));
-      *self.routing.write().unwrap() = routing;
-      *current = Arc::new(topology);
-      // Bumped under the write lock rather than via `install_topology`, which
-      // would deadlock on the guard held for the epoch comparison.
-      self.version.fetch_add(1, Ordering::Release);
+      let mut snapshot = self.published.write();
+      let current = snapshot.topology.as_ref();
+      let next = if topology.epoch > current.epoch {
+         topology
+      } else if topology.epoch == current.epoch && topology.nodes != current.nodes {
+         let merged = super::Topology::merge_concurrent(current, &topology);
+         if !merged.is_valid() {
+            return false;
+         }
+         merged
+      } else {
+         return false;
+      };
+      self.install_topology(&mut snapshot, Arc::new(next));
       true
    }
 
    /// Promote the best replica for a quorum-confirmed failed primary.
    /// The replica with the greatest node epoch wins; ties are deterministic.
    pub fn promote_replica(&self, failed_id: &str, epoch: u64) -> Option<super::Topology> {
-      let failures = self.failures.lock().unwrap();
+      let failures = self.failures.lock();
       if failures.report_count(failed_id, epoch) < failures.quorum() {
          return None;
       }
       drop(failures);
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       if topology.epoch != epoch {
          return None;
       }
@@ -219,22 +268,23 @@ impl ClusterState {
       topology.nodes[replica_index].slots = slots;
       topology.nodes[replica_index].epoch = next_epoch;
       topology.epoch = next_epoch;
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
    }
 
    pub fn record_failure(&self, report: FailureReport) -> bool {
-      self.failures.lock().unwrap().report(report)
+      self.failures.lock().report(report)
    }
 
    pub fn failure_report_count(&self, target_id: &str, epoch: u64) -> usize {
-      self.failures.lock().unwrap().report_count(target_id, epoch)
+      self.failures.lock().report_count(target_id, epoch)
    }
 
    /// SETSLOT NODE must also land on non-source nodes; the old add_slots
    /// fallback caused MOVED loops. None if target unknown or already owner.
    pub fn assign_slot(&self, slot: super::Slot, target: &str) -> Option<super::Topology> {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       let target_index = topology.nodes.iter().position(|node| node.id == target)?;
       if topology.nodes[target_index]
          .slots
@@ -259,28 +309,33 @@ impl ClusterState {
       target_node.slots.sort_by_key(|range| range.start.value());
       compact_ranges(&mut target_node.slots);
       target_node.epoch = epoch;
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
    }
 
    /// Add a new node to the topology (CLUSTER MEET).
    /// Returns the updated topology on success, None if node already exists.
    pub fn meet_node(&self, node: super::NodeInfo) -> Option<super::Topology> {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       if topology.nodes.iter().any(|n| n.id == node.id) {
          return None;
       }
       topology.epoch = topology.epoch.saturating_add(1);
+      let mut node = node;
+      // Stamped with the change's epoch, so a concurrent merge keeps it.
+      node.epoch = topology.epoch;
       topology.nodes.push(node);
       let new_topo = Arc::new(topology.clone());
-      self.install_topology(new_topo);
+      self.install_topology(&mut snapshot, new_topo);
       Some(topology)
    }
 
    /// Assign slots to a node (CLUSTER ADDSLOTS).
    /// Returns updated topology, or None if node not found or slots already owned.
    pub fn add_slots(&self, node_id: &str, slots: &[super::Slot]) -> Option<super::Topology> {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       for &slot in slots {
          if topology
@@ -298,41 +353,48 @@ impl ClusterState {
       compact_ranges(&mut topology.nodes[idx].slots);
       topology.epoch = topology.epoch.saturating_add(1);
       topology.nodes[idx].epoch = topology.epoch;
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
    }
 
    /// Remove slots from a node (CLUSTER DELSLOTS).
    pub fn del_slots(&self, node_id: &str, slots: &[super::Slot]) -> Option<super::Topology> {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       for &slot in slots {
          remove_slot(&mut topology.nodes[idx].slots, slot);
       }
       topology.epoch = topology.epoch.saturating_add(1);
       topology.nodes[idx].epoch = topology.epoch;
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
    }
 
    /// Remove a node from the topology (CLUSTER FORGET).
    pub fn forget_node(&self, node_id: &str) -> Option<super::Topology> {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       topology.nodes.remove(idx);
       topology.epoch = topology.epoch.saturating_add(1);
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
    }
 
    /// Reset this node's slot assignments (CLUSTER RESET HARD/SOFT).
    pub fn reset_slots(&self, node_id: &str) -> super::Topology {
-      let mut topology = self.topology.write().unwrap().as_ref().clone();
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
+      topology.epoch = topology.epoch.saturating_add(1);
+      let epoch = topology.epoch;
       if let Some(node) = topology.nodes.iter_mut().find(|n| n.id == node_id) {
          node.slots.clear();
+         // Stamped so a concurrent merge prefers this (empty) entry over an
+         // older one that still lists the released slots.
+         node.epoch = epoch;
       }
-      topology.epoch = topology.epoch.saturating_add(1);
-      self.install_topology(Arc::new(topology.clone()));
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       topology
    }
 }
@@ -429,6 +491,196 @@ mod tests {
       assert_eq!(state.migrating_target(Slot(42)).as_deref(), Some("r"));
       state.finish_slot_migration(Slot(42));
       assert!(state.migrating_target(Slot(42)).is_none());
+   }
+
+   #[test]
+   fn concurrent_slot_assignments_publish_matching_owner_tables() {
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), topology());
+      std::thread::scope(|scope| {
+         for start in [0, 32] {
+            let state = &state;
+            scope.spawn(move || {
+               for n in start..start + 32 {
+                  assert!(state.assign_slot(Slot(n), "r").is_some());
+                  let (_, topology, routing) = state.topology_if_newer(0).unwrap();
+                  for slot in [Slot(0), Slot(32), Slot(n)] {
+                     let owner = routing.owner_index(slot).unwrap();
+                     assert_eq!(topology.nodes[owner].id, topology.owner(slot).unwrap().id);
+                  }
+               }
+            });
+         }
+      });
+      let topology = state.topology();
+      assert!((0..64).all(|n| topology.owner(Slot(n)).unwrap().id == "r"));
+   }
+
+   #[test]
+   fn removing_and_restoring_slot_boundaries_preserves_the_live_route_table() {
+      for cut in [0, 1, 8192, 16382, 16383] {
+         let state = ClusterState::with_topology(2, Duration::from_secs(30), topology());
+         for target in ["r", "p"] {
+            state.assign_slot(Slot(cut), target).unwrap();
+            let (topology, routing) = state.topology_and_routing_arc();
+            for key_slot in 0..crate::cluster::HASH_SLOTS {
+               let slot = Slot(key_slot);
+               let id = if key_slot == cut { target } else { "p" };
+               assert_eq!(topology.owner(slot).unwrap().id, id);
+               assert_eq!(topology.nodes[routing.owner_index(slot).unwrap()].id, id);
+            }
+         }
+         assert_eq!(
+            state.topology().nodes[0].slots,
+            [SlotRange::new(Slot(0), Slot(16383)).unwrap()]
+         );
+      }
+   }
+
+   #[test]
+   fn a_concurrent_change_at_the_same_epoch_is_merged_not_ignored() {
+      let node = |id: &str, ranges: &[(u16, u16)]| NodeInfo {
+         id: id.into(),
+         address: format!("{id}:8000"),
+         cluster_address: format!("{id}:18000"),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: ranges
+            .iter()
+            .map(|&(start, end)| SlotRange::new(Slot(start), Slot(end)).unwrap())
+            .collect(),
+      };
+      let base = Topology::new(
+         1,
+         vec![node("p", &[(0, 16383)]), node("q", &[]), node("r", &[])],
+      );
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), base.clone());
+      // This node hands slot 100 to q while another node hands slot 7 to r.
+      let local = state.assign_slot(Slot(100), "q").unwrap();
+      let remote = ClusterState::with_topology(2, Duration::from_secs(30), base)
+         .assign_slot(Slot(7), "r")
+         .unwrap();
+      assert_eq!(local.epoch, remote.epoch);
+
+      assert!(
+         state.replace_topology(remote.clone()),
+         "same epoch, different table"
+      );
+      let merged = state.topology();
+      assert_eq!(merged.epoch, local.epoch + 1);
+      assert_eq!(state.epoch(), merged.epoch);
+      assert_eq!(merged.owner(Slot(100)).unwrap().id, "q");
+      assert_eq!(merged.owner(Slot(7)).unwrap().id, "r");
+      assert_eq!(merged.owner(Slot(8)).unwrap().id, "p");
+      assert!(merged.is_complete());
+      assert!(
+         !state.replace_topology(merged.clone()),
+         "re-delivery is a no-op"
+      );
+
+      // The other node merges the same pair and lands on the same table.
+      let other = ClusterState::with_topology(2, Duration::from_secs(30), remote);
+      assert!(other.replace_topology(local));
+      assert_eq!(other.topology(), merged);
+   }
+
+   fn three_primaries() -> Topology {
+      let node = |id: &str, ranges: &[(u16, u16)]| NodeInfo {
+         id: id.into(),
+         address: format!("{id}:8000"),
+         cluster_address: format!("{id}:18000"),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: ranges
+            .iter()
+            .map(|&(start, end)| SlotRange::new(Slot(start), Slot(end)).unwrap())
+            .collect(),
+      };
+      Topology::new(
+         1,
+         vec![
+            node("p", &[(0, 9999)]),
+            node("q", &[(10000, 16000)]),
+            node("x", &[]),
+         ],
+      )
+   }
+
+   /// Applies `left` on one node and `right` on another from the same start,
+   /// then lets the first node learn the second's version.
+   fn race(left: impl Fn(&ClusterState), right: impl Fn(&ClusterState)) -> Topology {
+      let a = ClusterState::with_topology(2, Duration::from_secs(30), three_primaries());
+      let b = ClusterState::with_topology(2, Duration::from_secs(30), three_primaries());
+      left(&a);
+      right(&b);
+      assert_eq!(
+         a.topology().epoch,
+         b.topology().epoch,
+         "a concurrent change"
+      );
+      assert!(a.replace_topology(b.topology()));
+      // Order independence: merging the other way gives the same table.
+      let c = ClusterState::with_topology(2, Duration::from_secs(30), three_primaries());
+      right(&c);
+      let mut left_view = three_primaries();
+      let d = ClusterState::with_topology(2, Duration::from_secs(30), left_view.clone());
+      left(&d);
+      left_view = d.topology();
+      assert!(c.replace_topology(left_view));
+      assert_eq!(a.topology(), c.topology());
+      a.topology()
+   }
+
+   #[test]
+   fn a_concurrent_merge_keeps_a_forget() {
+      let merged = race(
+         |s| assert!(s.forget_node("x").is_some()),
+         |s| assert!(s.add_slots("q", &[Slot(16001)]).is_some()),
+      );
+      assert!(
+         !merged.nodes.iter().any(|n| n.id == "x"),
+         "forgotten node came back"
+      );
+      assert_eq!(merged.owner(Slot(16001)).unwrap().id, "q");
+   }
+
+   #[test]
+   fn a_concurrent_merge_keeps_a_meet_and_a_delslots() {
+      let newcomer = NodeInfo {
+         id: "y".into(),
+         address: "y:8000".into(),
+         cluster_address: "y:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 0,
+         slots: Vec::new(),
+      };
+      let merged = race(
+         |s| assert!(s.meet_node(newcomer.clone()).is_some()),
+         |s| assert!(s.del_slots("p", &[Slot(5)]).is_some()),
+      );
+      assert!(
+         merged.nodes.iter().any(|n| n.id == "y"),
+         "a node met concurrently is kept"
+      );
+      assert!(merged.owner(Slot(5)).is_none(), "released slot came back");
+      assert_eq!(merged.owner(Slot(6)).unwrap().id, "p");
+   }
+
+   #[test]
+   fn a_concurrent_merge_keeps_a_reset() {
+      let merged = race(
+         |s| {
+            s.reset_slots("q");
+         },
+         |s| assert!(s.add_slots("x", &[Slot(16100)]).is_some()),
+      );
+      assert!(
+         merged.owner(Slot(10000)).is_none(),
+         "reset node's slots came back"
+      );
+      assert_eq!(merged.owner(Slot(16100)).unwrap().id, "x");
    }
 
    #[test]

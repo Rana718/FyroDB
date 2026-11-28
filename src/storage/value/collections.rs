@@ -1,7 +1,33 @@
 use super::small_str::SmallStr;
-use foldhash::{HashMap, HashMapExt, HashSet};
+use foldhash::{HashMap, HashSet};
 
 pub(crate) const COMPACT_THRESHOLD: usize = 128;
+
+#[cfg(test)]
+mod allocation_tests {
+   use super::*;
+
+   #[test]
+   fn hash_overwrites_reuse_heap_values_and_preserve_clones() {
+      for fields in [3, COMPACT_THRESHOLD + 1] {
+         let mut hash = HashInner::new();
+         for i in 0..fields {
+            assert!(hash.insert_bytes(&format!("field:{i}"), &[b'a'; 256]));
+         }
+         let snapshot = hash.clone();
+         let ptr = hash.get("field:0").unwrap().as_bytes().as_ptr();
+         assert!(!hash.insert_bytes("field:0", &[255; 256]));
+         assert_eq!(hash.get("field:0").unwrap().as_bytes().as_ptr(), ptr);
+         assert_eq!(hash.get("field:0").unwrap().as_bytes(), &[255; 256]);
+         assert_eq!(snapshot.get("field:0").unwrap().as_bytes(), &[b'a'; 256]);
+         assert!(!hash.insert_ref("field:0", "short"));
+         assert_eq!(hash.get("field:0").unwrap().as_str(), "short");
+         assert!(hash.insert_ref("new", "value"));
+         assert_eq!(hash.len(), fields + 1);
+         assert_eq!(hash.get("field:1").unwrap().as_bytes(), &[b'a'; 256]);
+      }
+   }
+}
 
 #[derive(Clone)]
 pub enum HashInner {
@@ -18,18 +44,68 @@ pub enum SetInner {
 
 #[inline]
 fn compact_find(v: &[SmallStr], field: &str) -> Result<usize, usize> {
+   let target = field.as_bytes();
    let n = v.len() / 2;
+   if n <= 4 {
+      for i in (0..n * 2).step_by(2) {
+         let f = unsafe { v.get_unchecked(i).as_bytes() };
+         if f == target {
+            return Ok(i / 2);
+         }
+         if f > target {
+            return Err(i / 2);
+         }
+      }
+      return Err(n);
+   }
    let mut lo = 0usize;
    let mut hi = n;
    while lo < hi {
       let mid = lo + (hi - lo) / 2;
-      match v[mid * 2].as_str().cmp(field) {
+      match unsafe { v.get_unchecked(mid * 2).as_bytes().cmp(target) } {
          std::cmp::Ordering::Less => lo = mid + 1,
          std::cmp::Ordering::Equal => return Ok(mid),
          std::cmp::Ordering::Greater => hi = mid,
       }
    }
    Err(lo)
+}
+
+#[inline]
+fn compact_insert_pair(v: &mut Vec<SmallStr>, pair_idx: usize, key: SmallStr, val: SmallStr) {
+   let idx = pair_idx * 2;
+   let old_len = v.len();
+   if idx >= old_len {
+      v.push(key);
+      v.push(val);
+      return;
+   }
+   v.reserve(2);
+   unsafe {
+      let p = v.as_mut_ptr();
+      std::ptr::copy(p.add(idx), p.add(idx + 2), old_len - idx);
+      std::ptr::write(p.add(idx), key);
+      std::ptr::write(p.add(idx + 1), val);
+      v.set_len(old_len + 2);
+   }
+}
+
+#[inline]
+fn compact_remove_pair(v: &mut Vec<SmallStr>, pair_idx: usize) -> SmallStr {
+   let idx = pair_idx * 2;
+   let old_len = v.len();
+   debug_assert!(idx + 1 < old_len);
+   unsafe {
+      let p = v.as_mut_ptr();
+      std::ptr::drop_in_place(p.add(idx));
+      let val = std::ptr::read(p.add(idx + 1));
+      let count = old_len - (idx + 2);
+      if count > 0 {
+         std::ptr::copy(p.add(idx + 2), p.add(idx), count);
+      }
+      v.set_len(old_len - 2);
+      val
+   }
 }
 
 impl Default for HashInner {
@@ -41,7 +117,19 @@ impl Default for HashInner {
 impl HashInner {
    #[inline]
    pub fn new() -> Self {
-      Self::Compact(Vec::new())
+      Self::Compact(Vec::with_capacity(16))
+   }
+
+   #[inline]
+   pub fn with_capacity(field_count: usize) -> Self {
+      if field_count <= COMPACT_THRESHOLD {
+         Self::Compact(Vec::with_capacity(field_count * 2))
+      } else {
+         Self::Full(Box::new(HashMap::with_capacity_and_hasher(
+            field_count,
+            Default::default(),
+         )))
+      }
    }
 
    #[inline]
@@ -53,6 +141,14 @@ impl HashInner {
    }
 
    #[inline]
+   pub fn get_mut(&mut self, field: &str) -> Option<&mut SmallStr> {
+      match self {
+         Self::Compact(v) => compact_find(v, field).ok().map(|i| &mut v[i * 2 + 1]),
+         Self::Full(m) => m.get_mut(field),
+      }
+   }
+
+   #[inline]
    pub fn insert(&mut self, field: String, value: String) -> bool {
       self.insert_small(SmallStr::from_string(field), SmallStr::from_string(value))
    }
@@ -60,12 +156,36 @@ impl HashInner {
    /// One scan finds-or-inserts; overwrites avoid two String temporaries.
    #[inline]
    pub fn insert_ref(&mut self, field: &str, value: &str) -> bool {
-      self.insert_field(field, SmallStr::new(value))
+      self.insert_bytes(field, value.as_bytes())
    }
 
    #[inline]
    pub fn insert_bytes(&mut self, field: &str, value: &[u8]) -> bool {
-      self.insert_field(field, SmallStr::from_slice(value))
+      match self {
+         Self::Compact(v) => match compact_find(v, field) {
+            Ok(i) => {
+               v[i * 2 + 1].overwrite_bytes(value);
+               false
+            }
+            Err(i) => {
+               compact_insert_pair(v, i, SmallStr::new(field), SmallStr::from_slice(value));
+               if v.len() / 2 > COMPACT_THRESHOLD {
+                  self.promote_hash();
+               }
+               true
+            }
+         },
+         Self::Full(m) => match m.get_mut(field) {
+            Some(slot) => {
+               slot.overwrite_bytes(value);
+               false
+            }
+            None => {
+               m.insert(SmallStr::new(field), SmallStr::from_slice(value));
+               true
+            }
+         },
+      }
    }
 
    pub fn insert_field(&mut self, field: &str, value: SmallStr) -> bool {
@@ -76,9 +196,7 @@ impl HashInner {
                false
             }
             Err(pos) => {
-               let idx = pos * 2;
-               v.insert(idx, SmallStr::new(field));
-               v.insert(idx + 1, value);
+               compact_insert_pair(v, pos, SmallStr::new(field), value);
                if v.len() / 2 > COMPACT_THRESHOLD {
                   self.promote_hash();
                }
@@ -106,9 +224,7 @@ impl HashInner {
                false
             }
             Err(pos) => {
-               let idx = pos * 2;
-               v.insert(idx, field);
-               v.insert(idx + 1, value);
+               compact_insert_pair(v, pos, field, value);
                if v.len() / 2 > COMPACT_THRESHOLD {
                   self.promote_hash();
                }
@@ -121,13 +237,15 @@ impl HashInner {
 
    #[inline]
    pub fn remove(&mut self, field: &str) -> Option<String> {
+      self.remove_small(field).map(SmallStr::into_string)
+   }
+
+   pub fn remove_small(&mut self, field: &str) -> Option<SmallStr> {
       match self {
          Self::Compact(v) => match compact_find(v, field) {
             Ok(pair_idx) => {
-               let idx = pair_idx * 2;
-               v.remove(idx);
-               let val = v.remove(idx).into_string();
-               if v.capacity() > v.len().saturating_mul(2).max(8) {
+               let val = compact_remove_pair(v, pair_idx);
+               if v.capacity() / 2 > v.len().max(4) {
                   v.shrink_to_fit();
                }
                Some(val)
@@ -135,7 +253,7 @@ impl HashInner {
             Err(_) => None,
          },
          Self::Full(m) => {
-            let out = m.remove(field).map(|s| s.into_string());
+            let out = m.remove(field);
             if m.len() <= COMPACT_THRESHOLD / 2 {
                self.demote_hash();
             }
@@ -185,13 +303,11 @@ impl HashInner {
 
    fn promote_hash(&mut self) {
       if let Self::Compact(v) = self {
-         let mut map = HashMap::with_capacity(v.len() / 2);
-         let mut i = 0;
-         while i < v.len() {
-            let val = std::mem::take(&mut v[i + 1]);
-            let key = std::mem::take(&mut v[i]);
+         let mut map = HashMap::with_capacity_and_hasher(v.len() / 2, Default::default());
+         let old_v = std::mem::take(v);
+         let mut it = old_v.into_iter();
+         while let (Some(key), Some(val)) = (it.next(), it.next()) {
             map.insert(key, val);
-            i += 2;
          }
          *self = Self::Full(Box::new(map));
       }
@@ -203,7 +319,7 @@ impl HashInner {
          return;
       }
       let mut pairs: Vec<(SmallStr, SmallStr)> = std::mem::take(m).into_iter().collect();
-      pairs.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+      pairs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
       let mut v = Vec::with_capacity(pairs.len() * 2);
       for (k, val) in pairs {
          v.push(k);
@@ -247,6 +363,20 @@ impl SetInner {
       Self::Integers(Vec::new())
    }
 
+   #[inline]
+   pub fn with_capacity(cap: usize) -> Self {
+      Self::Integers(Vec::with_capacity(cap))
+   }
+
+   #[inline]
+   pub fn reserve(&mut self, additional: usize) {
+      match self {
+         Self::Integers(v) => v.reserve(additional),
+         Self::Compact(v) => v.reserve(additional),
+         Self::Full(s) => s.reserve(additional),
+      }
+   }
+
    pub fn from_strings(values: impl IntoIterator<Item = String>) -> Self {
       let mut set = Self::new();
       for value in values {
@@ -270,6 +400,15 @@ impl SetInner {
       match self {
          Self::Integers(v) => {
             if let Some(n) = canonical_i64(member.as_str()) {
+               if let Some(&last) = v.last() {
+                  if n > last {
+                     v.push(n);
+                     return true;
+                  }
+                  if n == last {
+                     return false;
+                  }
+               }
                match v.binary_search(&n) {
                   Ok(_) => false,
                   Err(pos) => {
@@ -279,23 +418,39 @@ impl SetInner {
                }
             } else {
                let mut strings = Vec::with_capacity(v.len() + 1);
-               strings.extend(v.drain(..).map(|n| SmallStr::from_string(n.to_string())));
+               strings.extend(v.drain(..).map(SmallStr::from_int));
                strings.push(member);
-               strings.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+               strings.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
                *self = Self::Compact(strings);
                true
             }
          }
-         Self::Compact(v) => match v.binary_search_by(|m| m.as_str().cmp(member.as_str())) {
-            Ok(_) => false,
-            Err(pos) => {
-               v.insert(pos, member);
-               if v.len() > COMPACT_THRESHOLD {
-                  self.promote_set();
+         Self::Compact(v) => {
+            let m_bytes = member.as_bytes();
+            if let Some(last) = v.last() {
+               let last_bytes = last.as_bytes();
+               if m_bytes > last_bytes {
+                  v.push(member);
+                  if v.len() > COMPACT_THRESHOLD {
+                     self.promote_set();
+                  }
+                  return true;
                }
-               true
+               if m_bytes == last_bytes {
+                  return false;
+               }
             }
-         },
+            match v.binary_search_by(|m| m.as_bytes().cmp(m_bytes)) {
+               Ok(_) => false,
+               Err(pos) => {
+                  v.insert(pos, member);
+                  if v.len() > COMPACT_THRESHOLD {
+                     self.promote_set();
+                  }
+                  true
+               }
+            }
+         }
          Self::Full(s) => s.insert(member),
       }
    }
@@ -310,16 +465,19 @@ impl SetInner {
                true
             })
             .unwrap_or(false),
-         Self::Compact(v) => match v.binary_search_by(|m| m.as_str().cmp(member)) {
-            Ok(pos) => {
-               v.remove(pos);
-               if v.capacity() > v.len().saturating_mul(2).max(8) {
-                  v.shrink_to_fit();
+         Self::Compact(v) => {
+            let m_bytes = member.as_bytes();
+            match v.binary_search_by(|m| m.as_bytes().cmp(m_bytes)) {
+               Ok(pos) => {
+                  v.remove(pos);
+                  if v.capacity() > v.len().saturating_mul(2).max(8) {
+                     v.shrink_to_fit();
+                  }
+                  true
                }
-               true
+               Err(_) => false,
             }
-            Err(_) => false,
-         },
+         }
          Self::Full(s) => {
             let removed = s.remove(member);
             if s.len() <= COMPACT_THRESHOLD / 2 {
@@ -331,10 +489,39 @@ impl SetInner {
    }
 
    #[inline]
+   pub fn pop_small(&mut self) -> Option<SmallStr> {
+      match self {
+         Self::Integers(v) => v.pop().map(SmallStr::from_int),
+         Self::Compact(v) => v.pop(),
+         Self::Full(s) => {
+            let item = s.iter().next().cloned()?;
+            s.remove(&item);
+            if s.len() <= COMPACT_THRESHOLD / 2 {
+               self.demote_set();
+            }
+            Some(item)
+         }
+      }
+   }
+
+   #[inline]
    pub fn contains(&self, member: &str) -> bool {
       match self {
-         Self::Integers(v) => canonical_i64(member).is_some_and(|n| v.binary_search(&n).is_ok()),
-         Self::Compact(v) => v.binary_search_by(|m| m.as_str().cmp(member)).is_ok(),
+         Self::Integers(v) => canonical_i64(member).is_some_and(|n| {
+            if v.len() <= 8 {
+               v.contains(&n)
+            } else {
+               v.binary_search(&n).is_ok()
+            }
+         }),
+         Self::Compact(v) => {
+            let m_bytes = member.as_bytes();
+            if v.len() <= 8 {
+               v.iter().any(|m| m.as_bytes() == m_bytes)
+            } else {
+               v.binary_search_by(|m| m.as_bytes().cmp(m_bytes)).is_ok()
+            }
+         }
          Self::Full(s) => s.contains(member),
       }
    }
@@ -378,7 +565,7 @@ impl SetInner {
          return;
       }
       let mut v: Vec<SmallStr> = std::mem::take(s).into_iter().collect();
-      v.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+      v.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
       *self = Self::Compact(v);
    }
 }
@@ -408,7 +595,14 @@ pub enum SetMemberRef<'a> {
 
 impl SetMemberRef<'_> {
    pub fn len(self) -> usize {
-      self.to_string().len()
+      match self {
+         Self::String(s) => s.len(),
+         Self::Integer(n) => match n {
+            0 => 1,
+            1.. => n.ilog10() as usize + 1,
+            _ => n.unsigned_abs().ilog10() as usize + 2,
+         },
+      }
    }
    pub fn is_empty(self) -> bool {
       self.len() == 0
@@ -416,7 +610,15 @@ impl SetMemberRef<'_> {
    pub fn matches(self, value: &str) -> bool {
       match self {
          Self::Integer(n) => canonical_i64(value) == Some(n),
-         Self::String(s) => s.as_str() == value,
+         Self::String(s) => s.as_bytes() == value.as_bytes(),
+      }
+   }
+
+   #[inline]
+   pub fn to_small_str(self) -> SmallStr {
+      match self {
+         Self::Integer(n) => SmallStr::from_int(n),
+         Self::String(s) => (*s).clone(),
       }
    }
 
@@ -424,10 +626,10 @@ impl SetMemberRef<'_> {
    /// a stack buffer so no String temporary is needed.
    pub fn write_bulk_to(self, out: &mut Vec<u8>) {
       match self {
-         Self::String(s) => crate::utils::resp::write_bulk(out, s.as_str()),
+         Self::String(s) => s.write_resp(out),
          Self::Integer(n) => {
             let mut buf = [0u8; 20];
-            let s = crate::storage::value::write_int_to(&mut buf, n);
+            let s = crate::utils::int_format::write_i64_to(&mut buf, n);
             crate::utils::resp::write_bulk(out, s);
          }
       }
@@ -443,7 +645,21 @@ impl std::fmt::Display for SetMemberRef<'_> {
    }
 }
 
+#[inline(always)]
 pub fn canonical_i64(value: &str) -> Option<i64> {
-   let n = value.parse::<i64>().ok()?;
-   (n.to_string() == value).then_some(n)
+   let bytes = value.as_bytes();
+   if bytes.is_empty() {
+      return None;
+   }
+   let b0 = bytes[0];
+   if !b0.is_ascii_digit() && b0 != b'-' {
+      return None;
+   }
+   if b0 == b'0' && bytes.len() > 1 {
+      return None;
+   }
+   if bytes.len() >= 2 && b0 == b'-' && bytes[1] == b'0' {
+      return None;
+   }
+   value.parse::<i64>().ok()
 }

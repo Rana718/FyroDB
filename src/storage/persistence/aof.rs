@@ -24,6 +24,10 @@ const KIND_SET: u8 = 0;
 const KIND_DEL: u8 = 1;
 const KIND_FLUSH: u8 = 2;
 const FLUSH_BYTES: usize = 64 * 1024;
+/// Bit 31 of the record length marks CRC'd records; old (uncrc'd) files
+/// never set it, so both formats replay from the same directory.
+const LEN_CRC_FLAG: u32 = 0x8000_0000;
+const MAX_BODY_LEN: u32 = 512 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fsync {
@@ -64,6 +68,12 @@ pub fn get() -> Option<&'static Aof> {
    AOF.get()
 }
 
+/// True once an AOF open or write has failed since startup; surfaced via
+/// INFO so silent durability loss is visible to operators.
+pub fn failed() -> bool {
+   AOF.get().is_some_and(|a| a.failed())
+}
+
 fn file_name(epoch: u64, id: usize) -> String {
    format!("aof-{epoch:08}-{id:04}.log")
 }
@@ -74,7 +84,12 @@ fn parse_name(name: &str) -> Option<(u64, String)> {
    Some((epoch.parse().ok()?, id.to_string()))
 }
 
+#[cfg(test)]
 fn encode(buf: &mut Vec<u8>, seq: u64, key: &str, value: Option<&[u8]>) {
+   encode_bytes(buf, seq, key.as_bytes(), value)
+}
+
+fn encode_bytes(buf: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) {
    encode_kind(
       buf,
       seq,
@@ -84,23 +99,90 @@ fn encode(buf: &mut Vec<u8>, seq: u64, key: &str, value: Option<&[u8]>) {
    );
 }
 
-fn encode_kind(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &str, value: Option<&[u8]>) {
+fn encode_kind(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: Option<&[u8]>) {
    let body = 8 + 1 + 4 + key.len() + value.map_or(0, <[u8]>::len);
-   buf.extend_from_slice(&(body as u32).to_le_bytes());
+   // The length field counts everything after it: body + trailing CRC.
+   buf.extend_from_slice(&(((body + 4) as u32) | LEN_CRC_FLAG).to_le_bytes());
+   let body_at = buf.len();
    buf.extend_from_slice(&seq.to_le_bytes());
    buf.push(kind);
    buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-   buf.extend_from_slice(key.as_bytes());
+   buf.extend_from_slice(key);
    if let Some(v) = value {
       buf.extend_from_slice(v);
    }
+   let crc = crc32_ieee(&buf[body_at..]);
+   buf.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// Slice-by-8 accelerated CRC-32 (IEEE 802.3).
+fn crc32_ieee(data: &[u8]) -> u32 {
+   static TABLE: std::sync::LazyLock<[[u32; 256]; 8]> = std::sync::LazyLock::new(|| {
+      let mut table = [[0u32; 256]; 8];
+      let mut i = 0;
+      while i < 256 {
+         let mut c = i as u32;
+         let mut k = 0;
+         while k < 8 {
+            c = if c & 1 != 0 {
+               0xEDB8_8320 ^ (c >> 1)
+            } else {
+               c >> 1
+            };
+            k += 1;
+         }
+         table[0][i] = c;
+         i += 1;
+      }
+      let mut j = 1;
+      while j < 8 {
+         let mut i = 0;
+         while i < 256 {
+            let prev = table[j - 1][i];
+            table[j][i] = (prev >> 8) ^ table[0][(prev & 0xFF) as usize];
+            i += 1;
+         }
+         j += 1;
+      }
+      table
+   });
+   let table = &*TABLE;
+   let mut crc = 0xFFFF_FFFFu32;
+   #[allow(clippy::chunks_exact_to_as_chunks)]
+   let mut chunks = data.chunks_exact(8);
+   for chunk in chunks.by_ref() {
+      let w1 = u32::from_le_bytes(chunk[..4].try_into().unwrap()) ^ crc;
+      let w2 = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+      crc = table[7][(w1 & 0xFF) as usize]
+         ^ table[6][((w1 >> 8) & 0xFF) as usize]
+         ^ table[5][((w1 >> 16) & 0xFF) as usize]
+         ^ table[4][(w1 >> 24) as usize]
+         ^ table[3][(w2 & 0xFF) as usize]
+         ^ table[2][((w2 >> 8) & 0xFF) as usize]
+         ^ table[1][((w2 >> 16) & 0xFF) as usize]
+         ^ table[0][(w2 >> 24) as usize];
+   }
+   for &b in chunks.remainder() {
+      crc = table[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+   }
+   crc ^ 0xFFFF_FFFF
 }
 
 struct Record {
    seq: u64,
    kind: u8,
-   key: String,
-   value: Option<Vec<u8>>,
+   body: Vec<u8>,
+   key_end: usize,
+}
+
+impl Record {
+   fn key(&self) -> &str {
+      std::str::from_utf8(&self.body[13..self.key_end]).expect("validated AOF key")
+   }
+
+   fn value(&self) -> Option<&[u8]> {
+      (self.kind == KIND_SET).then(|| &self.body[self.key_end..])
+   }
 }
 
 fn read_record(r: &mut impl Read) -> io::Result<Option<Record>> {
@@ -110,33 +192,50 @@ fn read_record(r: &mut impl Read) -> io::Result<Option<Record>> {
       Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
       Err(e) => return Err(e),
    }
-   let len = u32::from_le_bytes(len) as usize;
-   if !(13..=(512 << 20)).contains(&len) {
+   let raw_len = u32::from_le_bytes(len);
+   let has_crc = raw_len & LEN_CRC_FLAG != 0;
+   let len = (raw_len & !LEN_CRC_FLAG) as usize;
+   let min_body = if has_crc { 13 + 4 } else { 13 };
+   if !(min_body..=(MAX_BODY_LEN as usize)).contains(&len) {
       return Ok(None);
    }
    let mut body = vec![0u8; len];
-   if r.read_exact(&mut body).is_err() {
-      return Ok(None);
+   if let Err(error) = r.read_exact(&mut body) {
+      return if error.kind() == io::ErrorKind::UnexpectedEof {
+         Ok(None)
+      } else {
+         Err(error)
+      };
    }
+   let payload_len = if has_crc { len - 4 } else { len };
+   if has_crc {
+      let stored = u32::from_le_bytes(body[payload_len..].try_into().unwrap());
+      if crc32_ieee(&body[..payload_len]) != stored {
+         // Corruption mid-file: records after this point cannot be trusted.
+         // Loudly stop here rather than silently truncating the rest.
+         eprintln!(
+            "[aof] record checksum mismatch at sequence {} — stopping replay of this file",
+            u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]))
+         );
+         return Ok(None);
+      }
+   }
+   body.truncate(payload_len);
    let seq = u64::from_le_bytes(body[0..8].try_into().unwrap());
    let kind = body[8];
    let klen = u32::from_le_bytes(body[9..13].try_into().unwrap()) as usize;
-   if 13 + klen > len {
+   if klen > payload_len - 13 || !matches!(kind, KIND_SET | KIND_DEL | KIND_FLUSH) {
       return Ok(None);
    }
-   let Ok(key) = String::from_utf8(body[13..13 + klen].to_vec()) else {
+   let key_end = 13 + klen;
+   if std::str::from_utf8(&body[13..key_end]).is_err() {
       return Ok(None);
-   };
-   let value = match kind {
-      KIND_SET => Some(body[13 + klen..].to_vec()),
-      KIND_DEL | KIND_FLUSH => None,
-      _ => return Ok(None),
-   };
+   }
    Ok(Some(Record {
       seq,
       kind,
-      key,
-      value,
+      body,
+      key_end,
    }))
 }
 
@@ -217,14 +316,14 @@ pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
          applied += 1;
          return Ok(());
       }
-      match rec.value {
+      match rec.value() {
          Some(bytes) => {
-            if let Ok(v) = decode_single_value(&bytes) {
-               store.data.insert(rec.key, v);
+            if let Ok(v) = decode_single_value(bytes) {
+               store.data.insert_str(rec.key(), v);
             }
          }
          None => {
-            store.data.remove(&rec.key);
+            store.data.remove(rec.key());
          }
       }
       applied += 1;
@@ -300,39 +399,102 @@ impl Aof {
                if !self.failed.swap(true, Ordering::Relaxed) {
                   eprintln!("[aof] open {}: {e}", path.display());
                }
+               // Buffer stays intact; the next flush retries the open.
                return;
             }
          }
       }
       let f = w.file.as_mut().expect("file");
-      if let Err(e) = f.write_all(&w.buf)
-         && !self.failed.swap(true, Ordering::Relaxed)
-      {
-         eprintln!("[aof] write: {e}");
+      if let Err(e) = f.write_all(&w.buf) {
+         if !self.failed.swap(true, Ordering::Relaxed) {
+            eprintln!("[aof] write: {e} — records buffered for retry");
+         }
+         // Keep the buffer: the next write_out retries the full batch.
+         return;
       }
       w.buf.clear();
       if self.fsync == Fsync::Always {
-         let _ = f.sync_data();
+         self.sync_file(f);
       }
    }
 
-   pub fn record(&self, key: &str, read: impl FnOnce() -> Option<Vec<u8>>) {
-      let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-      let encoded = read();
-      let w = self.local();
-      let mut w = w.lock();
-      encode(&mut w.buf, seq, key, encoded.as_deref());
-      if w.buf.len() >= FLUSH_BYTES || self.fsync == Fsync::Always {
-         self.write_out(&mut w);
+   fn sync_file(&self, file: &File) {
+      if let Err(error) = file.sync_data()
+         && !self.failed.swap(true, Ordering::Relaxed)
+      {
+         eprintln!("[aof] sync failed: {error}");
       }
+   }
+
+   /// Run `f` on this thread's writer without cloning its `Arc`.
+   #[inline]
+   fn with_local<R>(&self, f: impl FnOnce(&mut Writer) -> R) -> R {
+      let cached = LOCAL.with(|l| l.borrow().as_ref().map(Arc::as_ptr));
+      match cached {
+         // SAFETY: the thread-local keeps its `Arc` alive for the thread's
+         // lifetime, and `writers` holds another strong reference.
+         Some(ptr) => f(&mut unsafe { &*ptr }.lock()),
+         None => f(&mut self.local().lock()),
+      }
+   }
+
+   #[inline]
+   fn finish_record(&self, w: &mut Writer) {
+      if w.buf.len() >= FLUSH_BYTES || self.fsync == Fsync::Always {
+         self.write_out(w);
+      }
+   }
+
+   /// Record a captured value. The sequence number is taken here, so the
+   /// caller must hold whatever keeps `encoded` current (the entry read
+   /// guard) until this returns; see `Store::record_current_value_bytes`.
+   pub fn record_encoded(&self, key: &str, encoded: Option<&[u8]>) {
+      self.record_encoded_bytes(key.as_bytes(), encoded)
+   }
+
+   /// Bytes-key variant of `record_encoded`.
+   pub fn record_encoded_bytes(&self, key: &[u8], encoded: Option<&[u8]>) {
+      self.with_local(|w| {
+         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+         encode_bytes(&mut w.buf, seq, key, encoded);
+         self.finish_record(w);
+      });
+   }
+
+   /// Take a sequence number now and write its record later with
+   /// `record_reserved_bytes` on the same thread. Unused numbers leave gaps,
+   /// which replay tolerates (it merges by sequence).
+   #[inline]
+   pub fn reserve_seq(&self) -> u64 {
+      self.seq.fetch_add(1, Ordering::AcqRel)
+   }
+
+   /// Write a record under a number from `reserve_seq`. No other record may be
+   /// written on this thread in between, so each writer file stays sorted.
+   pub fn record_reserved_bytes(&self, seq: u64, key: &[u8], encoded: Option<&[u8]>) {
+      self.with_local(|w| {
+         encode_bytes(&mut w.buf, seq, key, encoded);
+         self.finish_record(w);
+      });
    }
 
    pub fn record_flush(&self) {
-      let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-      let w = self.local();
-      let mut w = w.lock();
-      encode_kind(&mut w.buf, seq, KIND_FLUSH, "", None);
-      self.write_out(&mut w);
+      self.with_local(|w| {
+         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+         encode_kind(&mut w.buf, seq, KIND_FLUSH, b"", None);
+         self.write_out(w);
+      });
+   }
+
+   /// True once an AOF open or write has failed since startup; surfaced
+   /// through INFO so silent durability loss is visible to operators.
+   pub fn failed(&self) -> bool {
+      self.failed.load(Ordering::Relaxed)
+   }
+
+   /// The configured fsync policy, for INFO.
+   pub fn fsync_policy(&self) -> Fsync {
+      self.fsync
    }
 
    pub fn flush_local(&self) {
@@ -350,7 +512,7 @@ impl Aof {
          let mut w = w.lock();
          self.write_out(&mut w);
          if let Some(f) = w.file.as_ref() {
-            let _ = f.sync_data();
+            self.sync_file(f);
          }
       }
    }
@@ -382,8 +544,8 @@ impl Aof {
                &mut carry,
                rec.seq,
                rec.kind,
-               &rec.key,
-               rec.value.as_deref(),
+               rec.key().as_bytes(),
+               rec.value(),
             );
          }
          Ok(())
@@ -415,6 +577,33 @@ mod tests {
    use super::*;
 
    #[test]
+   fn successive_writes_get_distinct_sequence_numbers() {
+      let aof = Aof {
+         dir: PathBuf::new(),
+         fsync: Fsync::No,
+         seq: AtomicU64::new(1),
+         epoch: AtomicU64::new(1),
+         next_id: AtomicUsize::new(0),
+         writers: Mutex::new(Vec::new()),
+         failed: AtomicBool::new(false),
+      };
+      std::thread::scope(|scope| {
+         scope
+            .spawn(|| {
+               aof.record_encoded("key", Some(b"a"));
+               aof.record_encoded("key", None);
+               let writer = aof.local();
+               let lock = writer.lock();
+               let mut input = &lock.buf[..];
+               assert_eq!(read_record(&mut input).unwrap().unwrap().seq, 1);
+               assert_eq!(read_record(&mut input).unwrap().unwrap().seq, 2);
+            })
+            .join()
+            .unwrap()
+      });
+   }
+
+   #[test]
    fn records_round_trip_and_torn_tail_is_ignored() {
       let mut buf = Vec::new();
       encode(&mut buf, 7, "k", Some(b"abc"));
@@ -423,12 +612,9 @@ mod tests {
       buf.truncate(buf.len() - 2);
       let mut r = io::Cursor::new(buf);
       let a = read_record(&mut r).unwrap().unwrap();
-      assert_eq!(
-         (a.seq, a.key.as_str(), a.value.as_deref()),
-         (7, "k", Some(&b"abc"[..]))
-      );
+      assert_eq!((a.seq, a.key(), a.value()), (7, "k", Some(&b"abc"[..])));
       let b = read_record(&mut r).unwrap().unwrap();
-      assert_eq!((b.seq, b.key.as_str(), b.value), (9, "gone", None));
+      assert_eq!((b.seq, b.key(), b.value()), (9, "gone", None));
       assert!(read_record(&mut r).unwrap().is_none());
    }
 
