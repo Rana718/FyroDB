@@ -144,6 +144,60 @@ pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entr
 }
 
 impl<V> Entry<V> {
+   /// Clone-returning read. For drop-free value types (`V: !needs_drop`,
+   /// e.g. u64 counters) the reader-count protocol's two CAS RMWs (acquire
+   /// + release on the entry's cache line) are replaced by a seqlock
+   /// version check: two loads, zero RMW. Readers of the same hot key no
+   /// longer contend with each other, and the GET fast path loses its
+   /// write-lock interaction entirely.
+   ///
+   /// Heap values keep the reader-guard protocol: a validated seqlock copy
+   /// cannot protect a post-`s2` clone from a writer that frees the old
+   /// value in place (that needs EBR-deferred value drops — the documented
+   /// next step). Same reason a seqlock copy is byte-copied, validated,
+   /// and never interpreted before validation.
+   ///
+   /// SAFETY (x86_64 TSO): the byte copy only races a writer's in-place
+   /// value write when that writer holds LOCK between `s1`/`s2`; the seq
+   /// comparison rejects any such window. For `!needs_drop` V the racing
+   /// copy is a plain byte move — torn copies are rejected, never
+   /// interpreted, and carry no drop glue.
+   #[inline(always)]
+   pub(crate) fn read_clone(&self) -> Option<V>
+   where
+      V: Clone,
+   {
+      if !std::mem::needs_drop::<V>() && std::mem::size_of::<V>() <= 64 {
+         let mut spins = 0u32;
+         loop {
+            let s1 = self.state.load(Ordering::Acquire);
+            if s1 & STATE_OCCUPIED == 0 {
+               return None;
+            }
+            if s1 & STATE_LOCK != 0 {
+               spins += 1;
+               if spins <= 16 {
+                  std::hint::spin_loop();
+               } else {
+                  std::thread::yield_now();
+                  spins = 0;
+               }
+               continue;
+            }
+            // Byte-copy the value without interpretation; the seq check
+            // below rejects any copy that overlapped a writer.
+            let value: V = unsafe { std::ptr::read(self.value.get().cast::<V>()) };
+            let s2 = self.state.load(Ordering::Acquire);
+            if (s1 ^ s2) & (STATE_SEQ_MASK | STATE_LOCK | STATE_OCCUPIED) == 0 {
+               return Some(value);
+            }
+            // Torn or superseded — retry (no block, no reader count).
+            std::hint::spin_loop();
+         }
+      }
+      self.read().map(|guard| guard.clone())
+   }
+
    #[inline(always)]
    pub fn read(&self) -> Option<EntryReadGuard<'_, V>> {
       let mut current = self.state.load(Ordering::Relaxed);
@@ -981,7 +1035,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       } else if w0 == 0 {
          return None;
@@ -991,7 +1045,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       }
 
@@ -1002,7 +1056,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       } else if w1 == 0 {
          return None;
@@ -1012,7 +1066,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       }
 
@@ -1023,7 +1077,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       } else if w2 == 0 {
          return None;
@@ -1033,7 +1087,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       }
 
@@ -1044,7 +1098,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       } else if w3 == 0 {
          return None;
@@ -1054,7 +1108,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
             && e.key.eq_str(key)
          {
-            return e.read().map(|value| value.clone());
+            return e.read_clone();
          }
       }
 
@@ -1066,7 +1120,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
                && e.key.eq_str(key)
             {
-               return e.read().map(|value| value.clone());
+               return e.read_clone();
             }
          } else if w == 0 {
             return None;
@@ -1076,7 +1130,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
                && e.key.eq_str(key)
             {
-               return e.read().map(|value| value.clone());
+               return e.read_clone();
             }
          }
       }
@@ -1104,7 +1158,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
                && e.key.eq_str(key)
             {
-               return e.read().map(|value| value.clone());
+               return e.read_clone();
             }
          } else if w == 0 {
             return None;
@@ -1114,7 +1168,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
                && e.key.eq_str(key)
             {
-               return e.read().map(|value| value.clone());
+               return e.read_clone();
             }
          }
          i = (i + 1) & mask;
@@ -2112,5 +2166,26 @@ mod tests {
          slot.load_if_tag_matches(u64::MAX, Ordering::Relaxed),
          Ok(high)
       );
+   }
+}
+
+#[cfg(test)]
+mod miss_repro {
+   /// Regression: a null slot word must terminate the probe before any
+   /// dereference (empty check ordering in get_pinned_slow), and large-table
+   /// get/miss behavior must hold for both inline and heap keys.
+   #[test]
+   fn miss_probe_on_grown_table_does_not_fault() {
+      let m = crate::CustomMap::<u64>::with_capacity(512, 100_000);
+      for i in 0..100_000u64 {
+         m.insert(format!("k{i}"), i);
+      }
+      for i in 0..100_000u64 {
+         let miss_key = format!("x{i}");
+         assert!(m.get(&miss_key).is_none());
+      }
+      for i in 0..100_000u64 {
+         assert_eq!(m.get(&format!("k{i}")), Some(i));
+      }
    }
 }
