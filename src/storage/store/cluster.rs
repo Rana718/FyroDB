@@ -26,7 +26,45 @@ impl ClusterMetrics {
    }
 }
 
+thread_local! {
+   static DEFER_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+   static DEFERRED: std::cell::RefCell<foldhash::HashSet<Box<[u8]>>> =
+      std::cell::RefCell::new(Default::default());
+}
+
 impl Store {
+   /// Lets this thread log a bulky value once per reply batch instead of once
+   /// per write; it must call `settle_records` before any reply leaves.
+   pub fn defer_bulky_records(on: bool) {
+      DEFER_RECORDS.set(on);
+   }
+
+   #[inline]
+   pub fn has_unsettled_records(&self) -> bool {
+      crate::storage::persistence::aof::has_uncommitted()
+         || DEFERRED.with_borrow(|keys| !keys.is_empty())
+   }
+
+   /// Logs and commits everything this thread still owes the AOF and replicas.
+   #[inline]
+   pub fn settle_records(&self) {
+      if self.has_replication() {
+         let keys = DEFERRED.with_borrow_mut(std::mem::take);
+         for key in keys {
+            self.record_now(&key);
+         }
+         crate::storage::persistence::aof::commit_before_reply();
+      }
+   }
+
+   fn defer_record(&self, key: &[u8]) -> bool {
+      DEFERRED.with_borrow_mut(|keys| {
+         keys.contains(key)
+            || (self.data.get_ref_bytes(key).is_some_and(|v| v.value.is_bulky())
+               && keys.insert(key.into()))
+      })
+   }
+
    pub fn cluster_state(&self) -> crate::cluster::ClusterState {
       self.cluster_state.clone()
    }
@@ -57,6 +95,12 @@ impl Store {
    /// Per key, log order therefore matches apply order and the last record is
    /// the key's latest state, so replay and replicas converge on the live value.
    pub fn record_current_value_bytes(&self, key: &[u8]) {
+      if self.has_replication() && !(DEFER_RECORDS.get() && self.defer_record(key)) {
+         self.record_now(key);
+      }
+   }
+
+   fn record_now(&self, key: &[u8]) {
       let aof = crate::storage::persistence::aof::get();
       let log = self.replication.as_ref();
       if aof.is_none() && log.is_none() {

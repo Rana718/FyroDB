@@ -242,6 +242,14 @@ string_enum! {
     }
 }
 
+/// `CLUSTER` subcommands smart clients poll; they read an immutable snapshot.
+fn cluster_reads_only(parts: &[&str]) -> bool {
+   let Some(sub) = parts.get(1) else { return true };
+   ["SLOTS", "SHARDS", "NODES", "INFO", "MYID", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT"]
+      .iter()
+      .any(|name| sub.eq_ignore_ascii_case(name))
+}
+
 pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
    if parts.is_empty() {
       out.extend_from_slice(b"-ERR invalid command\r\n");
@@ -268,8 +276,8 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
          | ComdType::FLUSHALL
          | ComdType::FLUSHDB
          | ComdType::FLUSH
-         | ComdType::CLUSTER
-   ) {
+   ) || (cmd == ComdType::CLUSTER && !cluster_reads_only(parts))
+   {
       store.atomic_command_guard()
    } else {
       store.command_guard(usize::MAX)

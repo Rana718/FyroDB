@@ -22,7 +22,8 @@ use super::{ConnectionPermit, reject_too_many, try_admit};
 const LISTENER_TK: Token = Token(0);
 const CONN_BASE: usize = 1;
 
-const READ_CAP: usize = 32 * 1024;
+const READ_CAP: usize = 4 * 1024;
+const IDLE_RETAIN_CAP: usize = 16 * 1024;
 const FLUSH_THRESH: usize = 32 * 1024;
 const MAX_NAMED: usize = 512;
 const PORTAL_SUSPENDED: [u8; 5] = [b's', 0, 0, 0, 4];
@@ -53,8 +54,10 @@ impl ReadBuf {
 
       loop {
          let start = self.buf.len();
-         if self.buf.capacity() - start < 65536 {
-            self.buf.reserve(65536);
+         let avail = self.buf.capacity() - start;
+         if avail < READ_CAP {
+            let grow = self.buf.capacity().clamp(READ_CAP, 64 * 1024);
+            self.buf.reserve(grow);
          }
          let spare = self.buf.spare_capacity_mut();
          let slice =
@@ -110,7 +113,7 @@ struct WriteBuf {
 impl WriteBuf {
    fn new() -> Self {
       Self {
-         buf: Vec::with_capacity(128 * 1024),
+         buf: Vec::with_capacity(4 * 1024),
          pos: 0,
       }
    }
@@ -138,6 +141,9 @@ impl WriteBuf {
       }
       self.buf.clear();
       self.pos = 0;
+      if self.buf.capacity() > IDLE_RETAIN_CAP * 4 {
+         self.buf.shrink_to(IDLE_RETAIN_CAP);
+      }
       Ok(true)
    }
 }
@@ -201,8 +207,8 @@ impl ActiveState {
          transaction_writes: Vec::new(),
          unnamed_stmt: None,
          unnamed_portal: None,
-         statements: HashMap::with_hasher(FixedState::with_seed(0)),
-         portals: HashMap::with_hasher(FixedState::with_seed(0)),
+         statements: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
+         portals: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          cycle_error: false,
          hot_slots: [NONE_SLOT; HOT_SLOTS_CAP],
       }

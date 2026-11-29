@@ -1,7 +1,8 @@
 mod common;
 use common::*;
+use fyro_db::storage::store::Store;
 
-fn json_set(s: &fyro_db::storage::store::Store, key: &str, path: &str, val: &str) {
+fn json_set(s: &Store, key: &str, path: &str, val: &str) {
    s.json_set(key, path, val, false, false).unwrap();
 }
 
@@ -319,4 +320,100 @@ fn json_get_multiple_paths() {
    assert!(result.contains("\"$.a\":1"));
    assert!(result.contains("\"$.b\":\"hello\""));
    assert!(result.contains("\"$.c\":true"));
+}
+
+// Robustness: none of these may panic (release builds abort on panic)
+
+fn run(s: &std::sync::Arc<Store>, parts: &[&str]) -> String {
+   let mut out = Vec::new();
+   fyro_db::commands::execute(parts, s, &mut out);
+   String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn root_set_rejects_invalid_json_and_keeps_the_old_value() {
+   let s = std::sync::Arc::new(store());
+   for bad in ["garbage", "", "{\"a\":}", "[1,]", "\"\\q\"", "1e999"] {
+      assert!(run(&s, &["JSON.SET", "k", "$", bad]).starts_with("-ERR"), "{bad}");
+      assert!(!s.exists("k"), "{bad}");
+   }
+   assert_eq!(run(&s, &["JSON.SET", "k", "$", "{\"a\":1}"]), "+OK\r\n");
+   assert!(run(&s, &["JSON.SET", "k", "$", "nope"]).starts_with("-ERR"));
+   assert_eq!(s.json_get("k", &["$.a"]).unwrap().as_deref(), Some("1"));
+}
+
+#[test]
+fn escapes_unicode_and_control_characters_round_trip() {
+   let s = std::sync::Arc::new(store());
+   let doc = r#"{"t":"café\n\ttab \"q\" \\ \u00e9 \ud83d\ude00 \u0001 日本","n":{"x":1}}"#;
+   assert_eq!(run(&s, &["JSON.SET", "k", "$", doc]), "+OK\r\n");
+   let expected: serde_json::Value = serde_json::from_str(doc).unwrap();
+   let text = s.json_get("k", &["$.t"]).unwrap().unwrap();
+   assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), expected["t"]);
+
+   // A path write must leave the rest of the document intact and valid.
+   assert_eq!(run(&s, &["JSON.SET", "k", "$.n.x", "\"é\\n\""]), "+OK\r\n");
+   assert_eq!(run(&s, &["JSON.STRAPPEND", "k", "$.t", "ü\n"]).as_bytes()[0], b':');
+   let whole = s.json_get("k", &["$"]).unwrap().unwrap();
+   let parsed: serde_json::Value = serde_json::from_str(&whole).unwrap();
+   assert_eq!(parsed["n"]["x"], "é\n");
+   assert_eq!(parsed["t"], format!("{}ü\n", expected["t"].as_str().unwrap()));
+}
+
+#[test]
+fn array_indexes_out_of_order_or_range_are_safe() {
+   let s = std::sync::Arc::new(store());
+   run(&s, &["JSON.SET", "k", "$", "{\"a\":[1,2,3],\"e\":[]}"]);
+   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "1", "5", "2"]), ":-1\r\n");
+   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "3", "-1", "0"]), ":2\r\n");
+   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "1", "9223372036854775807", "-9223372036854775808"]), ":-1\r\n");
+   assert_eq!(run(&s, &["JSON.ARRTRIM", "k", "$.e", "0", "-1"]), ":0\r\n");
+   assert_eq!(run(&s, &["JSON.ARRTRIM", "k", "$.a", "1", "9223372036854775807"]), ":2\r\n");
+   assert_eq!(s.json_get("k", &["$.a"]).unwrap().as_deref(), Some("[2,3]"));
+   assert_eq!(run(&s, &["JSON.ARRINSERT", "k", "$.a", "-9223372036854775808", "0"]), ":3\r\n");
+   assert_eq!(s.json_get("k", &["$.a"]).unwrap().as_deref(), Some("[0,2,3]"));
+}
+
+#[test]
+fn deep_nesting_is_rejected_instead_of_overflowing_the_stack() {
+   let s = std::sync::Arc::new(store());
+   let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+   assert!(run(&s, &["JSON.SET", "k", "$", &deep]).starts_with("-ERR"));
+   assert_eq!(run(&s, &["JSON.SET", "k", "$", "{\"a\":[]}"]), "+OK\r\n");
+   assert!(run(&s, &["JSON.SET", "k", "$.b", &deep]).starts_with("-ERR"));
+   assert!(run(&s, &["JSON.ARRAPPEND", "k", "$.a", &deep]).starts_with("-ERR"));
+}
+
+#[test]
+fn numeric_updates_never_store_infinity() {
+   let s = std::sync::Arc::new(store());
+   run(&s, &["JSON.SET", "k", "$", "{\"n\":1e308}"]);
+   assert!(run(&s, &["JSON.NUMINCRBY", "k", "$.n", "1e308"]).starts_with("-ERR"));
+   assert!(run(&s, &["JSON.NUMMULTBY", "k", "$.n", "10"]).starts_with("-ERR"));
+   assert_eq!(s.json_get("k", &["$.n"]).unwrap().as_deref(), Some("1e308"));
+}
+
+#[test]
+fn concurrent_root_set_nx_has_one_winner() {
+   for _ in 0..50 {
+      let s = std::sync::Arc::new(store());
+      let wins: usize = std::thread::scope(|scope| {
+         let handles: Vec<_> = (0..4)
+            .map(|_| {
+               let s = std::sync::Arc::clone(&s);
+               scope.spawn(move || s.json_set("k", "$", "{}", true, false).unwrap() as usize)
+            })
+            .collect();
+         handles.into_iter().map(|h| h.join().unwrap()).sum()
+      });
+      assert_eq!(wins, 1);
+   }
+}
+
+#[test]
+fn json_mget_reports_nil_for_keys_of_other_types() {
+   let s = std::sync::Arc::new(store());
+   run(&s, &["JSON.SET", "a", "$", "{\"x\":1}"]);
+   run(&s, &["SET", "b", "text"]);
+   assert_eq!(run(&s, &["JSON.MGET", "a", "b", "c", "$.x"]), "*3\r\n$1\r\n1\r\n$-1\r\n$-1\r\n");
 }

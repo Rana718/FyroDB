@@ -686,6 +686,34 @@ impl StreamData {
       }
    }
 
+   /// Writes matching entries as RESP elements (no outer header); returns how many.
+   fn write_entries(
+      &self,
+      start: StreamId,
+      end: StreamId,
+      count: usize,
+      reverse: bool,
+      out: &mut Vec<u8>,
+   ) -> usize {
+      let mut n = 0;
+      let write = |r: Raw<'_>| {
+         n += 1;
+         out.extend_from_slice(b"*2\r\n");
+         r.id.write_to_resp(out);
+         crate::utils::resp::write_array_header(out, r.nfields * 2);
+         for (field, value) in r.fields() {
+            crate::utils::resp::write_bulk(out, field);
+            crate::utils::resp::write_bulk(out, value);
+         }
+      };
+      if reverse {
+         self.scan_rev(start, end, count, write);
+      } else {
+         self.scan(start, end, count, write);
+      }
+      n
+   }
+
    pub fn range(&self, start: StreamId, end: StreamId, count: usize) -> Vec<StreamEntry> {
       let mut out = Vec::new();
       self.scan(start, end, count, |r| {
@@ -773,12 +801,31 @@ impl StreamData {
       }
    }
 
-   fn pop_front_live(&mut self) -> Option<StreamId> {
-      let (&key, node) = self.nodes.first_key_value()?;
-      let r = node.iter(key).find(|r| !r.deleted)?;
-      let (id, flag) = (r.id, r.flag);
-      self.mark_deleted(key, flag);
-      Some(id)
+   /// Deletes up to `limit` entries from the front while `wanted` holds.
+   fn drop_front(&mut self, limit: usize, wanted: impl Fn(StreamId) -> bool) -> usize {
+      let mut removed = 0;
+      while removed < limit {
+         let Some((&key, node)) = self.nodes.first_key_value() else {
+            break;
+         };
+         let mut flags = Vec::new();
+         let mut stopped = false;
+         for r in node.iter(key).filter(|r| !r.deleted) {
+            if removed + flags.len() == limit || !wanted(r.id) {
+               stopped = true;
+               break;
+            }
+            flags.push(r.flag);
+         }
+         for &flag in &flags {
+            self.mark_deleted(key, flag);
+         }
+         removed += flags.len();
+         if stopped {
+            break;
+         }
+      }
+      removed
    }
 
    pub fn trim(&mut self, t: Trim) -> usize {
@@ -790,7 +837,6 @@ impl StreamData {
       let mut removed = 0;
       while let Some((&key, node)) = self.nodes.first_key_value() {
          let live = node.live as usize;
-         let node_last = node.iter(key).last().map(|r| r.id).unwrap_or(key);
          let whole = match t.by {
             TrimBy::MaxLen(max) => {
                if self.len <= max {
@@ -802,7 +848,7 @@ impl StreamData {
                if self.first_id().is_none_or(|f| f >= min) {
                   break;
                }
-               node_last < min
+               node.iter(key).last().map_or(key, |r| r.id) < min
             }
          };
          if !whole || removed + live > limit {
@@ -815,14 +861,11 @@ impl StreamData {
       if !t.approx {
          match t.by {
             TrimBy::MaxLen(max) => {
-               while self.len > max && self.pop_front_live().is_some() {
-                  removed += 1;
-               }
+               let excess = self.len.saturating_sub(max);
+               removed += self.drop_front(excess, |_| true);
             }
             TrimBy::MinId(min) => {
-               while self.first_id().is_some_and(|f| f < min) && self.pop_front_live().is_some() {
-                  removed += 1;
-               }
+               removed += self.drop_front(usize::MAX, |id| id < min);
             }
          }
       }
@@ -1338,6 +1381,61 @@ impl Store {
       Ok(self
          .stream_read(key, |s| s.after(after, limit))?
          .unwrap_or_default())
+   }
+
+   /// Streams a range reply straight from the stored nodes.
+   pub fn xrange_to_buf(
+      &self,
+      key: &str,
+      start: &str,
+      end: &str,
+      count: usize,
+      reverse: bool,
+      out: &mut Vec<u8>,
+   ) -> Result<(), &'static str> {
+      let limit = if count == 0 { usize::MAX } else { count };
+      let bounds = parse_range_start(start)?.zip(parse_range_end(end)?);
+      let at = out.len();
+      let written = match bounds {
+         Some((a, b)) => {
+            self.stream_read(key, |s| s.write_entries(a, b, limit, reverse, out))?.unwrap_or(0)
+         }
+         None => 0,
+      };
+      crate::utils::resp::insert_array_header(out, at, written);
+      Ok(())
+   }
+
+   /// Writes one `[key, entries]` element of an XREAD reply, or nothing.
+   pub fn xread_to_buf(
+      &self,
+      key: &str,
+      after: Option<StreamId>,
+      count: usize,
+      out: &mut Vec<u8>,
+   ) -> Result<bool, &'static str> {
+      let limit = if count == 0 { usize::MAX } else { count };
+      let at = out.len();
+      out.extend_from_slice(b"*2\r\n");
+      crate::utils::resp::write_bulk(out, key);
+      let entries_at = out.len();
+      let written = self.stream_read(key, |s| match after {
+         // `+`: the last entry only.
+         None => s.write_entries(StreamId::MIN, StreamId::MAX, 1, true, out),
+         Some(id) => id
+            .next()
+            .map_or(0, |start| s.write_entries(start, StreamId::MAX, limit, false, out)),
+      });
+      match written {
+         Ok(Some(n)) if n > 0 => {
+            crate::utils::resp::insert_array_header(out, entries_at, n);
+            Ok(true)
+         }
+         other => {
+            out.truncate(at);
+            other.map(|_| false)
+         }
+      }
    }
 
    pub fn xlast_id(&self, key: &str) -> Result<StreamId, &'static str> {

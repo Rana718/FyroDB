@@ -52,29 +52,44 @@ impl Drop for WriteFenceGuard<'_> {
 
 impl Store {
    #[inline]
-   pub fn begin_write(&self, worker: usize) -> WriteTicket<'_> {
+   fn try_begin_write(&self, worker: usize) -> Option<WriteTicket<'_>> {
       let fence = &self.cluster_write_fence;
-      let slot = match fence.in_flight.get(worker) {
-         Some(slot) => &**slot,
-         None => {
-            return WriteTicket {
-               slot: None,
-               _gate: Some(fence.gate.lock()),
-            };
-         }
-      };
-
+      let slot = &**fence.in_flight.get(worker)?;
       slot.fetch_add(1, Ordering::SeqCst);
       if !fence.engaged.load(Ordering::SeqCst) {
-         return WriteTicket {
+         return Some(WriteTicket {
             slot: Some(slot),
             _gate: None,
-         };
+         });
       }
       slot.fetch_sub(1, Ordering::Release);
-      WriteTicket {
+      None
+   }
+
+   /// Taken inside command isolation, never before it.
+   #[inline]
+   pub fn begin_write(&self, worker: usize) -> WriteTicket<'_> {
+      self.try_begin_write(worker).unwrap_or_else(|| WriteTicket {
          slot: None,
-         _gate: Some(fence.gate.lock()),
+         _gate: Some(self.cluster_write_fence.gate.lock()),
+      })
+   }
+
+   /// Exclusive isolation plus a ticket. Waits for the fence with neither held,
+   /// so reads on other workers go on.
+   pub fn begin_atomic_write(&self, worker: usize) -> (WriteTicket<'_>, super::CommandGuard<'_>) {
+      let fence = &self.cluster_write_fence;
+      loop {
+         if fence.engaged.load(Ordering::SeqCst) || worker >= fence.in_flight.len() {
+            drop(fence.gate.lock());
+         }
+         let isolation = self.atomic_command_guard();
+         if let Some(ticket) = self.try_begin_write(worker) {
+            return (ticket, isolation);
+         }
+         if worker >= fence.in_flight.len() {
+            return (self.begin_write(worker), isolation);
+         }
       }
    }
 
@@ -117,5 +132,40 @@ mod tests {
             });
          }
       });
+   }
+
+   #[test]
+   fn batches_scripts_and_snapshots_never_wait_for_each_other_in_a_circle() {
+      let store = std::sync::Arc::new(Store::with_config_workers(1, 16, 3));
+      let (done, finished) = std::sync::mpsc::channel();
+      for role in 0..6 {
+         let (store, done) = (std::sync::Arc::clone(&store), done.clone());
+         std::thread::spawn(move || {
+            for _ in 0..2000 {
+               match role {
+                  0 | 1 => {
+                     let _batch = store.command_guard(role);
+                     drop(store.begin_write(role));
+                     drop(store.begin_write(role));
+                  }
+                  2 => drop(store.begin_atomic_write(role)),
+                  3 => {
+                     let boundary = store.command_guard(usize::MAX);
+                     let _fence = store.cluster_write_guard();
+                     drop(boundary);
+                  }
+                  4 => {
+                     let _cluster_command = store.atomic_command_guard();
+                     store.drain_writes();
+                  }
+                  _ => drop(store.begin_atomic_write(99)),
+               }
+            }
+            done.send(()).unwrap();
+         });
+      }
+      for _ in 0..6 {
+         finished.recv_timeout(std::time::Duration::from_secs(60)).expect("deadlock");
+      }
    }
 }

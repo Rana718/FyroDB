@@ -50,6 +50,7 @@ smallvec = { version = "1.16", features = ["union"] }
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 parking_lot = "0.12"
 
 bytemuck = "1"
@@ -62,6 +63,7 @@ sha1 = "0.11.0"
 
 io-uring = { version = "0.7", optional = true }
 pprof = { version = "0.15", optional = true, default-features = false, features = ["frame-pointer"] }
+crc32fast = "1"
 
 [dev-dependencies]
 loom = "0.7.3"
@@ -126,6 +128,11 @@ test = false
 
 [[bench]]
 name = "ext_ai_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "audit_v2_bench"
 harness = false
 test = false
 

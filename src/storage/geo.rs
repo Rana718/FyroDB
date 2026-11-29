@@ -121,47 +121,54 @@ impl Store {
       };
 
       self.with_zset_ref(key, vec![], |z| {
-         let mut results: Vec<GeoResult> = Vec::new();
-         for entry in z.iter() {
-            let (lon, lat) = geohash_decode(entry.score.to_bits());
-            let dist = haversine(clat, clon, lat, lon);
-            let in_range = match &query.shape {
-               GeoShape::Radius(r, unit) => dist <= unit.to_meters(*r),
-               GeoShape::Box(w, h, unit) => {
-                  let half_w = unit.to_meters(*w) / 2.0;
-                  let half_h = unit.to_meters(*h) / 2.0;
-                  let dx = haversine(clat, clon, clat, lon);
-                  let dy = haversine(clat, clon, lat, clon);
-                  dx <= half_w && dy <= half_h
+         if z.is_empty() {
+            return Vec::new();
+         }
+         let mut candidates: Vec<(&str, f64, f64, f64, u64)> = Vec::new();
+         let ranges = geohash_search_ranges(clon, clat, &query.shape);
+         match ranges {
+            Some((ranges, len)) => {
+               for &(lo, hi) in &ranges[..len] {
+                  for entry in z.range_by_score(f64::from_bits(lo), f64::from_bits(hi)) {
+                     eval_geo_entry(entry, clon, clat, &query.shape, &mut candidates);
+                  }
                }
-            };
-            if in_range {
-               results.push(GeoResult {
-                  member: entry.member.to_string(),
-                  dist,
-                  lon,
-                  lat,
-                  hash: entry.score.to_bits(),
-               });
+            }
+            None => {
+               for entry in z.iter() {
+                  eval_geo_entry(entry, clon, clat, &query.shape, &mut candidates);
+               }
             }
          }
+         let cmp_asc = |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| {
+            a.1.total_cmp(&b.1)
+         };
+         let cmp_desc = |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| {
+            b.1.total_cmp(&a.1)
+         };
+         if query.count > 0 && candidates.len() > query.count {
+            if query.asc {
+               candidates.select_nth_unstable_by(query.count, cmp_asc);
+            } else {
+               candidates.select_nth_unstable_by(query.count, cmp_desc);
+            }
+            candidates.truncate(query.count);
+         }
          if query.asc {
-            results.sort_by(|a, b| {
-               a.dist
-                  .partial_cmp(&b.dist)
-                  .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            candidates.sort_unstable_by(cmp_asc);
          } else {
-            results.sort_by(|a, b| {
-               b.dist
-                  .partial_cmp(&a.dist)
-                  .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            candidates.sort_unstable_by(cmp_desc);
          }
-         if query.count > 0 && results.len() > query.count {
-            results.truncate(query.count);
-         }
-         results
+         candidates
+            .into_iter()
+            .map(|(member, dist, lon, lat, hash)| GeoResult {
+               member: member.to_string(),
+               dist,
+               lon,
+               lat,
+               hash,
+            })
+            .collect()
       })
    }
 
@@ -183,7 +190,7 @@ impl Store {
          z.insert(score, r.member.as_str());
       }
       let n = z.len();
-      self.data.insert_str(dst, StoreValue::zset(z));
+      self.store_collection(dst, StoreValue::zset(z));
       Ok(n)
    }
 }
@@ -334,6 +341,96 @@ fn encode_geohash_string(bits: u64) -> String {
       hash <<= 5;
    }
    result
+}
+
+#[inline]
+fn eval_geo_entry<'a>(
+   entry: &'a crate::storage::value::ZEntry,
+   clon: f64,
+   clat: f64,
+   shape: &GeoShape,
+   out: &mut Vec<(&'a str, f64, f64, f64, u64)>,
+) {
+   let bits = entry.score.to_bits();
+   let (lon, lat) = geohash_decode(bits);
+   let dist = haversine(clat, clon, lat, lon);
+   let in_range = match shape {
+      GeoShape::Radius(r, unit) => dist <= unit.to_meters(*r),
+      GeoShape::Box(w, h, unit) => {
+         let half_w = unit.to_meters(*w) / 2.0;
+         let half_h = unit.to_meters(*h) / 2.0;
+         haversine(clat, clon, clat, lon) <= half_w && haversine(clat, clon, lat, clon) <= half_h
+      }
+   };
+   if in_range {
+      out.push((entry.member.as_str(), dist, lon, lat, bits));
+   }
+}
+
+/// Returns merged 52-bit geohash ranges covering the 3x3 neighbor grid around `shape`.
+fn geohash_search_ranges(clon: f64, clat: f64, shape: &GeoShape) -> Option<([(u64, u64); 9], usize)> {
+   const EARTH_RADIUS: f64 = 6372797.560856;
+   const LAT_MIN: f64 = -85.05112878;
+   const LAT_RANGE: f64 = 85.05112878 * 2.0;
+   const LON_RANGE: f64 = 360.0;
+   let (need_w, need_h) = match shape {
+      GeoShape::Radius(r, u) => {
+         let m = u.to_meters(*r);
+         (m, m)
+      }
+      GeoShape::Box(w, h, u) => (u.to_meters(*w) * 0.5, u.to_meters(*h) * 0.5),
+   };
+   let dlat_deg = (need_h / EARTH_RADIUS) * (180.0 / PI) + 0.05;
+   let max_abs_lat = (clat.abs() + dlat_deg).min(85.0);
+   let req_w = need_w * 1.02 + 1.0;
+   let req_h = need_h * 1.02 + 1.0;
+   let mut step = None;
+   for s in (4..=26u32).rev() {
+      let cells = (1u64 << s) as f64;
+      let cell_lat_deg = LAT_RANGE / cells;
+      let cell_lon_deg = LON_RANGE / cells;
+      let cell_h_m = (cell_lat_deg * (PI / 180.0)) * EARTH_RADIUS;
+      let cell_w_m = haversine(max_abs_lat, 0.0, max_abs_lat, cell_lon_deg);
+      if cell_h_m >= req_h && cell_w_m >= req_w {
+         step = Some(s);
+         break;
+      }
+   }
+   let s = step?;
+   let grid = 1i64 << s;
+   let shift = 52 - 2 * s;
+   let box_span = 1u64 << shift;
+   let scale = (1u64 << 26) as f64;
+   let ilon = (((clon + 180.0) / LON_RANGE * scale) as i64).clamp(0, (1i64 << 26) - 1) as u64;
+   let ilat = (((clat - LAT_MIN) / LAT_RANGE * scale) as i64).clamp(0, (1i64 << 26) - 1) as u64;
+   let cx = (ilon >> (26 - s)) as i64;
+   let cy = (ilat >> (26 - s)) as i64;
+   let mut boxes = [(0u64, 0u64); 9];
+   let mut n = 0usize;
+   for dy in -1..=1 {
+      let ny = cy + dy;
+      if ny < 0 || ny >= grid {
+         continue;
+      }
+      for dx in -1..=1 {
+         let nx = (cx + dx).rem_euclid(grid) as u64;
+         let min_bits = (spread26(nx << (26 - s)) << 1) | spread26((ny as u64) << (26 - s));
+         boxes[n] = (min_bits, min_bits + box_span - 1);
+         n += 1;
+      }
+   }
+   boxes[..n].sort_unstable_by_key(|r| r.0);
+   let mut merged = 0usize;
+   for i in 0..n {
+      let (lo, hi) = boxes[i];
+      if merged > 0 && boxes[merged - 1].1.saturating_add(1) >= lo {
+         boxes[merged - 1].1 = boxes[merged - 1].1.max(hi);
+      } else {
+         boxes[merged] = (lo, hi);
+         merged += 1;
+      }
+   }
+   Some((boxes, merged))
 }
 
 #[inline(always)]

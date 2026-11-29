@@ -34,8 +34,10 @@ pub struct SemCacheConfig {
    /// Minimum similarity (cosine, 0..1) for a semantic hit.
    pub threshold: f32,
    pub ttl: Duration,
-   /// Entries kept per tenant/scope partition before FIFO eviction.
+   /// Entries kept per tenant/scope partition before eviction.
    pub max_entries: usize,
+   /// Bytes all partitions may hold together (0 = unlimited).
+   pub max_bytes: usize,
    pub embedder: EmbedderKind,
    pub embed_model: String,
    /// Dimension of the local embedder.
@@ -66,6 +68,7 @@ impl Default for SemCacheConfig {
          threshold: 0.92,
          ttl: Duration::from_secs(3600),
          max_entries: 100_000,
+         max_bytes: 1 << 30,
          embedder: EmbedderKind::Local,
          embed_model: "text-embedding-3-small".into(),
          embed_dims: 384,
@@ -116,6 +119,9 @@ impl SemCacheConfig {
       }
       if let Some(v) = num("FYRODB_SEMCACHE_MAX_ENTRIES") {
          c.max_entries = (v as usize).max(1);
+      }
+      if let Some(v) = num("FYRODB_SEMCACHE_MAX_BYTES") {
+         c.max_bytes = v as usize;
       }
       if let Some(v) = var("FYRODB_SEMCACHE_EMBEDDER") {
          c.embedder = if v.eq_ignore_ascii_case("upstream") || v.eq_ignore_ascii_case("remote") {

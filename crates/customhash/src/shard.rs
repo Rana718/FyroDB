@@ -179,6 +179,26 @@ impl<V> Entry<V> {
       }
    }
 
+   /// Lock-free copy of the value, `None` if a writer ran since `state` (unlocked)
+   /// was loaded. What it points to may be freed: read only its own bytes.
+   #[inline(always)]
+   pub fn peek(&self, state: u64) -> Option<std::mem::ManuallyDrop<V>> {
+      const {
+         assert!(std::mem::align_of::<V>() >= 8 && std::mem::size_of::<V>().is_multiple_of(8));
+      }
+      let mut copy = std::mem::MaybeUninit::<V>::uninit();
+      let from = self.value.get().cast::<AtomicU64>();
+      let to = copy.as_mut_ptr().cast::<u64>();
+      for i in 0..std::mem::size_of::<V>() / 8 {
+         // SAFETY: both sides span `V`; word-sized loads may race with a writer.
+         unsafe { to.add(i).write((*from.add(i)).load(Ordering::Relaxed)) };
+      }
+      std::sync::atomic::fence(Ordering::Acquire);
+      // SAFETY: an unchanged state means the words form one committed value.
+      (self.state.load(Ordering::Relaxed) == state)
+         .then(|| std::mem::ManuallyDrop::new(unsafe { copy.assume_init() }))
+   }
+
    #[cfg(test)]
    #[inline(always)]
    pub(crate) fn new(key: CompactKey, state: u64, value: V) -> Self {
@@ -1203,6 +1223,8 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     // Optimistic readers must see the lock before any new byte.
+                     std::sync::atomic::fence(Ordering::Release);
                      self.snap.before_write(entry);
                      unsafe { (*entry.value.get()).assume_init_drop() };
                      unsafe { (*entry.value.get()).write(value) };
@@ -1307,6 +1329,8 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     // Optimistic readers must see the lock before any new byte.
+                     std::sync::atomic::fence(Ordering::Release);
                      self.snap.before_write(entry);
                      unsafe { (*entry.value.get()).assume_init_drop() };
                      unsafe { (*entry.value.get()).write(value) };
@@ -1842,8 +1866,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          let mut new_cap = (old_cap * 2).max(capacity_for(live));
          if live < old_table.threshold {
             new_cap = old_cap;
-         } else if old_cap <= 32_768 {
-            new_cap = (old_cap * 4).next_power_of_two();
+         } else if old_cap < INITIAL_SHARD_CAPACITY * 4 {
+            // Early growth skips a step; past it, a 4x jump would leave a shard
+            // at 17% load with a megabyte of slots.
+            new_cap = old_cap * 4;
          }
          self.rebuild_to(old_ptr, new_cap);
       }

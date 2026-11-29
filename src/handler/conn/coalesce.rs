@@ -97,7 +97,9 @@ pub(super) fn dispatch_set_expire_pair(
       && cmd_id(unsafe { part_bytes(expire[0]) }) == CmdId::Expire
       && unsafe { part_bytes(expire[1]) } == key
    {
+      // A zero TTL deletes the key, which the plain path does.
       parse_ttl_secs(unsafe { part_bytes(expire[2]) })
+         .filter(|&ttl| ttl > 0)
          .and_then(crate::storage::value::expiry_from_secs)
    } else {
       None
@@ -125,7 +127,8 @@ pub(super) fn dispatch_set_expire_pair(
       let Some((k, v, ttl)) = conn.parser.try_fast_set_expire_pair_at(buf, avail) else {
          break;
       };
-      let Some(exp) = crate::storage::value::expiry_from_secs(ttl) else {
+      let exp = (ttl > 0).then(|| crate::storage::value::expiry_from_secs(ttl));
+      let Some(exp) = exp.flatten() else {
          conn.parser.pos = saved;
          break;
       };
@@ -145,11 +148,19 @@ pub(super) fn dispatch_set_expire_pair(
       &hashes[..count],
       &mut entries[..count],
    );
+   let _pin = customhash::pin();
    let _write_epoch = store.data.write_epoch();
    let replicate = store.has_replication();
    for i in 0..count {
       let value = unsafe { part_bytes(vals[i]) };
-      store.set_string_auto_bytes(keys[i], Some(hashes[i]), entries[i], value, exps[i]);
+      store.set_string_auto_bytes_pinned(
+         keys[i],
+         Some(hashes[i]),
+         entries[i],
+         value,
+         exps[i],
+         &_pin,
+      );
       if replicate {
          store.record_current_value_bytes(keys[i]);
       }
@@ -173,11 +184,11 @@ pub(super) fn is_publish_run(raw: &[(*const u8, usize)]) -> bool {
 pub(super) fn dispatch_publish_run(
    conn: &mut Conn<'_>,
    first: &[(*const u8, usize)],
-) -> QueueRunOutcome {
+) {
    // Validate the channel the same way the single-command path would.
    let out = &mut conn.parser.wbuf;
    let Some(channel) = part_str(out, first[1]) else {
-      return QueueRunOutcome::ConnError;
+      return;
    };
    let channel_bytes = channel.as_bytes();
 
@@ -210,32 +221,21 @@ pub(super) fn dispatch_publish_run(
                && cmd_id(cmd) == CmdId::Publish
                && unsafe { part_bytes(raw[1]) } == channel_bytes;
             if !same {
-               let outcome = match execute_publish_run(conn, channel, cmds, &parts[..cmds]) {
-                  Ok(()) => QueueRunOutcome::Done,
-                  Err(()) => QueueRunOutcome::ConnError,
-               };
-               if matches!(outcome, QueueRunOutcome::Done) {
-                  conn.parser.pos = next_start;
-               }
-               return outcome;
+               execute_publish_run(conn, channel, cmds, &parts[..cmds]);
+               conn.parser.pos = next_start;
+               return;
             }
             parts[cmds] = raw[2];
             cmds += 1;
          }
          ParseResult::Incomplete => break,
          ParseResult::Error => {
-            return match execute_publish_run(conn, channel, cmds, &parts[..cmds]) {
-               Ok(()) => QueueRunOutcome::Done,
-               Err(()) => QueueRunOutcome::ConnError,
-            };
+            return execute_publish_run(conn, channel, cmds, &parts[..cmds]);
          }
       }
    }
 
-   match execute_publish_run(conn, channel, cmds, &parts[..cmds]) {
-      Ok(()) => QueueRunOutcome::Done,
-      Err(()) => QueueRunOutcome::ConnError,
-   }
+   execute_publish_run(conn, channel, cmds, &parts[..cmds]);
 }
 
 pub(super) fn execute_publish_run(
@@ -243,7 +243,7 @@ pub(super) fn execute_publish_run(
    channel: &str,
    cmds: usize,
    parts: &[(*const u8, usize)],
-) -> Result<(), ()> {
+) {
    let out = &mut conn.parser.wbuf;
    out.reserve(cmds * 8);
    let mut messages: [&[u8]; QUEUE_RUN_MAX] = [&[]; QUEUE_RUN_MAX];
@@ -256,7 +256,6 @@ pub(super) fn execute_publish_run(
    if cmds > 1 {
       crate::utils::resp::repeat_reply(out, old_len, cmds);
    }
-   Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -356,13 +355,13 @@ fn try_fast_tail(
 pub(super) fn dispatch_write_run(
    conn: &mut Conn<'_>,
    first: &[(*const u8, usize)],
-) -> QueueRunOutcome {
+) {
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op = WriteOp::parse(first_cmd).expect("is_write_run checked the first command");
 
    let out = &mut conn.parser.wbuf;
    let Some(key) = part_str(out, first[1]) else {
-      return QueueRunOutcome::ConnError;
+      return;
    };
    let key_bytes = key.as_bytes();
 
@@ -448,14 +447,9 @@ pub(super) fn dispatch_write_run(
                && unsafe { part_bytes(raw[1]) } == key_bytes;
             if !same {
                let tail = &parts[..cmds * tail_len];
-               let outcome = match execute_write_run(conn, key, op, cmds, tail) {
-                  Ok(()) => QueueRunOutcome::Done,
-                  Err(()) => QueueRunOutcome::ConnError,
-               };
-               if matches!(outcome, QueueRunOutcome::Done) {
-                  conn.parser.pos = next_start;
-               }
-               return outcome;
+               execute_write_run(conn, key, op, cmds, tail);
+               conn.parser.pos = next_start;
+               return;
             }
             let dst = &mut parts[cmds * tail_len..(cmds + 1) * tail_len];
             dst.copy_from_slice(&raw[2..]);
@@ -464,30 +458,46 @@ pub(super) fn dispatch_write_run(
          ParseResult::Incomplete => break,
          ParseResult::Error => {
             let tail = &parts[..cmds * tail_len];
-            return match execute_write_run(conn, key, op, cmds, tail) {
-               Ok(()) => QueueRunOutcome::Done,
-               Err(()) => QueueRunOutcome::ConnError,
-            };
+            return execute_write_run(conn, key, op, cmds, tail);
          }
       }
    }
 
    let tail = &parts[..cmds * tail_len];
-   match execute_write_run(conn, key, op, cmds, tail) {
-      Ok(()) => QueueRunOutcome::Done,
-      Err(()) => QueueRunOutcome::ConnError,
+   execute_write_run(conn, key, op, cmds, tail);
+}
+
+/// Runs a batch command by command, for batches one storage call can't express.
+fn run_individually(
+   conn: &mut Conn<'_>,
+   name: &'static [u8],
+   key: &str,
+   cmds: usize,
+   parts: &[(*const u8, usize)],
+) {
+   let args = parts.len() / cmds;
+   let mut raw = [(std::ptr::null(), 0); 5];
+   raw[0] = (name.as_ptr(), name.len());
+   raw[1] = (key.as_ptr(), key.len());
+   for chunk in parts.chunks_exact(args) {
+      raw[2..2 + args].copy_from_slice(chunk);
+      dispatch_raw(conn, &raw[..2 + args]);
    }
 }
 
-/// Run one coalesced write batch; Err(()) closes the connection,
-/// matching the single-command paths on invalid UTF-8.
+fn text(part: (*const u8, usize)) -> Option<&'static str> {
+   // The slice points into the read buffer, which outlives the run.
+   std::str::from_utf8(unsafe { part_bytes(part) }).ok()
+}
+
+/// Run one coalesced write batch.
 pub(super) fn execute_write_run(
    conn: &mut Conn<'_>,
    key: &str,
    op: WriteOp,
    cmds: usize,
    parts: &[(*const u8, usize)],
-) -> Result<(), ()> {
+) {
    let store = conn.store;
    let _write_epoch = store.data.write_epoch();
    let replication = conn.store.has_replication();
@@ -503,9 +513,6 @@ pub(super) fn execute_write_run(
             .set_string_auto_bytes(key.as_bytes(), None, std::ptr::null(), value, 0);
          for _ in 0..cmds {
             conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
-         }
-         if replication {
-            conn.store.record_current_value(key);
          }
       }
       WriteOp::Incr => {
@@ -536,15 +543,12 @@ pub(super) fn execute_write_run(
                }
             }
          }
-         if replication {
-            conn.store.record_current_value(key);
-         }
       }
       WriteOp::Hset => {
          let mut fields: [(&str, &[u8]); QUEUE_RUN_MAX] = [("", &[]); QUEUE_RUN_MAX];
          for (i, pair) in parts.chunks_exact(2).enumerate() {
-            let Some(f) = std::str::from_utf8(unsafe { part_bytes(pair[0]) }).ok() else {
-               return Err(());
+            let Some(f) = text(pair[0]) else {
+               return run_individually(conn, b"HSET", key, cmds, parts);
             };
             fields[i] = (f, unsafe { part_bytes(pair[1]) });
          }
@@ -564,35 +568,28 @@ pub(super) fn execute_write_run(
                }
             }
          }
-         if replication {
-            conn.store.record_current_value(key);
-         }
       }
       WriteOp::Sadd => {
-         let out = &mut conn.parser.wbuf;
          let mut members: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = part_str(out, part) else {
-               return Err(());
+            let Some(m) = text(part) else {
+               return run_individually(conn, b"SADD", key, cmds, parts);
             };
             members[i] = m;
          }
+         let out = &mut conn.parser.wbuf;
          if let Err(e) = conn.store.sadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
                crate::utils::resp::write_err(out, e);
             }
          }
-         if replication {
-            conn.store.record_current_value(key);
-         }
       }
       WriteOp::Pfadd => {
-         let out = &mut conn.parser.wbuf;
          let mut elements: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = part_str(out, part) else {
-               return Err(());
+            let Some(m) = text(part) else {
+               return run_individually(conn, b"PFADD", key, cmds, parts);
             };
             elements[i] = m;
          }
@@ -611,195 +608,94 @@ pub(super) fn execute_write_run(
                }
             }
          }
-         if replication {
-            conn.store.record_current_value(key);
-         }
       }
       WriteOp::Zadd => {
-         // A bad score fails only its command: sequential fallback keeps the
-         // reply stream identical.
-         let out = &mut conn.parser.wbuf;
          let mut members: [(f64, &str); QUEUE_RUN_MAX] = [(0.0, ""); QUEUE_RUN_MAX];
-         let mut all_valid = true;
          for (i, pair) in parts.chunks_exact(2).enumerate() {
-            let score_b = unsafe { part_bytes(pair[0]) };
-            let Some(score) = crate::utils::resp::fast_parse_f64_bytes(score_b) else {
-               all_valid = false;
-               break;
+            let score = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(pair[0]) })
+               .filter(|s| !s.is_nan());
+            let (Some(score), Some(member)) = (score, text(pair[1])) else {
+               return run_individually(conn, b"ZADD", key, cmds, parts);
             };
-            let Some(m) = part_str(out, pair[1]) else {
-               return Err(());
-            };
-            members[i] = (score, m);
+            members[i] = (score, member);
          }
-         if !all_valid {
-            for pair in parts.chunks_exact(2) {
-               let score = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(pair[0]) });
-               match score {
-                  Some(score) => {
-                     let member =
-                        std::str::from_utf8(unsafe { part_bytes(pair[1]) }).map_err(|_| ())?;
-                     match conn.store.zadd(
-                        key,
-                        &[(score, member)],
-                        crate::storage::zset::ZAddOptions::default(),
-                     ) {
-                        Ok(n) => crate::utils::resp::write_integer(&mut conn.parser.wbuf, n as i64),
-                        Err(e) => crate::utils::resp::write_err(&mut conn.parser.wbuf, e),
-                     }
-                  }
-                  None => {
-                     conn
-                        .parser
-                        .wbuf
-                        .extend_from_slice(b"-ERR value is not a float\r\n");
-                  }
-               }
-               if replication {
-                  conn.store.record_current_value(key);
-               }
-            }
-            return Ok(());
-         }
+         let out = &mut conn.parser.wbuf;
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
                crate::utils::resp::write_err(out, e);
             }
          }
-         if replication {
-            conn.store.record_current_value(key);
-         }
       }
       WriteOp::Geoadd => {
+         let mut members: [(f64, &str); QUEUE_RUN_MAX] = [(0.0, ""); QUEUE_RUN_MAX];
+         for (i, chunk) in parts.chunks_exact(3).enumerate() {
+            let lon = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(chunk[0]) })
+               .filter(|lon| (-180.0..=180.0).contains(lon));
+            let lat = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(chunk[1]) })
+               .filter(|lat| (-85.05112878..=85.05112878).contains(lat));
+            let (Some(lon), Some(lat), Some(member)) = (lon, lat, text(chunk[2])) else {
+               return run_individually(conn, b"GEOADD", key, cmds, parts);
+            };
+            let hash = crate::storage::geo::geohash_encode(lon, lat);
+            members[i] = (f64::from_bits(hash), member);
+         }
          let out = &mut conn.parser.wbuf;
          out.reserve(cmds * 4);
-         let mut members: [(f64, &str); QUEUE_RUN_MAX] = [(0.0, ""); QUEUE_RUN_MAX];
-         let mut all_valid = true;
-         for (i, chunk) in parts.chunks_exact(3).enumerate() {
-            let lon_b = unsafe { part_bytes(chunk[0]) };
-            let lat_b = unsafe { part_bytes(chunk[1]) };
-            let Some(member) = part_str(out, chunk[2]) else {
-               return Err(());
-            };
-            if let (Some(lon), Some(lat)) = (
-               crate::utils::resp::fast_parse_f64_bytes(lon_b),
-               crate::utils::resp::fast_parse_f64_bytes(lat_b),
-            ) {
-               if (-180.0..=180.0).contains(&lon) && (-85.05112878..=85.05112878).contains(&lat) {
-                  let hash = crate::storage::geo::geohash_encode(lon, lat);
-                  members[i] = (f64::from_bits(hash), member);
-               } else {
-                  all_valid = false;
-                  break;
-               }
-            } else {
-               all_valid = false;
-               break;
+         if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
+            for _ in 0..cmds {
+               crate::utils::resp::write_err(out, e);
             }
-         }
-         if all_valid {
-            if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
-               for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
-               }
-            }
-         } else {
-            for chunk in parts.chunks_exact(3) {
-               let lon_b = unsafe { part_bytes(chunk[0]) };
-               let lat_b = unsafe { part_bytes(chunk[1]) };
-               let Some(member) = part_str(out, chunk[2]) else {
-                  return Err(());
-               };
-               if let (Some(lon), Some(lat)) = (
-                  crate::utils::resp::fast_parse_f64_bytes(lon_b),
-                  crate::utils::resp::fast_parse_f64_bytes(lat_b),
-               ) {
-                  if (-180.0..=180.0).contains(&lon) && (-85.05112878..=85.05112878).contains(&lat)
-                  {
-                     match conn
-                        .store
-                        .geoadd(key, &[(lon, lat, member)], false, false, false)
-                     {
-                        Ok(n) => crate::utils::resp::write_integer(out, n as i64),
-                        Err(e) => crate::utils::resp::write_store_err(out, e),
-                     }
-                  } else {
-                     out.extend_from_slice(b"-ERR invalid longitude,latitude pair\r\n");
-                  }
-               } else {
-                  out.extend_from_slice(b"-ERR value is not a valid float\r\n");
-               }
-            }
-         }
-         if replication {
-            conn.store.record_current_value(key);
          }
       }
       WriteOp::Xadd => {
-         let out = &mut conn.parser.wbuf;
-         out.reserve(cmds * 24);
          let mut entries: [(&str, &str, &str); QUEUE_RUN_MAX] = [("", "", ""); QUEUE_RUN_MAX];
          for (i, chunk) in parts.chunks_exact(3).enumerate() {
-            let Some(id_str) = part_str(out, chunk[0]) else {
-               return Err(());
+            let (Some(id), Some(f), Some(v)) = (text(chunk[0]), text(chunk[1]), text(chunk[2]))
+            else {
+               return run_individually(conn, b"XADD", key, cmds, parts);
             };
-            let Some(f) = part_str(out, chunk[1]) else {
-               return Err(());
-            };
-            let Some(v) = part_str(out, chunk[2]) else {
-               return Err(());
-            };
-            entries[i] = (id_str, f, v);
+            entries[i] = (id, f, v);
          }
+         let out = &mut conn.parser.wbuf;
+         out.reserve(cmds * 24);
+         let start = out.len();
+         let (mut replied, mut added) = (0, 0);
          let res = conn.store.xadd_batch(key, cmds, |s, i| {
-            let (id_str, f, v) = entries[i];
-            let spec = crate::storage::stream::IdSpec::parse(id_str)
-               .ok_or(crate::storage::stream::ERR_INVALID_ID)?;
-            let id = s.add(spec, &[(f, v)])?;
-            id.write_to_resp(out);
-            Ok(())
+            if i == 0 {
+               // Re-run after losing a creation race.
+               out.truncate(start);
+               (replied, added) = (0, 0);
+            }
+            let (id, f, v) = entries[i];
+            let result = crate::storage::stream::IdSpec::parse(id)
+               .ok_or(crate::storage::stream::ERR_INVALID_ID)
+               .and_then(|spec| s.add(spec, &[(f, v)]));
+            match result {
+               Ok(id) => {
+                  id.write_to_resp(out);
+                  added += 1;
+               }
+               Err(e) => crate::utils::resp::write_store_err(out, e),
+            }
+            replied += 1;
+            // Nothing stored: don't leave an empty stream behind.
+            if replied == cmds && added == 0 { Err("") } else { Ok(()) }
          });
          if let Err(e) = res {
-            crate::utils::resp::write_err(out, e);
-         }
-         if replication {
-            conn.store.record_current_value(key);
+            for _ in replied..cmds {
+               crate::utils::resp::write_store_err(out, e);
+            }
          }
       }
       WriteOp::JsonSet => {
-         let out = &mut conn.parser.wbuf;
-         out.reserve(cmds * 5);
-         let last_chunk = &parts[parts.len() - 2..];
-         let Some(path) = part_str(out, last_chunk[0]) else {
-            return Err(());
-         };
-         let Some(value) = part_str(out, last_chunk[1]) else {
-            return Err(());
-         };
-         match conn.store.json_set(key, path, value, false, false) {
-            Ok(true) => {
-               for _ in 0..cmds {
-                  crate::utils::resp::write_ok(out);
-               }
-            }
-            Ok(false) => {
-               for _ in 0..cmds {
-                  crate::utils::resp::write_nil(out);
-               }
-            }
-            Err(e) => {
-               for _ in 0..cmds {
-                  crate::utils::resp::write_store_err(out, e);
-               }
-            }
-         }
-         if replication {
-            conn.store.record_current_value(key);
-         }
+         // Each command may name another path, so none can stand for the rest.
+         return run_individually(conn, b"JSON.SET", key, cmds, parts);
       }
    }
-   Ok(())
+   if replication {
+      conn.store.record_current_value(key);
+   }
 }
 
 /// A queue command eligible for run coalescing.
@@ -858,15 +754,10 @@ pub(super) fn is_coalescible_queue(raw: &[(*const u8, usize)], id: CmdId) -> boo
    }
 }
 
-pub(super) enum QueueRunOutcome {
-   Done,
-   ConnError,
-}
-
 pub(super) fn dispatch_queue_run(
    conn: &mut Conn<'_>,
    first: &[(*const u8, usize)],
-) -> QueueRunOutcome {
+) {
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op =
       QueueOp::from_id(cmd_id(first_cmd)).expect("is_coalescible_queue checked the first command");
@@ -874,7 +765,7 @@ pub(super) fn dispatch_queue_run(
    let key_bytes: &[u8] = unsafe { part_bytes(first[1]) };
    let Some(key) = std::str::from_utf8(key_bytes).ok() else {
       crate::utils::resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request");
-      return QueueRunOutcome::ConnError;
+      return;
    };
 
    // first aliases parts_raw (overwritten per parse_one): copy the value
@@ -962,14 +853,9 @@ pub(super) fn dispatch_queue_run(
             };
             if !same_shape || unsafe { part_bytes(raw[1]) } != key_bytes {
                let tail = if op.is_pop() { &[] } else { &parts[..cmds] };
-               let outcome = match execute_queue_run(conn, key, op, cmds, tail) {
-                  Ok(()) => QueueRunOutcome::Done,
-                  Err(()) => QueueRunOutcome::ConnError,
-               };
-               if matches!(outcome, QueueRunOutcome::Done) {
-                  conn.parser.pos = next_start;
-               }
-               return outcome;
+               execute_queue_run(conn, key, op, cmds, tail);
+               conn.parser.pos = next_start;
+               return;
             }
             if !op.is_pop() {
                parts[cmds] = raw[2];
@@ -979,94 +865,59 @@ pub(super) fn dispatch_queue_run(
          ParseResult::Incomplete => break,
          ParseResult::Error => {
             let tail = if op.is_pop() { &[] } else { &parts[..cmds] };
-            return match execute_queue_run(conn, key, op, cmds, tail) {
-               Ok(()) => QueueRunOutcome::Done,
-               Err(()) => QueueRunOutcome::ConnError,
-            };
+            return execute_queue_run(conn, key, op, cmds, tail);
          }
       }
    }
 
    let tail = if op.is_pop() { &[] } else { &parts[..cmds] };
-   match execute_queue_run(conn, key, op, cmds, tail) {
-      Ok(()) => QueueRunOutcome::Done,
-      Err(()) => QueueRunOutcome::ConnError,
-   }
+   execute_queue_run(conn, key, op, cmds, tail);
 }
 
-/// Run one coalesced batch; Err(()) closes the connection, matching
-/// the single-command path on invalid UTF-8.
+/// Run one coalesced batch.
 pub(super) fn execute_queue_run(
    conn: &mut Conn<'_>,
    key: &str,
    op: QueueOp,
    cmds: usize,
    parts: &[(*const u8, usize)],
-) -> Result<(), ()> {
+) {
    let store = conn.store;
    let _write_epoch = store.data.write_epoch();
-   let out = &mut conn.parser.wbuf;
-   let store = conn.store;
 
    match op {
       QueueOp::PushFront | QueueOp::PushBack => {
-         const STACK_VALUES: usize = 64;
-         if parts.len() <= STACK_VALUES {
-            let mut stack_vals = [""; STACK_VALUES];
-            for (i, &part) in parts.iter().enumerate() {
-               let Some(v) = part_str(out, part) else {
-                  return Err(());
-               };
-               stack_vals[i] = v;
-            }
-            let values = &stack_vals[..parts.len()];
-            let result = if op == QueueOp::PushFront {
-               store.lpush(key, values)
-            } else {
-               store.rpush(key, values)
+         let front = op == QueueOp::PushFront;
+         let mut values: smallvec::SmallVec<[&str; 64]> = smallvec::SmallVec::new();
+         for &part in parts {
+            let Some(v) = text(part) else {
+               let name: &[u8] = if front { b"LPUSH" } else { b"RPUSH" };
+               return run_individually(conn, name, key, cmds, parts);
             };
-            match result {
-               Ok(final_len) => {
-                  let start = final_len.saturating_sub(values.len());
-                  for i in 0..values.len() {
-                     crate::utils::resp::write_integer(out, (start + i + 1) as i64);
-                  }
-               }
-               Err(_) => {
-                  for _ in values {
-                     crate::utils::resp::write_wrong_type(out);
-                  }
-               }
-            }
+            values.push(v);
+         }
+         let out = &mut conn.parser.wbuf;
+         let result = if front {
+            store.lpush(key, &values)
          } else {
-            let mut values: Vec<&str> = Vec::with_capacity(parts.len());
-            for &part in parts {
-               let Some(v) = part_str(out, part) else {
-                  return Err(());
-               };
-               values.push(v);
-            }
-            let result = if op == QueueOp::PushFront {
-               store.lpush(key, &values)
-            } else {
-               store.rpush(key, &values)
-            };
-            match result {
-               Ok(final_len) => {
-                  let start = final_len.saturating_sub(values.len());
-                  for i in 0..values.len() {
-                     crate::utils::resp::write_integer(out, (start + i + 1) as i64);
-                  }
+            store.rpush(key, &values)
+         };
+         match result {
+            Ok(final_len) => {
+               let start = final_len.saturating_sub(values.len());
+               for i in 0..values.len() {
+                  crate::utils::resp::write_integer(out, (start + i + 1) as i64);
                }
-               Err(_) => {
-                  for _ in values {
-                     crate::utils::resp::write_wrong_type(out);
-                  }
+            }
+            Err(_) => {
+               for _ in &values {
+                  crate::utils::resp::write_wrong_type(out);
                }
             }
          }
       }
       QueueOp::PopFront | QueueOp::PopBack => {
+         let out = &mut conn.parser.wbuf;
          match store.pop_many_to_buf(key, cmds, op == QueueOp::PopBack, out) {
             Ok(n) => {
                for _ in n..cmds {
@@ -1085,5 +936,4 @@ pub(super) fn execute_queue_run(
    if conn.store.has_replication() {
       conn.store.record_current_value(key);
    }
-   Ok(())
 }

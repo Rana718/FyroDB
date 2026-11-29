@@ -1,3 +1,4 @@
+pub mod blocking_pool;
 pub mod conn;
 pub mod dispatch;
 pub mod net;

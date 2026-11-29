@@ -11,6 +11,7 @@ const TIGHTENING: f64 = 0.5;
 const LN2_SQ: f64 = std::f64::consts::LN_2 * std::f64::consts::LN_2;
 const MAX_BLOOM_BITS: u64 = 1 << 30;
 const MAX_BLOOM_LAYERS: usize = 32;
+const MAX_HASHES: u32 = 32;
 
 #[derive(Clone)]
 struct Layer {
@@ -31,7 +32,7 @@ impl Layer {
       let nbits = (raw_bits.ceil() as u64).max(64);
       let hashes = ((nbits as f64 / capacity as f64) * std::f64::consts::LN_2)
          .round()
-         .clamp(1.0, 32.0) as u32;
+         .clamp(1.0, MAX_HASHES as f64) as u32;
       Ok(Self {
          bits: vec![0; nbits.div_ceil(64) as usize],
          nbits,
@@ -165,7 +166,8 @@ impl ScalableBloom {
          let capacity = r.u64()?;
          let items = r.u64()?;
          let words = r.len()?;
-         if nbits == 0 || words as u64 != nbits.div_ceil(64) {
+         let known = nbits != 0 && words as u64 == nbits.div_ceil(64);
+         if !known || !(1..=MAX_HASHES).contains(&hashes) || words * 8 > r.remaining() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt bloom layer"));
          }
          let mut bits = Vec::with_capacity(words);

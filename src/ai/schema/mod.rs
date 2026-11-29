@@ -60,6 +60,22 @@ impl SchemaRegistry {
    }
 }
 
+fn has_space_outside_strings(json: &str) -> bool {
+   let mut in_string = false;
+   let mut bytes = json.bytes();
+   while let Some(b) = bytes.next() {
+      match b {
+         b'"' => in_string = !in_string,
+         b'\\' if in_string => {
+            bytes.next();
+         }
+         _ if !in_string && b.is_ascii_whitespace() => return true,
+         _ => {}
+      }
+   }
+   false
+}
+
 fn extract_schema_name(key: &str) -> Option<&str> {
    key.strip_prefix(PREFIX)
       .and_then(|rest| rest.strip_prefix('{'))
@@ -67,42 +83,24 @@ fn extract_schema_name(key: &str) -> Option<&str> {
 }
 
 impl Store {
-   fn put_json_value(&self, key: &str, mut value: StoreValue) {
+   fn put_json_value(&self, key: &str, value: StoreValue) {
       let new_ttl = value.expires_ms != 0;
-      loop {
-         let mut pending = Some(value);
-         let existing = self.data.update_with(key, |val| {
-            let old_ttl = val.expires_ms != 0;
-            let ttl_delta: i8 = match (old_ttl, new_ttl) {
-               (false, true) => 1,
-               (true, false) => -1,
-               _ => 0,
-            };
-            if let Some(next) = pending.take() {
-               *val = next;
-            }
-            ttl_delta
-         });
-         if let Some(ttl_delta) = existing {
-            match ttl_delta {
-               1 => self.add_ttl(),
-               -1 => self.sub_ttl(),
-               _ => {}
-            }
-            return;
+      let mut pending = Some(value);
+      let had_ttl = self.data.update_with(key, |val| {
+         let had_ttl = val.expires_ms != 0;
+         if let Some(next) = pending.take() {
+            *val = next;
          }
-         if let Some(fresh) = pending.take() {
-            if self.data.insert_if_absent_str(key, fresh) {
-               if new_ttl {
-                  self.add_ttl();
-               }
-               return;
-            }
-            // Retry on concurrent insertion race without allocating again.
-            value = StoreValue::json_raw(String::new());
-         } else {
-            return;
-         }
+         had_ttl
+      });
+      if let Some(fresh) = pending {
+         // A key created meanwhile is overwritten: last writer wins either way.
+         self.data.insert_str(key, fresh);
+      }
+      match (had_ttl.unwrap_or(false), new_ttl) {
+         (false, true) => self.add_ttl(),
+         (true, false) => self.sub_ttl(),
+         _ => {}
       }
    }
 
@@ -208,10 +206,10 @@ impl Store {
       };
       match validate::validate_compiled(&compiled, &value) {
          Ok(()) => {
-            let compact = if !doc.bytes().any(|b| b.is_ascii_whitespace()) {
-               doc.to_owned()
-            } else {
+            let compact = if has_space_outside_strings(doc) {
                value.to_string()
+            } else {
+               doc.to_owned()
             };
             let mut stored = StoreValue::json_raw(compact);
             stored.expires_ms = expires_ms;
@@ -244,5 +242,24 @@ mod tests {
       }
       assert!(!store.exists("out:2"));
       assert!(store.schema_validate("nope", "{}").is_err());
+   }
+
+   #[test]
+   fn racing_creators_never_store_an_empty_document() {
+      for _ in 0..200 {
+         let store = std::sync::Arc::new(Store::new());
+         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+         std::thread::scope(|scope| {
+            for i in 0..4 {
+               let (store, barrier) = (store.clone(), barrier.clone());
+               scope.spawn(move || {
+                  barrier.wait();
+                  store.put_json_value("doc", StoreValue::json_raw(format!("{{\"w\":{i}}}")));
+               });
+            }
+         });
+         let doc = store.json_get("doc", &["$"]).unwrap().unwrap();
+         assert!(doc.starts_with("{\"w\":"), "{doc}");
+      }
    }
 }

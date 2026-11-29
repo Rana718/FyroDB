@@ -130,10 +130,7 @@ fn parse_count(out: &mut Vec<u8>, rest: &[&str]) -> Option<usize> {
    Some(count)
 }
 
-fn stream_range_impl<F>(parts: &[&str], out: &mut Vec<u8>, cmd: &'static str, fetch: F)
-where
-   F: FnOnce(&str, &str, &str, usize) -> Result<Vec<StreamEntry>, &'static str>,
-{
+fn stream_range(parts: &[&str], store: &Store, out: &mut Vec<u8>, cmd: &str, reverse: bool) {
    let [_, key, a, b, rest @ ..] = parts else {
       return resp::write_wrong_args(out, cmd);
    };
@@ -143,18 +140,16 @@ where
    if rest.len() >= 2 && count == 0 {
       return resp::write_array_header(out, 0);
    }
-   let items = st!(out, fetch(key, a, b, count));
-   write_stream_entries(out, &items);
+   let (start, end) = if reverse { (b, a) } else { (a, b) };
+   st!(out, store.xrange_to_buf(key, start, end, count, reverse, out));
 }
 
 pub fn xrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   stream_range_impl(parts, out, "xrange", |k, s, e, c| store.xrange(k, s, e, c));
+   stream_range(parts, store, out, "xrange", false);
 }
 
 pub fn xrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   stream_range_impl(parts, out, "xrevrange", |k, e, s, c| {
-      store.xrevrange(k, e, s, c)
-   });
+   stream_range(parts, store, out, "xrevrange", true);
 }
 
 pub fn xtrim(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -636,46 +631,29 @@ impl XReadReq {
    }
 
    fn serve_plain(&self, store: &Store, out: &mut Vec<u8>, allow_empty: bool) -> bool {
-      let mut results: Vec<(&str, Vec<StreamEntry>)> = Vec::new();
-      for (k, id) in self.keys.iter().zip(&self.ids) {
-         let entries = match id.as_str() {
-            "$" => Vec::new(),
-            "+" => match store.xrevrange(k, "+", "-", 1) {
-               Ok(v) => v,
-               Err(e) => {
-                  resp::write_store_err(out, e);
-                  return true;
-               }
-            },
-            _ => {
-               let after = StreamId::parse(id).unwrap_or(StreamId::MIN);
-               match store.xread_after(k, after, self.count) {
-                  Ok(v) => v,
-                  Err(e) => {
-                     resp::write_store_err(out, e);
-                     return true;
-                  }
-               }
-            }
+      let at = out.len();
+      let mut streams = 0;
+      for (key, id) in self.keys.iter().zip(&self.ids) {
+         let after = match id.as_str() {
+            "$" => continue,
+            "+" => None,
+            _ => Some(StreamId::parse(id).unwrap_or(StreamId::MIN)),
          };
-         if !entries.is_empty() {
-            results.push((k, entries));
+         match store.xread_to_buf(key, after, self.count, out) {
+            Ok(written) => streams += usize::from(written),
+            Err(e) => {
+               out.truncate(at);
+               resp::write_store_err(out, e);
+               return true;
+            }
          }
       }
-      if results.is_empty() {
-         if allow_empty {
-            out.extend_from_slice(b"*-1\r\n");
-            return true;
-         }
-         return false;
+      if streams != 0 {
+         resp::insert_array_header(out, at, streams);
+      } else if allow_empty {
+         out.extend_from_slice(b"*-1\r\n");
       }
-      resp::write_array_header(out, results.len());
-      for (key, entries) in &results {
-         resp::write_array_header(out, 2);
-         resp::write_bulk(out, key);
-         write_stream_entries(out, entries);
-      }
-      true
+      streams != 0 || allow_empty
    }
 
    fn serve_group(
@@ -750,14 +728,5 @@ fn write_fields(out: &mut Vec<u8>, fields: &[(String, String)]) {
    for (f, v) in fields {
       resp::write_bulk(out, f);
       resp::write_bulk(out, v);
-   }
-}
-
-fn write_stream_entries(out: &mut Vec<u8>, items: &[StreamEntry]) {
-   resp::write_array_header(out, items.len());
-   for (id, fields) in items {
-      resp::write_array_header(out, 2);
-      resp::write_bulk(out, id);
-      write_fields(out, fields);
    }
 }

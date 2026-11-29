@@ -1,6 +1,6 @@
 //! Keyspace operations on vector sets.
 
-use super::{Filter, Hit, QueryShape, VectorSet, VsetParams};
+use super::{Filter, QueryShape, VectorSet, VsetParams};
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, StoreValue};
 use serde_json::Value;
@@ -124,14 +124,17 @@ impl Store {
          .unwrap_or(0))
    }
 
-   pub fn vquery(
+   /// Runs a query; `map` turns each hit's `(name, attributes, distance,
+   /// similarity)` into a result, or drops it.
+   pub fn vquery<T>(
       &self,
       key: &str,
       source: QuerySource<'_>,
       shape: &QueryShape,
       ef: usize,
       filter: Option<&Filter>,
-   ) -> Result<Vec<(Hit, f64)>, &'static str> {
+      mut map: impl FnMut(&str, Option<&Value>, f32, f64) -> Option<T>,
+   ) -> Result<Vec<T>, &'static str> {
       let result = self.vset_read(key, |set| {
          let core = set.core();
          let owned;
@@ -145,13 +148,18 @@ impl Store {
          let hits = core.query(q, shape, ef, filter)?;
          Ok(hits
             .into_iter()
-            .map(|h| {
-               let sim = core.similarity(h.distance);
-               (h, sim)
+            .filter_map(|(distance, id)| {
+               let (name, attrs) = core.element(id)?;
+               map(name, attrs, distance, core.similarity(distance))
             })
             .collect())
       })?;
       result.unwrap_or(Ok(Vec::new()))
+   }
+
+   /// `(elements, dimensions)` of a live vector set.
+   pub fn vset_shape(&self, key: &str) -> Option<(usize, usize)> {
+      self.vset_read(key, |s| (s.len(), s.core().dims())).ok()?
    }
 
    pub fn vcard(&self, key: &str) -> Result<usize, &'static str> {
@@ -185,17 +193,7 @@ impl Store {
    /// Up to `count` distinct element names (pseudo-random order).
    pub fn vrandmember(&self, key: &str, count: usize) -> Result<Vec<String>, &'static str> {
       Ok(self
-         .vset_read(key, |s| {
-            let names: Vec<&str> = s.core().names().collect();
-            if names.is_empty() {
-               return Vec::new();
-            }
-            let seed = crate::storage::value::now_ms() as usize;
-            let start = seed.wrapping_mul(0x9E37_79B9) % names.len();
-            (0..count.min(names.len()))
-               .map(|i| names[(start + i) % names.len()].to_string())
-               .collect()
-         })?
+         .vset_read(key, |s| s.core().random_names(count))?
          .unwrap_or_default())
    }
 
@@ -236,9 +234,10 @@ mod tests {
             &QueryShape::Knn { k: 1 },
             10,
             None,
+            |name, _, _, _| Some(name.to_string()),
          )
          .unwrap();
-      assert_eq!(hits[0].0.name, "b");
+      assert_eq!(hits, ["b"]);
       assert_eq!(store.vrem("v", &["a", "b"]).unwrap(), 2);
       assert!(!store.exists("v"));
    }

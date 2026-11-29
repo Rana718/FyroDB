@@ -1,15 +1,21 @@
 use super::Store;
 use crate::search::hooks::HookObserver;
 use crate::storage::value::now_ms;
-use arc_swap::ArcSwap;
 use customhash::WriteObserver;
 use foldhash::HashMap;
+use parking_lot::{Mutex, RwLock};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const SHARDS: usize = 16;
+
+type Versions = RwLock<HashMap<Box<str>, Arc<AtomicU64>>>;
+
 pub(super) struct WatchRegistry {
-   /// ArcSwap snapshot of watched keys for lock-free read on writes.
-   keys: ArcSwap<HashMap<String, Arc<AtomicU64>>>,
+   shards: [Versions; SHARDS],
+   /// Watched keys; the observer flag changes only under this lock.
+   watched: Mutex<usize>,
    observing: Arc<customhash::Flag>,
 }
 
@@ -30,16 +36,11 @@ impl WatchedKey {
 
 impl Drop for WatchedKey {
    fn drop(&mut self) {
-      // Copy-on-write publish if this was the last watcher for the key.
-      let mut keys = self.registry.keys.load_full();
+      let mut keys = self.registry.shard(&self.key).write();
+      // The registry and this watcher: nobody else watches the key.
       if Arc::strong_count(&self.version) == 2 {
-         let map = Arc::make_mut(&mut keys);
-         map.remove(&self.key);
-         let empty = map.is_empty();
-         self.registry.keys.store(keys);
-         if empty {
-            self.registry.observing.set_watching(false);
-         }
+         keys.remove(&*self.key);
+         self.registry.adjust_watched(|n| n - 1);
       }
    }
 }
@@ -47,9 +48,35 @@ impl Drop for WatchedKey {
 impl WatchRegistry {
    pub(super) fn new(observing: Arc<customhash::Flag>) -> Self {
       Self {
-         keys: ArcSwap::default(),
+         shards: Default::default(),
+         watched: Mutex::new(0),
          observing,
       }
+   }
+
+   fn shard(&self, key: &str) -> &Versions {
+      let hash = foldhash::fast::FixedState::default().hash_one(key);
+      &self.shards[hash as usize % SHARDS]
+   }
+
+   fn adjust_watched(&self, change: impl FnOnce(usize) -> usize) {
+      let mut watched = self.watched.lock();
+      let before = *watched;
+      *watched = change(before);
+      if (before == 0) != (*watched == 0) {
+         self.observing.set_watching(*watched != 0);
+      }
+   }
+
+   fn version(&self, key: &str) -> Arc<AtomicU64> {
+      let mut keys = self.shard(key).write();
+      if let Some(version) = keys.get(key) {
+         return Arc::clone(version);
+      }
+      let version = Arc::<AtomicU64>::default();
+      keys.insert(key.into(), Arc::clone(&version));
+      self.adjust_watched(|n| n + 1);
+      version
    }
 }
 
@@ -61,7 +88,7 @@ pub(super) struct StoreObserver {
 impl WriteObserver for StoreObserver {
    fn on_write(&self, key: &str) {
       if self.watches.observing.is_watching()
-         && let Some(version) = self.watches.keys.load().get(key)
+         && let Some(version) = self.watches.shard(key).read().get(key)
       {
          version.fetch_add(1, Ordering::Release);
       }
@@ -71,8 +98,10 @@ impl WriteObserver for StoreObserver {
    }
 
    fn on_clear(&self) {
-      for version in self.watches.keys.load().values() {
-         version.fetch_add(1, Ordering::Release);
+      for shard in &self.watches.shards {
+         for version in shard.read().values() {
+            version.fetch_add(1, Ordering::Release);
+         }
       }
       self.search.on_clear();
    }
@@ -88,15 +117,8 @@ impl Store {
       } else {
          expires_ms
       };
-      let mut keys = self.watches.keys.load_full();
-      let map = Arc::make_mut(&mut keys);
-      let first = map.is_empty();
-      let version = Arc::clone(map.entry(key.to_owned()).or_default());
+      let version = self.watches.version(key);
       let initial = version.load(Ordering::Acquire);
-      self.watches.keys.store(keys);
-      if first {
-         self.watches.observing.set_watching(true);
-      }
       WatchedKey {
          key: key.to_owned(),
          registry: Arc::clone(&self.watches),

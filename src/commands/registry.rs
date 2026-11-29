@@ -12,7 +12,7 @@
 
 use super::{ai, batch, counter, hash_ttl, probabilistic as prob, vset, xnack};
 use crate::storage::store::Store;
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::sync::OnceLock;
 
 pub type Handler = fn(&[&str], &Store, &mut Vec<u8>);
@@ -47,8 +47,6 @@ enum Kind {
    W,
    /// Write; the command records its own (derived) keys.
    Ws,
-   /// Like `Ws`, under the exclusive guard.
-   Wsa,
    /// Like `W`, under the exclusive guard.
    Wa,
 }
@@ -58,7 +56,6 @@ const fn spec(name: &'static str, handler: Handler, keys: Keys, kind: Kind) -> S
       Kind::R => (false, false, false),
       Kind::W => (true, true, false),
       Kind::Ws => (true, false, false),
-      Kind::Wsa => (true, false, true),
       Kind::Wa => (true, true, true),
    };
    Spec {
@@ -72,7 +69,7 @@ const fn spec(name: &'static str, handler: Handler, keys: Keys, kind: Kind) -> S
 }
 
 use Keys::{DestNumKeys, First, FirstTwo, NumKeys};
-use Kind::{R, W, Wa, Ws, Wsa};
+use Kind::{R, W, Wa, Ws};
 
 static TABLE: &[Spec] = &[
    // Hash field expiration (Redis 7.4 / 8)
@@ -169,11 +166,11 @@ static TABLE: &[Spec] = &[
    spec("AI.MEMORY.CONTEXT", ai::memory::context, First, R),
    spec("AI.MEMORY.CLEAR", ai::memory::clear, First, Ws),
    // AI: task blackboard (keys aitask:{board}:*)
-   spec("AI.TASK.PUSH", ai::task::push, First, Wsa),
-   spec("AI.TASK.CLAIM", ai::task::claim, First, Wsa),
-   spec("AI.TASK.ACK", ai::task::ack, First, Wsa),
-   spec("AI.TASK.NACK", ai::task::nack, First, Wsa),
-   spec("AI.TASK.EXTEND", ai::task::extend, First, Wsa),
+   spec("AI.TASK.PUSH", ai::task::push, First, Ws),
+   spec("AI.TASK.CLAIM", ai::task::claim, First, Ws),
+   spec("AI.TASK.ACK", ai::task::ack, First, Ws),
+   spec("AI.TASK.NACK", ai::task::nack, First, Ws),
+   spec("AI.TASK.EXTEND", ai::task::extend, First, Ws),
    spec("AI.TASK.STATS", ai::task::stats, First, R),
    // AI: semantic cache (node-local, shared with the HTTP proxy)
    spec("AI.CACHE.LOOKUP", ai::cache::lookup, Keys::None, R),
@@ -228,13 +225,13 @@ impl Spec {
          Keys::FirstTwo => (0..len.min(2)).collect(),
          Keys::NumKeys => {
             let n = parse_count(args.first().map(AsRef::as_ref));
-            (1..(1 + n).min(len)).collect()
+            (1..n.saturating_add(1).min(len)).collect()
          }
          Keys::DestNumKeys => {
             let n = parse_count(args.get(1).map(AsRef::as_ref));
             std::iter::once(0)
                .filter(|_| len > 0)
-               .chain(2..(2 + n).min(len))
+               .chain(2..n.saturating_add(2).min(len))
                .collect()
          }
       }

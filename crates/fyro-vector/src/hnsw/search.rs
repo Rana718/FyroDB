@@ -13,6 +13,7 @@ pub(crate) struct FlatReq {
    q: Vec<f32>,
    k: usize,
    ready: AtomicBool,
+   waiter: std::thread::Thread,
    result: std::cell::UnsafeCell<Option<Vec<(f32, usize)>>>,
 }
 unsafe impl Sync for FlatReq {}
@@ -421,6 +422,7 @@ impl HnswGraph {
          q: q.to_vec(),
          k,
          ready: AtomicBool::new(false),
+         waiter: std::thread::current(),
          result: std::cell::UnsafeCell::new(None),
       });
       self.flat.queue.push(Arc::clone(&req));
@@ -459,6 +461,7 @@ impl HnswGraph {
                   *r.result.get() = Some(res);
                }
                r.ready.store(true, Ordering::Release);
+               r.waiter.unpark();
             }
             self.flat.scanning.store(false, Ordering::Release);
          } else {
@@ -470,7 +473,8 @@ impl HnswGraph {
                      return unsafe { (*req.result.get()).take().unwrap_or_default() };
                   }
                }
-               std::thread::yield_now();
+               // The scanner unparks whoever it answers; the timeout covers the rest.
+               std::thread::park_timeout(std::time::Duration::from_micros(50));
             }
          }
       }
@@ -489,7 +493,7 @@ impl HnswGraph {
                   norm: self.norm_of(&r.q),
                   enc: e,
                },
-               r.k,
+               r.k.min(g.len),
             )
          })
          .collect();
@@ -584,6 +588,12 @@ impl HnswGraph {
          .collect()
    }
 
+   /// Exact top-`k` over every live node, without batching across callers.
+   pub fn exact_search(&self, q: &[f32], k: usize) -> Vec<(f32, usize)> {
+      let g = self.inner.read();
+      self.exact(&g, q, k, None)
+   }
+
    /// Exact top-`k` over an explicit id subset (postings-resolved filter).
    pub fn brute_search_ids(&self, q: &[f32], k: usize, ids: &[usize]) -> Vec<(f32, usize)> {
       let g = self.inner.read();
@@ -593,6 +603,9 @@ impl HnswGraph {
    /// Shared exact scan over all slots (`ids = None`) or an id subset,
    /// splitting across the pool if idle and the range is sufficiently large.
    fn exact(&self, g: &Inner, q: &[f32], k: usize, ids: Option<&[usize]>) -> Vec<(f32, usize)> {
+      let n = ids.map_or(g.len, |s| s.len());
+      // A caller's k may be far larger than the set.
+      let k = k.min(n);
       let norm = self.norm_of(q);
       if k == 0 || norm == 0.0 || g.dims != q.len() {
          return Vec::new();
@@ -603,7 +616,6 @@ impl HnswGraph {
          norm,
          enc: &enc,
       };
-      let n = ids.map_or(g.len, |s| s.len());
       let pool = pool::global();
       let prev = BRUTE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
       let threads = if prev == 0 && n >= PARALLEL_SCAN_MIN {

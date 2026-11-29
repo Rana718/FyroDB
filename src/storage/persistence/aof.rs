@@ -1,4 +1,6 @@
-use crate::storage::rdb::{decode_single_value, encode_single_value};
+use crate::storage::rdb::{
+   apply_indexes, decode_single_value, encode_indexes, encode_single_value, restore,
+};
 
 pub fn encode_live(v: &StoreValue) -> Option<Vec<u8>> {
    if v.is_expired() {
@@ -10,11 +12,11 @@ pub fn encode_live(v: &StoreValue) -> Option<Vec<u8>> {
 use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use parking_lot::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,11 +25,13 @@ use std::time::Duration;
 const KIND_SET: u8 = 0;
 const KIND_DEL: u8 = 1;
 const KIND_FLUSH: u8 = 2;
+/// All search index definitions after one changed.
+const KIND_INDEXES: u8 = 3;
 const FLUSH_BYTES: usize = 64 * 1024;
 /// Bit 31 of the record length marks CRC'd records; old (uncrc'd) files
 /// never set it, so both formats replay from the same directory.
 const LEN_CRC_FLAG: u32 = 0x8000_0000;
-const MAX_BODY_LEN: u32 = 512 << 20;
+const MAX_BODY_LEN: usize = (LEN_CRC_FLAG - 1) as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fsync {
@@ -40,6 +44,8 @@ struct Writer {
    id: usize,
    epoch: u64,
    file: Option<File>,
+   /// Bytes of `file` that hold whole records.
+   written: u64,
    buf: Vec<u8>,
 }
 
@@ -57,6 +63,29 @@ static AOF: OnceLock<Aof> = OnceLock::new();
 
 thread_local! {
     static LOCAL: RefCell<Option<Arc<Mutex<Writer>>>> = const { RefCell::new(None) };
+    /// This thread calls `commit_before_reply`, so records may wait for it.
+    static COMMITS: Cell<bool> = const { Cell::new(false) };
+    static UNCOMMITTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets `appendfsync always` group the records of one reply batch into one
+/// fsync on this thread, which must call `commit_before_reply`.
+pub fn commit_with_replies() {
+   COMMITS.set(true);
+}
+
+#[inline(always)]
+pub fn has_uncommitted() -> bool {
+   UNCOMMITTED.get()
+}
+
+/// Hands this thread's records to the OS, or to the disk if `always`, so a
+/// killed process keeps every acknowledged write. Call before replies leave.
+#[inline(always)]
+pub fn commit_before_reply() {
+   if UNCOMMITTED.get() {
+      flush_local();
+   }
 }
 
 #[inline(always)]
@@ -100,7 +129,14 @@ fn encode_bytes(buf: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) {
 }
 
 fn encode_kind(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: Option<&[u8]>) {
-   let body = 8 + 1 + 4 + key.len() + value.map_or(0, <[u8]>::len);
+   let body = HEAD + key.len() + value.map_or(0, <[u8]>::len);
+   if body + 4 > MAX_BODY_LEN {
+      static REPORTED: AtomicBool = AtomicBool::new(false);
+      if !REPORTED.swap(true, Ordering::Relaxed) {
+         eprintln!("[aof] a value over 2 GiB is only kept by snapshots");
+      }
+      return;
+   }
    // The length field counts everything after it: body + trailing CRC.
    buf.extend_from_slice(&(((body + 4) as u32) | LEN_CRC_FLAG).to_le_bytes());
    let body_at = buf.len();
@@ -111,61 +147,8 @@ fn encode_kind(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: Option<
    if let Some(v) = value {
       buf.extend_from_slice(v);
    }
-   let crc = crc32_ieee(&buf[body_at..]);
+   let crc = crc32fast::hash(&buf[body_at..]);
    buf.extend_from_slice(&crc.to_le_bytes());
-}
-
-/// Slice-by-8 accelerated CRC-32 (IEEE 802.3).
-fn crc32_ieee(data: &[u8]) -> u32 {
-   static TABLE: std::sync::LazyLock<[[u32; 256]; 8]> = std::sync::LazyLock::new(|| {
-      let mut table = [[0u32; 256]; 8];
-      let mut i = 0;
-      while i < 256 {
-         let mut c = i as u32;
-         let mut k = 0;
-         while k < 8 {
-            c = if c & 1 != 0 {
-               0xEDB8_8320 ^ (c >> 1)
-            } else {
-               c >> 1
-            };
-            k += 1;
-         }
-         table[0][i] = c;
-         i += 1;
-      }
-      let mut j = 1;
-      while j < 8 {
-         let mut i = 0;
-         while i < 256 {
-            let prev = table[j - 1][i];
-            table[j][i] = (prev >> 8) ^ table[0][(prev & 0xFF) as usize];
-            i += 1;
-         }
-         j += 1;
-      }
-      table
-   });
-   let table = &*TABLE;
-   let mut crc = 0xFFFF_FFFFu32;
-   #[allow(clippy::chunks_exact_to_as_chunks)]
-   let mut chunks = data.chunks_exact(8);
-   for chunk in chunks.by_ref() {
-      let w1 = u32::from_le_bytes(chunk[..4].try_into().unwrap()) ^ crc;
-      let w2 = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
-      crc = table[7][(w1 & 0xFF) as usize]
-         ^ table[6][((w1 >> 8) & 0xFF) as usize]
-         ^ table[5][((w1 >> 16) & 0xFF) as usize]
-         ^ table[4][(w1 >> 24) as usize]
-         ^ table[3][(w2 & 0xFF) as usize]
-         ^ table[2][((w2 >> 8) & 0xFF) as usize]
-         ^ table[1][((w2 >> 16) & 0xFF) as usize]
-         ^ table[0][(w2 >> 24) as usize];
-   }
-   for &b in chunks.remainder() {
-      crc = table[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-   }
-   crc ^ 0xFFFF_FFFF
 }
 
 struct Record {
@@ -181,67 +164,157 @@ impl Record {
    }
 
    fn value(&self) -> Option<&[u8]> {
-      (self.kind == KIND_SET).then(|| &self.body[self.key_end..])
+      matches!(self.kind, KIND_SET | KIND_INDEXES).then(|| &self.body[self.key_end..])
    }
 }
 
-fn read_record(r: &mut impl Read) -> io::Result<Option<Record>> {
-   let mut len = [0u8; 4];
-   match r.read_exact(&mut len) {
-      Ok(()) => {}
-      Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-      Err(e) => return Err(e),
-   }
-   let raw_len = u32::from_le_bytes(len);
-   let has_crc = raw_len & LEN_CRC_FLAG != 0;
-   let len = (raw_len & !LEN_CRC_FLAG) as usize;
-   let min_body = if has_crc { 13 + 4 } else { 13 };
-   if !(min_body..=(MAX_BODY_LEN as usize)).contains(&len) {
-      return Ok(None);
-   }
-   let mut body = vec![0u8; len];
-   if let Err(error) = r.read_exact(&mut body) {
-      return if error.kind() == io::ErrorKind::UnexpectedEof {
-         Ok(None)
-      } else {
-         Err(error)
-      };
-   }
-   let payload_len = if has_crc { len - 4 } else { len };
+/// Outcome of reading one record.
+enum Next {
+   Record(Record),
+   /// The file ends exactly here.
+   End,
+   /// The bytes at the reader's old position are no whole record.
+   Broken,
+}
+
+/// Fixed part of a record body: sequence, kind and key length.
+const HEAD: usize = 13;
+
+fn parse_body(mut body: Vec<u8>, has_crc: bool) -> Option<Record> {
    if has_crc {
-      let stored = u32::from_le_bytes(body[payload_len..].try_into().unwrap());
-      if crc32_ieee(&body[..payload_len]) != stored {
-         // Corruption mid-file: records after this point cannot be trusted.
-         // Loudly stop here rather than silently truncating the rest.
-         eprintln!(
-            "[aof] record checksum mismatch at sequence {} — stopping replay of this file",
-            u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]))
-         );
-         return Ok(None);
+      let payload_len = body.len().checked_sub(4)?;
+      let stored = u32::from_le_bytes(body[payload_len..].try_into().ok()?);
+      if crc32fast::hash(&body[..payload_len]) != stored {
+         return None;
       }
+      body.truncate(payload_len);
    }
-   body.truncate(payload_len);
-   let seq = u64::from_le_bytes(body[0..8].try_into().unwrap());
-   let kind = body[8];
-   let klen = u32::from_le_bytes(body[9..13].try_into().unwrap()) as usize;
-   if klen > payload_len - 13 || !matches!(kind, KIND_SET | KIND_DEL | KIND_FLUSH) {
-      return Ok(None);
+   let seq = u64::from_le_bytes(body.get(0..8)?.try_into().ok()?);
+   let kind = *body.get(8)?;
+   let klen = u32::from_le_bytes(body.get(9..HEAD)?.try_into().ok()?) as usize;
+   let key_end = HEAD.checked_add(klen)?;
+   if kind > KIND_INDEXES {
+      return None;
    }
-   let key_end = 13 + klen;
-   if std::str::from_utf8(&body[13..key_end]).is_err() {
-      return Ok(None);
+   std::str::from_utf8(body.get(HEAD..key_end)?).ok()?;
+   // Numbering starts at 1; this is a zeroed block.
+   if seq == 0 {
+      return None;
    }
-   Ok(Some(Record {
+   Some(Record {
       seq,
       kind,
       body,
       key_end,
-   }))
+   })
+}
+
+/// Reads the record at the reader, which has `left` bytes. Every record of a
+/// file carries a checksum, or in files of old servers none does.
+fn read_record(r: &mut impl Read, left: u64, checksums: bool) -> io::Result<Next> {
+   if left == 0 {
+      return Ok(Next::End);
+   }
+   if left < 4 {
+      return Ok(Next::Broken);
+   }
+   let mut len = [0u8; 4];
+   r.read_exact(&mut len)?;
+   let raw_len = u32::from_le_bytes(len);
+   let has_crc = raw_len & LEN_CRC_FLAG != 0;
+   let len = (raw_len & !LEN_CRC_FLAG) as usize;
+   if has_crc != checksums || len < HEAD || len as u64 > left - 4 {
+      return Ok(Next::Broken);
+   }
+   let mut body = vec![0u8; len];
+   r.read_exact(&mut body)?;
+   Ok(parse_body(body, has_crc).map_or(Next::Broken, Next::Record))
+}
+
+/// Offset of the first whole checksummed record in `bytes`. Implausible heads
+/// are ruled out first, so few candidates are hashed.
+fn find_record(bytes: &[u8]) -> Option<usize> {
+   const LONGEST_KEY: u32 = 1 << 20;
+   let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+   (0..bytes.len().saturating_sub(4 + HEAD + 3)).find(|&at| {
+      let raw_len = word(at);
+      let len = (raw_len & !LEN_CRC_FLAG) as usize;
+      raw_len & LEN_CRC_FLAG != 0
+         && bytes[at + 10..at + 12] == [0, 0]
+         && bytes[at + 12] <= KIND_INDEXES
+         && word(at + 13) <= LONGEST_KEY
+         && len >= HEAD + 4
+         && bytes[at + 4..].get(..len).is_some_and(|body| {
+            let (payload, stored) = body.split_at(len - 4);
+            crc32fast::hash(payload).to_le_bytes() == stored
+         })
+   })
 }
 
 struct Cursor {
+   path: PathBuf,
    reader: BufReader<File>,
+   pos: u64,
+   len: u64,
+   checksums: bool,
    head: Option<Record>,
+}
+
+impl Cursor {
+   fn open(path: &Path) -> io::Result<Self> {
+      let mut file = File::open(path)?;
+      let len = file.metadata()?.len();
+      let mut checksums = matches!(read_record(&mut file, len, true)?, Next::Record(_));
+      if !checksums {
+         file.rewind()?;
+         let mut bytes = Vec::new();
+         file.read_to_end(&mut bytes)?;
+         checksums = find_record(&bytes).is_some();
+      }
+      file.rewind()?;
+      Ok(Self {
+         path: path.to_owned(),
+         reader: BufReader::with_capacity(1 << 16, file),
+         pos: 0,
+         len,
+         checksums,
+         head: None,
+      })
+   }
+
+   /// Loads the next record. A write cut short ends the file; damage with
+   /// whole records behind it is an error, or skipped when salvaging.
+   fn advance(&mut self, salvage: bool) -> io::Result<()> {
+      loop {
+         match read_record(&mut self.reader, self.len - self.pos, self.checksums)? {
+            Next::Record(record) => {
+               self.pos = self.reader.stream_position()?;
+               self.head = Some(record);
+               return Ok(());
+            }
+            Next::End => return Ok(()),
+            Next::Broken => {}
+         }
+         self.reader.seek(SeekFrom::Start(self.pos))?;
+         let mut rest = Vec::new();
+         self.reader.read_to_end(&mut rest)?;
+         let (path, pos) = (self.path.display(), self.pos);
+         let Some(skip) = find_record(&rest) else {
+            eprintln!("[aof] {path}: dropped {} bytes of an unfinished record at offset {pos}", rest.len());
+            self.pos = self.len;
+            return Ok(());
+         };
+         if !salvage {
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               format!("{path} is damaged at offset {pos}, with whole records after it"),
+            ));
+         }
+         eprintln!("[aof] {path}: skipped {skip} damaged bytes at offset {pos}");
+         self.pos += skip as u64;
+         self.reader.seek(SeekFrom::Start(self.pos))?;
+      }
+   }
 }
 
 fn open_all(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
@@ -259,12 +332,16 @@ fn open_all(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
    Ok(out)
 }
 
-fn merged(paths: &[PathBuf], mut f: impl FnMut(Record) -> io::Result<()>) -> io::Result<u64> {
+fn merged(
+   paths: &[PathBuf],
+   salvage: bool,
+   mut f: impl FnMut(Record) -> io::Result<()>,
+) -> io::Result<u64> {
    let mut cursors = Vec::new();
    for p in paths {
-      let mut reader = BufReader::with_capacity(1 << 16, File::open(p)?);
-      let head = read_record(&mut reader)?;
-      cursors.push(Cursor { reader, head });
+      let mut cursor = Cursor::open(p)?;
+      cursor.advance(salvage)?;
+      cursors.push(cursor);
    }
    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = cursors
       .iter()
@@ -277,7 +354,7 @@ fn merged(paths: &[PathBuf], mut f: impl FnMut(Record) -> io::Result<()>) -> io:
       let rec = c.head.take().expect("head");
       max_seq = max_seq.max(seq);
       f(rec)?;
-      c.head = read_record(&mut c.reader)?;
+      c.advance(salvage)?;
       if let Some(r) = &c.head {
          heap.push(Reverse((r.seq, i)));
       }
@@ -304,10 +381,14 @@ fn write_base(dir: &Path, base: u64) -> io::Result<()> {
 }
 
 pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
+   replay_files(store, dir, false)
+}
+
+fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, usize)> {
    let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
    let base = read_base(dir);
    let mut applied = 0usize;
-   let max_seq = merged(&files, |rec| {
+   let max_seq = merged(&files, salvage, |rec| {
       if rec.seq < base {
          return Ok(());
       }
@@ -316,12 +397,16 @@ pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
          applied += 1;
          return Ok(());
       }
-      match rec.value() {
-         Some(bytes) => {
-            if let Ok(v) = decode_single_value(bytes) {
-               store.data.insert_str(rec.key(), v);
-            }
+      if rec.kind == KIND_INDEXES {
+         applied += 1;
+         return apply_indexes(store, rec.value().unwrap_or_default());
+      }
+      match rec.value().map(decode_single_value) {
+         Some(Ok(v)) => restore(store, rec.key(), v),
+         Some(Err(e)) if salvage => {
+            eprintln!("[aof] skipped an unreadable value of {:?}: {e}", rec.key());
          }
+         Some(Err(e)) => return Err(e),
          None => {
             store.data.remove(rec.key());
          }
@@ -332,9 +417,11 @@ pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
    Ok((max_seq, applied))
 }
 
-pub fn open(store: &Store, dir: &Path, fsync: Fsync) -> io::Result<usize> {
+/// Replays `dir` and starts recording into it. `salvage` skips damage instead
+/// of failing, after a copy of every file was kept.
+pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Result<usize> {
    fs::create_dir_all(dir)?;
-   let (max_seq, applied) = replay(store, dir)?;
+   let (max_seq, applied) = replay_files(store, dir, salvage)?;
    let max_seq = max_seq.max(read_base(dir));
    let epoch = open_all(dir)?.last().map_or(0, |(g, _)| *g) + 1;
    let aof = Aof {
@@ -375,6 +462,7 @@ impl Aof {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             file: None,
+            written: 0,
             buf: Vec::with_capacity(FLUSH_BYTES),
          }));
          self.writers.lock().push(Arc::clone(&w));
@@ -392,6 +480,7 @@ impl Aof {
          let path = self.dir.join(file_name(epoch, w.id));
          match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(f) => {
+               w.written = f.metadata().map_or(0, |m| m.len());
                w.file = Some(f);
                w.epoch = epoch;
             }
@@ -409,9 +498,15 @@ impl Aof {
          if !self.failed.swap(true, Ordering::Relaxed) {
             eprintln!("[aof] write: {e} — records buffered for retry");
          }
-         // Keep the buffer: the next write_out retries the full batch.
+         // Keep the buffer for the next write_out, and cut the part that got
+         // through: replay stops at a torn record in the middle of a file.
+         if f.set_len(w.written).is_err() {
+            w.file = None;
+            w.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+         }
          return;
       }
+      w.written += w.buf.len() as u64;
       w.buf.clear();
       if self.fsync == Fsync::Always {
          self.sync_file(f);
@@ -440,8 +535,12 @@ impl Aof {
 
    #[inline]
    fn finish_record(&self, w: &mut Writer) {
-      if w.buf.len() >= FLUSH_BYTES || self.fsync == Fsync::Always {
+      // Other threads have no reply to wait for, only the everysec flush.
+      let wait = COMMITS.get() || self.fsync == Fsync::EverySec;
+      if w.buf.len() >= FLUSH_BYTES || !wait {
          self.write_out(w);
+      } else {
+         UNCOMMITTED.set(true);
       }
    }
 
@@ -486,6 +585,18 @@ impl Aof {
       });
    }
 
+   /// Records the search index definitions; call after changing one.
+   pub fn record_indexes(&self, store: &Store) {
+      static ORDER: Mutex<()> = Mutex::new(());
+      let _order = ORDER.lock();
+      let encoded = encode_indexes(store);
+      self.with_local(|w| {
+         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+         encode_kind(&mut w.buf, seq, KIND_INDEXES, b"", Some(&encoded));
+         self.write_out(w);
+      });
+   }
+
    /// True once an AOF open or write has failed since startup; surfaced
    /// through INFO so silent durability loss is visible to operators.
    pub fn failed(&self) -> bool {
@@ -498,6 +609,7 @@ impl Aof {
    }
 
    pub fn flush_local(&self) {
+      UNCOMMITTED.set(false);
       LOCAL.with(|l| {
          if let Some(w) = l.borrow().as_ref() {
             let mut w = w.lock();
@@ -511,8 +623,15 @@ impl Aof {
       for w in writers {
          let mut w = w.lock();
          self.write_out(&mut w);
-         if let Some(f) = w.file.as_ref() {
-            self.sync_file(f);
+         let file = w.file.as_ref().map(File::try_clone);
+         match file {
+            Some(Ok(file)) => {
+               // The fsync must not make the writer's thread wait.
+               drop(w);
+               self.sync_file(&file);
+            }
+            Some(Err(_)) => self.sync_file(w.file.as_ref().expect("file")),
+            None => {}
          }
       }
    }
@@ -538,7 +657,7 @@ impl Aof {
          return Ok(());
       }
       let mut carry = Vec::new();
-      merged(&old, |rec| {
+      merged(&old, false, |rec| {
          if rec.seq >= keep_from {
             encode_kind(
                &mut carry,
@@ -576,6 +695,14 @@ pub fn flush_local() {
 mod tests {
    use super::*;
 
+   fn next(input: &mut io::Cursor<Vec<u8>>) -> Option<Record> {
+      let left = input.get_ref().len() as u64 - input.position();
+      match read_record(input, left, true).unwrap() {
+         Next::Record(record) => Some(record),
+         Next::End | Next::Broken => None,
+      }
+   }
+
    #[test]
    fn successive_writes_get_distinct_sequence_numbers() {
       let aof = Aof {
@@ -590,13 +717,14 @@ mod tests {
       std::thread::scope(|scope| {
          scope
             .spawn(|| {
+               commit_with_replies();
                aof.record_encoded("key", Some(b"a"));
                aof.record_encoded("key", None);
                let writer = aof.local();
                let lock = writer.lock();
-               let mut input = &lock.buf[..];
-               assert_eq!(read_record(&mut input).unwrap().unwrap().seq, 1);
-               assert_eq!(read_record(&mut input).unwrap().unwrap().seq, 2);
+               let mut input = io::Cursor::new(lock.buf.clone());
+               assert_eq!(next(&mut input).expect("record").seq, 1);
+               assert_eq!(next(&mut input).expect("record").seq, 2);
             })
             .join()
             .unwrap()
@@ -611,11 +739,11 @@ mod tests {
       encode(&mut buf, 11, "t", Some(b"xyz"));
       buf.truncate(buf.len() - 2);
       let mut r = io::Cursor::new(buf);
-      let a = read_record(&mut r).unwrap().unwrap();
+      let a = next(&mut r).expect("record");
       assert_eq!((a.seq, a.key(), a.value()), (7, "k", Some(&b"abc"[..])));
-      let b = read_record(&mut r).unwrap().unwrap();
+      let b = next(&mut r).expect("record");
       assert_eq!((b.seq, b.key(), b.value()), (9, "gone", None));
-      assert!(read_record(&mut r).unwrap().is_none());
+      assert!(next(&mut r).is_none());
    }
 
    #[test]
@@ -637,13 +765,100 @@ mod tests {
          .map(|(_, p)| p)
          .collect();
       let mut seen = Vec::new();
-      let max = merged(&files, |r| {
+      let max = merged(&files, false, |r| {
          seen.push(r.seq);
          Ok(())
       })
       .unwrap();
       assert_eq!(seen, vec![1, 2, 3, 4]);
       assert_eq!(max, 4);
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   fn sequences(dir: &Path, salvage: bool) -> io::Result<Vec<u64>> {
+      let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
+      let mut seen = Vec::new();
+      merged(&files, salvage, |r| {
+         seen.push(r.seq);
+         Ok(())
+      })?;
+      Ok(seen)
+   }
+
+   #[test]
+   fn every_cut_and_every_flipped_bit_is_noticed() {
+      let dir = std::env::temp_dir().join(format!("fyro-aof-damage-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).unwrap();
+      let path = dir.join(file_name(1, 0));
+      let (mut file, mut ends) = (Vec::new(), vec![0]);
+      for seq in 1..=8u64 {
+         encode(&mut file, seq, &format!("key{seq}"), (seq % 3 != 0).then_some(b"some value"));
+         ends.push(file.len());
+      }
+      let whole = |len: usize| ends.iter().filter(|&&e| e <= len).count() as u64 - 1;
+      for cut in 0..=file.len() {
+         fs::write(&path, &file[..cut]).unwrap();
+         assert_eq!(sequences(&dir, false).unwrap(), (1..=whole(cut)).collect::<Vec<_>>());
+         // A crash may also leave a zeroed tail.
+         let mut zeroed = file[..cut].to_vec();
+         zeroed.resize(cut + 4096, 0);
+         fs::write(&path, &zeroed).unwrap();
+         assert_eq!(sequences(&dir, false).unwrap(), (1..=whole(cut)).collect::<Vec<_>>());
+      }
+      for byte in 0..file.len() {
+         for bit in 0..8 {
+            let mut damaged = file.clone();
+            damaged[byte] ^= 1 << bit;
+            fs::write(&path, &damaged).unwrap();
+            let hit = whole(byte) + 1;
+            match sequences(&dir, false) {
+               Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+               // Only the last record looks like a write cut short by a crash.
+               Ok(seen) => assert_eq!((hit, seen), (8, (1..8).collect()), "byte {byte} bit {bit}"),
+            }
+            let saved = sequences(&dir, true).unwrap();
+            assert_eq!(saved, (1..=8).filter(|&s| s != hit).collect::<Vec<_>>());
+         }
+      }
+      fs::write(&path, b"").unwrap();
+      assert!(sequences(&dir, false).unwrap().is_empty());
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn a_failed_write_leaves_no_torn_record_behind() {
+      let dir = std::env::temp_dir().join(format!("fyro-aof-retry-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).unwrap();
+      let aof = Aof {
+         dir: dir.clone(),
+         fsync: Fsync::No,
+         seq: AtomicU64::new(1),
+         epoch: AtomicU64::new(1),
+         next_id: AtomicUsize::new(0),
+         writers: Mutex::new(Vec::new()),
+         failed: AtomicBool::new(false),
+      };
+      commit_with_replies();
+      aof.record_encoded("a", Some(b"1"));
+      aof.flush_local();
+      let path = dir.join(file_name(1, 0));
+      let good = fs::metadata(&path).unwrap().len();
+      aof.record_encoded("b", Some(b"2"));
+      {
+         // A handle that cannot write, as on a full disk, after a partial write.
+         let writer = aof.local();
+         let mut w = writer.lock();
+         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"torn").unwrap();
+         w.file = Some(File::open(&path).unwrap());
+         aof.write_out(&mut w);
+         assert!(aof.failed() && !w.buf.is_empty());
+      }
+      aof.record_encoded("c", Some(b"3"));
+      aof.flush_local();
+      assert!(fs::metadata(&path).unwrap().len() >= good);
+      assert_eq!(sequences(&dir, false).unwrap(), [1, 2, 3]);
       let _ = fs::remove_dir_all(&dir);
    }
 }

@@ -8,17 +8,33 @@ pub mod schema;
 pub mod throttle;
 
 use fyro_semcache::{SemCacheConfig, SemanticCache};
+use std::hash::BuildHasher;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Idle throttle buckets older than this are forgotten.
 const THROTTLE_IDLE: Duration = Duration::from_secs(600);
 
+const BOARD_LOCKS: usize = 64;
+
+pub type BoardGuard<'a> = parking_lot::MutexGuard<'a, ()>;
+
 #[derive(Default)]
 pub struct AiState {
    pub throttle: throttle::ThrottleRegistry,
    pub schemas: schema::SchemaRegistry,
    semcache: OnceLock<Arc<SemanticCache>>,
+   boards: BoardLocks,
+}
+
+/// Serializes the multi-key steps of `AI.TASK.*` per board, so the commands
+/// don't have to stop every worker.
+struct BoardLocks([crossbeam_utils::CachePadded<parking_lot::Mutex<()>>; BOARD_LOCKS]);
+
+impl Default for BoardLocks {
+   fn default() -> Self {
+      Self(std::array::from_fn(|_| Default::default()))
+   }
 }
 
 impl AiState {
@@ -34,6 +50,16 @@ impl AiState {
       self
          .semcache
          .get_or_init(|| Arc::new(SemanticCache::new(SemCacheConfig::from_env())))
+   }
+
+   /// Take inside the command guard and never while holding another board.
+   pub fn lock_board(&self, board: &str) -> BoardGuard<'_> {
+      let hash = foldhash::fast::FixedState::default().hash_one(board);
+      self.boards.0[hash as usize % BOARD_LOCKS].lock()
+   }
+
+   pub fn lock_all_boards(&self) -> Vec<BoardGuard<'_>> {
+      self.boards.0.iter().map(|m| m.lock()).collect()
    }
 
    pub fn clear(&self) {

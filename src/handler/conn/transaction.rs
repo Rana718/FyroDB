@@ -4,11 +4,29 @@ use crate::storage::store::WatchedKey;
 
 #[derive(Default)]
 pub struct Transaction {
-   queue: Vec<Vec<Vec<u8>>>,
+   queue: Queue,
    dirty: bool,
    active: bool,
    executing: bool,
    watches: Watches,
+}
+
+/// Queued commands: argument bytes back to back, with their end offsets.
+#[derive(Default)]
+struct Queue {
+   bytes: Vec<u8>,
+   arg_ends: Vec<usize>,
+   command_ends: Vec<usize>,
+}
+
+impl Queue {
+   fn push(&mut self, raw: &[(*const u8, usize)]) {
+      for &part in raw {
+         self.bytes.extend_from_slice(unsafe { part_bytes(part) });
+         self.arg_ends.push(self.bytes.len());
+      }
+      self.command_ends.push(self.arg_ends.len());
+   }
 }
 
 pub(super) type Watches = foldhash::HashMap<String, WatchedKey>;
@@ -25,19 +43,15 @@ pub(super) fn is_control(cmd: &[u8]) -> bool {
 
 #[inline]
 pub(super) fn is_atomic(cmd: &[u8]) -> bool {
-   cmd.eq_ignore_ascii_case(b"EVAL")
-      || cmd.eq_ignore_ascii_case(b"EVALSHA")
-      || cmd.eq_ignore_ascii_case(b"EXEC")
-      || cmd.eq_ignore_ascii_case(b"WATCH")
-      || cmd.eq_ignore_ascii_case(b"FLUSHALL")
-      || cmd.eq_ignore_ascii_case(b"FLUSHDB")
-      || cmd.eq_ignore_ascii_case(b"FLUSH")
-      || cmd.eq_ignore_ascii_case(b"SAVE")
-      || cmd.eq_ignore_ascii_case(b"BGSAVE")
-      || cmd.eq_ignore_ascii_case(b"CLUSTER")
-      || cmd.eq_ignore_ascii_case(b"MSET")
-      || cmd.eq_ignore_ascii_case(b"MSETNX")
-      || crate::commands::registry::lookup(cmd).is_some_and(|s| s.atomic)
+   let is = |name: &[u8]| cmd.eq_ignore_ascii_case(name);
+   (match cmd.len() {
+      4 => is(b"EVAL") || is(b"EXEC") || is(b"MSET") || is(b"SAVE"),
+      5 => is(b"WATCH") || is(b"FLUSH"),
+      6 => is(b"MSETNX") || is(b"BGSAVE"),
+      7 => is(b"EVALSHA") || is(b"FLUSHDB") || is(b"CLUSTER"),
+      8 => is(b"FLUSHALL"),
+      _ => false,
+   }) || crate::commands::registry::lookup(cmd).is_some_and(|s| s.atomic)
 }
 
 fn session(mode: &mut ConnMode) -> &mut Transaction {
@@ -144,7 +158,13 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          else {
             unreachable!()
          };
-         let _guard = conn.store.atomic_command_guard();
+         let store = conn.store;
+         let _guard = if store.cluster.enabled {
+            let (ticket, isolation) = store.begin_atomic_write(conn.worker);
+            (Some(ticket), isolation)
+         } else {
+            (None, store.atomic_command_guard())
+         };
          if tx.dirty {
             return out.extend_from_slice(
                b"-EXECABORT Transaction discarded because of previous errors.\r\n",
@@ -155,13 +175,21 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          }
          tx.watches.clear();
          let queue = std::mem::take(&mut tx.queue);
-         crate::utils::resp::write_array_header(out, queue.len());
+         crate::utils::resp::write_array_header(out, queue.command_ends.len());
          tx.active = false;
          tx.executing = true;
          conn.mode = ConnMode::Transaction(tx);
-         for parts in queue {
-            let raw: Vec<_> = parts.iter().map(|p| (p.as_ptr(), p.len())).collect();
-            if parts[0].eq_ignore_ascii_case(b"UNWATCH") {
+         let mut raw: Vec<(*const u8, usize)> = Vec::new();
+         let (mut next_arg, mut start) = (0, 0);
+         for &command_end in &queue.command_ends {
+            raw.clear();
+            for &end in &queue.arg_ends[next_arg..command_end] {
+               let arg = &queue.bytes[start..end];
+               raw.push((arg.as_ptr(), arg.len()));
+               start = end;
+            }
+            next_arg = command_end;
+            if unsafe { part_bytes(raw[0]) }.eq_ignore_ascii_case(b"UNWATCH") {
                crate::utils::resp::write_ok(&mut conn.parser.wbuf);
             } else {
                dispatch_raw(conn, &raw);
@@ -191,11 +219,7 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       session(&mut conn.mode).dirty = true;
       return out.extend_from_slice(crate::storage::capacity::OOM_REPLY);
    }
-   session(&mut conn.mode).queue.push(
-      raw.iter()
-         .map(|&p| unsafe { part_bytes(p) }.to_vec())
-         .collect(),
-   );
+   session(&mut conn.mode).queue.push(raw);
    out.extend_from_slice(b"+QUEUED\r\n");
 }
 

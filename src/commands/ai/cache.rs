@@ -43,7 +43,7 @@ pub fn store_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let o = tri!(out, Opts::parse(rest, &["TTL"], &[]));
    let ttl = tri!(out, o.uint("TTL")).map(Duration::from_secs);
    let cache = store.ai().semcache();
-   match tri!(out, cache.store(tenant, scope_hash(scope), prompt, response.as_bytes().to_vec(), ttl)) {
+   match tri!(out, cache.store(tenant, scope_hash(scope), prompt, args::bytes(response), ttl)) {
       Some(id) => resp::write_integer(out, id as i64),
       None => resp::write_nil(out),
    }

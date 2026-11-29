@@ -144,6 +144,7 @@ pub fn rename(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn renamenx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
+      [_, old, _] if !store.exists(old) => resp::write_err(out, "no such key"),
       [_, old, new] => resp::write_boolean(out, store.renamenx(old, new)),
       _ => resp::write_wrong_args(out, "renamenx"),
    }
@@ -152,6 +153,9 @@ pub fn renamenx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 pub fn copy(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let replace = parts.iter().any(|p| p.eq_ignore_ascii_case("REPLACE"));
    match parts {
+      [_, src, dst, ..] if src == dst => {
+         resp::write_err(out, "source and destination objects are the same")
+      }
       [_, src, dst, ..] => resp::write_boolean(out, store.copy(src, dst, replace)),
       _ => resp::write_wrong_args(out, "copy"),
    }

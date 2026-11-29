@@ -88,11 +88,11 @@ impl TableTracker {
    }
 
    pub(super) fn matching_tables(&self, name: &str) -> Vec<String> {
-      let bare = normalize_table_name(name);
+      let bare = normalized_table_slice(name);
       self
          .tables
          .keys()
-         .filter(|tracked| normalize_table_name(tracked) == bare)
+         .filter(|tracked| normalized_table_slice(tracked).eq_ignore_ascii_case(bare))
          .cloned()
          .collect()
    }
@@ -187,11 +187,10 @@ pub(super) fn table_from_marker_any(marker: &str) -> Option<&str> {
    idx_part.rsplit_once(':').map(|(table, _)| table)
 }
 
+fn normalized_table_slice(name: &str) -> &str {
+   name.rsplit('.').next().unwrap_or(name).trim_matches('"')
+}
+
 fn normalize_table_name(name: &str) -> String {
-   name
-      .rsplit('.')
-      .next()
-      .unwrap_or(name)
-      .trim_matches('"')
-      .to_ascii_lowercase()
+   normalized_table_slice(name).to_ascii_lowercase()
 }

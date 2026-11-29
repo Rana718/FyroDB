@@ -66,6 +66,7 @@ fn write_profile() {
 }
 
 fn main() {
+   #[cfg(feature = "bench-tools")]
    if env::var("FYRODB_NULL_STORE").is_ok_and(|v| v == "1" || v == "true" || v == "yes") {
       fyro_db::handler::conn::set_null_store(true);
       println!("  NULL_STORE=enabled (TCP network & parser benchmark mode)");
@@ -100,10 +101,9 @@ fn main() {
    let pubsub = PubSub::new();
 
    set_max_clients(config.max_clients);
+   raise_file_limit(config.max_clients);
 
-   if let Err(e) = rdb::load(&store, &config.rdb_path) {
-      eprintln!("fyrodb: failed to load snapshot: {e}");
-   }
+   load_snapshot(&store, &config.rdb_path);
    open_aof(&store, &config.rdb_path);
    // Vector fields without a persisted graph (or from a v2 snapshot)
    // rebuild in the background; FT.INFO reports progress meanwhile.
@@ -451,6 +451,64 @@ fn env_u64(key: &str, default: u64) -> u64 {
       .unwrap_or(default)
 }
 
+/// Every client needs a descriptor, and files, pollers and peers some more.
+fn raise_file_limit(max_clients: usize) {
+   let wanted = max_clients as u64 + 1024;
+   let mut limit = libc::rlimit {
+      rlim_cur: 0,
+      rlim_max: 0,
+   };
+   // SAFETY: plain calls on a local struct.
+   unsafe {
+      if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < wanted as _ {
+         limit.rlim_cur = limit.rlim_max.min(wanted as _);
+         libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+      }
+   }
+}
+
+/// Start despite damaged files, keeping copies of them.
+fn recover_requested() -> bool {
+   env::var("FYRODB_RECOVER").is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"))
+}
+
+/// A server that started without its data would overwrite the damaged file.
+fn refuse_to_start(what: &str, path: &str, error: &std::io::Error) -> ! {
+   eprintln!("fyrodb: cannot load {what} {path}: {error}");
+   eprintln!(
+      "fyrodb: not starting, so the data is not overwritten. Move it away to start empty, \
+       or set FYRODB_RECOVER=1 to keep a copy and load what is readable."
+   );
+   std::process::exit(1);
+}
+
+fn keep_copy(what: &str, path: &str) {
+   let stamp = fyro_db::storage::value::now_ms();
+   if let Err(e) = std::fs::copy(path, format!("{path}.damaged-{stamp}")) {
+      refuse_to_start(what, path, &e);
+   }
+}
+
+fn load_snapshot(store: &Store, path: &str) {
+   let Err(e) = rdb::load(store, path) else {
+      return;
+   };
+   if !recover_requested() {
+      refuse_to_start("snapshot", path, &e);
+   }
+   keep_copy("snapshot", path);
+   store.flush();
+   let read = rdb::salvage(store, path);
+   eprintln!(
+      "fyrodb: snapshot {path} is damaged ({e}); {} keys recovered, {}",
+      store.dbsize(),
+      match read {
+         Ok(_) => "read to the end".to_string(),
+         Err(e) => format!("stopped at: {e}"),
+      }
+   );
+}
+
 fn open_aof(store: &Store, rdb_path: &str) {
    use fyro_db::storage::persistence::aof;
    let on = env::var("FYRODB_AOF").is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"));
@@ -471,15 +529,20 @@ fn open_aof(store: &Store, rdb_path: &str) {
       Ok("no") => aof::Fsync::No,
       _ => aof::Fsync::EverySec,
    };
-   match aof::open(store, &dir, fsync) {
+   let recover = recover_requested();
+   if recover && let Ok(files) = std::fs::read_dir(&dir) {
+      for path in files.flatten().map(|f| f.path()) {
+         if path.extension().is_some_and(|x| x == "log") {
+            keep_copy("aof", &path.to_string_lossy());
+         }
+      }
+   }
+   match aof::open(store, &dir, fsync, recover) {
       Ok(n) => eprintln!(
          "fyrodb: aof enabled at {} ({fsync:?}), replayed {n} records",
          dir.display()
       ),
-      Err(e) => {
-         eprintln!("fyrodb: failed to open aof at {}: {e}", dir.display());
-         std::process::exit(1);
-      }
+      Err(e) => refuse_to_start("aof", &dir.to_string_lossy(), &e),
    }
 }
 

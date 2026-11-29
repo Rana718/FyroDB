@@ -133,6 +133,9 @@ impl CountMinSketch {
       let width = r.u32()?;
       let depth = r.u32()?;
       let total = r.u64()?;
+      if (width as u64 * depth as u64).saturating_mul(8) > r.remaining() as u64 {
+         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt CMS dims"));
+      }
       let mut cms = Self::new(width, depth)
          .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt CMS dims"))?;
       for c in cms.counts.iter_mut() {

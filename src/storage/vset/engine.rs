@@ -40,19 +40,11 @@ pub(super) struct Slot {
    pub(super) raw: Option<Box<[f32]>>,
 }
 
-/// One scored hit: graph distance plus the element it belongs to.
-#[derive(Clone, Debug)]
-pub struct Hit {
-   pub name: String,
-   pub distance: f32,
-   pub attrs: Option<String>,
-}
-
 pub struct VsetCore {
    pub(super) dims: usize,
    pub(super) params: VsetParams,
    pub(super) graph: HnswGraph,
-   pub(super) by_name: HashMap<Box<str>, u32>,
+   pub(super) by_name: HashMap<Box<str>, u32, foldhash::fast::RandomState>,
    pub(super) slots: Vec<Option<Slot>>,
 }
 
@@ -71,7 +63,7 @@ impl VsetCore {
          dims,
          params,
          graph,
-         by_name: HashMap::new(),
+         by_name: HashMap::default(),
          slots: Vec::new(),
       }
    }
@@ -253,6 +245,28 @@ impl VsetCore {
       self.by_name.keys().map(|k| k.as_ref())
    }
 
+   /// Up to `count` distinct random names.
+   pub fn random_names(&self, count: usize) -> Vec<String> {
+      use crate::storage::value::table::{random_below, shuffle_front};
+      let live = self.len();
+      if count.saturating_mul(3) > live || live * 4 < self.slots.len() {
+         let mut names: Vec<&str> = self.names().collect();
+         shuffle_front(&mut names, count);
+         return names.into_iter().map(str::to_string).collect();
+      }
+      let mut picked = Vec::with_capacity(count);
+      let mut seen = foldhash::HashSet::default();
+      while picked.len() < count {
+         let id = random_below(self.slots.len());
+         if let Some(slot) = &self.slots[id]
+            && seen.insert(id)
+         {
+            picked.push(slot.name.to_string());
+         }
+      }
+      picked
+   }
+
    /// Element names, attributes and exact vectors, for persistence.
    pub fn elements(&self) -> impl Iterator<Item = (&str, Option<&Value>, Vec<f32>)> + '_ {
       self.slots.iter().enumerate().filter_map(|(id, slot)| {
@@ -274,17 +288,21 @@ impl VsetCore {
       fyro_vector::distance::distance(self.params.metric, a, b)
    }
 
-   /// Exhaustive scan honoring `allow`; exact for small sets and for
-   /// filters too selective for graph traversal to stay efficient.
-   fn scan(&self, q: &[f32], allow: &dyn Fn(usize) -> bool) -> Vec<(f32, usize)> {
-      let mut out: Vec<(f32, usize)> = self
-         .slots
-         .iter()
-         .enumerate()
-         .filter(|(id, slot)| slot.is_some() && allow(*id))
-         .filter_map(|(id, _)| Some((self.exact_distance(q, &self.vector_by_id(id)?), id)))
-         .collect();
-      out.sort_by(|a, b| a.0.total_cmp(&b.0));
+   /// Exact top-`k`, over `ids` or every element.
+   fn nearest(&self, q: &[f32], k: usize, ids: Option<&[usize]>) -> Vec<(f32, usize)> {
+      if self.params.quant == Quant::None {
+         return match ids {
+            Some(ids) => self.graph.brute_search_ids(q, k, ids),
+            None => self.graph.exact_search(q, k),
+         };
+      }
+      let score = |id: usize| Some((self.exact_distance(q, &self.vector_by_id(id)?), id));
+      let mut out: Vec<(f32, usize)> = match ids {
+         Some(ids) => ids.iter().copied().filter_map(score).collect(),
+         None => (0..self.slots.len()).filter_map(score).collect(),
+      };
+      out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+      out.truncate(k);
       out
    }
 
@@ -313,13 +331,14 @@ impl VsetCore {
       cands
    }
 
+   /// Best hits first, as `(distance, element id)`; see `element`.
    pub fn query(
       &self,
       q: &[f32],
       shape: &QueryShape,
       ef: usize,
       filter: Option<&Filter>,
-   ) -> Result<Vec<Hit>, &'static str> {
+   ) -> Result<Vec<(f32, usize)>, &'static str> {
       if q.len() != self.dims {
          return Err("ERR query vector dimension mismatch for this vector set");
       }
@@ -327,71 +346,47 @@ impl VsetCore {
          return Ok(Vec::new());
       }
       let ef = ef.max(1);
-      let raw: Vec<(f32, usize)> = match (shape, filter) {
-         (QueryShape::Knn { k }, None) => {
-            if self.len() < EXACT_BELOW {
-               self.scan(q, &|_| true).into_iter().take(*k).collect()
+      let allowed = filter.map(|f| self.allowed_ids(f));
+      let exact = self.len() < EXACT_BELOW;
+      Ok(match shape {
+         QueryShape::Knn { k } => {
+            let few = allowed.as_ref().is_some_and(|ids| ids.len() < EXACT_BELOW);
+            let mut hits = if exact || few {
+               self.nearest(q, *k, allowed.as_deref())
             } else {
                let depth = self.graph.rerank_depth(*k, ef);
-               let mut hits = self.rescore(q, self.graph.search(q, depth, ef.max(depth)));
-               hits.truncate(*k);
-               hits
-            }
+               let width = ef.max(depth);
+               self.rescore(
+                  q,
+                  match &allowed {
+                     Some(ids) => {
+                        self.graph.search_in_set(q, depth, width, &IdSet::from_ids(ids), true)
+                     }
+                     None => self.graph.search(q, depth, width),
+                  },
+               )
+            };
+            hits.truncate(*k);
+            hits
          }
-         (QueryShape::Knn { k }, Some(f)) => {
-            if self.len() < EXACT_BELOW {
-               let mut hits = self.scan(q, &|id| {
-                  self.slot(id).and_then(|s| s.attrs.as_deref()).is_some_and(|a| f.matches(a))
-               });
-               hits.truncate(*k);
-               hits
+         QueryShape::Range { radius, limit } => {
+            let mut hits = if exact {
+               self.nearest(q, self.len(), allowed.as_deref())
             } else {
-               let allowed = self.allowed_ids(f);
-               if allowed.len() < EXACT_BELOW {
-                  // Score small filter result directly without HashSet or second scan.
-                  let mut hits: Vec<(f32, usize)> = allowed
-                     .into_iter()
-                     .filter_map(|id| Some((self.exact_distance(q, &self.vector_by_id(id)?), id)))
-                     .collect();
-                  hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-                  hits.truncate(*k);
-                  hits
-               } else {
-                  let set = IdSet::from_ids(&allowed);
-                  let depth = self.graph.rerank_depth(*k, ef);
-                  let mut hits =
-                     self.rescore(q, self.graph.search_in_set(q, depth, ef.max(depth), &set, true));
-                  hits.truncate(*k);
-                  hits
-               }
-            }
-         }
-         (QueryShape::Range { radius, limit }, f) => {
-            let set = f.map(|f| IdSet::from_ids(&self.allowed_ids(f)));
-            let mut hits = if self.len() < EXACT_BELOW {
-               match &set {
-                  Some(s) => self.scan(q, &|id| s.contains(id)),
-                  None => self.scan(q, &|_| true),
-               }
-            } else {
+               let set = allowed.as_deref().map(IdSet::from_ids);
                self.rescore(q, self.graph.range(q, *radius, ef, set.as_ref(), true))
             };
             hits.retain(|h| h.0 <= *radius);
             hits.truncate(*limit);
             hits
          }
-      };
-      Ok(raw
-         .into_iter()
-         .filter_map(|(distance, id)| {
-            let slot = self.slot(id)?;
-            Some(Hit {
-               name: slot.name.to_string(),
-               distance,
-               attrs: slot.attrs.as_ref().map(|a| a.to_string()),
-            })
-         })
-         .collect())
+      })
+   }
+
+   /// Name and attributes of a query hit.
+   pub fn element(&self, id: usize) -> Option<(&str, Option<&Value>)> {
+      let slot = self.slot(id)?;
+      Some((&slot.name, slot.attrs.as_deref()))
    }
 
    /// Maps a graph distance to a similarity where larger is closer:
@@ -431,29 +426,62 @@ mod tests {
    #[test]
    fn knn_range_and_filters() {
       let c = core();
-      let hits = c
-         .query(&[1.0, 0.0, 0.0], &QueryShape::Knn { k: 2 }, 50, None)
-         .unwrap();
-      assert_eq!(hits[0].name, "x");
-      assert_eq!(hits[1].name, "z");
+      let names = |shape: QueryShape, filter: Option<&Filter>| -> Vec<String> {
+         let hits = c.query(&[1.0, 0.0, 0.0], &shape, 50, filter).unwrap();
+         hits.iter().map(|&(_, id)| c.element(id).unwrap().0.to_string()).collect()
+      };
+      assert_eq!(names(QueryShape::Knn { k: 2 }, None), ["x", "z"]);
       let f = Filter::parse(".t == 'b'").unwrap();
-      let hits = c
-         .query(&[1.0, 0.0, 0.0], &QueryShape::Knn { k: 3 }, 50, Some(&f))
-         .unwrap();
-      assert_eq!(hits.len(), 1);
-      assert_eq!(hits[0].name, "y");
-      let hits = c
-         .query(
-            &[1.0, 0.0, 0.0],
-            &QueryShape::Range {
-               radius: 0.1,
-               limit: 10,
-            },
-            50,
-            None,
-         )
-         .unwrap();
-      assert_eq!(hits.len(), 2);
+      assert_eq!(names(QueryShape::Knn { k: 3 }, Some(&f)), ["y"]);
+      let near = QueryShape::Range {
+         radius: 0.1,
+         limit: 10,
+      };
+      assert_eq!(names(near, None).len(), 2);
+   }
+
+   #[test]
+   fn exact_search_matches_a_plain_scan_for_every_metric_and_quantization() {
+      let mut seed = 7u64;
+      let mut next = || {
+         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         (seed >> 40) as f32 / (1u32 << 23) as f32 - 1.0
+      };
+      for metric in [DistanceMetric::Cosine, DistanceMetric::L2, DistanceMetric::Ip] {
+         for quant in [Quant::None, Quant::Int8, Quant::RaBitQ] {
+            let params = VsetParams {
+               metric,
+               quant,
+               ..Default::default()
+            };
+            let mut c = VsetCore::new(32, params);
+            for i in 0..300 {
+               let v: Vec<f32> = (0..32).map(|_| next()).collect();
+               let attrs = serde_json::json!({"n": i % 3});
+               c.add(&format!("e{i}"), &v, Some(Some(attrs))).unwrap();
+            }
+            for i in (0..300).step_by(7) {
+               c.remove(&format!("e{i}"));
+            }
+            let q: Vec<f32> = (0..32).map(|_| next()).collect();
+            let f = Filter::parse(".n == 1").unwrap();
+            for filter in [None, Some(&f)] {
+               let mut expected: Vec<(f32, usize)> = (0..c.slots.len())
+                  .filter(|&id| {
+                     let attrs = c.slot(id).and_then(|s| s.attrs.as_deref());
+                     c.slot(id).is_some() && filter.is_none_or(|f| attrs.is_some_and(|a| f.matches(a)))
+                  })
+                  .map(|id| (c.exact_distance(&q, &c.vector_by_id(id).unwrap()), id))
+                  .collect();
+               expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+               let hits = c.query(&q, &QueryShape::Knn { k: 10 }, 100, filter).unwrap();
+               assert_eq!(hits.len(), 10);
+               for (hit, want) in hits.iter().zip(&expected) {
+                  assert!((hit.0 - want.0).abs() < 1e-4, "{metric:?} {quant:?}: {hit:?} vs {want:?}");
+               }
+            }
+         }
+      }
    }
 
    #[test]

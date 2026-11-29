@@ -66,7 +66,7 @@ fn record(delta: i64) {
    TRACK.with(|cell| {
       let mut t = cell.get();
       let d = t.delta + delta;
-      if d.unsigned_abs() >= 262_144 {
+      if d.unsigned_abs() >= 65_536 {
          record_slow(&mut t, d);
       } else {
          t.delta = d;

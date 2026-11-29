@@ -40,7 +40,7 @@ impl TopK {
       if !(decay > 0.0 && decay <= 1.0) {
          return Err("ERR TopK: decay must be in (0, 1]");
       }
-      if width as u64 * depth as u64 > 1 << 26 {
+      if width as u64 * depth as u64 > 1 << 26 || k > 1 << 26 {
          return Err("ERR TopK: dimensions too large");
       }
       let mut decay_pow = Box::new([1.0f64; DECAY_LUT_LEN]);
@@ -55,7 +55,7 @@ impl TopK {
          ln_decay: decay.ln(),
          decay_pow,
          buckets: vec![Bucket::default(); width as usize * depth as usize],
-         heap: Vec::with_capacity(k as usize),
+         heap: Vec::with_capacity(k.min(1024) as usize),
          rng: Rng::new(0x70F_C0DE ^ k as u64),
       })
    }
@@ -223,6 +223,9 @@ impl TopK {
       let depth = r.u32()?;
       let decay = r.f64()?;
       let rng = r.u64()?;
+      if (width as u64 * depth as u64).saturating_mul(12) > r.remaining() as u64 {
+         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt TopK header"));
+      }
       let mut t = Self::new(k, width, depth, decay)
          .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt TopK header"))?;
       t.rng = Rng::new(rng);

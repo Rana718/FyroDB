@@ -100,8 +100,9 @@ fn parse_recall<'a>(o: &Opts<'a>) -> Result<RecallSpec<'a>, String> {
    })
 }
 
-fn recall_with(store: &Store, session: &str, spec: RecallSpec<'_>) -> Result<Vec<Recalled>, String> {
-   store.memory_recall_scored(session, spec.query, spec.k, spec.filter.as_ref(), spec.min_score, spec.halflife_ms)
+fn recall_with(store: &Store, session: &str, spec: RecallSpec<'_>, with_attrs: bool) -> Result<Vec<Recalled>, String> {
+   let filter = spec.filter.as_ref();
+   store.memory_recall_scored(session, spec.query, spec.k, filter, spec.min_score, spec.halflife_ms, with_attrs)
 }
 
 pub fn recall(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -110,8 +111,8 @@ pub fn recall(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let o = tri!(out, Opts::parse(rest, &["TEXT", "VECTOR", "K", "FILTER", "MINSCORE", "HALFLIFE"], &["WITHATTRIBS"]));
    let spec = tri!(out, parse_recall(&o));
-   let hits = tri!(out, recall_with(store, session, spec));
    let with_attrs = o.flag("WITHATTRIBS");
+   let hits = tri!(out, recall_with(store, session, spec, with_attrs));
    resp::write_array_header(out, hits.len());
    for h in &hits {
       resp::write_array_header(out, if with_attrs { 4 } else { 3 });
@@ -140,7 +141,7 @@ pub fn context(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Some(_) => return resp::write_err(out, "FORMAT must be JSON or TEXT"),
    };
    let spec = tri!(out, parse_recall(&o));
-   let memories = tri!(out, recall_with(store, session, spec));
+   let memories = tri!(out, recall_with(store, session, spec, false));
    let turns = tri!(out, store.memory_turns(session, turns_n));
    if text_format {
       return resp::write_bulk(out, &render_context(&memories, &turns));

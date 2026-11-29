@@ -466,12 +466,32 @@ impl Drop for ReplicationJournal {
 /// Wire length of [`encode_mutation`]'s fixed prefix.
 const MUTATION_HEADER_LEN: usize = 27;
 
+/// Expiry of a journaled delete that stands for a record too large to journal.
+const PLACEHOLDER: u64 = u64::MAX;
+
+/// A record no frame can carry; only a snapshot brings it to a replica.
+pub(crate) fn is_oversized(record: &MutationRecord) -> bool {
+   1 + mutation_wire_len(record) > crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD
+}
+
 /// Appends journal record as `u32 length || mutation || key || value` to the
 /// journal's buffer.
 fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord) {
-   if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
-      return;
-   }
+   let placeholder;
+   let record = if is_oversized(record) {
+      // Keeps restored offsets aligned; see `open_journal`.
+      placeholder = MutationRecord {
+         offset: record.offset,
+         slot: record.slot,
+         kind: MutationKind::Delete,
+         key: record.key.get(..256).unwrap_or(&record.key).to_vec(),
+         value: Vec::new(),
+         expire_at_ms: Some(PLACEHOLDER),
+      };
+      &placeholder
+   } else {
+      record
+   };
    let encoded_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
    let out = &mut journal.pending;
    out.reserve(4 + encoded_len);
@@ -684,6 +704,11 @@ impl ReplicationCoordinator {
       let mut state = self.state.lock();
       for mut record in restored {
          record.offset = 0;
+         if record.kind == MutationKind::Delete && record.expire_at_ms == Some(PLACEHOLDER) {
+            // Stands for a record too large to journal: older offsets need a snapshot.
+            state.log.skip_one();
+            continue;
+         }
          state
             .log
             .append(record)
@@ -726,6 +751,12 @@ impl MutationLog {
          }
       }
       Ok(self.next_offset - 1)
+   }
+   /// Consumes one offset and drops everything up to it.
+   fn skip_one(&mut self) {
+      self.records.clear();
+      self.bytes = 0;
+      self.next_offset = self.next_offset.saturating_add(1);
    }
    pub fn replay_from(&self, offset: u64) -> Result<Vec<MutationRecord>, LogError> {
       let first = self
@@ -893,7 +924,6 @@ pub fn decode_mutation(mut input: &[u8]) -> Result<MutationRecord, ReplicationCo
    let key = take(&mut input, key_len)?.to_vec();
    let value = take(&mut input, value_len)?.to_vec();
    if !input.is_empty()
-      || key.is_empty()
       || (matches!(kind, MutationKind::Delete | MutationKind::Expire) && !value.is_empty())
    {
       return Err(ReplicationCodecError::Invalid);

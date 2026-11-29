@@ -4,10 +4,13 @@
 use crossbeam_utils::CachePadded;
 use foldhash::HashMap;
 use parking_lot::Mutex;
+use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
 
 const SHARDS: usize = 32;
-const MAX_BUCKETS_PER_SHARD: usize = 4096;
+/// Shard size at which refilled (forgettable) buckets are first swept.
+const SWEEP_FROM: usize = 4096;
+const MAX_BUCKETS_PER_SHARD: usize = 65_536;
 const NS_PER_MINUTE: i128 = 60_000_000_000;
 const NS_PER_MS: u128 = 1_000_000;
 
@@ -107,29 +110,45 @@ pub struct Decision {
    pub retry_after_ms: i64,
 }
 
-type ThrottleShard = CachePadded<Mutex<HashMap<Box<str>, Bucket>>>;
+struct Buckets {
+   map: HashMap<Box<str>, Bucket>,
+   sweep_at: usize,
+}
+
+impl Default for Buckets {
+   fn default() -> Self {
+      Self {
+         map: HashMap::default(),
+         sweep_at: SWEEP_FROM,
+      }
+   }
+}
+
+impl Buckets {
+   /// Forgets refilled buckets when the shard has doubled; a throttled tenant is
+   /// never dropped, since that would hand it a fresh allowance.
+   fn make_room(&mut self, now: Instant) -> bool {
+      if self.map.len() >= self.sweep_at {
+         self.map.retain(|_, b| !b.is_full_at(now));
+         self.sweep_at = (self.map.len() * 2).max(SWEEP_FROM);
+      }
+      self.map.len() < MAX_BUCKETS_PER_SHARD
+   }
+}
 
 pub struct ThrottleRegistry {
-   shards: Box<[ThrottleShard]>,
+   shards: Box<[CachePadded<Mutex<Buckets>>]>,
+   // Seeded per process so clients can't aim tenants at one shard.
+   hasher: foldhash::fast::RandomState,
 }
 
 impl Default for ThrottleRegistry {
    fn default() -> Self {
       Self {
-         shards: (0..SHARDS)
-            .map(|_| CachePadded::new(Mutex::new(HashMap::default())))
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
+         shards: (0..SHARDS).map(|_| CachePadded::default()).collect(),
+         hasher: Default::default(),
       }
    }
-}
-
-fn shard_of(tenant: &str) -> usize {
-   let mut h = 0xcbf2_9ce4_8422_2325u64;
-   for b in tenant.as_bytes() {
-      h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
-   }
-   (h as usize) % SHARDS
 }
 
 fn evaluate_bucket(b: &mut Bucket, rpm: Option<u64>, tpm: Option<u64>, tokens: u64, now: Instant, consume: bool) -> Decision {
@@ -152,19 +171,11 @@ fn evaluate_bucket(b: &mut Bucket, rpm: Option<u64>, tpm: Option<u64>, tokens: u
    b.decision(true, 0)
 }
 
-fn evict_if_full(shard: &mut HashMap<Box<str>, Bucket>, now: Instant) {
-   if shard.len() < MAX_BUCKETS_PER_SHARD {
-      return;
-   }
-   shard.retain(|_, b| !b.is_full_at(now));
-   if shard.len() >= MAX_BUCKETS_PER_SHARD
-      && let Some(oldest) = shard.iter().min_by_key(|(_, b)| b.refilled).map(|(k, _)| k.clone())
-   {
-      shard.remove(&oldest);
-   }
-}
-
 impl ThrottleRegistry {
+   fn shard(&self, tenant: &str) -> &Mutex<Buckets> {
+      &self.shards[self.hasher.hash_one(tenant) as usize % SHARDS]
+   }
+
    /// Admits (and charges) one request of `tokens` tokens, unless `dry_run`.
    pub fn check(
       &self,
@@ -178,8 +189,8 @@ impl ThrottleRegistry {
          return Err("ERR AI.THROTTLE needs RPM and/or TPM");
       }
       let now = Instant::now();
-      let mut shard = self.shards[shard_of(tenant)].lock();
-      if let Some(bucket) = shard.get_mut(tenant) {
+      let mut shard = self.shard(tenant).lock();
+      if let Some(bucket) = shard.map.get_mut(tenant) {
          if dry_run {
             let mut probe = *bucket;
             return Ok(evaluate_bucket(&mut probe, rpm, tpm, tokens, now, false));
@@ -190,8 +201,10 @@ impl ThrottleRegistry {
       let decision = evaluate_bucket(&mut fresh, rpm, tpm, tokens, now, !dry_run);
       // Skip storing stateless dry-runs or requests that exceed capacity.
       if !dry_run && decision.retry_after_ms >= 0 {
-         evict_if_full(&mut shard, now);
-         shard.insert(Box::from(tenant), fresh);
+         if !shard.make_room(now) {
+            return Err("ERR too many throttled tenants");
+         }
+         shard.map.insert(Box::from(tenant), fresh);
       }
       Ok(decision)
    }
@@ -199,8 +212,8 @@ impl ThrottleRegistry {
    /// Reconciles actual usage after response; negative `delta` refunds, positive can push negative.
    pub fn adjust(&self, tenant: &str, delta: i64) -> Option<Decision> {
       let now = Instant::now();
-      let mut shard = self.shards[shard_of(tenant)].lock();
-      let bucket = shard.get_mut(tenant)?;
+      let mut shard = self.shard(tenant).lock();
+      let bucket = shard.map.get_mut(tenant)?;
       bucket.refill(now);
       if let Some(tpm) = bucket.tpm {
          let cap = (tpm as i128).saturating_mul(NS_PER_MINUTE);
@@ -212,14 +225,14 @@ impl ThrottleRegistry {
 
    pub fn info(&self, tenant: &str) -> Option<(Option<u64>, Option<u64>, Decision)> {
       let now = Instant::now();
-      let shard = self.shards[shard_of(tenant)].lock();
-      let mut probe = *shard.get(tenant)?;
+      let shard = self.shard(tenant).lock();
+      let mut probe = *shard.map.get(tenant)?;
       probe.refill(now);
       Some((probe.rpm, probe.tpm, probe.decision(true, 0)))
    }
 
    pub fn reset(&self, tenant: &str) -> bool {
-      self.shards[shard_of(tenant)].lock().remove(tenant).is_some()
+      self.shard(tenant).lock().map.remove(tenant).is_some()
    }
 
    /// Forgets buckets that refilled completely and sat idle; a fresh bucket
@@ -228,7 +241,7 @@ impl ThrottleRegistry {
       let now = Instant::now();
       let mut removed = 0;
       for shard in self.shards.iter() {
-         let mut map = shard.lock();
+         let map = &mut shard.lock().map;
          let before = map.len();
          map.retain(|_, b| !(b.is_full_at(now) && now.saturating_duration_since(b.refilled) >= idle));
          removed += before - map.len();
@@ -238,7 +251,7 @@ impl ThrottleRegistry {
 
    pub fn clear(&self) {
       for shard in self.shards.iter() {
-         shard.lock().clear();
+         *shard.lock() = Buckets::default();
       }
    }
 }
@@ -266,5 +279,16 @@ mod tests {
       t.adjust("a", -800);
       assert!(t.info("a").unwrap().2.remaining_tokens >= 1000 - 1);
       assert!(t.reset("a"));
+   }
+
+   #[test]
+   fn flooding_with_new_tenants_never_resets_a_throttled_one() {
+      let t = ThrottleRegistry::default();
+      assert!(t.check("victim", Some(1), None, 0, false).unwrap().allowed);
+      assert!(!t.check("victim", Some(1), None, 0, false).unwrap().allowed);
+      for i in 0..SWEEP_FROM * SHARDS * 2 {
+         let _ = t.check(&format!("flood-{i}"), Some(1), None, 0, false);
+      }
+      assert!(!t.check("victim", Some(1), None, 0, false).unwrap().allowed);
    }
 }

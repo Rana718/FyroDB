@@ -12,17 +12,21 @@ type FxHashSet<K> = HashSet<K, foldhash::fast::RandomState>;
 pub const DIRTY_OVERFLOW: usize = 250_000;
 const SHARDS: usize = 16;
 
+fn shard_of(key: &str) -> usize {
+   foldhash::fast::FixedState::default().hash_one(key) as usize % SHARDS
+}
+
 /// Keys written since the consumer last drained. Sharded so writers on
 /// different workers rarely meet on one lock.
 pub struct DirtySet {
-   shards: Vec<Mutex<FxHashSet<Box<str>>>>,
+   shards: Vec<Mutex<FxHashSet<Arc<str>>>>,
    /// Too many keys (or a FLUSHALL): the consumer must rebuild.
    overflow: AtomicBool,
    pending: AtomicUsize,
 }
 
 pub enum Drained {
-   Keys(Vec<Box<str>>),
+   Keys(Vec<Arc<str>>),
    Rebuild,
 }
 
@@ -39,23 +43,23 @@ impl Default for DirtySet {
 }
 
 impl DirtySet {
-   fn shard(&self, key: &str) -> &Mutex<FxHashSet<Box<str>>> {
-      let h = foldhash::fast::FixedState::default().hash_one(key);
-      &self.shards[(h as usize) % SHARDS]
+   pub fn mark(&self, key: &str) {
+      self.mark_shared(key, shard_of(key), &mut None);
    }
 
-   pub fn mark(&self, key: &str) {
+   /// `owned` is the one copy of the key that several sets share.
+   fn mark_shared(&self, key: &str, shard: usize, owned: &mut Option<Arc<str>>) {
       if self.overflow.load(Ordering::Relaxed) {
          return;
       }
-      let mut s = self.shard(key).lock();
+      let mut s = self.shards[shard].lock();
       if s.len() * SHARDS > DIRTY_OVERFLOW {
          drop(s);
          self.mark_all();
          return;
       }
       if !s.contains(key) {
-         s.insert(key.into());
+         s.insert(Arc::clone(owned.get_or_insert_with(|| key.into())));
          self.pending.fetch_add(1, Ordering::Release);
       }
    }
@@ -112,10 +116,12 @@ pub struct IndexDirty {
 
 impl IndexDirty {
    fn mark(&self, key: &str) {
+      let shard = shard_of(key);
+      let mut owned = None;
       for d in self.vectors.values() {
-         d.mark(key);
+         d.mark_shared(key, shard, &mut owned);
       }
-      self.filter.mark(key);
+      self.filter.mark_shared(key, shard, &mut owned);
    }
 
    fn mark_all(&self) {
@@ -130,6 +136,8 @@ impl IndexDirty {
 pub struct SearchHooks {
    /// Lock-free ArcSwap snapshot of active index hooks.
    indexes: ArcSwap<Vec<Arc<IndexDirty>>>,
+   /// Serializes changes to `indexes` and the active flag.
+   registering: Mutex<()>,
    active: AtomicBool,
    /// Shared observer flag; this hook controls the index bit.
    observing: std::sync::OnceLock<Arc<customhash::Flag>>,
@@ -148,12 +156,11 @@ impl SearchHooks {
             .collect(),
          filter: DirtySet::default(),
       });
-      // ArcSwap publish: copy-on-write via make_mut (registration is rare)
-      let mut list = self.indexes.load_full();
-      let list_mut = Arc::make_mut(&mut list);
-      list_mut.retain(|d| d.def.name != def.name);
-      list_mut.push(Arc::clone(&dirty));
-      self.indexes.store(list);
+      let _registering = self.registering.lock();
+      let mut list = self.indexes.load().as_ref().clone();
+      list.retain(|d| d.def.name != def.name);
+      list.push(Arc::clone(&dirty));
+      self.indexes.store(Arc::new(list));
       self.set_active(true);
       dirty
    }
@@ -172,10 +179,11 @@ impl SearchHooks {
    }
 
    pub fn unregister(&self, name: &str) {
-      let mut list = self.indexes.load_full();
-      Arc::make_mut(&mut list).retain(|d| d.def.name != name);
+      let _registering = self.registering.lock();
+      let mut list = self.indexes.load().as_ref().clone();
+      list.retain(|d| d.def.name != name);
       let any = !list.is_empty();
-      self.indexes.store(list);
+      self.indexes.store(Arc::new(list));
       self.set_active(any);
    }
 
@@ -251,7 +259,7 @@ mod tests {
          panic!("unexpected rebuild")
       };
       keys.sort();
-      assert_eq!(keys, vec!["a".into(), "b".into()] as Vec<Box<str>>);
+      assert_eq!(keys, vec!["a".into(), "b".into()] as Vec<Arc<str>>);
       assert!(d.is_clean());
       d.mark_all();
       assert!(matches!(d.drain(), Drained::Rebuild));

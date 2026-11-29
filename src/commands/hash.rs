@@ -1,3 +1,4 @@
+use crate::commands::args::{ScanArgs, random_count, tri};
 use crate::storage::store::Store;
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
@@ -132,141 +133,70 @@ pub fn hrandfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let (key, count, withvalues) = match parts {
       [_, key] => (*key, 1i64, false),
       [_, key, cnt] => {
-         let c = parse_int!(out, cnt);
+         let c = tri!(out, random_count(cnt));
          (*key, c, false)
       }
       [_, key, cnt, wv] if wv.eq_ignore_ascii_case("WITHVALUES") => {
-         let c = parse_int!(out, cnt);
+         let c = tri!(out, random_count(cnt));
          (*key, c, true)
       }
       _ => return resp::write_wrong_args(out, "hrandfield"),
    };
 
-   let write_empty = |out: &mut Vec<u8>| {
-      if parts.len() == 2 {
-         resp::write_nil(out);
-      } else {
-         resp::write_array_header(out, 0);
-      }
+   let single = parts.len() == 2;
+   let now = crate::storage::value::now_ms();
+   let Some(e) = store.data.get_ref(key).filter(|e| !e.is_expired()) else {
+      return match single {
+         true => resp::write_nil(out),
+         false => resp::write_array_header(out, 0),
+      };
    };
-
-   match store.data.get_ref(key) {
-      None => write_empty(out),
-      Some(e) if e.is_expired() => write_empty(out),
-      Some(e) => match e.value.as_hash() {
-         Some(h) => {
-            if h.is_empty() {
-               return write_empty(out);
-            }
-            if parts.len() == 2 {
-               if let Some((f, _)) = h.iter().next() {
-                  resp::write_bulk(out, f);
-               } else {
-                  resp::write_nil(out);
-               }
-               return;
-            }
-            if count >= 0 {
-               let n = (count as usize).min(h.len());
-               if withvalues {
-                  resp::write_array_header(out, n * 2);
-                  for (f, v) in h.iter().take(n) {
-                     f.write_resp(out);
-                     v.write_resp(out);
-                  }
-               } else {
-                  resp::write_array_header(out, n);
-                  for (f, _) in h.iter().take(n) {
-                     f.write_resp(out);
-                  }
-               }
-            } else {
-               let fields: Vec<(
-                  &crate::storage::value::SmallStr,
-                  &crate::storage::value::SmallStr,
-               )> = h.iter().collect();
-               let n = (-count) as usize;
-               let seed = crate::storage::value::now_ms();
-               if withvalues {
-                  resp::write_array_header(out, n * 2);
-                  for i in 0..n {
-                     let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
-                        as usize
-                        % fields.len();
-                     fields[idx].0.write_resp(out);
-                     fields[idx].1.write_resp(out);
-                  }
-               } else {
-                  resp::write_array_header(out, n);
-                  for i in 0..n {
-                     let idx = ((seed.wrapping_add(i as u64)).wrapping_mul(0x9e3779b97f4a7c15))
-                        as usize
-                        % fields.len();
-                     fields[idx].0.write_resp(out);
-                  }
-               }
-            }
-         }
-         None => resp::write_wrong_type(out),
-      },
+   let Some(hash) = e.value.as_hash() else {
+      return resp::write_wrong_type(out);
+   };
+   if single {
+      return match hash.random_at(now) {
+         Some((field, _)) => field.write_resp(out),
+         None => resp::write_nil(out),
+      };
+   }
+   let picked = if count >= 0 {
+      hash.sample_at(now, count as usize)
+   } else {
+      let n = count.unsigned_abs();
+      (0..n).map_while(|_| hash.random_at(now)).collect()
+   };
+   let per_field = if withvalues { 2 } else { 1 };
+   resp::write_array_header(out, picked.len() * per_field);
+   for (field, value) in picked {
+      field.write_resp(out);
+      if withvalues {
+         value.write_resp(out);
+      }
    }
 }
 
 pub fn hscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, key, cursor_str, rest @ ..] = parts else {
+   let [_, key, cursor, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "hscan");
    };
-   let _cursor = parse_int!(out, cursor_str, usize);
-   let mut pattern: Option<&str> = None;
-   let mut i = 0;
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("MATCH") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         pattern = Some(rest[i]);
-      } else if rest[i].eq_ignore_ascii_case("COUNT") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let _ = parse_int!(out, rest[i], usize);
-      } else {
-         return resp::write_err(out, "syntax error");
-      }
-      i += 1;
-   }
-
-   let Some(e) = store.data.get_ref(key) else {
+   let args = tri!(out, ScanArgs::parse(cursor, rest));
+   let Some(e) = store.data.get_ref(key).filter(|e| !e.is_expired()) else {
       return resp::write_scan_cursor_header(out, "0", 0);
    };
-   if e.is_expired() {
-      return resp::write_scan_cursor_header(out, "0", 0);
-   }
-   match e.value.as_hash() {
-      Some(h) => {
-         if pattern.is_none() {
-            resp::write_scan_cursor_header(out, "0", h.len() * 2);
-            for (f, v) in h.iter() {
-               resp::write_bulk(out, f);
-               resp::write_bulk(out, v);
-            }
-            return;
+   let Some(hash) = e.value.as_hash() else {
+      return resp::write_wrong_type(out);
+   };
+   ScanArgs::reply(out, |out| {
+      let mut elements = 0;
+      let now = crate::storage::value::now_ms();
+      let next = hash.scan_at(now, args.cursor, args.count, |field, value| {
+         if args.matches(field) {
+            field.write_resp(out);
+            value.write_resp(out);
+            elements += 2;
          }
-         let pairs: Vec<(
-            &crate::storage::value::SmallStr,
-            &crate::storage::value::SmallStr,
-         )> = h
-            .iter()
-            .filter(|(k, _)| pattern.is_none_or(|p| crate::utils::util::glob_match(p, k)))
-            .collect();
-         resp::write_scan_cursor_header(out, "0", pairs.len() * 2);
-         for (f, v) in pairs {
-            resp::write_bulk(out, f);
-            resp::write_bulk(out, v);
-         }
-      }
-      None => resp::write_wrong_type(out),
-   }
+      });
+      (next, elements)
+   });
 }

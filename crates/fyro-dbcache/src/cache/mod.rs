@@ -368,30 +368,6 @@ impl DbCacheManager {
       table: &str,
       fingerprint: u64,
    ) -> Option<Arc<crate::row::DbResultSet>> {
-      let mgr_id = self as *const _ as usize;
-      let epoch = self.generation.load(Ordering::Relaxed);
-      let idx = (fingerprint as usize) & 255;
-      let is_local = self.storage.is_local();
-      if is_local
-         && let Some(res) = L1_CACHE.with(|c| {
-            let slot = unsafe { &*c.0.get() };
-            if let Some(slot) = &slot[idx]
-               && slot.manager_id == mgr_id
-               && slot.epoch == epoch
-               && slot.fp == fingerprint
-            {
-               let now = coarse_now_ms();
-               if slot.entry.expires_at_ms == 0 || slot.entry.expires_at_ms >= now {
-                  return Some(Arc::clone(&slot.entry.result));
-               }
-            }
-            None
-         })
-      {
-         record_hit(&self.metrics);
-         return Some(res);
-      }
-
       if let Some(encoded) = self.get_encoded(prefix, table, fingerprint) {
          return Some(Arc::clone(&encoded.result));
       }
@@ -443,6 +419,15 @@ impl DbCacheManager {
       let primary_table = tables.first().map(|s| s.as_str()).unwrap_or("default");
       let key = make_cache_key(prefix, primary_table, fingerprint);
       let ttl_ms = util::jittered_ttl(ttl_ms, jitter_pct, fingerprint);
+      if !versions.is_empty() {
+         let tracker = self.tracker.read();
+         for (table, version) in tables.iter().zip(versions) {
+            if tracker.epoch(table) != *version {
+               self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
+               return false;
+            }
+         }
+      }
       let json = result.to_json();
       let encoded = Arc::new(EncodedResult::from_result_set(result, ttl_ms));
 
@@ -457,10 +442,11 @@ impl DbCacheManager {
       }
 
       self.storage.set(&key, &json, ttl_ms);
-      self
+      let replaced = self
          .encoded_shard(&key)
          .write()
-         .insert(key.clone(), encoded);
+         .insert(key.clone(), encoded)
+         .is_some();
 
       for table in tables {
          let marker = index_key(prefix, table, fingerprint);
@@ -470,7 +456,9 @@ impl DbCacheManager {
       drop(tracker);
 
       self.metrics.fills.fetch_add(1, Ordering::Relaxed);
-      self.generation.fetch_add(1, Ordering::Release);
+      if replaced {
+         self.generation.fetch_add(1, Ordering::Release);
+      }
       self.enforce_capacity(prefix);
       true
    }
@@ -519,9 +507,11 @@ impl DbCacheManager {
             self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
             return None;
          }
-         self.encoded_shard(&key).write().insert(key, encoded);
+         let replaced = self.encoded_shard(&key).write().insert(key, encoded).is_some();
          drop(tracker);
-         self.generation.fetch_add(1, Ordering::Release);
+         if replaced {
+            self.generation.fetch_add(1, Ordering::Release);
+         }
          return Some(result);
       }
       None

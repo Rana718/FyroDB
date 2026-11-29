@@ -1,45 +1,70 @@
 #[inline(always)]
 pub fn fast_parse_f64_bytes(b: &[u8]) -> Option<f64> {
+   const CLINGER_MAX_MANTISSA: u64 = 9_007_199_254_740_991; // 2^53 - 1
+   const POW10: [f64; 16] = [
+      1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+   ];
+
    if b.is_empty() {
       return None;
    }
    let mut i = 0;
-   let neg = if b[0] == b'-' {
-      i += 1;
-      true
-   } else if b[0] == b'+' {
-      i += 1;
-      false
-   } else {
-      false
+   let neg = match b[0] {
+      b'-' => {
+         i = 1;
+         true
+      }
+      b'+' => {
+         i = 1;
+         false
+      }
+      _ => false,
    };
    if i == b.len() {
       return None;
    }
    let mut int_part: u64 = 0;
    let mut has_int = false;
+   let mut int_overflow = false;
    while i < b.len() && b[i].is_ascii_digit() {
       has_int = true;
-      int_part = int_part.wrapping_mul(10).wrapping_add((b[i] - b'0') as u64);
+      let d = (b[i] - b'0') as u64;
+      if let Some(next) = int_part.checked_mul(10).and_then(|v| v.checked_add(d)) {
+         int_part = next;
+      } else {
+         int_overflow = true;
+         break;
+      }
       i += 1;
    }
-   if i == b.len() && has_int {
+   if !int_overflow && i == b.len() && has_int {
       let f = int_part as f64;
       return Some(if neg { -f } else { f });
    }
-   if i < b.len() && b[i] == b'.' {
+   if !int_overflow && i < b.len() && b[i] == b'.' && int_part <= CLINGER_MAX_MANTISSA {
       i += 1;
-      let mut frac_part: u64 = 0;
-      let mut frac_div: f64 = 1.0;
+      let mut mantissa = int_part;
+      let mut frac_digits = 0usize;
       let mut has_frac = false;
-      while i < b.len() && b[i].is_ascii_digit() && frac_div < 1e15 {
+      let mut exact = true;
+      while i < b.len() && b[i].is_ascii_digit() {
          has_frac = true;
-         frac_part = frac_part * 10 + (b[i] - b'0') as u64;
-         frac_div *= 10.0;
+         frac_digits += 1;
+         if frac_digits <= 15
+            && let Some(next) = mantissa
+               .checked_mul(10)
+               .and_then(|v| v.checked_add((b[i] - b'0') as u64))
+            && next <= CLINGER_MAX_MANTISSA
+         {
+            mantissa = next;
+         } else {
+            exact = false;
+            break;
+         }
          i += 1;
       }
-      if i == b.len() && (has_int || has_frac) {
-         let f = int_part as f64 + (frac_part as f64 / frac_div);
+      if exact && i == b.len() && (has_int || has_frac) {
+         let f = (mantissa as f64) / POW10[frac_digits];
          return Some(if neg { -f } else { f });
       }
    }
@@ -368,9 +393,28 @@ pub fn write_integer(out: &mut Vec<u8>, n: i64) {
       out.extend_from_slice(INT_CACHE[n as usize]);
       return;
    }
-   out.push(b':');
-   write_i64(out, n);
-   out.extend_from_slice(b"\r\n");
+   let mut digits = [0u8; 20];
+   let digits = crate::utils::int_format::write_i64_to(&mut digits, n);
+   write_header(out, b':', digits.as_bytes());
+}
+
+/// `<prefix><digits>\r\n` with one capacity check.
+#[inline(always)]
+fn write_header(out: &mut Vec<u8>, prefix: u8, digits: &[u8]) {
+   let total = digits.len() + 3;
+   let at = out.len();
+   if out.capacity() - at < total {
+      reserve_resp(out, total);
+   }
+   unsafe {
+      let p = out.as_mut_ptr().add(at);
+      p.write(prefix);
+      std::ptr::copy_nonoverlapping(digits.as_ptr(), p.add(1), digits.len());
+      p.add(1 + digits.len())
+         .cast::<u16>()
+         .write_unaligned(CRLF_U16);
+      out.set_len(at + total);
+   }
 }
 
 #[inline]
@@ -396,9 +440,8 @@ pub fn write_opt_bulk_ref(out: &mut Vec<u8>, v: Option<&str>) {
 
 #[inline]
 pub fn write_array_header(out: &mut Vec<u8>, len: usize) {
-   out.push(b'*');
-   write_usize(out, len);
-   out.extend_from_slice(b"\r\n");
+   let mut digits = [0u8; 20];
+   write_header(out, b'*', format_usize_digits(len, &mut digits));
 }
 
 #[inline]
@@ -427,6 +470,14 @@ pub fn write_scan_cursor_header(out: &mut Vec<u8>, cursor: &str, count: usize) {
    write_array_header(out, count);
 }
 
+/// Puts an array header in front of elements already written from `at` on.
+pub fn insert_array_header(out: &mut Vec<u8>, at: usize, count: usize) {
+   let body_end = out.len();
+   write_array_header(out, count);
+   let header = out.len() - body_end;
+   out[at..].rotate_right(header);
+}
+
 #[inline]
 pub fn write_err(out: &mut Vec<u8>, msg: &str) {
    out.extend_from_slice(b"-ERR ");
@@ -452,13 +503,13 @@ pub fn write_store_err(out: &mut Vec<u8>, err: &str) {
 
 #[inline]
 pub(crate) fn write_line_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-   out.extend(bytes.iter().map(|&byte| {
-      if matches!(byte, b'\r' | b'\n') {
-         b' '
-      } else {
-         byte
+   let at = out.len();
+   out.extend_from_slice(bytes);
+   for byte in &mut out[at..] {
+      if matches!(*byte, b'\r' | b'\n') {
+         *byte = b' ';
       }
-   }));
+   }
 }
 
 #[inline]
@@ -520,6 +571,37 @@ pub fn write_i64(out: &mut Vec<u8>, n: i64) {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn fast_parse_f64_handles_large_integers_without_wrapping() {
+      let cases = [
+         "0",
+         "-0",
+         "42",
+         "-42.5",
+         "0.125",
+         "9007199254740991",
+         "9007199254740993",
+         "18446744073709551615",
+         "18446744073709551616",
+         "99999999999999999999",
+         "-99999999999999999999999",
+         "12345678901234567890.5",
+         "1e25",
+         "1.234567890123456789",
+      ];
+      for raw in cases {
+         let expected: f64 = raw.parse().unwrap();
+         let got = super::fast_parse_f64(raw).unwrap();
+         assert_eq!(got.to_bits(), expected.to_bits(), "raw={raw} got={got} expected={expected}");
+      }
+      assert!(super::fast_parse_f64("nan").is_some_and(f64::is_nan));
+      assert!(super::fast_parse_f64("NaN").is_some_and(f64::is_nan));
+      assert_eq!(super::fast_parse_f64("+inf"), Some(f64::INFINITY));
+      assert_eq!(super::fast_parse_f64("-inf"), Some(f64::NEG_INFINITY));
+      assert_eq!(super::fast_parse_f64(""), None);
+      assert_eq!(super::fast_parse_f64("."), None);
+   }
+
    #[test]
    fn bulk_headers_preserve_binary_payloads_prefixes_and_digit_boundaries() {
       for length in (0..=1025).chain([9998, 9999, 10_000, 10_001, 65_536]) {
