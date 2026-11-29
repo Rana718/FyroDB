@@ -9,7 +9,8 @@ impl DbCacheStorage for Store {
 
    fn set(&self, key: &str, value: &str, ttl_ms: u64) {
       let _guard = self.command_guard(usize::MAX);
-      if !cfg!(feature = "expiration") && ttl_ms > 0 {
+      #[cfg(not(feature = "expiration"))]
+      if ttl_ms > 0 {
          self.del(key);
          return;
       }

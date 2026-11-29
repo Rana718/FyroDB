@@ -211,7 +211,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_str(key)
             && let Some(read) = e.read()
          {
@@ -266,7 +266,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_str(key)
             && let Some(read) = e.read()
          {
@@ -432,7 +432,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_bytes(key)
             && let Some(read) = e.read()
          {

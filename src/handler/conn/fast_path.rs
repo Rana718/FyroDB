@@ -680,8 +680,7 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
          let e = unsafe { &*p.cast::<customhash::Entry<crate::storage::value::StoreValue>>() };
          let mut current = e.state.load(std::sync::atomic::Ordering::Relaxed);
          let expected = ((hashes[i] as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
-         if (current & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED)) == expected
-            && e.key.eq_bytes(keys[i])
+         if (current & customhash::STATE_HASH_OCCUPIED_MASK) == expected && e.key.eq_bytes(keys[i])
          {
             let last_val = vals[end - 1];
             let val_bytes = unsafe { std::slice::from_raw_parts(last_val.0, last_val.1) };
@@ -1063,9 +1062,7 @@ pub(super) fn dispatch_json_get_run(
          let e = unsafe { &*p.cast::<customhash::Entry<crate::storage::value::StoreValue>>() };
          let state = e.state.load(std::sync::atomic::Ordering::Relaxed);
          let expected = ((hashes[i] as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
-         if (state & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED)) == expected
-            && e.key.eq_bytes(keys[i])
-         {
+         if (state & customhash::STATE_HASH_OCCUPIED_MASK) == expected && e.key.eq_bytes(keys[i]) {
             let read = if read_epoch.is_some() && state & customhash::STATE_LOCK == 0 {
                None
             } else {
