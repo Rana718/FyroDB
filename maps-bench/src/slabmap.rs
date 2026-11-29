@@ -197,6 +197,10 @@ impl<K: Eq + Hash, V> SlabTable<K, V> {
    /// (insert kabhi EMPTY ke paar nahi likhta; tombstones lookup nahi rokte).
    fn probe_get(&self, key: &K, hash: usize) -> Option<usize> {
       let tag = (hash >> 57) as u8; // top 7 bits — ctrl byte for OCCUPIED
+      // NOTE: hybrid scalar fast-path experiment REJECTED — home-slot key
+      // compare is an unpredictable branch (~15 cycle mispredict per probe),
+      // cost ST get −28% (86.6→62.2) & opti_get −36% (107.9→69.5). SIMD-only
+      // scan wins: movemask + bitmask iteration = zero data-dependent branches.
       let mut g = (hash & self.mask) & !(GROUP - 1);
       let mut groups_seen = 0usize;
       loop {
