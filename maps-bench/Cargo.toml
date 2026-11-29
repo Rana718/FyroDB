@@ -1,0 +1,32 @@
+[package]
+name = "maps-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bbtree = { git = "https://github.com/XiangpengHao/bbtree.git" }
+customhash = { path = "../crates/customhash" }
+rust-zmalloc = { path = "../crates/rust-zmalloc" }
+dhat = "0.3"
+foldhash = "0.2"
+parking_lot = "0.12"
+dashmap = "6.2"
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[[bin]]
+name = "mem_audit"
+path = "src/bin/mem_audit.rs"
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[[bench]]
+name = "strings"
+harness = false
+
+[[bench]]
+name = "slab"
+harness = false

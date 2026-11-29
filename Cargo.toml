@@ -12,6 +12,7 @@ members = [
     "crates/rust-zmalloc",
     "crates/fyro-vector",
     "crates/fyro-dbcache",
+    "maps-bench",
 ]
 default-members = ["."]
 
