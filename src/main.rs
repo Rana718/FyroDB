@@ -223,6 +223,7 @@ fn main() {
    std::thread::scope(|scope| {
       let store_ref: &Arc<Store> = &store;
       let pubsub_ref: &PubSub = &pubsub;
+      let mut worker_handles = Vec::with_capacity(workers);
 
       std::thread::Builder::new()
          .name("fyrodb-expiry".into())
@@ -236,54 +237,88 @@ fn main() {
             rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval)
          })
          .expect("failed to spawn RDB saver thread");
-      std::thread::Builder::new()
-         .name("fyrodb-signal".into())
-         .stack_size(64 * 1024)
-         .spawn_scoped(scope, || signal_loop(store_ref, &config.rdb_path))
-         .expect("failed to spawn signal thread");
-
       if config.dbcache.mode == fyro_dbcache::DbProxyMode::CacheOnly {
          println!(
             "  cache_only=enabled (Redis port {} suspended)",
             config.port
          );
-         loop {
-            std::thread::sleep(Duration::from_secs(3600));
+      } else {
+         let auth: Option<&str> = config.auth.as_deref();
+         let port = config.port;
+         let bind: &str = &config.bind;
+         let worker_cores = affinity.workers.clone();
+         if let Some(c) = &worker_cores {
+            println!("  worker_cores={c:?} search_cores={:?}", affinity.search);
+         }
+         for worker_index in 0..workers {
+            let core = worker_cores.as_ref().map(|c| c[worker_index % c.len()]);
+            // Debug builds use much larger frames than release, so keep a safety
+            // margin unless the operator sizes the stack explicitly.
+            let stack_size = env::var("FYRODB_WORKER_STACK_KB")
+               .ok()
+               .and_then(|value| value.parse::<usize>().ok())
+               .map(|kb| kb.saturating_mul(1024))
+               .unwrap_or(if cfg!(debug_assertions) {
+                  1024 * 1024
+               } else {
+                  128 * 1024
+               });
+            let handle = std::thread::Builder::new()
+               .name("fyrodb-worker".into())
+               .stack_size(stack_size)
+               .spawn_scoped(scope, move || {
+                  if let Some(core) = core {
+                     fyro_db::utils::affinity::pin_current(core);
+                  }
+                  run_worker(store_ref, pubsub_ref, port, bind, auth, worker_index)
+               })
+               .expect("failed to spawn worker");
+            worker_handles.push(handle);
          }
       }
 
-      let auth: Option<&str> = config.auth.as_deref();
-      let port = config.port;
-      let bind: &str = &config.bind;
-      let worker_cores = affinity.workers.clone();
-      if let Some(c) = &worker_cores {
-         println!("  worker_cores={c:?} search_cores={:?}", affinity.search);
+      let signal = wait_for_signal();
+      eprintln!("fyrodb: received signal {signal}, shutting down...");
+      #[cfg(feature = "profiling")]
+      let _ = std::thread::Builder::new()
+         .stack_size(64 << 20)
+         .spawn(write_profile)
+         .map(|h| h.join());
+      initiate_shutdown();
+      if !join_worker_handles(worker_handles) {
+         eprintln!("fyrodb: worker panicked during shutdown");
+         std::process::exit(1);
       }
-      for worker_index in 0..workers {
-         let core = worker_cores.as_ref().map(|c| c[worker_index % c.len()]);
-         // Debug builds use much larger frames than release, so keep a safety
-         // margin unless the operator sizes the stack explicitly.
-         let stack_size = env::var("FYRODB_WORKER_STACK_KB")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .map(|kb| kb.saturating_mul(1024))
-            .unwrap_or(if cfg!(debug_assertions) {
-               1024 * 1024
-            } else {
-               128 * 1024
-            });
-         std::thread::Builder::new()
-            .name("fyrodb-worker".into())
-            .stack_size(stack_size)
-            .spawn_scoped(scope, move || {
-               if let Some(core) = core {
-                  fyro_db::utils::affinity::pin_current(core);
-               }
-               run_worker(store_ref, pubsub_ref, port, bind, auth, worker_index)
-            })
-            .expect("failed to spawn worker");
+      if let Err(e) = rdb::save(&store, &config.rdb_path) {
+         eprintln!("fyrodb: save failed: {e}");
       }
+      eprintln!("fyrodb: shutdown complete");
+      std::process::exit(0);
    });
+}
+
+fn join_worker_handles(workers: Vec<std::thread::ScopedJoinHandle<()>>) -> bool {
+   let mut succeeded = true;
+   for worker in workers {
+      succeeded &= worker.join().is_ok();
+   }
+   succeeded
+}
+
+fn wait_for_signal() -> i32 {
+   let mut sig = 0i32;
+   let result = unsafe {
+      let mut mask: libc::sigset_t = std::mem::zeroed();
+      libc::sigemptyset(&mut mask);
+      libc::sigaddset(&mut mask, libc::SIGTERM);
+      libc::sigaddset(&mut mask, libc::SIGINT);
+      libc::sigwait(&mask, &mut sig)
+   };
+   if result != 0 {
+      eprintln!("fyrodb: failed waiting for shutdown signal: {result}");
+      std::process::exit(1);
+   }
+   sig
 }
 
 struct Config {
@@ -601,30 +636,6 @@ fn expiry_loop(store: &Arc<Store>) {
    }
 }
 
-fn signal_loop(store: &Arc<Store>, rdb_path: &str) {
-   let mut sig = 0i32;
-   unsafe {
-      let mut mask: libc::sigset_t = std::mem::zeroed();
-      libc::sigemptyset(&mut mask);
-      libc::sigaddset(&mut mask, libc::SIGTERM);
-      libc::sigaddset(&mut mask, libc::SIGINT);
-      libc::sigwait(&mask, &mut sig);
-   }
-   eprintln!("fyrodb: received signal {sig}, shutting down...");
-   #[cfg(feature = "profiling")]
-   let _ = std::thread::Builder::new()
-      .stack_size(64 << 20)
-      .spawn(write_profile)
-      .map(|h| h.join());
-   initiate_shutdown();
-   std::thread::sleep(Duration::from_millis(100));
-   if let Err(e) = rdb::save(store, rdb_path) {
-      eprintln!("fyrodb: save failed: {e}");
-   }
-   eprintln!("fyrodb: shutdown complete");
-   std::process::exit(0);
-}
-
 fn parse_ttl_duration(val: &str) -> Option<u64> {
    let trimmed = val.trim();
    if let Some(s) = trimmed.strip_suffix("ms") {
@@ -644,4 +655,43 @@ fn parse_ttl_duration(val: &str) -> Option<u64> {
 
 mod libc {
    pub use ::libc::*;
+}
+
+#[cfg(test)]
+mod tests {
+   use super::join_worker_handles;
+   use std::sync::atomic::{AtomicBool, Ordering};
+   use std::sync::{Arc, mpsc};
+   use std::time::Duration;
+
+   #[test]
+   fn join_worker_handles_waits_for_worker_completion() {
+      let completed = Arc::new(AtomicBool::new(false));
+      std::thread::scope(|scope| {
+         let (started_tx, started_rx) = mpsc::channel();
+         let (release_tx, release_rx) = mpsc::channel();
+         let completed_worker = Arc::clone(&completed);
+         let worker = scope.spawn(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            completed_worker.store(true, Ordering::Release);
+         });
+         started_rx.recv().unwrap();
+
+         let (join_started_tx, join_started_rx) = mpsc::channel();
+         let (joined_tx, joined_rx) = mpsc::channel();
+         let joiner = scope.spawn(move || {
+            join_started_tx.send(()).unwrap();
+            let succeeded = join_worker_handles(vec![worker]);
+            joined_tx.send(succeeded).unwrap();
+         });
+         join_started_rx.recv().unwrap();
+         assert!(!completed.load(Ordering::Acquire));
+         assert!(joined_rx.recv_timeout(Duration::from_millis(50)).is_err());
+         release_tx.send(()).unwrap();
+         joiner.join().unwrap();
+         assert!(joined_rx.recv().unwrap());
+         assert!(completed.load(Ordering::Acquire));
+      });
+   }
 }

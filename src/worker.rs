@@ -2,10 +2,11 @@ use mio::net::TcpListener;
 #[cfg(feature = "unix-sockets")]
 use mio::net::UnixListener;
 use mio::{Events, Interest, Poll, Token, Waker};
+use parking_lot::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 
 use crate::handler::Conn;
 use crate::handler::conn::ConnMode;
@@ -19,6 +20,8 @@ const WAKER_TOKEN: Token = Token(usize::MAX);
 
 static MAX_CLIENTS: AtomicUsize = AtomicUsize::new(10_000);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_WAKERS: LazyLock<Mutex<Vec<Weak<Waker>>>> =
+   LazyLock::new(|| Mutex::new(Vec::new()));
 
 const SLOW_SUB_MSG_CAP: usize = 262_144;
 
@@ -28,6 +31,23 @@ pub fn set_max_clients(n: usize) {
 
 pub fn initiate_shutdown() {
    SHUTDOWN.store(true, Ordering::Release);
+   let mut wakers = SHUTDOWN_WAKERS.lock();
+   wakers.retain(|weak| {
+      let Some(waker) = weak.upgrade() else {
+         return false;
+      };
+      let _ = waker.wake();
+      true
+   });
+}
+
+fn register_shutdown_waker(waker: &Arc<Waker>) {
+   let mut wakers = SHUTDOWN_WAKERS.lock();
+   if SHUTDOWN.load(Ordering::Acquire) {
+      let _ = waker.wake();
+   } else {
+      wakers.push(Arc::downgrade(waker));
+   }
 }
 
 pub fn run_worker(
@@ -79,6 +99,7 @@ fn worker_loop<const BATCH_SEND: bool>(
       .unwrap();
 
    let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+   register_shutdown_waker(&waker);
    let notifier = WorkerNotifier::new(waker, worker_index);
 
    let mut conns: Vec<Option<Conn>> = Vec::new();
@@ -454,7 +475,7 @@ fn is_slow_subscriber(conn: &Conn) -> bool {
 
 #[inline]
 fn flush_fanout(
-   notifier: &Arc<crate::pubsub::WorkerNotifier>,
+   notifier: &WorkerNotifier,
    conns: &mut [Option<Conn>],
    sub_dirty: &mut Vec<usize>,
    scratch: &mut Vec<crate::pubsub::FanEntry>,
@@ -618,9 +639,9 @@ fn deliver_fanout(
 }
 
 #[cfg(feature = "unix-sockets")]
-static UNIX_LISTENERS: parking_lot::Mutex<
+static UNIX_LISTENERS: Mutex<
    Option<std::collections::HashMap<String, std::os::unix::net::UnixListener>>,
-> = parking_lot::Mutex::new(None);
+> = Mutex::new(None);
 
 #[cfg(feature = "unix-sockets")]
 fn parse_unix_path(bind: &str) -> Option<&str> {
