@@ -2,6 +2,7 @@
 //! Deterministic PRNG (xorshift64*) so every map sees the identical
 //! key stream — fairness requirement, no external rand dependency.
 
+pub mod hot_map;
 pub mod slabmap;
 
 pub const N_SINGLE: u64 = 100_000;

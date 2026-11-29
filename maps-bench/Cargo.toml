@@ -30,3 +30,15 @@ harness = false
 [[bench]]
 name = "slab"
 harness = false
+
+[[bench]]
+name = "hot"
+harness = false
+
+[[bench]]
+name = "str_hot"
+harness = false
+
+[[bench]]
+name = "fast"
+harness = false

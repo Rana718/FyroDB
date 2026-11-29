@@ -590,5 +590,144 @@ fn bench_slab_str_mt(c: &mut Criterion) {
    g.finish();
 }
 
-criterion_group!(benches, bench_slab_u64, bench_slab_str_mt);
+fn bench_optimistic(c: &mut Criterion) {
+   use maps_bench::slabmap::OptimisticMap;
+   let keys = shuffled(N);
+   let miss: Vec<u64> = (N + 1..=2 * N).collect();
+   let mut g = c.benchmark_group("U5_optimistic");
+   g.throughput(Throughput::Elements(N));
+   g.sample_size(10);
+
+   // get hit (prefilled)
+   let m = OptimisticMap::new();
+   for &k in &keys {
+      m.insert(k, VALUE(k));
+   }
+   g.bench_function("opti_get", |b| {
+      b.iter(|| {
+         for &k in &keys {
+            black_box(m.get(&k));
+         }
+      })
+   });
+   g.bench_function("opti_miss", |b| {
+      b.iter(|| {
+         for &k in &miss {
+            black_box(m.get(&k));
+         }
+      })
+   });
+   // insert (fresh per iter)
+   g.bench_function("opti_insert", |b| {
+      b.iter(|| {
+         let m = OptimisticMap::new();
+         for &k in &keys {
+            m.insert(k, VALUE(k));
+         }
+         black_box(&m);
+      })
+   });
+   // remove (prefilled per iter)
+   g.bench_function("opti_remove", |b| {
+      b.iter_batched(
+         || {
+            let m = OptimisticMap::new();
+            for &k in &keys {
+               m.insert(k, VALUE(k));
+            }
+            m
+         },
+         |m| {
+            for &k in &keys {
+               black_box(m.remove(&k));
+            }
+            black_box(&m);
+         },
+         BatchSize::LargeInput,
+      )
+   });
+   g.finish();
+
+   // MT optimistic (t8)
+   for threads in [4usize, 8] {
+      let chunk = MT_N / threads as u64;
+      let mut g = c.benchmark_group(format!("U6_optimistic_mt_t{threads}"));
+      g.throughput(Throughput::Elements(MT_N));
+      g.sample_size(10);
+
+      g.bench_function("opti_insert", |b| {
+         b.iter(|| {
+            let m = Arc::new(OptimisticMap::new());
+            std::thread::scope(|s| {
+               for t in 0..threads {
+                  let m = Arc::clone(&m);
+                  s.spawn(move || {
+                     let base = t as u64 * chunk + 1;
+                     for k in base..base + chunk {
+                        m.insert(k, VALUE(k));
+                     }
+                  });
+               }
+            });
+            black_box(&m);
+         })
+      });
+
+      g.bench_function("opti_mixed95", |b| {
+         let m = Arc::new(OptimisticMap::new());
+         for k in 1..=MT_N {
+            m.insert(k, VALUE(k));
+         }
+         b.iter(|| {
+            std::thread::scope(|s| {
+               for t in 0..threads {
+                  let m = Arc::clone(&m);
+                  s.spawn(move || {
+                     let mut rng = Rng::new(9000 + t as u64);
+                     for _ in 0..MT_N / threads as u64 {
+                        let roll = (rng.next() >> 33) % 100;
+                        let idx = (rng.next() as u64) % MT_N + 1;
+                        if roll < 95 {
+                           black_box(m.get(&idx));
+                        } else {
+                           black_box(m.remove(&idx));
+                        }
+                     }
+                  });
+               }
+            });
+         })
+      });
+
+      g.bench_function("opti_remove", |b| {
+         b.iter_batched(
+            || {
+               let m = Arc::new(OptimisticMap::new());
+               for k in 1..=MT_N {
+                  m.insert(k, VALUE(k));
+               }
+               m
+            },
+            |m| {
+               std::thread::scope(|s| {
+                  for t in 0..threads {
+                     let m = Arc::clone(&m);
+                     s.spawn(move || {
+                        let base = t as u64 * chunk + 1;
+                        for k in base..base + chunk {
+                           black_box(m.remove(&k));
+                        }
+                     });
+                  }
+               });
+               black_box(&m);
+            },
+            BatchSize::LargeInput,
+         )
+      });
+      g.finish();
+   }
+}
+
+criterion_group!(benches, bench_slab_u64, bench_slab_str_mt, bench_optimistic);
 criterion_main!(benches);
