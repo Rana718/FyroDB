@@ -159,10 +159,11 @@ impl Store {
       filter: Option<&Filter>,
       min_score: f64,
    ) -> Result<Vec<Recalled>, String> {
-      self.memory_recall_scored(session, query, k, filter, min_score, None)
+      self.memory_recall_scored(session, query, k, filter, min_score, None, true)
    }
 
    /// Top-`k` facts with optional exponential recency decay (`HALFLIFE` in ms).
+   #[allow(clippy::too_many_arguments)]
    pub fn memory_recall_scored(
       &self,
       session: &str,
@@ -171,6 +172,7 @@ impl Store {
       filter: Option<&Filter>,
       min_score: f64,
       halflife_ms: Option<f64>,
+      with_attrs: bool,
    ) -> Result<Vec<Recalled>, String> {
       let q = match query {
          MemoryQuery::Text(t) => embed_text(t),
@@ -178,44 +180,31 @@ impl Store {
       };
       let k = k.max(1);
       let fetch_k = if halflife_ms.is_some() { k.saturating_mul(4) } else { k };
-      let hits = self
+      let now = now_ms();
+      let mut out: Vec<Recalled> = self
          .vquery(
             &facts_key(session),
             QuerySource::Vector(&q),
             &QueryShape::Knn { k: fetch_k },
             DEFAULT_EF_SEARCH.max(fetch_k),
             filter,
+            |name, attrs, _, similarity| {
+               let field = |name: &str| attrs.and_then(|a| a.get(name));
+               let score = match (halflife_ms, field("ts").and_then(Value::as_u64)) {
+                  (Some(hl), Some(ts)) if hl > 0.0 => {
+                     similarity * 0.5f64.powf(now.saturating_sub(ts) as f64 / hl)
+                  }
+                  _ => similarity,
+               };
+               (score >= min_score).then(|| Recalled {
+                  id: name.to_string(),
+                  score,
+                  text: field("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+                  attrs: attrs.filter(|_| with_attrs).map(Value::to_string),
+               })
+            },
          )
          .map_err(String::from)?;
-      let now = now_ms();
-      let mut out: Vec<Recalled> = hits
-         .into_iter()
-         .filter_map(|(hit, raw_score)| {
-            let parsed = hit.attrs.as_deref().and_then(|a| serde_json::from_str::<Value>(a).ok());
-            let score = match (halflife_ms, parsed.as_ref().and_then(|v| v.get("ts")).and_then(Value::as_u64)) {
-               (Some(hl), Some(ts)) if hl > 0.0 => {
-                  let age = now.saturating_sub(ts) as f64;
-                  raw_score * 0.5f64.powf(age / hl)
-               }
-               _ => raw_score,
-            };
-            if score < min_score {
-               return None;
-            }
-            let text = parsed
-               .as_ref()
-               .and_then(|v| v.get("text"))
-               .and_then(Value::as_str)
-               .map(str::to_string)
-               .unwrap_or_default();
-            Some(Recalled {
-               id: hit.name,
-               score,
-               text,
-               attrs: hit.attrs,
-            })
-         })
-         .collect();
       if halflife_ms.is_some() {
          out.sort_by(|a, b| b.score.total_cmp(&a.score));
          out.truncate(k);

@@ -9,42 +9,43 @@ pub enum Acquire {
    /// This caller owns the key now and should run the tool.
    Acquired,
    /// Someone already did; here is what they stored.
-   Exists(String),
+   Exists(SmallStr),
 }
 
 impl Store {
    /// Sets `key = value` with an absolute deadline only if absent.
    pub fn idempotent_acquire(&self, key: &str, value: &str, expires_ms: u64) -> Result<Acquire, &'static str> {
       loop {
-         let existing = self.data.update_with(key, |val| {
-            if val.is_expired() {
-               let old_ttl = val.expires_ms != 0;
-               val.value = FyroDB::String(SmallStr::new(value));
-               val.expires_ms = expires_ms;
-               let ttl_delta: i8 = match (old_ttl, expires_ms != 0) {
-                  (false, true) => 1,
-                  (true, false) => -1,
-                  _ => 0,
-               };
-               return Ok((None, ttl_delta));
-            }
-            match &val.value {
-               FyroDB::String(s) => Ok((Some(String::from_utf8_lossy(s.as_bytes()).into_owned()), 0)),
+         // Retries are the common case, and must not look like writes to watchers.
+         if let Some(entry) = self.data.get_ref(key)
+            && !entry.is_expired()
+         {
+            return match &entry.value {
+               FyroDB::String(s) => Ok(Acquire::Exists(s.clone())),
                _ => Err("WRONGTYPE"),
+            };
+         }
+         let mut had_ttl = false;
+         let taken = self.data.update_with(key, |val| {
+            if !val.is_expired() {
+               return false;
             }
+            had_ttl = val.expires_ms != 0;
+            val.value = FyroDB::String(SmallStr::new(value));
+            val.expires_ms = expires_ms;
+            true
          });
-         match existing {
-            Some(Ok((Some(v), _))) => return Ok(Acquire::Exists(v)),
-            Some(Ok((None, ttl_delta))) => {
-               match ttl_delta {
-                  1 => self.add_ttl(),
-                  -1 => self.sub_ttl(),
+         match taken {
+            Some(true) => {
+               match (had_ttl, expires_ms != 0) {
+                  (false, true) => self.add_ttl(),
+                  (true, false) => self.sub_ttl(),
                   _ => {}
                }
                self.record_current_value(key);
                return Ok(Acquire::Acquired);
             }
-            Some(Err(e)) => return Err(e),
+            Some(false) => continue,
             None => {}
          }
          let fresh = StoreValue {
@@ -130,12 +131,12 @@ mod tests {
       assert_eq!(store.idempotent_acquire("k", "PENDING", ttl).unwrap(), Acquire::Acquired);
       assert_eq!(
          store.idempotent_acquire("k", "PENDING", ttl).unwrap(),
-         Acquire::Exists("PENDING".into())
+         Acquire::Exists(SmallStr::new("PENDING"))
       );
       assert!(store.idempotent_complete("k", "{\"ok\":true}", 0).unwrap());
       assert_eq!(
          store.idempotent_acquire("k", "x", ttl).unwrap(),
-         Acquire::Exists("{\"ok\":true}".into())
+         Acquire::Exists(SmallStr::new("{\"ok\":true}"))
       );
       assert!(!store.idempotent_release("k", Some("PENDING")));
       assert!(store.idempotent_release("k", None));

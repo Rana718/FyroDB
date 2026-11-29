@@ -98,11 +98,14 @@ fn write_keyspace(
             let _ = write_record(&mut *sink_buf.lock(), k, v);
          }
       });
+   // A snapshot must not split a multi-key task operation.
+   let boards = store.ai().lock_all_boards();
    if !store.data.begin_snapshot(sink) {
       return Err(io::Error::other("snapshot already in progress"));
    }
    let guard = SnapshotGuard(store);
    *AOF_MARK.lock() = crate::storage::persistence::aof::get().map(|a| a.rotate());
+   drop(boards);
    drop(boundary);
    for shard in 0..store.data.shard_count() {
       let mut result = Ok(());
@@ -121,12 +124,24 @@ fn write_keyspace(
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
-   let boundary = store.command_guard(usize::MAX);
+   save_within(store, path, store.command_guard(usize::MAX))
+}
+
+/// Saves under isolation already held, released once the snapshot has begun.
+pub fn save_within(
+   store: &Store,
+   path: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
    let tmp = format!("{path}.tmp");
    {
       let f = File::create(&tmp)?;
-      let mut w = BufWriter::with_capacity(1 << 20, f);
+      let out = CrcFile {
+         file: f,
+         crc: crc32fast::Hasher::new(),
+      };
+      let mut w = BufWriter::with_capacity(1 << 20, out);
       w.write_all(MAGIC)?;
       w.write_all(&[VERSION])?;
       write_keyspace(&mut w, store, boundary)?;
@@ -135,8 +150,9 @@ pub fn save(store: &Store, path: &str) -> io::Result<()> {
       write_semcache_record(&mut w, store)?;
       write_u8(&mut w, TYPE_EOF)?;
       w.flush()?;
-      let inner = w.into_inner().map_err(|e| e.into_error())?;
-      fsync_file(&inner)?;
+      let mut out = w.into_inner().map_err(|e| e.into_error())?;
+      out.file.write_all(&out.crc.finalize().to_le_bytes())?;
+      fsync_file(&out.file)?;
    }
    fs::rename(&tmp, path)?;
    if let Some(parent) = Path::new(path).parent()

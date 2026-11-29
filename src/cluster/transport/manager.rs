@@ -561,7 +561,8 @@ pub fn start_replication_streams(
 /// added, so one large record after many small ones starts the next frame
 /// instead of pushing this one past the transport's payload limit (which
 /// stalled the replica for good). A record too large for any batch is
-/// returned alone. The flag is set when `from` itself has left the log.
+/// returned alone. The flag asks for a snapshot: `from` has left the log, or
+/// its record fits no frame at all.
 pub(crate) fn take_replication_batch(
    log: &ReplicationCoordinator,
    from: u64,
@@ -574,6 +575,10 @@ pub(crate) fn take_replication_batch(
    while batch.len() < max_records {
       match log.record_at(from.saturating_add(batch.len() as u64)) {
          Ok(Some(record)) => {
+            if crate::cluster::replication::is_oversized(&record) {
+               let behind = batch.is_empty();
+               return (batch, behind);
+            }
             let size = 4 + crate::cluster::mutation_wire_len(&record);
             if !batch.is_empty() && payload + size > max_bytes {
                break;
@@ -611,11 +616,15 @@ fn send_snapshot(
 ) -> Option<u64> {
    store.record_snapshot_attempt();
    let path = std::env::temp_dir().join(format!("fyrodb-repl-{local_id}-{replica_id}.rdb"));
+   // Isolation before the fence, the order every writer uses.
+   let boundary = store.command_guard(usize::MAX);
    let write_guard = store.cluster_write_guard();
-   if crate::storage::rdb::save(store, path.to_str().unwrap_or("")).is_err() {
+   // Read first: entries are whole values, so one that is also in the snapshot
+   // may be replayed, while a skipped one would be lost.
+   let snapshot_offset = log.next_offset().saturating_sub(1);
+   if crate::storage::rdb::save_within(store, path.to_str().unwrap_or(""), boundary).is_err() {
       return None;
    }
-   let snapshot_offset = log.next_offset().saturating_sub(1);
    drop(write_guard);
    let Ok(mut file) = std::fs::File::open(&path) else {
       return None;
@@ -1085,6 +1094,37 @@ mod tests {
          "every record is shipped once"
       );
       assert_eq!(*frames.last().unwrap(), 1, "the large record travels alone");
+   }
+
+   #[test]
+   fn a_record_no_frame_can_carry_asks_for_a_snapshot_instead_of_stalling() {
+      use crate::cluster::{MutationRecord, ReplicationCoordinator, Slot};
+      let path = std::env::temp_dir().join(format!("fyro-oversized-{}.journal", std::process::id()));
+      let _ = std::fs::remove_file(&path);
+      let path_str = path.to_str().unwrap();
+      let record = |key: &[u8], len| MutationRecord::replace(Slot(1), key.to_vec(), vec![1; len], None);
+      let log = ReplicationCoordinator::new(1_000);
+      log.open_journal(path_str, [7; 16]).unwrap();
+      log.append(record(b"a", 10)).unwrap();
+      log.append(record(b"huge", 16 * 1024 * 1024)).unwrap();
+      log.append(record(b"b", 10)).unwrap();
+
+      let take = |log: &ReplicationCoordinator, from| {
+         take_replication_batch(log, from, REPLICATION_BATCH_RECORDS, REPLICATION_BATCH_BYTES)
+      };
+      let (batch, behind) = take(&log, 1);
+      assert!(!behind && batch.len() == 1 && batch[0].key == b"a");
+      assert!(matches!(take(&log, 2), (b, true) if b.is_empty()));
+      assert_eq!(take(&log, 3).0[0].key, b"b");
+
+      // Offsets survive a restart, and the lost record still needs a snapshot.
+      log.flush_journal();
+      let restored = ReplicationCoordinator::new(1_000);
+      restored.open_journal(path_str, [7; 16]).unwrap();
+      assert_eq!(restored.next_offset(), 4);
+      assert!(restored.record_at(2).is_err());
+      assert_eq!(restored.record_at(3).unwrap().unwrap().key, b"b");
+      let _ = std::fs::remove_file(&path);
    }
 
    #[test]

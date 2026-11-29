@@ -1,5 +1,6 @@
 #![allow(clippy::collapsible_if)]
 
+use crate::commands::args;
 use super::*;
 
 // Small mixed runs keep entry guards so they do not delay concurrent writes.
@@ -246,7 +247,25 @@ fn dispatch_get_one<const STREAM_IO: bool>(
          return;
       }
    }
-   let Some(read) = store.data.read_pinned_bytes(key, pin) else {
+   let (hash, idx) = store.data.locate_bytes(key);
+   let start = conn.parser.wbuf.len();
+   if let Some((value, expires_ms)) = store.peek_inline(key, hash, idx, pin) {
+      if let Some(s) = value.value.as_string() {
+         s.write_resp(&mut conn.parser.wbuf);
+      }
+      if let Some(stamp) = learn
+         && expires_ms == 0
+      {
+         POINT_CACHE.with_borrow_mut(|cache| {
+            let reply = &conn.parser.wbuf[start..];
+            cache.reply[..reply.len()].copy_from_slice(reply);
+            cache.reply_len = reply.len();
+            cache.stamp = Some(stamp);
+         });
+      }
+      return;
+   }
+   let Some(read) = store.data.read_pinned_hashed(key, hash, idx, pin) else {
       return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
    };
    if read.is_expired() {
@@ -266,24 +285,13 @@ fn dispatch_get_one<const STREAM_IO: bool>(
       send_large_value(conn, value.as_bytes());
       return;
    }
-   let start = conn.parser.wbuf.len();
    value.write_resp(&mut conn.parser.wbuf);
-   if let Some(stamp) = learn
-      && value.is_inline()
-      && read.expires_ms == 0
-   {
-      POINT_CACHE.with_borrow_mut(|cache| {
-         let reply = &conn.parser.wbuf[start..];
-         cache.reply[..reply.len()].copy_from_slice(reply);
-         cache.reply_len = reply.len();
-         cache.stamp = Some(stamp);
-      });
-   }
 }
 
 fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    use std::io::IoSlice;
 
+   conn.store.settle_records();
    let mut hdr = [0u8; 24];
    let hl = crate::utils::resp::format_bulk_header(payload.len(), &mut hdr);
    let total = hl + payload.len() + 2;
@@ -841,7 +849,10 @@ pub(super) fn dispatch_json_set_run(
       let Some(val) = part_str(out, first_raw[3]) else {
          return true;
       };
-      conn.store.set_json_auto(key, hint, entry, val);
+      if !conn.store.set_json_auto(key, hint, entry, val) {
+         crate::utils::resp::write_store_err(out, "ERR invalid JSON");
+         return true;
+      }
       if conn.store.has_replication() {
          conn.store.record_current_value(key);
       }
@@ -867,6 +878,10 @@ pub(super) fn dispatch_json_set_run(
          crate::utils::resp::write_err(out, "invalid UTF-8 in request");
          continue;
       };
+      if !crate::storage::value::json_scan::is_valid(val_str) {
+         crate::utils::resp::write_store_err(out, "ERR invalid JSON");
+         continue;
+      }
       let hash = hashes[i];
       store.data.insert_str_hashed_pinned(
          key_str,
@@ -1333,7 +1348,7 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             let Some(member) = part_str(out, raw[3]) else {
                return;
             };
-            if let Ok(score) = score_str.parse::<f64>() {
+            if let Some(score) = score_str.parse::<f64>().ok().filter(|s| !s.is_nan()) {
                match conn.store.zadd(key, &[(score, member)], Default::default()) {
                   Ok(n) => {
                      if conn.store.has_replication() {
@@ -1363,12 +1378,14 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
                return;
             };
             match conn.store.xadd_id(key, id_str, &[(f, v)], None, false) {
-               Ok(Some(id)) => id.write_to_resp(out),
+               Ok(Some(id)) => {
+                  id.write_to_resp(out);
+                  if conn.store.has_replication() {
+                     conn.store.record_current_value(key);
+                  }
+               }
                Ok(None) => crate::utils::resp::write_nil(out),
                Err(e) => crate::utils::resp::write_store_err(out, e),
-            }
-            if conn.store.has_replication() {
-               conn.store.record_current_value(key);
             }
             return;
          }
@@ -1442,7 +1459,7 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             {
                Some(exp) => {
                   let ok = conn.store.expire_ms_bytes(key, exp);
-                  if conn.store.has_replication() {
+                  if ok && conn.store.has_replication() {
                      conn.store.record_current_value_bytes(key);
                   }
                   if ok {
@@ -1638,11 +1655,16 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    }
 
    let store = conn.store;
-   let _cluster_write_guard = if cluster_is_write {
-      Some(store.begin_write(conn.worker))
-   } else {
-      None
-   };
+   // A transaction took its ticket with the isolation it runs under.
+   let (mut _ticket, mut _isolation) = (None, None);
+   if cluster_is_write && !conn.mode.executing_transaction() {
+      if super::transaction::is_atomic(cmd) {
+         let (ticket, isolation) = store.begin_atomic_write(conn.worker);
+         (_ticket, _isolation) = (Some(ticket), Some(isolation));
+      } else {
+         _ticket = Some(store.begin_write(conn.worker));
+      }
+   }
 
    if conn.store.cluster.enabled && !cluster_admits(conn, id, cmd, raw, cluster_is_write) {
       return;
@@ -1858,9 +1880,9 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             return;
          };
          let reply = match secs
-            .parse::<u64>()
+            .parse::<i64>()
             .ok()
-            .and_then(crate::storage::value::expiry_from_secs)
+            .and_then(crate::storage::value::expiry_from_secs_signed)
          {
             Some(exp) => {
                let ok = conn.store.expire_ms(key, exp);
@@ -1905,33 +1927,67 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    {
       return ft_search_raw(conn, raw);
    }
-   if !conn.mode.executing_transaction() && is_offloaded_ft(cmd) {
-      return ft_offload_generic(conn, raw);
+   if !conn.mode.executing_transaction() {
+      if is_offloaded_ft(cmd) {
+         return ft_offload_generic(conn, raw);
+      }
+      if let Some(offload) = extension_offload(conn.store, cmd, raw) {
+         return offload_extension(conn, raw, offload);
+      }
    }
 
    dispatch_text(conn, raw);
 }
 
 fn dispatch_text(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
+   if !with_text_parts(raw, |parts| dispatch(conn, parts)) {
+      crate::utils::resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request");
+   }
+}
+
+/// Calls `f` with the arguments as text; false (without calling it) when one is
+/// binary and its command doesn't take binary there.
+fn with_text_parts(raw: &[(*const u8, usize)], f: impl FnOnce(&[&str])) -> bool {
    const STACK_CAP: usize = 32;
-   if raw.len() <= STACK_CAP {
-      let mut arr = [""; STACK_CAP];
-      for (i, &part) in raw.iter().enumerate() {
-         let Some(s) = part_str(&mut conn.parser.wbuf, part) else {
-            return;
-         };
-         arr[i] = s;
-      }
-      dispatch(conn, &arr[..raw.len()]);
+   let mut stack = [""; STACK_CAP];
+   let mut heap: Vec<&str> = Vec::new();
+   let parts: &mut [&str] = if raw.len() <= STACK_CAP {
+      &mut stack[..raw.len()]
    } else {
-      let mut parts: Vec<&str> = Vec::with_capacity(raw.len());
-      for &part in raw.iter() {
-         let Some(s) = part_str(&mut conn.parser.wbuf, part) else {
-            return;
-         };
-         parts.push(s);
-      }
-      dispatch(conn, &parts);
+      heap.resize(raw.len(), "");
+      &mut heap
+   };
+   let mut blobs = None;
+   for (i, &part) in raw.iter().enumerate() {
+      let bytes = unsafe { part_bytes(part) };
+      let text = match std::str::from_utf8(bytes) {
+         Ok(text) => Some(text),
+         Err(_) if accepts_binary(raw, i) => {
+            blobs.get_or_insert_with(args::Blobs::begin).add(bytes)
+         }
+         Err(_) => None,
+      };
+      let Some(text) = text else { return false };
+      parts[i] = text;
+   }
+   f(parts);
+   true
+}
+
+/// Whether argument `i` is one its handler reads through `args::bytes`.
+#[cold]
+fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
+   let is = |part: (*const u8, usize), name: &[u8]| {
+      unsafe { part_bytes(part) }.eq_ignore_ascii_case(name)
+   };
+   let command = |names: &[&[u8]]| names.iter().any(|name| is(raw[0], name));
+   match i {
+      0 | 1 => false,
+      2 if command(&[b"SET", b"SETNX", b"GETSET", b"APPEND"]) => true,
+      3 if command(&[b"SETEX", b"PSETEX", b"SETRANGE"]) => true,
+      4 if command(&[b"AI.CACHE.STORE"]) => true,
+      _ if i.is_multiple_of(2) && command(&[b"MSET", b"MSETNX"]) => true,
+      _ => command(&[b"VADD", b"VSIM", b"VQUERY"]) && is(raw[i - 1], b"FP32"),
    }
 }
 
@@ -2287,6 +2343,67 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
    }
    // Keeps the optimizer from turning the loop into an early exit.
    std::hint::black_box(diff) == 0
+}
+
+enum Offload {
+   /// Waits on the network.
+   Remote,
+   /// Enough CPU work to stall the worker's other connections.
+   Compute,
+}
+
+/// Distance-kernel floats above which a vector query leaves the worker (~0.2 ms).
+const COMPUTE_FLOATS: usize = 4 << 20;
+
+fn extension_offload(
+   store: &crate::storage::store::Store,
+   cmd: &[u8],
+   raw: &[(*const u8, usize)],
+) -> Option<Offload> {
+   let is = |name: &[u8]| cmd.eq_ignore_ascii_case(name);
+   match cmd.len() {
+      4 | 6 if is(b"VSIM") || is(b"VQUERY") => {
+         let key = std::str::from_utf8(unsafe { part_bytes(*raw.get(1)?) }).ok()?;
+         let (len, dims) = store.vset_shape(key)?;
+         let (mut filtered, mut depth) = (false, crate::storage::vset::DEFAULT_EF_SEARCH);
+         for pair in raw[2..].windows(2) {
+            let name = unsafe { part_bytes(pair[0]) };
+            if name.eq_ignore_ascii_case(b"FILTER") || name.eq_ignore_ascii_case(b"TENANT") {
+               filtered = true;
+            } else if [&b"EF"[..], b"COUNT", b"LIMIT", b"KNN"]
+               .iter()
+               .any(|option| name.eq_ignore_ascii_case(option))
+            {
+               let n = std::str::from_utf8(unsafe { part_bytes(pair[1]) }).ok()?.parse().ok()?;
+               depth = depth.max(n);
+            }
+         }
+         // A selective filter can degrade to scanning the whole set.
+         let visited = if filtered { len } else { len.min(depth.saturating_mul(32)) };
+         (search_offloaded() && visited.saturating_mul(dims) > COMPUTE_FLOATS)
+            .then_some(Offload::Compute)
+      }
+      14 | 15 if is(b"AI.CACHE.LOOKUP") || is(b"AI.CACHE.STORE") || is(b"AI.CACHE.BLOCK") => {
+         store.ai().semcache().embeds_remotely().then_some(Offload::Remote)
+      }
+      _ => None,
+   }
+}
+
+fn offload_extension(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], offload: Offload) {
+   let owned: Vec<Vec<u8>> = raw.iter().map(|&p| unsafe { part_bytes(p) }.to_vec()).collect();
+   let store = Arc::clone(conn.store);
+   let run = move |out: &mut Vec<u8>| {
+      let raw: Vec<_> = owned.iter().map(|p| (p.as_ptr(), p.len())).collect();
+      let spec = crate::commands::registry::lookup(&owned[0]).expect("an extension command");
+      if !with_text_parts(&raw, |parts| (spec.handler)(parts, &store, out)) {
+         crate::utils::resp::write_err(out, "invalid UTF-8 in request");
+      }
+   };
+   match offload {
+      Offload::Remote => conn.submit_remote(run),
+      Offload::Compute => conn.submit(run),
+   }
 }
 
 /// Offloads search commands to the vector pool to avoid stalling workers;

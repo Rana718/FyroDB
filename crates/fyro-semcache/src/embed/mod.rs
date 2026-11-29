@@ -22,16 +22,12 @@ pub fn normalize(v: &mut [f32]) {
    }
 }
 
-/// Cosine similarity in [-1, 1].
-pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-   let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
-   for (x, y) in a.iter().zip(b) {
-      dot += x * y;
-      na += x * x;
-      nb += y * y;
+/// `v` at unit length, borrowed when it already is (the zero vector stays zero).
+pub fn unit(v: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+   let norm_sq = fyro_vector::kernels::norm_sq_f32(v);
+   if (norm_sq - 1.0).abs() < 1e-4 || norm_sq <= 1e-24 {
+      return v.into();
    }
-   if na <= 0.0 || nb <= 0.0 {
-      return 0.0;
-   }
-   dot / (na.sqrt() * nb.sqrt())
+   let inv = norm_sq.sqrt().recip();
+   v.iter().map(|x| x * inv).collect::<Vec<_>>().into()
 }

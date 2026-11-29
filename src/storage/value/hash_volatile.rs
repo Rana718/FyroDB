@@ -46,9 +46,15 @@ impl VolatileHash {
       }
    }
 
+   /// False while no field can have expired (`earliest` is a lower bound).
+   #[inline]
+   fn any_due(&self, now: u64) -> bool {
+      self.earliest <= now
+   }
+
    #[inline]
    fn expired(&self, field: &str, now: u64) -> bool {
-      self.ttls.get(field).is_some_and(|&at| now >= at)
+      self.any_due(now) && self.ttls.get(field).is_some_and(|&at| now >= at)
    }
 
    #[inline]
@@ -106,6 +112,9 @@ impl VolatileHash {
    }
 
    pub(super) fn len_at(&self, now: u64) -> usize {
+      if !self.any_due(now) {
+         return self.fields.len();
+      }
       let dead = self.ttls.values().filter(|&&at| now >= at).count();
       self.fields.len().saturating_sub(dead)
    }
@@ -178,6 +187,9 @@ impl VolatileHash {
 
    /// Drops every field whose deadline is at or before `now`.
    pub(super) fn purge(&mut self, now: u64) -> usize {
+      if !self.any_due(now) {
+         return 0;
+      }
       let dead: Vec<SmallStr> = self
          .ttls
          .iter()

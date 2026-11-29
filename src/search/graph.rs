@@ -652,7 +652,7 @@ fn apply_keys(
    field: &str,
    attrs: &VectorAttrs,
    entry: &GraphEntry,
-   keys: Vec<Box<str>>,
+   keys: Vec<Arc<str>>,
 ) {
    let graph = &entry.graph;
    let mut adds: Vec<(Arc<str>, Vec<f32>)> = Vec::new();
@@ -670,7 +670,7 @@ fn apply_keys(
                   entry.bump();
                }
                if let Some(v) = current {
-                  adds.push((Arc::from(key), v));
+                  adds.push((key, v));
                }
             }
          }

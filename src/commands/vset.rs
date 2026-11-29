@@ -3,7 +3,7 @@
 use super::args::{self, eq, tri};
 use crate::storage::store::Store;
 use crate::storage::vset::{
-   DEFAULT_EF_SEARCH, Filter, Hit, QueryShape, QuerySource, VsetParams,
+   DEFAULT_EF_SEARCH, Filter, QueryShape, QuerySource, VsetParams,
 };
 use crate::utils::resp;
 use fyro_vector::DistanceMetric;
@@ -110,14 +110,19 @@ struct ReplyShape {
    attrs: bool,
 }
 
-fn write_hits(out: &mut Vec<u8>, hits: &[(Hit, f64)], shape: &ReplyShape, distances: bool) {
+struct Hit {
+   name: String,
+   score: f64,
+   attrs: Option<String>,
+}
+
+fn write_hits(out: &mut Vec<u8>, hits: &[Hit], shape: &ReplyShape) {
    let per = 1 + shape.scores as usize + shape.attrs as usize;
    resp::write_array_header(out, hits.len() * per);
-   for (hit, sim) in hits {
+   for hit in hits {
       resp::write_bulk(out, &hit.name);
       if shape.scores {
-         let score = if distances { hit.distance as f64 } else { *sim };
-         resp::write_float(out, score);
+         resp::write_float(out, hit.score);
       }
       if shape.attrs {
          resp::write_opt_bulk_ref(out, hit.attrs.as_deref());
@@ -188,11 +193,16 @@ pub fn vsim(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       },
       None => QueryShape::Knn { k: count.max(1) },
    };
-   let mut hits = tri!(out, store.vquery(key, source, &query_shape, ef, filter.as_deref()));
-   if let Some(eps) = epsilon {
-      hits.retain(|(_, sim)| *sim >= 1.0 - eps);
-   }
-   write_hits(out, &hits, &shape, false);
+   let floor = epsilon.map_or(f64::NEG_INFINITY, |eps| 1.0 - eps);
+   let hit = |name: &str, attrs: Option<&serde_json::Value>, _, similarity: f64| {
+      (similarity >= floor).then(|| Hit {
+         name: name.to_string(),
+         score: similarity,
+         attrs: attrs.filter(|_| shape.attrs).map(|a| a.to_string()),
+      })
+   };
+   let hits = tri!(out, store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit));
+   write_hits(out, &hits, &shape);
 }
 
 pub fn vquery(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -251,8 +261,16 @@ pub fn vquery(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          limit,
       }
    };
-   let hits = tri!(out, store.vquery(key, QuerySource::Vector(&vector), &query_shape, ef, filter.as_deref()));
-   write_hits(out, &hits, &shape, true);
+   let hit = |name: &str, attrs: Option<&serde_json::Value>, distance: f32, _| {
+      Some(Hit {
+         name: name.to_string(),
+         score: distance as f64,
+         attrs: attrs.filter(|_| shape.attrs).map(|a| a.to_string()),
+      })
+   };
+   let source = QuerySource::Vector(&vector);
+   let hits = tri!(out, store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit));
+   write_hits(out, &hits, &shape);
 }
 
 pub fn vcard(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

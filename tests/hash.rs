@@ -255,6 +255,25 @@ fn hincrbyfloat_errors_on_non_float() {
    assert!(s.hincrbyfloat("k", "f", 1.0).is_err());
 }
 
+#[test]
+fn hincrbyfloat_rejects_nan_and_infinity() {
+   let s = store();
+   assert!(s.hincrbyfloat("k", "f", f64::NAN).is_err());
+   assert!(s.hincrbyfloat("k", "f", f64::INFINITY).is_err());
+   assert!(!s.exists("k"));
+
+   hset(&s, "k", &[("f", "1e308")]);
+   assert!(s.hincrbyfloat("k", "f", 1e308).is_err());
+   assert_eq!(s.hget("k", "f").unwrap().as_deref(), Some("1e308"));
+
+   hset(&s, "k", &[("nanf", "nan")]);
+   assert!(s.hincrbyfloat("k", "nanf", 1.0).is_err());
+
+   let mut out = Vec::new();
+   fyro_db::commands::hash::hincrbyfloat(&["HINCRBYFLOAT", "k", "f", "nan"], &s, &mut out);
+   assert!(out.starts_with(b"-ERR"), "unexpected: {:?}", String::from_utf8_lossy(&out));
+}
+
 // WRONGTYPE on all ops
 
 #[test]

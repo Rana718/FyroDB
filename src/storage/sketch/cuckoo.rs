@@ -10,6 +10,8 @@ pub const DEFAULT_MAX_ITERATIONS: u16 = 20;
 pub const DEFAULT_EXPANSION: u16 = 2;
 const EMPTY: u16 = 0;
 const MAX_LAYERS: usize = 32;
+/// Slots in one layer (512 MiB).
+const MAX_SLOTS: u64 = 1 << 28;
 
 #[derive(Clone)]
 struct Layer {
@@ -19,12 +21,14 @@ struct Layer {
 }
 
 impl Layer {
-   fn new(buckets: u64, bucket_size: u8) -> Self {
-      let buckets = buckets.max(1).next_power_of_two();
-      Self {
-         slots: vec![EMPTY; (buckets * bucket_size as u64) as usize],
+   fn new(buckets: u64, bucket_size: u8) -> Option<Self> {
+      let buckets = buckets.max(1).checked_next_power_of_two()?;
+      let slots = buckets.checked_mul(bucket_size as u64);
+      let slots = slots.filter(|&n| n <= MAX_SLOTS)?;
+      Some(Self {
+         slots: vec![EMPTY; slots as usize],
          buckets,
-      }
+      })
    }
 
    #[inline]
@@ -105,7 +109,9 @@ impl CuckooFilter {
       }
       let buckets = capacity.div_ceil(bucket_size as u64);
       Ok(Self {
-         layers: vec![Layer::new(buckets, bucket_size)],
+         layers: vec![
+            Layer::new(buckets, bucket_size).ok_or("ERR cuckoo filter dimensions too large")?,
+         ],
          bucket_size,
          max_iterations,
          expansion,
@@ -201,7 +207,9 @@ impl CuckooFilter {
       }
       let growth = (self.expansion as u64).max(1);
       let buckets = self.layers[last].buckets.saturating_mul(growth.next_power_of_two());
-      let mut layer = Layer::new(buckets, self.bucket_size);
+      let Some(mut layer) = Layer::new(buckets, self.bucket_size) else {
+         return Err("ERR Filter is full");
+      };
       if !Self::insert_into(&mut layer, k, bs, max_iter, &mut self.rng) {
          return Err("ERR Filter is full");
       }

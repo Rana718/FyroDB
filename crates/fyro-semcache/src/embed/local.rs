@@ -247,7 +247,7 @@ impl Embedder for HashEmbedder {
 
 #[cfg(test)]
 mod tests {
-   use super::super::cosine;
+   use fyro_vector::kernels::dot_f32 as cosine;
    use super::*;
 
    #[test]

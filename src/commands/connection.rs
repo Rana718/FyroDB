@@ -866,11 +866,12 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if alpha {
       items.sort();
    } else {
-      items.sort_by(|a, b| {
-         let fa = a.as_str().parse::<f64>().unwrap_or(0.0);
-         let fb = b.as_str().parse::<f64>().unwrap_or(0.0);
-         fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-      });
+      let mut keyed: Vec<(f64, _)> = items
+         .into_iter()
+         .map(|item| (item.as_str().parse().unwrap_or(0.0), item))
+         .collect();
+      keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+      items = keyed.into_iter().map(|(_, item)| item).collect();
    }
 
    if desc {
@@ -894,9 +895,7 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       let len = items.len();
       let l: std::collections::VecDeque<String> =
          items.into_iter().map(|s| s.into_string()).collect();
-      store
-         .data
-         .insert_str(dst, crate::storage::value::StoreValue::list(l));
+      store.store_collection(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
    } else {
       resp::write_array_header(out, items.len());

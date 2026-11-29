@@ -82,6 +82,10 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<VsetCore> {
       ef_construction: r.u32()? as usize,
    };
    let count = r.len()?;
+   // Each element stores its whole vector; an emptied set keeps its dims.
+   if count.min(1) * dims > r.remaining() / 4 || dims > 1 << 20 {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "vset dims too large"));
+   }
    let mut core = VsetCore::new(dims, params);
    let mut vector = vec![0f32; dims];
    for _ in 0..count {

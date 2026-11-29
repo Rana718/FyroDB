@@ -87,3 +87,45 @@ fn pfcount_wrong_type() {
    s.sadd("k", &["member"]).unwrap();
    assert_eq!(s.pfcount(&["k"]), Err("WRONGTYPE"));
 }
+
+#[test]
+fn pfmerge_keeps_what_the_destination_already_counted() {
+   let s = store();
+   s.pfadd("dest", &["a", "b", "c"]).unwrap();
+   s.pfadd("src", &["d", "e"]).unwrap();
+   s.pfmerge("dest", &["src"]).unwrap();
+   assert_eq!(s.pfcount(&["dest"]), Ok(5));
+}
+
+#[test]
+fn plain_strings_are_not_overwritten_by_pfadd() {
+   let s = store();
+   set_str(&s, "k", "important");
+   assert!(s.pfadd("k", &["x"]).is_err());
+   assert!(s.pfcount(&["k"]).is_err());
+   assert!(s.pfmerge("k", &[]).is_err());
+   assert!(s.pfmerge("other", &["k"]).is_err());
+   assert_eq!(s.get("k").as_deref(), Some("important"));
+}
+
+#[test]
+fn pfadd_without_elements_creates_an_empty_hll_once() {
+   let s = store();
+   assert_eq!(s.pfadd("k", &[]), Ok(true));
+   assert_eq!(s.pfadd("k", &[]), Ok(false));
+   assert_eq!(s.pfcount(&["k"]), Ok(0));
+}
+
+#[test]
+fn concurrent_pfadds_to_a_new_key_lose_nothing() {
+   for _ in 0..100 {
+      let s = std::sync::Arc::new(store());
+      std::thread::scope(|scope| {
+         for t in 0..4 {
+            let s = &s;
+            scope.spawn(move || s.pfadd("k", &[&format!("m{t}")]).unwrap());
+         }
+      });
+      assert_eq!(s.pfcount(&["k"]), Ok(4));
+   }
+}

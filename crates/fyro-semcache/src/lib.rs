@@ -16,11 +16,10 @@ pub use stats::StatsSnapshot;
 
 use std::sync::Arc;
 
-/// Builds the cache and, when enabled, starts the HTTP proxy listener and
-/// the expiry sweeper. The returned handle is shared with the RESP side.
+/// Builds the cache and, when enabled, starts the HTTP proxy listener. The
+/// handle is shared with the RESP side, whose maintenance thread sweeps it.
 pub fn start(config: SemCacheConfig) -> std::io::Result<Arc<SemanticCache>> {
    let cache = Arc::new(SemanticCache::new(config.clone()));
-   cache::spawn_sweeper(Arc::clone(&cache));
    if config.enabled {
       proxy::start_listener(config, Arc::clone(&cache))?;
    }

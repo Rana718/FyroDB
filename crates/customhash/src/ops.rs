@@ -91,7 +91,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          }
          state_lock(&entry.state);
          if state_occupied(&entry.state, Ordering::Relaxed) {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             rebuild(unsafe { (*entry.value.get()).assume_init_mut() });
             write_end(&entry.state, true);
@@ -132,7 +132,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                })
             {
                if state_occupied(&entry.state, Ordering::Relaxed) {
-                  self.snap.before_write(entry);
+                  self.snap_before_write(entry);
                   write_begin(&entry.state);
                   unsafe { (*entry.value.get()).assume_init_drop() };
                   write_end(&entry.state, false);
@@ -190,7 +190,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             continue;
          }
          if state_occupied(&entry.state, Ordering::Relaxed) {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
@@ -213,7 +213,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       max_slots: usize,
       expired: impl Fn(&V) -> Option<bool>,
    ) -> Option<(usize, usize, usize, usize)> {
-      let _write_epoch = self.write_epoch();
       let shard = self.shards.get(shard_idx)?;
       let _guard = ebr::pin();
       let t = shard.table();
@@ -221,6 +220,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let start = start_slot.min(capacity);
       let end = start.saturating_add(max_slots).min(capacity);
       let (mut removed, mut live) = (0usize, 0usize);
+      // Acquire write_epoch lazily only when an entry actually expires.
+      let mut write_epoch = None;
       for slot in &t.slots()[start..end] {
          let p = slot.load(Ordering::Acquire);
          if p.is_null() {
@@ -243,11 +244,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             }
             Some(true) => {}
          }
+         if write_epoch.is_none() {
+            write_epoch = Some(self.write_epoch());
+         }
          state_lock(&entry.state);
          let still = state_occupied(&entry.state, Ordering::Relaxed)
             && expired(unsafe { (*entry.value.get()).assume_init_ref() }) == Some(true);
          if still {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
@@ -402,11 +406,10 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn begin_snapshot(&self, sink: crate::SnapSink<V>) -> bool {
-      let ok = self.snap.begin(sink);
-      if ok {
-         self.snap_active.store(true, Ordering::Release);
-      }
-      ok
+      // Before `begin`, so no write slips between the two flags. A refused
+      // begin means a snapshot is running and the flag is already set.
+      self.snap_active.store(true, Ordering::SeqCst);
+      self.snap.begin(sink)
    }
 
    pub fn end_snapshot(&self) {
@@ -452,7 +455,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if slot >= t.capacity {
          return None;
       }
-      let _guard = ebr::pin();
       let p = t.slots()[slot].load(Ordering::Acquire);
       if p.is_null() {
          return None;
@@ -474,7 +476,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if slot >= t.capacity {
          return None;
       }
-      let _guard = ebr::pin();
       let p = t.slots()[slot].load(Ordering::Acquire);
       if p.is_null() {
          return None;

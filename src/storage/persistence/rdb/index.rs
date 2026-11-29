@@ -1,6 +1,31 @@
 use super::*;
 
-pub(super) fn write_search_indexes(w: &mut BufWriter<File>, store: &Store) -> io::Result<()> {
+/// Every index definition, as the snapshot stores them.
+pub fn encode_indexes(store: &Store) -> Vec<u8> {
+   let mut out = Vec::new();
+   let _ = write_search_indexes(&mut out, store);
+   out
+}
+
+/// Replaces all index definitions by encoded ones.
+pub fn apply_indexes(store: &Store, encoded: &[u8]) -> io::Result<()> {
+   if encode_indexes(store) == encoded {
+      return Ok(());
+   }
+   for name in store.search_state().list_names() {
+      let _ = store.search_state().drop_index(&name);
+   }
+   let mut r = io::Cursor::new(encoded);
+   while r.position() < encoded.len() as u64 {
+      if read_u8(&mut r)? != TYPE_INDEX {
+         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad index record"));
+      }
+      read_search_index(&mut r, store, VERSION)?;
+   }
+   Ok(())
+}
+
+pub(super) fn write_search_indexes(w: &mut impl Write, store: &Store) -> io::Result<()> {
    let names = store.search_state().list_names();
    for name in names {
       let Some(def) = store.search_state().def_arc(&name) else {
@@ -57,7 +82,7 @@ pub(super) fn write_search_indexes(w: &mut BufWriter<File>, store: &Store) -> io
 
 /// Persists HNSW links and FLAT id maps to restore search immediately on restart.
 /// Vectors are re-read from loaded hash fields.
-pub(super) fn write_vector_graphs(w: &mut BufWriter<File>, store: &Store) -> io::Result<()> {
+pub(super) fn write_vector_graphs(w: &mut impl Write, store: &Store) -> io::Result<()> {
    for (index, field, keys, dump) in store.search_state().graphs_for_snapshot() {
       let key_of: HashMap<usize, std::sync::Arc<str>> = keys.into_iter().collect();
       write_u8(w, TYPE_VECTOR_GRAPH)?;

@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use super::*;
 use crate::storage::value::{FyroDB, StoreValue};
 use std::io::IoSlice;
@@ -206,6 +207,7 @@ pub(super) unsafe fn try_stream_get_run(
    if count == 0 || count > BATCH || hashes.len() != count || entries.len() != count {
       return false;
    }
+   conn.store.settle_records();
    if epoch.is_some() && count <= 32 {
       let mut headers = [[0u8; 24]; 32];
       let mut values: [&[u8]; 32] = [&[]; 32];

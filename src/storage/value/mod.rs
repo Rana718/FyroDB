@@ -1,9 +1,11 @@
 mod collections;
 mod hash_volatile;
+pub mod json_scan;
 mod json_value;
 mod list;
 mod quicklist;
 mod small_str;
+pub(crate) mod table;
 mod zset_data;
 
 pub use collections::{HashInner, HashIter, SetInner, SetIter, SetMemberRef, canonical_i64};
@@ -12,6 +14,7 @@ pub use list::ListValue;
 pub use quicklist::QuickList;
 pub type ListInner = ListValue;
 pub use json_value::JsonValue;
+pub(crate) use json_value::write_json_string;
 pub use small_str::SmallStr;
 pub use zset_data::{ZEntry, ZSetData};
 
@@ -50,6 +53,20 @@ impl FyroDB {
          FyroDB::VectorSet(v) => v.compact(),
          FyroDB::Sketch(s) => s.shrink_to_fit(),
          FyroDB::String(_) | FyroDB::Json(_) => {}
+      }
+   }
+
+   /// Large enough that encoding it for every single write would dominate.
+   pub fn is_bulky(&self) -> bool {
+      match self {
+         Self::String(s) => s.len() > 4096,
+         Self::Json(s) => s.len() > 4096,
+         Self::Hash(h) => h.len() > 16,
+         Self::List(l) => l.len() > 16,
+         Self::Set(s) => s.len() > 16,
+         Self::ZSet(z) => z.len() > 16,
+         Self::Stream(s) => s.len() > 16,
+         Self::VectorSet(_) | Self::Sketch(_) => true,
       }
    }
 
@@ -95,11 +112,16 @@ impl FyroDB {
       }
    }
 
-   /// A drained list is kept allocated for queue reuse but is logically
-   /// absent (Redis deletes a list when its last element is popped).
+   /// A collection without elements is logically absent.
    #[inline]
    pub fn is_drained_collection(&self) -> bool {
-      matches!(self, Self::List(l) if l.is_empty())
+      match self {
+         Self::List(l) => l.is_empty(),
+         Self::Set(s) => s.is_empty(),
+         Self::ZSet(z) => z.is_empty(),
+         Self::Hash(h) => h.is_empty(),
+         _ => false,
+      }
    }
 
    pub fn as_list(&self) -> Option<&ListInner> {

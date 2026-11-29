@@ -4,6 +4,7 @@ use crate::search::{IndexDef, Resolved};
 use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use crate::utils::resp;
+use std::cmp::Ordering;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 type Row = Vec<(String, Option<Vec<u8>>)>;
@@ -93,8 +94,8 @@ impl Acc {
 
    fn finish(&self) -> Value {
       let f = |x: f64| {
-         let mut buffer = ryu::Buffer::new();
-         Value::Bulk(buffer.format(x).as_bytes().to_vec())
+         let text = crate::storage::value::SmallStr::from_float(x);
+         Value::Bulk(text.as_bytes().to_vec())
       };
       match self {
          Acc::Count(n) => f(*n as f64),
@@ -140,6 +141,8 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
          .and_then(|v| v.parse::<usize>().ok())
          .ok_or_else(|| format!("bad count after {}", args[i - 1]))
    };
+   // Argument counts past the end mean "the rest", so indexes cannot wrap.
+   let span = |i: usize| count(i).map(|n| n.min(args.len()));
    let prop = |s: &str| s.trim_start_matches('@').to_string();
    let mut i = 0;
    while i < args.len() {
@@ -149,7 +152,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
                i += 2;
                continue;
             }
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             plan.load_all = n == 0;
             plan
                .load
@@ -157,7 +160,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
             i += 2 + n;
          }
          "GROUPBY" => {
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             let keys: Vec<String> = args.iter().skip(i + 2).take(n).map(|s| prop(s)).collect();
             i += 2 + n;
             let mut reducers = Vec::new();
@@ -179,7 +182,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
                   "TOLIST" => Func::ToList,
                   other => return Err(format!("unsupported reducer {other}")),
                };
-               let nargs = count(i + 2)?;
+               let nargs = span(i + 2)?;
                let arg = (nargs > 0)
                   .then(|| args.get(i + 3).map(|s| prop(s)))
                   .flatten();
@@ -201,7 +204,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
             plan.group = Some((keys, reducers));
          }
          "SORTBY" => {
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             let mut j = i + 2;
             while j < i + 2 + n {
                let field = prop(args.get(j).ok_or("bad SORTBY")?);
@@ -236,7 +239,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
             return Err(format!("{} is not supported", args[i].to_ascii_uppercase()));
          }
          "MAXIDLE" | "DIALECT" | "TIMEOUT" => i += 2,
-         "PARAMS" => i += 2 + count(i + 1)?,
+         "PARAMS" => i += 2 + span(i + 1)?,
          _ => i += 1,
       }
    }
@@ -249,25 +252,32 @@ fn for_each_match(
    cond: Option<&crate::search::query::Cond>,
    mut f: impl FnMut(&str, &StoreValue),
 ) {
-   let resolved = cond.and_then(|c| {
+   // Copied out so no index lock is held while documents are read.
+   let resolved = Some(cond).and_then(|c| {
       let fi = store.search_state().filter_index(store, def)?;
-      let ids = match fi.resolve(def, c)? {
-         Resolved::All => return Some(None),
+      let ids = match c.map_or(Some(Resolved::All), |c| fi.resolve(def, c))? {
+         // Looking every key up pays off once most of the keyspace is foreign.
+         Resolved::All if fi.doc_count() * 2 > store.dbsize() => return Some(None),
+         Resolved::All => fi.live_ids().collect(),
          Resolved::Ids(ids) => ids,
       };
-      Some(Some(
-         ids.into_iter()
-            .filter_map(|d| fi.key(d).map(str::to_string))
-            .collect::<Vec<_>>(),
-      ))
+      let (mut keys, mut ends) = (String::new(), Vec::with_capacity(ids.len()));
+      for key in ids.into_iter().filter_map(|d| fi.key(d)) {
+         keys.push_str(key);
+         ends.push(keys.len());
+      }
+      Some(Some((keys, ends)))
    });
    match resolved {
-      Some(Some(keys)) => {
-         for key in keys {
-            if let Some(val) = store.data.get_ref(&key)
+      Some(Some((keys, ends))) => {
+         let mut start = 0;
+         for end in ends {
+            let key = &keys[start..end];
+            start = end;
+            if let Some(val) = store.data.get_ref(key)
                && !val.is_expired()
             {
-               f(&key, &val);
+               f(key, &val);
             }
          }
       }
@@ -285,21 +295,65 @@ fn for_each_match(
    }
 }
 
-fn cmp_values(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> std::cmp::Ordering {
-   let num = |v: &Vec<u8>| {
-      std::str::from_utf8(v)
-         .ok()
-         .and_then(|s| s.parse::<f64>().ok())
-   };
-   match (a, b) {
-      (None, None) => std::cmp::Ordering::Equal,
-      (None, _) => std::cmp::Ordering::Greater,
-      (_, None) => std::cmp::Ordering::Less,
-      (Some(x), Some(y)) => match (num(x), num(y)) {
-         (Some(p), Some(q)) => p.total_cmp(&q),
-         _ => x.cmp(y),
-      },
+/// A sort value: numbers first, then text, then missing.
+enum SortKey<'a> {
+   Number(f64),
+   Text(&'a [u8]),
+   Missing,
+}
+
+impl<'a> SortKey<'a> {
+   fn of(row: &'a Row, field: &str) -> Self {
+      let value = row.iter().find(|(name, _)| name == field);
+      let Some(bytes) = value.and_then(|(_, v)| v.as_deref()) else {
+         return Self::Missing;
+      };
+      match std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok()) {
+         Some(n) => Self::Number(n),
+         None => Self::Text(bytes),
+      }
    }
+
+   fn rank(&self) -> u8 {
+      match self {
+         Self::Number(_) => 0,
+         Self::Text(_) => 1,
+         Self::Missing => 2,
+      }
+   }
+
+   fn order(&self, other: &Self) -> Ordering {
+      match (self, other) {
+         (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+         (Self::Text(a), Self::Text(b)) => a.cmp(b),
+         _ => self.rank().cmp(&other.rank()),
+      }
+   }
+}
+
+/// Row indexes in `sort` order, ties in row order, cut to the first `keep`.
+fn sorted_order(rows: &[Row], sort: &[(String, bool)], keep: usize) -> Vec<usize> {
+   let width = sort.len();
+   let keys: Vec<SortKey<'_>> = rows
+      .iter()
+      .flat_map(|row| sort.iter().map(move |(field, _)| SortKey::of(row, field)))
+      .collect();
+   let cmp = |&a: &usize, &b: &usize| {
+      for (i, (_, desc)) in sort.iter().enumerate() {
+         let o = keys[a * width + i].order(&keys[b * width + i]);
+         if o != Ordering::Equal {
+            return if *desc { o.reverse() } else { o };
+         }
+      }
+      a.cmp(&b)
+   };
+   let mut order: Vec<usize> = (0..rows.len()).collect();
+   if keep < order.len() {
+      order.select_nth_unstable_by(keep, cmp);
+      order.truncate(keep);
+   }
+   order.sort_unstable_by(cmp);
+   order
 }
 
 pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -328,19 +382,30 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          ..SearchOpts::default()
       };
       let mut groups: HashMap<Vec<Option<Vec<u8>>>, Vec<Acc>> = HashMap::new();
+      let mut group_key: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
       for_each_match(store, &def, pq.filter.as_ref(), |_, val| {
-         let doc: HashMap<String, Vec<u8>> = doc_fields(val, &def, &opts).into_iter().collect();
-         let gk: Vec<Option<Vec<u8>>> = keys.iter().map(|k| doc.get(k).cloned()).collect();
-         let accs = groups
-            .entry(gk)
-            .or_insert_with(|| reducers.iter().map(Reducer::init).collect());
+         let hash = val.value.as_hash();
+         // JSON documents are parsed once; hash fields are read in place.
+         let doc = match hash {
+            Some(_) => Vec::new(),
+            None => doc_fields(val, &def, &opts),
+         };
+         let field = |name: &str| match hash {
+            Some(h) => h.get(name).map(|v| v.as_bytes()),
+            None => {
+               let hit = doc.iter().rev().find(|(k, _)| k == name);
+               hit.map(|(_, v)| v.as_slice())
+            }
+         };
+         group_key.clear();
+         group_key.extend(keys.iter().map(|k| field(k).map(<[u8]>::to_vec)));
+         if !groups.contains_key(&group_key) {
+            let fresh = reducers.iter().map(Reducer::init).collect();
+            groups.insert(group_key.clone(), fresh);
+         }
+         let accs = groups.get_mut(&group_key).expect("inserted above");
          for (acc, r) in accs.iter_mut().zip(reducers) {
-            acc.add(
-               r.arg
-                  .as_ref()
-                  .and_then(|a| doc.get(a))
-                  .map(|v| v.as_slice()),
-            );
+            acc.add(r.arg.as_deref().and_then(field));
          }
       });
       for (gk, accs) in groups {
@@ -376,25 +441,15 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       });
    }
 
-   let mut order: Vec<usize> = (0..rows.len()).collect();
-   if !plan.sort.is_empty() {
-      let get = |r: &Row, f: &str| r.iter().find(|(k, _)| k == f).and_then(|(_, v)| v.clone());
-      order.sort_by(|&a, &b| {
-         for (f, desc) in &plan.sort {
-            let o = cmp_values(get(&rows[a], f).as_ref(), get(&rows[b], f).as_ref());
-            let o = if *desc { o.reverse() } else { o };
-            if o != std::cmp::Ordering::Equal {
-               return o;
-            }
-         }
-         std::cmp::Ordering::Equal
-      });
-      if let Some(m) = plan.sort_max {
-         order.truncate(m);
-      }
-   }
-   if let Some((off, num)) = plan.limit {
-      order = order.into_iter().skip(off).take(num).collect();
+   let (skip, take) = plan.limit.unwrap_or((0, usize::MAX));
+   let mut order: Vec<usize> = if plan.sort.is_empty() {
+      (0..rows.len()).collect()
+   } else {
+      let max = plan.sort_max.unwrap_or(usize::MAX);
+      sorted_order(&rows, &plan.sort, max.min(skip.saturating_add(take)))
+   };
+   if plan.limit.is_some() {
+      order = order.into_iter().skip(skip).take(take).collect();
    }
    let total = order.len();
    let rendered: Vec<Vec<u8>> = order

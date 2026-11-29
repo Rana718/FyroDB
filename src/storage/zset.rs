@@ -16,6 +16,8 @@ pub struct ZAddOptions {
    pub ch: bool,
 }
 
+type ZSetRef<'a> = customhash::ValueRef<'a, StoreValue>;
+
 impl Store {
    /// Executes ZADD writing per-command `:1\r\n` / `:0\r\n` directly into `out`.
    pub fn zadd_added_flags_into(
@@ -41,7 +43,7 @@ impl Store {
       let mut flags = smallvec::SmallVec::<[bool; 32]>::new();
       flags.reserve(members.len());
       out.reserve(members.len() * 4);
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut z = ZSetData::with_capacity(members.len());
             for (s, m) in members {
@@ -113,7 +115,7 @@ impl Store {
       key: &str,
       members: &[(f64, &str)],
    ) -> Result<Vec<bool>, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut z = ZSetData::with_capacity(members.len());
             let mut flags = Vec::with_capacity(members.len());
@@ -178,15 +180,12 @@ impl Store {
       opts: ZAddOptions,
    ) -> Result<usize, &'static str> {
       let ZAddOptions { nx, xx, gt, lt, ch } = opts;
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut z = ZSetData::with_capacity(members.len());
             let mut added = 0;
             for (score, member) in members {
-               if !xx {
-                  z.insert(*score, member);
-                  added += 1;
-               }
+               added += (!xx && z.insert(*score, member)) as usize;
             }
             val.value = FyroDB::ZSet(Box::new(z));
             val.expires_ms = 0;
@@ -217,7 +216,7 @@ impl Store {
                            };
                            if should_update {
                               z.insert(*score, member);
-                              changed += 1;
+                              changed += (*score != old) as usize;
                            }
                         }
                         None => {
@@ -231,9 +230,10 @@ impl Store {
                   } else {
                      // Fast path: no flags, just insert directly.
                      // insert() returns true if new, false if updated.
+                     let old = if ch { z.get_score(member) } else { None };
                      if z.insert(*score, member) {
                         added += 1;
-                     } else {
+                     } else if old != Some(*score) {
                         changed += 1;
                      }
                   }
@@ -254,8 +254,7 @@ impl Store {
             let mut z = ZSetData::new();
             let mut added = 0;
             for (score, member) in members {
-               z.insert(*score, member);
-               added += 1;
+               added += z.insert(*score, member) as usize;
             }
             self.data.insert_str(key, StoreValue::zset(z));
             Ok(added)
@@ -264,7 +263,7 @@ impl Store {
    }
 
    pub fn zrem(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Ok(0);
          }
@@ -375,7 +374,10 @@ impl Store {
    }
 
    fn zincrby_impl(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      if increment.is_nan() {
+         return Err("resulting score is not a number (NaN)");
+      }
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut z = ZSetData::new();
             z.insert(increment, member);
@@ -384,7 +386,14 @@ impl Store {
             return Ok(increment);
          }
          match val.value.as_zset_mut() {
-            Some(z) => Ok(z.incr(member, increment)),
+            Some(z) => {
+               if let Some(old) = z.get_score(member)
+                  && (old + increment).is_nan()
+               {
+                  return Err("resulting score is not a number (NaN)");
+               }
+               Ok(z.incr(member, increment))
+            }
             None => Err("WRONGTYPE"),
          }
       });
@@ -401,6 +410,28 @@ impl Store {
       }
    }
 
+   fn with_zset_or_empty(
+      &self,
+      key: &str,
+      out: &mut Vec<u8>,
+      f: impl FnOnce(&ZSetData, &mut Vec<u8>) -> usize,
+   ) -> Result<usize, &'static str> {
+      match self.data.get_ref(key) {
+         None => {
+            crate::utils::resp::write_array_header(out, 0);
+            Ok(0)
+         }
+         Some(e) if e.is_expired() => {
+            crate::utils::resp::write_array_header(out, 0);
+            Ok(0)
+         }
+         Some(e) => match e.value.as_zset() {
+            Some(z) => Ok(f(z, out)),
+            None => Err("WRONGTYPE"),
+         },
+      }
+   }
+
    pub fn zrange(
       &self,
       key: &str,
@@ -409,20 +440,16 @@ impl Store {
       _withscores: bool,
    ) -> Result<Vec<(String, f64)>, &'static str> {
       self.with_zset_ref(key, vec![], |z| {
-         let len = z.len() as i64;
-         let s = normalize_zset_index(start, len);
-         let e_idx = normalize_zset_index(stop, len);
-         if s > e_idx {
+         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
             return vec![];
-         }
+         };
          z.range_by_rank(s, e_idx + 1)
             .map(|entry| (entry.member.to_string(), entry.score))
             .collect()
       })
    }
 
-   /// Zero-alloc ZRANGE: bulk elements stream straight into `out`. With
-   /// scores, each member is followed by its formatted score.
+   /// Zero-alloc ZRANGE: bulk elements stream straight into `out`.
    pub fn zrange_to_buf(
       &self,
       key: &str,
@@ -431,13 +458,11 @@ impl Store {
       withscores: bool,
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
-      self.with_zset_ref(key, 0, |z| {
-         let len = z.len() as i64;
-         let s = normalize_zset_index(start, len);
-         let e_idx = normalize_zset_index(stop, len);
-         if s > e_idx {
+      self.with_zset_or_empty(key, out, |z, out| {
+         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
+            crate::utils::resp::write_array_header(out, 0);
             return 0;
-         }
+         };
          let n = e_idx - s + 1;
          out.reserve(n * if withscores { 32 } else { 20 });
          crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
@@ -459,13 +484,11 @@ impl Store {
       withscores: bool,
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
-      self.with_zset_ref(key, 0, |z| {
-         let len = z.len() as i64;
-         let s = normalize_zset_index(start, len);
-         let e_idx = normalize_zset_index(stop, len);
-         if s > e_idx {
+      self.with_zset_or_empty(key, out, |z, out| {
+         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
+            crate::utils::resp::write_array_header(out, 0);
             return 0;
-         }
+         };
          let n = e_idx - s + 1;
          out.reserve(n * if withscores { 32 } else { 20 });
          crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
@@ -486,12 +509,9 @@ impl Store {
       stop: i64,
    ) -> Result<Vec<(String, f64)>, &'static str> {
       self.with_zset_ref(key, vec![], |z| {
-         let len = z.len() as i64;
-         let s = normalize_zset_index(start, len);
-         let e_idx = normalize_zset_index(stop, len);
-         if s > e_idx {
+         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
             return vec![];
-         }
+         };
          z.iter_rev()
             .skip(s)
             .take(e_idx - s + 1)
@@ -528,8 +548,9 @@ impl Store {
       withscores: bool,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      self.with_zset_ref(key, (), |z| {
-         let total = z.range_by_score(min, max).len();
+      self.with_zset_or_empty(key, out, |z, out| {
+         let (start, end) = z.score_ranks(min, max);
+         let total = end - start;
          let n = if offset >= total {
             0
          } else {
@@ -539,14 +560,16 @@ impl Store {
          out.reserve(n * if withscores { 32 } else { 20 });
          crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
          if n > 0 {
-            for entry in z.range_by_score(min, max).skip(offset).take(n) {
+            for entry in z.range_by_rank(start + offset, start + offset + n) {
                entry.member.write_resp(out);
                if withscores {
                   crate::utils::resp::write_float(out, entry.score);
                }
             }
          }
-      })
+         n
+      })?;
+      Ok(())
    }
 
    pub fn zrevrangebyscore(
@@ -578,8 +601,9 @@ impl Store {
       withscores: bool,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      self.with_zset_ref(key, (), |z| {
-         let total = z.range_by_score(min, max).len();
+      self.with_zset_or_empty(key, out, |z, out| {
+         let (start, end) = z.score_ranks(min, max);
+         let total = end - start;
          let n = if offset >= total {
             0
          } else {
@@ -589,14 +613,16 @@ impl Store {
          out.reserve(n * if withscores { 32 } else { 20 });
          crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
          if n > 0 {
-            for entry in z.range_by_score(min, max).rev().skip(offset).take(n) {
+            for entry in z.range_by_rank(end - offset - n, end - offset).rev() {
                entry.member.write_resp(out);
                if withscores {
                   crate::utils::resp::write_float(out, entry.score);
                }
             }
          }
-      })
+         n
+      })?;
+      Ok(())
    }
 
    fn zpop_extreme(
@@ -605,7 +631,7 @@ impl Store {
       count: usize,
       mut pop_fn: impl FnMut(&mut ZSetData) -> Option<crate::storage::value::ZEntry>,
    ) -> Result<Vec<(String, f64)>, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Ok(vec![]);
          }
@@ -646,7 +672,7 @@ impl Store {
       mut pop_fn: impl FnMut(&mut ZSetData) -> Option<crate::storage::value::ZEntry>,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             crate::utils::resp::write_array_header(out, 0);
             return Ok(());
@@ -694,6 +720,45 @@ impl Store {
       self.zpop_extreme_to_buf(key, count, |z| z.pop_max(), out)
    }
 
+   /// Read guards for every key; `None` for a missing one.
+   fn zset_refs(&self, keys: &[&str]) -> Result<Vec<Option<ZSetRef<'_>>>, &'static str> {
+      let open = |key: &&str| match self.data.get_ref(key) {
+         Some(e) if e.is_expired() => Ok(None),
+         Some(e) if e.value.as_zset().is_none() => Err("WRONGTYPE"),
+         found => Ok(found),
+      };
+      keys.iter().map(open).collect()
+   }
+
+   /// Every member of any set with its combined score, in no order.
+   fn unite_zsets(
+      &self,
+      keys: &[&str],
+      weights: &[f64],
+      aggregate: ZAggregate,
+   ) -> Result<Vec<(f64, SmallStr)>, &'static str> {
+      let refs = self.zset_refs(keys)?;
+      let zsets = || {
+         let sets = refs.iter().enumerate();
+         sets.filter_map(|(i, r)| Some((i, r.as_ref()?.value.as_zset()?)))
+      };
+      let largest = zsets().map(|(_, z)| z.len()).max().unwrap_or(0);
+      let mut scores: foldhash::HashMap<&[u8], (f64, &SmallStr)> =
+         foldhash::HashMap::with_capacity_and_hasher(largest, Default::default());
+      for (i, zset) in zsets() {
+         let weight = weights.get(i).copied().unwrap_or(1.0);
+         for entry in zset.iter() {
+            let score = weighted(entry.score, weight);
+            scores
+               .entry(entry.member.as_bytes())
+               .and_modify(|(existing, _)| *existing = aggregate.apply(*existing, score))
+               .or_insert((score, &entry.member));
+         }
+      }
+      let members = scores.into_values();
+      Ok(members.map(|(score, m)| (score, m.clone())).collect())
+   }
+
    pub fn zunionstore(
       &self,
       dst: &str,
@@ -701,30 +766,66 @@ impl Store {
       weights: &[f64],
       aggregate: ZAggregate,
    ) -> Result<usize, &'static str> {
-      let mut result = ZSetData::new();
-      for (i, &k) in keys.iter().enumerate() {
-         let weight = weights.get(i).copied().unwrap_or(1.0);
-         match self.data.get_ref(k) {
-            None => {}
-            Some(e) if e.is_expired() => {}
-            Some(e) => match e.value.as_zset() {
-               Some(z) => {
-                  for entry in z.iter() {
-                     let weighted = entry.score * weight;
-                     let new_score = match result.get_score(&entry.member) {
-                        Some(existing) => aggregate.apply(existing, weighted),
-                        None => weighted,
-                     };
-                     result.insert(new_score, entry.member.as_str());
-                  }
-               }
-               None => return Err("WRONGTYPE"),
-            },
+      let hits = self.unite_zsets(keys, weights, aggregate)?;
+      Ok(self.store_zset(dst, hits))
+   }
+
+   fn store_zset(&self, dst: &str, entries: Vec<(f64, SmallStr)>) -> usize {
+      let result = ZSetData::from_sorted_entries(entries);
+      let count = result.len();
+      self.store_collection(dst, StoreValue::zset(result));
+      count
+   }
+
+   /// Members found in every set, with their combined scores, in no order.
+   fn intersect_zsets(
+      &self,
+      keys: &[&str],
+      weights: &[f64],
+      aggregate: ZAggregate,
+   ) -> Result<Vec<(f64, SmallStr)>, &'static str> {
+      if keys.is_empty() {
+         return Ok(Vec::new());
+      }
+      let refs = self.zset_refs(keys)?;
+      let zsets: Vec<&ZSetData> = refs.iter().flatten().filter_map(|e| e.value.as_zset()).collect();
+      if zsets.len() < keys.len() || zsets.iter().any(|z| z.is_empty()) {
+         return Ok(Vec::new());
+      }
+
+      let min_pos = zsets
+         .iter()
+         .enumerate()
+         .min_by_key(|(_, z)| z.len())
+         .map(|(i, _)| i)
+         .unwrap_or(0);
+      // Probe smaller sets first so absent members short-circuit early.
+      let mut probe_order: Vec<usize> = (0..zsets.len()).filter(|&i| i != min_pos).collect();
+      probe_order.sort_unstable_by_key(|&i| zsets[i].len());
+
+      let mut hits: Vec<(f64, SmallStr)> = Vec::with_capacity(zsets[min_pos].len());
+      let mut scores = vec![0.0f64; zsets.len()];
+      for entry in zsets[min_pos].iter() {
+         let m = entry.member.as_str();
+         scores[min_pos] = weighted(entry.score, weights.get(min_pos).copied().unwrap_or(1.0));
+         let mut ok = true;
+         for &i in &probe_order {
+            let Some(s) = zsets[i].get_score(m) else {
+               ok = false;
+               break;
+            };
+            scores[i] = weighted(s, weights.get(i).copied().unwrap_or(1.0));
+         }
+         if ok {
+            let mut acc = scores[0];
+            for &s in &scores[1..] {
+               acc = aggregate.apply(acc, s);
+            }
+            hits.push((acc, entry.member.clone()));
          }
       }
-      let count = result.len();
-      self.data.insert_str(dst, StoreValue::zset(result));
-      Ok(count)
+
+      Ok(hits)
    }
 
    pub fn zinterstore(
@@ -734,73 +835,8 @@ impl Store {
       weights: &[f64],
       aggregate: ZAggregate,
    ) -> Result<usize, &'static str> {
-      if keys.is_empty() {
-         self.data.insert_str(dst, StoreValue::zset(ZSetData::new()));
-         return Ok(0);
-      }
-      // Collect first set's members without cloning the full ZSetData.
-      let first_members: Vec<(SmallStr, f64)> = match self.data.get_ref(keys[0]) {
-         None => {
-            self.data.insert_str(dst, StoreValue::zset(ZSetData::new()));
-            return Ok(0);
-         }
-         Some(e) if e.is_expired() => {
-            self.data.insert_str(dst, StoreValue::zset(ZSetData::new()));
-            return Ok(0);
-         }
-         Some(e) => match e.value.as_zset() {
-            Some(z) => z
-               .iter()
-               .map(|entry| (entry.member.clone(), entry.score))
-               .collect(),
-            None => return Err("WRONGTYPE"),
-         },
-      };
-
-      let w0 = weights.first().copied().unwrap_or(1.0);
-      let mut result = ZSetData::new();
-      for (member, score) in &first_members {
-         result.insert(*score * w0, member.as_str());
-      }
-
-      for (i, &k) in keys[1..].iter().enumerate() {
-         let weight = weights.get(i + 1).copied().unwrap_or(1.0);
-         // Collect other set's scores without cloning full ZSetData.
-         let other_scores: Vec<(SmallStr, f64)> = match self.data.get_ref(k) {
-            None => {
-               self.data.insert_str(dst, StoreValue::zset(ZSetData::new()));
-               return Ok(0);
-            }
-            Some(e) if e.is_expired() => {
-               self.data.insert_str(dst, StoreValue::zset(ZSetData::new()));
-               return Ok(0);
-            }
-            Some(e) => match e.value.as_zset() {
-               Some(z) => z
-                  .iter()
-                  .map(|entry| (entry.member.clone(), entry.score))
-                  .collect(),
-               None => return Err("WRONGTYPE"),
-            },
-         };
-
-         let mut next = ZSetData::new();
-         for entry in result.iter() {
-            if let Some(other_score) = other_scores
-               .iter()
-               .find(|(m, _)| m.as_str() == entry.member.as_str())
-               .map(|(_, s)| *s)
-            {
-               let new_score = aggregate.apply(entry.score, other_score * weight);
-               next.insert(new_score, entry.member.as_str());
-            }
-         }
-         result = next;
-      }
-
-      let count = result.len();
-      self.data.insert_str(dst, StoreValue::zset(result));
-      Ok(count)
+      let hits = self.intersect_zsets(keys, weights, aggregate)?;
+      Ok(self.store_zset(dst, hits))
    }
 
    pub fn zrandmember(&self, key: &str, count: i64) -> Result<Vec<(String, f64)>, &'static str> {
@@ -914,6 +950,18 @@ impl Store {
    }
 }
 
+/// `inf * 0` and `inf + -inf` count as zero, as in Redis; a NaN score would
+/// break the member order.
+#[inline]
+fn not_nan(score: f64) -> f64 {
+   if score.is_nan() { 0.0 } else { score }
+}
+
+#[inline]
+fn weighted(score: f64, weight: f64) -> f64 {
+   not_nan(score * weight)
+}
+
 #[derive(Clone, Copy)]
 pub enum ZAggregate {
    Sum,
@@ -925,7 +973,7 @@ impl ZAggregate {
    #[inline]
    pub fn apply(self, a: f64, b: f64) -> f64 {
       match self {
-         Self::Sum => a + b,
+         Self::Sum => not_nan(a + b),
          Self::Min => a.min(b),
          Self::Max => a.max(b),
       }
@@ -976,10 +1024,8 @@ impl Store {
                let (min_val, min_exc) = parse_lex_bound_min(min);
                let (max_val, max_exc) = parse_lex_bound_max(max);
                let members: Vec<String> = z
-                  .lex_range(min_val, max_val, min_exc, max_exc)
+                  .lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count))
                   .into_iter()
-                  .skip(offset)
-                  .take(if count == 0 { usize::MAX } else { count })
                   .map(|entry| entry.member.to_string())
                   .collect();
                Ok(members)
@@ -1011,17 +1057,8 @@ impl Store {
             Some(z) => {
                let (min_val, min_exc) = parse_lex_bound_min(min);
                let (max_val, max_exc) = parse_lex_bound_max(max);
-               let entries = z.lex_range(min_val, max_val, min_exc, max_exc);
-               let slice = if offset >= entries.len() {
-                  &[]
-               } else {
-                  let rem = &entries[offset..];
-                  if count == 0 || count >= rem.len() {
-                     rem
-                  } else {
-                     &rem[..count]
-                  }
-               };
+               let slice =
+                  z.lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count));
                crate::utils::resp::write_array_header(out, slice.len());
                for entry in slice {
                   entry.member.write_resp(out);
@@ -1033,56 +1070,28 @@ impl Store {
       }
    }
 
-   pub fn zdiff(&self, keys: &[&str]) -> Result<Vec<(String, f64)>, &'static str> {
-      if keys.is_empty() {
-         return Ok(vec![]);
-      }
-      let first = match self.data.get_ref(keys[0]) {
-         None => return Ok(vec![]),
-         Some(e) if e.is_expired() => return Ok(vec![]),
-         Some(e) => match e.value.as_zset() {
-            Some(z) => z.clone(),
-            None => return Err("WRONGTYPE"),
-         },
+   /// Members of the first set that no other set holds, in order.
+   fn subtract_zsets(&self, keys: &[&str]) -> Result<Vec<(f64, SmallStr)>, &'static str> {
+      let refs = self.zset_refs(keys)?;
+      let mut zsets = refs.iter().map(|r| r.as_ref().and_then(|r| r.value.as_zset()));
+      let Some(Some(first)) = zsets.next() else {
+         return Ok(Vec::new());
       };
+      let others: Vec<&ZSetData> = zsets.flatten().collect();
+      let kept = |e: &&crate::storage::value::ZEntry| {
+         !others.iter().any(|z| z.contains(e.member.as_str()))
+      };
+      let hits = first.iter().filter(kept);
+      Ok(hits.map(|e| (e.score, e.member.clone())).collect())
+   }
 
-      let mut result = first;
-      for &k in &keys[1..] {
-         match self.data.get_ref(k) {
-            None => {}
-            Some(e) if e.is_expired() => {}
-            Some(e) => match e.value.as_zset() {
-               Some(z) => {
-                  let to_remove: Vec<crate::storage::value::SmallStr> = result
-                     .members()
-                     .filter(|m| z.contains(m.as_str()))
-                     .cloned()
-                     .collect();
-                  for m in &to_remove {
-                     result.remove(m.as_str());
-                  }
-               }
-               None => return Err("WRONGTYPE"),
-            },
-         }
-      }
-
-      let items: Vec<(String, f64)> = result
-         .iter()
-         .map(|entry| (entry.member.to_string(), entry.score))
-         .collect();
-      Ok(items)
+   pub fn zdiff(&self, keys: &[&str]) -> Result<Vec<(String, f64)>, &'static str> {
+      self.subtract_zsets(keys).map(ordered_members)
    }
 
    pub fn zdiffstore(&self, dst: &str, keys: &[&str]) -> Result<usize, &'static str> {
-      let items = self.zdiff(keys)?;
-      let mut z = ZSetData::new();
-      for (member, score) in &items {
-         z.insert(*score, member.as_str());
-      }
-      let count = z.len();
-      self.data.insert_str(dst, StoreValue::zset(z));
-      Ok(count)
+      let hits = self.subtract_zsets(keys)?;
+      Ok(self.store_zset(dst, hits))
    }
 
    pub fn zunion(
@@ -1091,32 +1100,9 @@ impl Store {
       weights: &[f64],
       aggregate: ZAggregate,
    ) -> Result<Vec<(String, f64)>, &'static str> {
-      let mut result = ZSetData::new();
-      for (i, &k) in keys.iter().enumerate() {
-         let weight = weights.get(i).copied().unwrap_or(1.0);
-         match self.data.get_ref(k) {
-            None => {}
-            Some(e) if e.is_expired() => {}
-            Some(e) => match e.value.as_zset() {
-               Some(z) => {
-                  for entry in z.iter() {
-                     let weighted = entry.score * weight;
-                     let new_score = match result.get_score(&entry.member) {
-                        Some(existing) => aggregate.apply(existing, weighted),
-                        None => weighted,
-                     };
-                     result.insert(new_score, entry.member.as_str());
-                  }
-               }
-               None => return Err("WRONGTYPE"),
-            },
-         }
-      }
-      let items: Vec<(String, f64)> = result
-         .iter()
-         .map(|entry| (entry.member.to_string(), entry.score))
-         .collect();
-      Ok(items)
+      self
+         .unite_zsets(keys, weights, aggregate)
+         .map(ordered_members)
    }
 
    pub fn zinter(
@@ -1125,51 +1111,24 @@ impl Store {
       weights: &[f64],
       aggregate: ZAggregate,
    ) -> Result<Vec<(String, f64)>, &'static str> {
-      if keys.is_empty() {
-         return Ok(vec![]);
-      }
-      let first = match self.data.get_ref(keys[0]) {
-         None => return Ok(vec![]),
-         Some(e) if e.is_expired() => return Ok(vec![]),
-         Some(e) => match e.value.as_zset() {
-            Some(z) => z.clone(),
-            None => return Err("WRONGTYPE"),
-         },
-      };
-
-      let w0 = weights.first().copied().unwrap_or(1.0);
-      let mut result = ZSetData::new();
-      for entry in first.iter() {
-         result.insert(entry.score * w0, entry.member.as_str());
-      }
-
-      for (i, &k) in keys[1..].iter().enumerate() {
-         let weight = weights.get(i + 1).copied().unwrap_or(1.0);
-         let other = match self.data.get_ref(k) {
-            None => return Ok(vec![]),
-            Some(e) if e.is_expired() => return Ok(vec![]),
-            Some(e) => match e.value.as_zset() {
-               Some(z) => z.clone(),
-               None => return Err("WRONGTYPE"),
-            },
-         };
-
-         let mut next = ZSetData::new();
-         for entry in result.iter() {
-            if let Some(other_score) = other.get_score(&entry.member) {
-               let new_score = aggregate.apply(entry.score, other_score * weight);
-               next.insert(new_score, entry.member.as_str());
-            }
-         }
-         result = next;
-      }
-
-      let items: Vec<(String, f64)> = result
-         .iter()
-         .map(|entry| (entry.member.to_string(), entry.score))
-         .collect();
-      Ok(items)
+      self
+         .intersect_zsets(keys, weights, aggregate)
+         .map(ordered_members)
    }
+}
+
+fn ordered_members(mut entries: Vec<(f64, SmallStr)>) -> Vec<(String, f64)> {
+   entries.sort_unstable_by(|a, b| {
+      let by_score = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+      by_score.then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+   });
+   let members = entries.into_iter();
+   members.map(|(score, m)| (m.into_string(), score)).collect()
+}
+
+/// A `LIMIT` count of zero means no limit.
+fn unlimited(count: usize) -> usize {
+   if count == 0 { usize::MAX } else { count }
 }
 
 fn parse_lex_bound_min(s: &str) -> (&str, bool) {
@@ -1197,10 +1156,23 @@ fn parse_lex_bound_max(s: &str) -> (&str, bool) {
 }
 
 #[inline]
-fn normalize_zset_index(index: i64, len: i64) -> usize {
-   if index < 0 {
-      (len + index).max(0) as usize
-   } else {
-      index.min(len.saturating_sub(1)) as usize
+fn zset_range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+   if len == 0 {
+      return None;
    }
+   let len_i = len as i128;
+   let s = if start < 0 {
+      (len_i + start as i128).max(0)
+   } else {
+      start as i128
+   };
+   let e = if stop < 0 {
+      len_i + stop as i128
+   } else {
+      (stop as i128).min(len_i - 1)
+   };
+   if s > e || s >= len_i || e < 0 {
+      return None;
+   }
+   Some((s as usize, e as usize))
 }

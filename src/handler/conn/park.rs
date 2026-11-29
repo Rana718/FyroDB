@@ -2,6 +2,7 @@ use super::*;
 use crate::pubsub::Completion;
 use crate::storage::blocking::Waiter;
 use crate::utils::resp;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -132,16 +133,31 @@ impl<'a> Conn<'a> {
    /// Run `job` on the vector pool and park until its reply arrives. The
    /// job writes RESP into the buffer it is given.
    pub(crate) fn submit(&mut self, job: impl FnOnce(&mut Vec<u8>) + Send + 'static) {
+      let guard = self.park_for_job();
+      let store = Arc::clone(self.store);
+      fyro_vector::pool::global().spawn(move || {
+         let _isolation = store.command_guard(usize::MAX);
+         let mut out = Vec::with_capacity(256);
+         job(&mut out);
+         guard.send(out);
+      });
+   }
+
+   fn park_for_job(&mut self) -> ReplyGuard {
       self.park = Some(Parked::Job);
-      let guard = ReplyGuard {
+      ReplyGuard {
          notifier: Arc::clone(self.notifier),
          token: self.token,
          uid: self.uid,
          done: false,
-      };
-      let store = Arc::clone(self.store);
-      fyro_vector::pool::global().spawn(move || {
-         let _isolation = store.command_guard(usize::MAX);
+      }
+   }
+
+   /// Like `submit` for a job that waits on the network. It holds no command
+   /// guard, so it must not touch the keyspace.
+   pub(crate) fn submit_remote(&mut self, job: impl FnOnce(&mut Vec<u8>) + Send + 'static) {
+      let guard = self.park_for_job();
+      crate::handler::blocking_pool::spawn(move || {
          let mut out = Vec::with_capacity(256);
          job(&mut out);
          guard.send(out);
@@ -167,7 +183,7 @@ impl<'a> Conn<'a> {
          store.blocking.unregister(&keys, self.uid);
          return;
       }
-      let deadline = timeout.map(|t| Instant::now() + t);
+      let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
       if let Some(d) = deadline {
          TIMERS.with(|t| t.borrow_mut().push(Reverse((d, self.token, self.uid))));
       }
@@ -248,36 +264,50 @@ pub(crate) fn parse_timeout(s: &str) -> Result<Option<Duration>, &'static str> {
    if secs < 0.0 {
       return Err("ERR timeout is negative");
    }
+   if secs > (i64::MAX / 1000) as f64 {
+      return Err("ERR timeout is out of range");
+   }
    Ok((secs > 0.0).then(|| Duration::from_secs_f64(secs)))
+}
+
+/// Pops one element from the first non-empty list.
+fn pop_any<K: AsRef<str>>(
+   store: &Store,
+   keys: &[K],
+   right: bool,
+   out: &mut Vec<u8>,
+) -> Attempt {
+   let at = out.len();
+   for key in keys {
+      let key = key.as_ref();
+      resp::write_array_header(out, 2);
+      resp::write_bulk(out, key);
+      match store.pop_one_to_buf(key, right, out) {
+         Ok(true) => {
+            if store.has_replication() {
+               store.record_current_value(key);
+            }
+            return Attempt::Served;
+         }
+         Ok(false) => out.truncate(at),
+         Err(_) => {
+            out.truncate(at);
+            resp::write_wrong_type(out);
+            return Attempt::Served;
+         }
+      }
+   }
+   Attempt::Wait
 }
 
 struct Pop {
    keys: Vec<String>,
    right: bool,
-   scratch: String,
 }
 
 impl BlockingOp for Pop {
    fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt {
-      for k in &self.keys {
-         match store.pop_one_to_scratch(k, self.right, &mut self.scratch) {
-            Ok(true) => {
-               if store.has_replication() {
-                  store.record_current_value(k);
-               }
-               resp::write_array_header(out, 2);
-               resp::write_bulk(out, k);
-               resp::write_bulk(out, &self.scratch);
-               return Attempt::Served;
-            }
-            Ok(false) => {}
-            Err(_) => {
-               resp::write_wrong_type(out);
-               return Attempt::Served;
-            }
-         }
-      }
-      Attempt::Wait
+      pop_any(store, &self.keys, self.right, out)
    }
    fn keys(&self) -> Vec<String> {
       self.keys.clone()
@@ -353,6 +383,40 @@ impl BlockingOp for MoveMany {
    }
 }
 
+/// Pops the lowest or highest member of the first non-empty sorted set.
+fn zpop_any<K: AsRef<str>>(
+   store: &Store,
+   keys: &[K],
+   max: bool,
+   out: &mut Vec<u8>,
+) -> Attempt {
+   for key in keys {
+      let key = key.as_ref();
+      let popped = if max {
+         store.zpopmax(key, 1)
+      } else {
+         store.zpopmin(key, 1)
+      };
+      match popped {
+         Ok(items) => {
+            let Some((member, score)) = items.first() else {
+               continue;
+            };
+            if store.has_replication() {
+               store.record_current_value(key);
+            }
+            resp::write_array_header(out, 3);
+            resp::write_bulk(out, key);
+            resp::write_bulk(out, member);
+            resp::write_float(out, *score);
+         }
+         Err(_) => resp::write_wrong_type(out),
+      }
+      return Attempt::Served;
+   }
+   Attempt::Wait
+}
+
 struct ZPop {
    keys: Vec<String>,
    max: bool,
@@ -360,31 +424,7 @@ struct ZPop {
 
 impl BlockingOp for ZPop {
    fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt {
-      for k in &self.keys {
-         let popped = if self.max {
-            store.zpopmax(k, 1)
-         } else {
-            store.zpopmin(k, 1)
-         };
-         match popped {
-            Ok(items) if !items.is_empty() => {
-               if store.has_replication() {
-                  store.record_current_value(k);
-               }
-               resp::write_array_header(out, 3);
-               resp::write_bulk(out, k);
-               resp::write_bulk(out, &items[0].0);
-               resp::write_float(out, items[0].1);
-               return Attempt::Served;
-            }
-            Ok(_) => {}
-            Err(_) => {
-               resp::write_wrong_type(out);
-               return Attempt::Served;
-            }
-         }
-      }
-      Attempt::Wait
+      zpop_any(store, &self.keys, self.max, out)
    }
    fn keys(&self) -> Vec<String> {
       self.keys.clone()
@@ -476,92 +516,78 @@ pub(super) fn is_blocking_cmd(cmd: &[u8]) -> bool {
 
 /// Parse and start one blocking list/zset command from raw parts.
 pub(super) fn dispatch_blocking(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut args: Vec<String> = Vec::with_capacity(raw.len());
+   let mut args: SmallVec<[&str; 8]> = SmallVec::with_capacity(raw.len());
    for &p in raw {
       match std::str::from_utf8(unsafe { part_bytes(p) }) {
-         Ok(s) => args.push(s.to_string()),
+         Ok(s) => args.push(s),
          Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
       }
    }
-   let name = args[0].to_ascii_uppercase();
+   let is = |name: &str| args[0].eq_ignore_ascii_case(name);
+   let store = conn.store;
    let out = &mut conn.parser.wbuf;
-   let wrong = |out: &mut Vec<u8>| resp::write_wrong_args(out, &name.to_ascii_lowercase());
-   let (op, timeout): (Box<dyn BlockingOp>, &str) = match name.as_str() {
-      "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
-         if args.len() < 3 {
-            return wrong(out);
-         }
-         let keys = args[1..args.len() - 1].to_vec();
-         let op: Box<dyn BlockingOp> = match name.as_str() {
-            "BLPOP" => Box::new(Pop {
-               keys,
-               right: false,
-               scratch: String::new(),
-            }),
-            "BRPOP" => Box::new(Pop {
-               keys,
-               right: true,
-               scratch: String::new(),
-            }),
-            "BZPOPMIN" => Box::new(ZPop { keys, max: false }),
-            _ => Box::new(ZPop { keys, max: true }),
-         };
-         (op, args.last().unwrap())
-      }
-      "BLMOVE" => {
-         if args.len() != 6 {
-            return wrong(out);
-         }
-         let side = |s: &str| match s.to_ascii_uppercase().as_str() {
-            "LEFT" => Some(true),
-            "RIGHT" => Some(false),
-            _ => None,
-         };
-         let (Some(left_src), Some(left_dst)) = (side(&args[3]), side(&args[4])) else {
-            return resp::write_store_err(out, "ERR syntax error");
-         };
-         let op = Box::new(Move {
-            src: args[1].clone(),
-            dst: args[2].clone(),
-            left_src,
-            left_dst,
-         });
-         (op, &args[5])
-      }
-      "BLMOVEM" => {
-         if args.len() != 7 {
-            return wrong(out);
-         }
-         let spec = match crate::commands::batch::parse_move(&[
-            args[1].as_str(),
-            args[2].as_str(),
-            args[3].as_str(),
-            args[4].as_str(),
-            args[5].as_str(),
-         ]) {
-            Ok(spec) => spec,
-            Err(e) => return resp::write_store_err(out, e),
-         };
-         (Box::new(MoveMany { spec }) as Box<dyn BlockingOp>, &args[6])
-      }
-      "BRPOPLPUSH" => {
-         if args.len() != 4 {
-            return wrong(out);
-         }
-         let op = Box::new(Move {
-            src: args[1].clone(),
-            dst: args[2].clone(),
-            left_src: false,
-            left_dst: true,
-         });
-         (op, &args[3])
-      }
-      _ => return wrong(out),
+   let count = args.len();
+   let arity_ok = if is("BLMOVE") {
+      count == 6
+   } else if is("BLMOVEM") {
+      count == 7
+   } else if is("BRPOPLPUSH") {
+      count == 4
+   } else {
+      count >= 3
    };
-   match parse_timeout(timeout) {
-      Ok(t) => conn.start_blocking(op, t),
-      Err(e) => resp::write_store_err(out, e),
+   if !arity_ok {
+      return resp::write_wrong_args(out, &args[0].to_ascii_lowercase());
    }
+   let timeout = match parse_timeout(args[count - 1]) {
+      Ok(t) => t,
+      Err(e) => return resp::write_store_err(out, e),
+   };
+   let keys = &args[1..count - 1];
+   let owned = || keys.iter().map(|k| k.to_string()).collect();
+   let op: Box<dyn BlockingOp> = if is("BLPOP") || is("BRPOP") {
+      let right = is("BRPOP");
+      if let Attempt::Served = pop_any(store, keys, right, out) {
+         return;
+      }
+      Box::new(Pop {
+         keys: owned(),
+         right,
+      })
+   } else if is("BZPOPMIN") || is("BZPOPMAX") {
+      let max = is("BZPOPMAX");
+      if let Attempt::Served = zpop_any(store, keys, max, out) {
+         return;
+      }
+      Box::new(ZPop { keys: owned(), max })
+   } else if is("BLMOVEM") {
+      match crate::commands::batch::parse_move(keys) {
+         Ok(spec) => Box::new(MoveMany { spec }),
+         Err(e) => return resp::write_store_err(out, e),
+      }
+   } else {
+      let side = |s: &str| {
+         if s.eq_ignore_ascii_case("LEFT") {
+            Some(true)
+         } else {
+            s.eq_ignore_ascii_case("RIGHT").then_some(false)
+         }
+      };
+      let ends = match is("BRPOPLPUSH") {
+         true => (Some(false), Some(true)),
+         false => (side(args[3]), side(args[4])),
+      };
+      let (Some(left_src), Some(left_dst)) = ends else {
+         return resp::write_store_err(out, "ERR syntax error");
+      };
+      Box::new(Move {
+         src: args[1].to_string(),
+         dst: args[2].to_string(),
+         left_src,
+         left_dst,
+      })
+   };
+   conn.start_blocking(op, timeout);
 }
 
 #[cfg(test)]
@@ -577,5 +603,8 @@ mod tests {
       assert_eq!(parse_timeout("-1"), Err("ERR timeout is negative"));
       assert!(parse_timeout("abc").is_err());
       assert!(parse_timeout("inf").is_err());
+      for huge in ["1e16", "9223372036854775807", "1e19", "1e308"] {
+         assert_eq!(parse_timeout(huge), Err("ERR timeout is out of range"));
+      }
    }
 }

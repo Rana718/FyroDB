@@ -118,7 +118,11 @@ thread_local! {
    static LAST_KEYS_LEN: Cell<usize> = const { Cell::new(0) };
    static LAST_ARGV_LEN: Cell<usize> = const { Cell::new(0) };
    static CURRENT_STORE: Cell<*const Arc<Store>> = const { Cell::new(std::ptr::null()) };
+   static CACHED_SCRIPTS: Cell<usize> = const { Cell::new(0) };
+   static LOCAL_STORE_ID: Cell<u64> = const { Cell::new(0) };
    static LOCAL_SCRIPT_EPOCH: Cell<u64> = const { Cell::new(0) };
+   /// SHA-1s of cached scripts that could run unboundedly.
+   static LOOPING: std::cell::RefCell<foldhash::HashSet<Box<str>>> = std::cell::RefCell::new(Default::default());
    static SCRATCH: std::cell::RefCell<ScratchBuffers> = std::cell::RefCell::new(ScratchBuffers::new());
 }
 
@@ -304,6 +308,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       return SCRATCH.with_borrow_mut(|scratch| {
          scratch.prepare_for_cmd();
          crate::commands::execute(&parts, store, &mut scratch.resp_buf);
+         crate::handler::dispatch::record_mutation(store, &parts, &scratch.resp_buf);
          let mut slice = &scratch.resp_buf[..];
          parse_resp(lua, &mut slice, is_pcall)
       });
@@ -333,6 +338,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       return SCRATCH.with_borrow_mut(|scratch| {
          scratch.prepare_for_cmd();
          crate::commands::execute(&parts, store, &mut scratch.resp_buf);
+         crate::handler::dispatch::record_mutation(store, &parts, &scratch.resp_buf);
          let mut slice = &scratch.resp_buf[..];
          parse_resp(lua, &mut slice, is_pcall)
       });
@@ -400,6 +406,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       SCRATCH.with_borrow_mut(|scratch| {
          scratch.prepare_for_cmd();
          crate::commands::execute(parts, store, &mut scratch.resp_buf);
+         crate::handler::dispatch::record_mutation(store, parts, &scratch.resp_buf);
          let mut slice = &scratch.resp_buf[..];
          parse_resp(lua, &mut slice, is_pcall)
       })
@@ -466,6 +473,8 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
          }
 
          crate::commands::execute(&str_parts, store, &mut scratch.resp_buf);
+
+         crate::handler::dispatch::record_mutation(store, &str_parts, &scratch.resp_buf);
 
          let mut slice = &scratch.resp_buf[..];
          parse_resp(lua, &mut slice, is_pcall)
@@ -727,6 +736,47 @@ pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
    }
 }
 
+/// Compiled scripts kept per worker before the cache starts over.
+const MAX_CACHED_SCRIPTS: usize = 4096;
+const HOOK_EVERY: u32 = 10_000;
+
+/// `FYRODB_SCRIPT_TIME_LIMIT_MS` (default 10 s, 0 = unlimited).
+fn time_limit() -> Option<std::time::Duration> {
+   static LIMIT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+   *LIMIT.get_or_init(|| {
+      let ms = std::env::var("FYRODB_SCRIPT_TIME_LIMIT_MS")
+         .ok()
+         .and_then(|v| v.parse::<u64>().ok())
+         .unwrap_or(10_000);
+      (ms > 0).then(|| std::time::Duration::from_millis(ms))
+   })
+}
+
+/// Count hooks slow the VM, so only scripts that can loop or recurse get one.
+fn may_run_long(source: &str) -> bool {
+   ["while", "for", "repeat", "goto", "function", "load"]
+      .iter()
+      .any(|word| source.contains(word))
+}
+
+fn arm_time_limit(lua: &Lua, limit: std::time::Duration) -> LuaResult<()> {
+   let deadline = std::time::Instant::now() + limit;
+   let every = LuaHookTriggers::new().every_nth_instruction(HOOK_EVERY);
+   lua.set_global_hook(every, move |lua, _| {
+      if std::time::Instant::now() < deadline {
+         return Ok(LuaVmState::Continue);
+      }
+      // From here every instruction fails, so a script can't hide in `pcall`.
+      let each = LuaHookTriggers::new().every_nth_instruction(1);
+      lua.set_global_hook(each, |_, _| Err(time_limit_error()))?;
+      Err(time_limit_error())
+   })
+}
+
+fn time_limit_error() -> LuaError {
+   LuaError::RuntimeError("script exceeded the time limit and was stopped; earlier writes are kept".into())
+}
+
 struct ScopeGuard;
 
 impl Drop for ScopeGuard {
@@ -769,16 +819,19 @@ fn eval_internal(
 ) -> bool {
    let _isolation = store.atomic_command_guard();
    LUA.with(|lua| {
-      // 1. Check epoch for SCRIPT FLUSH synchronization
+      // Clear cached bytecode only on store change or SCRIPT FLUSH.
       let store_epoch = store
          .script_epoch
          .load(std::sync::atomic::Ordering::Acquire);
-      if LOCAL_SCRIPT_EPOCH.get() != store_epoch {
+      if LOCAL_STORE_ID.get() != store.store_id || LOCAL_SCRIPT_EPOCH.get() != store_epoch {
          SCRIPTS_TABLE.with_borrow_mut(|opt| {
             if let Some(t) = opt {
                let _ = t.clear();
             }
          });
+         LOOPING.with_borrow_mut(|set| set.clear());
+         CACHED_SCRIPTS.set(0);
+         LOCAL_STORE_ID.set(store.store_id);
          LOCAL_SCRIPT_EPOCH.set(store_epoch);
       }
 
@@ -815,11 +868,22 @@ fn eval_internal(
                }
             };
 
+            if CACHED_SCRIPTS.get() >= MAX_CACHED_SCRIPTS {
+               let _ = scripts_table.clear();
+               LOOPING.with_borrow_mut(|set| set.clear());
+               CACHED_SCRIPTS.set(0);
+            }
+            let compile = |src: &str| {
+               if may_run_long(src) {
+                  LOOPING.with_borrow_mut(|set| set.insert(Box::from(sha1)));
+               }
+               lua.load(src).into_function()
+            };
             let compile_res = if let Some(src) = script {
                store.ensure_script_cached(sha1, src);
-               lua.load(src).into_function()
+               compile(src)
             } else {
-               match store.with_script(sha1, |src| lua.load(src).into_function()) {
+               match store.with_script(sha1, compile) {
                   Some(res) => res,
                   None => return false,
                }
@@ -828,6 +892,7 @@ fn eval_internal(
             match compile_res {
                Ok(f) => {
                   let _ = scripts_table.raw_set(sha1, f.clone());
+                  CACHED_SCRIPTS.set(CACHED_SCRIPTS.get() + 1);
                   f
                }
                Err(err) => {
@@ -879,7 +944,16 @@ fn eval_internal(
       }
 
       // Execute the precompiled function
-      let result: LuaResult<LuaValue> = func.call(());
+      let limit = time_limit()
+         .filter(|_| LOOPING.with_borrow(|set| !set.is_empty() && set.contains(sha1)));
+      let result: LuaResult<LuaValue> = match limit {
+         Some(limit) => {
+            let result = arm_time_limit(lua, limit).and_then(|_| func.call(()));
+            lua.remove_global_hook();
+            result
+         }
+         None => func.call(()),
+      };
 
       match result {
          Ok(val) => {

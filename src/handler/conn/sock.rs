@@ -48,14 +48,14 @@ impl<'a> Conn<'a> {
          {
             return false;
          }
-         // For large frames or pipelined bursts, continue draining non-blockingly.
+         if n < cap {
+            break;
+         }
+         // For large frames or full-buffer bursts, continue draining non-blockingly.
          if (self.parser.min_needed > 0 && self.parser.filled < self.parser.min_needed)
             || (n >= 8192 && self.parser.pending() < Self::MAX_READ_AHEAD)
          {
             continue;
-         }
-         if n < cap {
-            break;
          }
       }
 
@@ -70,7 +70,8 @@ impl<'a> Conn<'a> {
       if !self.process_buffered_inner::<true>() {
          return false;
       }
-      BATCH_SEND || self.do_write()
+      // Records owed to the AOF are settled once per loop pass, then replies go out.
+      BATCH_SEND || self.store.has_unsettled_records() || self.do_write()
    }
 
    /// Parse and execute commands in read buffer, pausing if parked and
@@ -189,25 +190,19 @@ impl<'a> Conn<'a> {
                   }
 
                   if id.is_queue() && is_coalescible_queue(raw, id) {
-                     match dispatch_queue_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_queue_run(self, raw);
+                     continue;
                   }
                   if id == CmdId::Publish && is_publish_run(raw) {
-                     match dispatch_publish_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_publish_run(self, raw);
+                     continue;
                   }
                   if id.is_write_run_candidate()
                      && is_write_run(raw)
                      && self.next_is_same_write(raw)
                   {
-                     match dispatch_write_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_write_run(self, raw);
+                     continue;
                   }
                }
                if self.store.cluster.enabled
@@ -264,6 +259,7 @@ impl<'a> Conn<'a> {
          return true;
       }
 
+      self.store.settle_records();
       loop {
          match self.stream.write(&self.parser.wbuf[self.write_offset..]) {
             Ok(0) => return false,
@@ -350,6 +346,13 @@ impl<'a> Conn<'a> {
          self.write_offset = 0;
       }
       true
+   }
+
+   /// False once the client has closed its side and has no reply coming.
+   pub fn in_use(&self) -> bool {
+      !self.peer_closed
+         || matches!(self.park, Some(park::Parked::Job))
+         || self.write_offset < self.parser.wbuf.len()
    }
 
    pub fn has_pending_write(&self) -> bool {

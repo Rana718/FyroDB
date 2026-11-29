@@ -1,5 +1,5 @@
 //! Priority work queue with leases, ACK, NACK, and expiry requeuing (`AI.TASK.*`).
-//! Composes `aitask:{b}:{ready,leased,data,meta,seq}` atomically under command guard.
+//! Composes `aitask:{b}:{ready,leased,data,meta,seq}` under that board's lock.
 
 use crate::storage::store::Store;
 use crate::storage::value::now_ms;
@@ -111,6 +111,7 @@ impl Store {
    }
 
    pub fn task_push(&self, board: &str, payload: &str, priority: i64, id: Option<&str>) -> Result<String, String> {
+      let _board = self.ai().lock_board(board);
       let data_k = k(board, "data");
       let meta_k = k(board, "meta");
       let ready_k = k(board, "ready");
@@ -171,6 +172,7 @@ impl Store {
       lease_ms: u64,
       count: usize,
    ) -> Result<Vec<ClaimedTask>, &'static str> {
+      let _board = self.ai().lock_board(board);
       let ready_k = k(board, "ready");
       let leased_k = k(board, "leased");
       let data_k = k(board, "data");
@@ -199,7 +201,7 @@ impl Store {
          });
       }
       if !out.is_empty() || requeued > 0 {
-         self.touch_board_keys(&[&ready_k, &leased_k, &data_k, &meta_k]);
+         self.touch_board_keys(&[&ready_k, &leased_k, &meta_k]);
       }
       Ok(out)
    }
@@ -223,6 +225,7 @@ impl Store {
 
    /// Completes a leased task and forgets it.
    pub fn task_ack(&self, board: &str, id: &str, consumer: Option<&str>) -> Result<bool, &'static str> {
+      let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let data_k = k(board, "data");
       let meta_k = k(board, "meta");
@@ -238,6 +241,7 @@ impl Store {
 
    /// Releases a leased task for immediate redelivery, keeping its place.
    pub fn task_nack(&self, board: &str, id: &str, consumer: Option<&str>) -> Result<bool, &'static str> {
+      let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let meta_k = k(board, "meta");
       let ready_k = k(board, "ready");
@@ -252,6 +256,7 @@ impl Store {
 
    /// Extends a lease to `now + lease_ms`.
    pub fn task_extend(&self, board: &str, id: &str, consumer: Option<&str>, lease_ms: u64) -> Result<bool, &'static str> {
+      let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let meta_k = k(board, "meta");
       let now = now_ms();

@@ -2,7 +2,7 @@ use crate::storage::{
    store::Store,
    value::{FyroDB, HashInner, ListInner, SetInner, SmallStr, StoreValue, now_ms},
 };
-use foldhash::{HashMap, HashMapExt};
+use foldhash::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::io::AsRawFd;
@@ -19,10 +19,11 @@ mod stream;
 
 use ext::*;
 use format::*;
+pub use index::{apply_indexes, encode_indexes};
 use index::*;
-pub use load::{decode_single_value, load, load_strict};
+pub use load::{decode_single_value, load, load_strict, restore, salvage};
 pub use meta::*;
-pub use save::{background_save_loop, encode_single_value, encode_string_value, save};
+pub use save::{background_save_loop, encode_single_value, encode_string_value, save, save_within};
 use stream::*;
 
 #[cfg(test)]

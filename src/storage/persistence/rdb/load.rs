@@ -1,14 +1,21 @@
 use super::*;
 
+/// Loads a snapshot; one that is damaged or cut short is an error, and what
+/// was read of it stays in the store.
 pub fn load(store: &Store, path: &str) -> io::Result<usize> {
-   load_with_policy(store, path, false)
+   load_checked(store, path, true)
 }
 
 pub fn load_strict(store: &Store, path: &str) -> io::Result<usize> {
-   load_with_policy(store, path, true)
+   load(store, path)
 }
 
-fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize> {
+/// Loads as many records as possible from a damaged snapshot.
+pub fn salvage(store: &Store, path: &str) -> io::Result<usize> {
+   load_checked(store, path, false)
+}
+
+fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
    if !Path::new(path).exists() {
       return Ok(0);
    }
@@ -40,6 +47,10 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
       ));
    }
 
+   if verify && version >= CRC_VERSION {
+      check_crc(path, file_len)?;
+   }
+
    let now = now_ms();
    let mut count = 0usize;
 
@@ -47,19 +58,22 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
       let type_byte = match read_u8(&mut r) {
          Ok(b) => b,
          Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            if strict {
-               return Err(io::Error::new(
-                  io::ErrorKind::InvalidData,
-                  "truncated RDB snapshot",
-               ));
-            }
-            eprintln!("[rdb] warning: truncated file, loaded {count} keys");
-            break;
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               "truncated RDB snapshot",
+            ));
          }
          Err(e) => return Err(e),
       };
 
       if type_byte == TYPE_EOF {
+         // Bytes after the end of an old file mean its version was damaged.
+         if verify && version < CRC_VERSION && read_u8(&mut r).is_ok() {
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               "RDB has bytes after its end",
+            ));
+         }
          break;
       }
 
@@ -134,34 +148,22 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          }
          TYPE_HASH => {
             let n = read_u32(&mut r)? as usize;
-            if n > 10_000_000 {
-               return Err(io::Error::new(
-                  io::ErrorKind::InvalidData,
-                  "hash field count too large",
-               ));
-            }
-            let mut h = HashMap::with_capacity(n.min(1024));
+            let mut h = HashInner::with_capacity(n.min(1024));
             for _ in 0..n {
                let field = read_string_bounded(&mut r)?;
                let val = read_bytes_bounded(&mut r)?;
-               h.insert(
+               h.insert_small(
                   SmallStr::from_bytes(field.into_bytes()),
                   SmallStr::from_bytes(val),
                );
             }
             StoreValue {
-               value: FyroDB::Hash(Box::new(HashInner::Full(Box::new(h)))),
+               value: FyroDB::Hash(Box::new(h)),
                expires_ms: ttl_ms,
             }
          }
          TYPE_LIST => {
             let n = read_u32(&mut r)? as usize;
-            if n > 10_000_000 {
-               return Err(io::Error::new(
-                  io::ErrorKind::InvalidData,
-                  "list length too large",
-               ));
-            }
             let mut l = ListInner::new();
             for _ in 0..n {
                l.push_back(&read_string_bounded(&mut r)?);
@@ -173,12 +175,6 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          }
          TYPE_SET => {
             let n = read_u32(&mut r)? as usize;
-            if n > 10_000_000 {
-               return Err(io::Error::new(
-                  io::ErrorKind::InvalidData,
-                  "set size too large",
-               ));
-            }
             StoreValue {
                value: FyroDB::Set(Box::new(read_set_members(&mut r, n)?)),
                expires_ms: ttl_ms,
@@ -186,12 +182,6 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          }
          TYPE_ZSET => {
             let n = read_u32(&mut r)? as usize;
-            if n > 10_000_000 {
-               return Err(io::Error::new(
-                  io::ErrorKind::InvalidData,
-                  "zset size too large",
-               ));
-            }
             let mut z = crate::storage::value::ZSetData::new();
             for _ in 0..n {
                let member = read_string_bounded(&mut r)?;
@@ -234,15 +224,20 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          }
       };
 
-      if store_value.expires_ms != 0 {
-         store.add_ttl();
-      }
-      after_load(store, &key, &store_value.value);
-      store.data.insert(key, store_value);
+      restore(store, &key, store_value);
       count += 1;
    }
 
    Ok(count)
+}
+
+/// Puts a persisted value into the keyspace.
+pub fn restore(store: &Store, key: &str, value: StoreValue) {
+   if value.expires_ms != 0 {
+      store.add_ttl();
+   }
+   after_load(store, key, &value.value);
+   store.data.insert_str(key, value);
 }
 
 fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner> {
@@ -279,14 +274,14 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
       TYPE_STRING => FyroDB::String(SmallStr::from_bytes(read_bytes_bounded(&mut reader)?)),
       TYPE_HASH => {
          let count = read_count_bounded(&mut reader)? as usize;
-         let mut map = HashMap::with_capacity(count.min(1024));
+         let mut map = HashInner::with_capacity(count.min(1024));
          for _ in 0..count {
-            map.insert(
+            map.insert_small(
                SmallStr::from_string(read_string_bounded(&mut reader)?),
                SmallStr::from_bytes(read_bytes_bounded(&mut reader)?),
             );
          }
-         FyroDB::Hash(Box::new(HashInner::Full(Box::new(map))))
+         FyroDB::Hash(Box::new(map))
       }
       TYPE_LIST => {
          let count = read_count_bounded(&mut reader)? as usize;

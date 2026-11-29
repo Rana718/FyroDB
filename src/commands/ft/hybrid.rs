@@ -114,25 +114,24 @@ pub(super) fn ft_hybrid(
       return resp::write_store_err(out, "ERR syntax error");
    };
 
-   let text_hits = parking_lot::Mutex::new(Vec::new());
-   let vec_hits = parking_lot::Mutex::new(None);
-   fyro_vector::pool::global().parallel(2, |leg| {
-      if leg == 0 {
-         *text_hits.lock() = lexical(store, &def, pq.filter.as_ref(), window);
-      } else {
-         *vec_hits.lock() = vector(
-            store,
-            &def,
-            field,
-            &vattrs,
-            &qv,
-            window,
-            ef.unwrap_or(window.max(10)),
-         );
+   let ef = ef.unwrap_or(window.max(10));
+   let by_vector = || vector(store, &def, field, &vattrs, &qv, window, ef);
+   let (text_hits, vec_hits) = match pq.filter.as_ref() {
+      None => (Vec::new(), by_vector()),
+      Some(cond) => {
+         let text_hits = parking_lot::Mutex::new(Vec::new());
+         let vec_hits = parking_lot::Mutex::new(None);
+         fyro_vector::pool::global().parallel(2, |leg| {
+            if leg == 0 {
+               *text_hits.lock() = lexical(store, &def, cond, window);
+            } else {
+               *vec_hits.lock() = by_vector();
+            }
+         });
+         (text_hits.into_inner(), vec_hits.into_inner())
       }
-   });
-   let text_hits = text_hits.into_inner();
-   let Some(vec_hits) = vec_hits.into_inner() else {
+   };
+   let Some(vec_hits) = vec_hits else {
       return resp::write_store_err(out, "ERR vector index is still building");
    };
 
@@ -180,7 +179,7 @@ pub(super) fn ft_hybrid(
    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
    let total = ranked.len();
    let s = opts.limit_offset.min(total);
-   let e = (s + opts.limit_num).min(total);
+   let e = s.saturating_add(opts.limit_num).min(total);
    let page = &ranked[s..e];
 
    let per_doc = 1 + usize::from(opts.with_scores) + usize::from(!opts.no_content);
@@ -211,15 +210,15 @@ pub(super) fn ft_hybrid(
 fn lexical(
    store: &Store,
    def: &Arc<crate::search::IndexDef>,
-   cond: Option<&crate::search::query::Cond>,
+   cond: &crate::search::query::Cond,
    window: usize,
 ) -> Vec<(String, f64)> {
-   let Some(cond) = cond else { return Vec::new() };
    if let Some(fi) = store.search_state().filter_index(store, def)
       && let Some(res) = fi.resolve(def, cond)
    {
       let ids: Vec<u32> = match res {
-         Resolved::All => (0..fi.doc_count() as u32).collect(),
+         // Every document scores the same, so the window is the first ids.
+         Resolved::All => (0..fi.doc_count().min(window) as u32).collect(),
          Resolved::Ids(ids) => ids,
       };
       let scores = fi

@@ -6,7 +6,7 @@ pub mod filter;
 mod ops;
 
 pub use engine::{
-   DEFAULT_EF_CONSTRUCTION, DEFAULT_EF_SEARCH, DEFAULT_M, Hit, QueryShape, VsetCore, VsetParams,
+   DEFAULT_EF_CONSTRUCTION, DEFAULT_EF_SEARCH, DEFAULT_M, QueryShape, VsetCore, VsetParams,
 };
 pub use filter::Filter;
 pub use ops::{QuerySource, VsetInfo};

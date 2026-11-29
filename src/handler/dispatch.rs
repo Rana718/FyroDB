@@ -1,3 +1,4 @@
+use crate::storage::store::Store;
 use crate::commands;
 use crate::pubsub::encode_sub_reply;
 use crate::utils::resp;
@@ -303,12 +304,19 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
 
 #[inline]
 fn capture_if_success(conn: &mut Conn, parts: &[&str], response_start: usize) {
-   if !conn.store.has_replication() {
+   record_mutation(conn.store, parts, &conn.parser.wbuf[response_start..]);
+}
+
+/// Hands the keys a command changed to the AOF and replicas, going by its reply.
+#[inline]
+pub(crate) fn record_mutation(store: &Store, parts: &[&str], reply: &[u8]) {
+   if !store.has_replication() || reply.starts_with(b"-") {
       return;
    }
-   let response = &conn.parser.wbuf[response_start..];
-   if !response.starts_with(b"-") && response != b"$-1\r\n" {
-      capture_command_mutation(conn, parts);
+   // `SET .. GET` and `GETSET` store a first value and still answer nil.
+   let old_value = || parts[0].eq_ignore_ascii_case("SET") || parts[0].eq_ignore_ascii_case("GETSET");
+   if reply != b"$-1\r\n" || old_value() {
+      capture_command_mutation(store, parts);
    }
 }
 
@@ -319,7 +327,7 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
    let first = command.first().map(|b| b.to_ascii_uppercase())?;
    match (command.len(), first) {
       (4, b'M') if command.eq_ignore_ascii_case(b"MSET") => return None,
-      (7, b'M') if command.eq_ignore_ascii_case(b"MSETNX") => return None,
+      (6, b'M') if command.eq_ignore_ascii_case(b"MSETNX") => return None,
       (6, b'R') if command.eq_ignore_ascii_case(b"RENAME") => return None,
       (8, b'R') if command.eq_ignore_ascii_case(b"RENAMENX") => return None,
       (5, b'S') if command.eq_ignore_ascii_case(b"SMOVE") => return None,
@@ -327,14 +335,17 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
       (9, b'R') if command.eq_ignore_ascii_case(b"RPOPLPUSH") => return None,
       (4, b'C') if command.eq_ignore_ascii_case(b"COPY") => return None,
       (5, b'B') if command.eq_ignore_ascii_case(b"BITOP") => return None,
-      (12, b'S') if command.eq_ignore_ascii_case(b"SUNIONSTORE") => return Some(1),
-      (12, b'S') if command.eq_ignore_ascii_case(b"SINTERSTORE") => return Some(1),
+      (11, b'S') if command.eq_ignore_ascii_case(b"SUNIONSTORE") => return Some(1),
+      (11, b'S') if command.eq_ignore_ascii_case(b"SINTERSTORE") => return Some(1),
       (10, b'S') if command.eq_ignore_ascii_case(b"SDIFFSTORE") => return Some(1),
-      (12, b'Z') if command.eq_ignore_ascii_case(b"ZUNIONSTORE") => return Some(1),
-      (12, b'Z') if command.eq_ignore_ascii_case(b"ZINTERSTORE") => return Some(1),
+      (11, b'Z') if command.eq_ignore_ascii_case(b"ZUNIONSTORE") => return Some(1),
+      (11, b'Z') if command.eq_ignore_ascii_case(b"ZINTERSTORE") => return Some(1),
       (10, b'Z') if command.eq_ignore_ascii_case(b"ZDIFFSTORE") => return Some(1),
+      (11, b'Z') if command.eq_ignore_ascii_case(b"ZRANGESTORE") => return Some(1),
       (7, b'P') if command.eq_ignore_ascii_case(b"PFMERGE") => return Some(1),
       (14, b'G') if command.eq_ignore_ascii_case(b"GEOSEARCHSTORE") => return Some(1),
+      (8, b'B') if command.eq_ignore_ascii_case(b"BITFIELD") => return Some(1),
+      (11, b'J') if command.eq_ignore_ascii_case(b"JSON.FORGET") => return Some(1),
       _ => {}
    }
    let is_mutation = match first {
@@ -344,7 +355,6 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
              3 if command.eq_ignore_ascii_case(b"SET")
          ) || command.eq_ignore_ascii_case(b"SETNX")
             || command.eq_ignore_ascii_case(b"SETEX")
-            || command.eq_ignore_ascii_case(b"PSETEX")
             || command.eq_ignore_ascii_case(b"SETRANGE")
             || command.eq_ignore_ascii_case(b"SETBIT")
             || command.eq_ignore_ascii_case(b"SADD")
@@ -364,7 +374,11 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
       }
       b'D' => command.eq_ignore_ascii_case(b"DECR") || command.eq_ignore_ascii_case(b"DECRBY"),
       b'A' => command.eq_ignore_ascii_case(b"APPEND"),
-      b'P' => command.eq_ignore_ascii_case(b"PERSIST") || command.eq_ignore_ascii_case(b"PFADD"),
+      b'P' => {
+         command.eq_ignore_ascii_case(b"PERSIST")
+            || command.eq_ignore_ascii_case(b"PFADD")
+            || command.eq_ignore_ascii_case(b"PSETEX")
+      }
       b'H' => {
          command.eq_ignore_ascii_case(b"HSET")
             || command.eq_ignore_ascii_case(b"HSETNX")
@@ -415,27 +429,27 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
    if is_mutation { Some(1) } else { None }
 }
 
-fn capture_command_mutation(conn: &mut Conn, parts: &[&str]) {
+fn capture_command_mutation(store: &Store, parts: &[&str]) {
    let Some(command) = parts.first() else { return };
    let command = command.as_bytes();
 
    if let Some(key_index) = mutation_key_index(command) {
       if let Some(key) = parts.get(key_index) {
-         conn.store.record_current_value(key);
+         store.record_current_value(key);
       }
       return;
    }
 
-   let capture = |conn: &Conn, index: usize| {
+   let capture = |index: usize| {
       if let Some(key) = parts.get(index) {
-         conn.store.record_current_value(key);
+         store.record_current_value(key);
       }
    };
 
    if let Some(spec) = crate::commands::registry::lookup(command) {
       if spec.capture {
          for index in spec.key_indices(&parts[1..]) {
-            capture(conn, index + 1);
+            capture(index + 1);
          }
       }
       return;
@@ -443,7 +457,7 @@ fn capture_command_mutation(conn: &mut Conn, parts: &[&str]) {
 
    if command.eq_ignore_ascii_case(b"MSET") || command.eq_ignore_ascii_case(b"MSETNX") {
       for index in (1..parts.len()).step_by(2) {
-         capture(conn, index);
+         capture(index);
       }
    } else if command.eq_ignore_ascii_case(b"RENAME")
       || command.eq_ignore_ascii_case(b"RENAMENX")
@@ -451,19 +465,23 @@ fn capture_command_mutation(conn: &mut Conn, parts: &[&str]) {
       || command.eq_ignore_ascii_case(b"LMOVE")
       || command.eq_ignore_ascii_case(b"RPOPLPUSH")
    {
-      capture(conn, 1);
-      capture(conn, 2);
+      capture(1);
+      capture(2);
    } else if command.eq_ignore_ascii_case(b"COPY")
       || command.eq_ignore_ascii_case(b"BITOP")
       || command.eq_ignore_ascii_case(b"XGROUP")
    {
-      capture(conn, 2);
+      capture(2);
+   } else if command.eq_ignore_ascii_case(b"SORT") {
+      if let Some(pos) = parts.iter().position(|p| p.eq_ignore_ascii_case("STORE")) {
+         capture(pos + 1);
+      }
    } else if command.eq_ignore_ascii_case(b"XREADGROUP")
       && let Some(pos) = parts.iter().position(|p| p.eq_ignore_ascii_case("STREAMS"))
    {
       let n = (parts.len() - pos - 1) / 2;
       for index in pos + 1..pos + 1 + n {
-         capture(conn, index);
+         capture(index);
       }
    }
 }

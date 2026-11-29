@@ -42,7 +42,7 @@ pub(super) fn ft_create(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
             let Some(count) = parts.get(i + 1).and_then(|c| c.parse::<usize>().ok()) else {
                return resp::write_store_err(out, "ERR bad STOPWORDS count");
             };
-            i += 2 + count;
+            i += 2 + count.min(parts.len());
          }
          "TEMPORARY" => i += 2,
          "SCHEMA" => {
@@ -74,9 +74,16 @@ pub(super) fn ft_create(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
          if let Some(def) = store.search_state().def_arc(name) {
             store.search_state().prefetch_build(store, &def);
          }
+         record_indexes(store);
          resp::write_ok(out)
       }
       Err(e) => resp::write_err(out, e),
+   }
+}
+
+fn record_indexes(store: &Store) {
+   if let Some(aof) = crate::storage::persistence::aof::get() {
+      aof.record_indexes(store);
    }
 }
 
@@ -189,7 +196,7 @@ pub(super) fn write_field_info(out: &mut Vec<u8>, f: &FieldDef) {
       resp::write_array_header(out, 0);
       return;
    }
-   resp::write_array_header(out, 8 + usize::from(f.sortable));
+   resp::write_array_header(out, 8);
    resp::write_bulk(out, "identifier");
    resp::write_bulk(out, &f.name);
    resp::write_bulk(out, "attribute");
@@ -220,6 +227,7 @@ pub(super) fn ft_dropindex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match store.search_state().drop_index(name) {
       Ok(()) => {
          rust_zmalloc::purge();
+         record_indexes(store);
          resp::write_ok(out)
       }
       Err(e) => resp::write_err(out, e),
@@ -236,7 +244,10 @@ pub(super) fn ft_alter(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let schema = &parts[add_pos + 1..];
    match parse_field_defs(schema) {
       Ok(fields) => match store.search_state().alter(name, fields) {
-         Ok(()) => resp::write_ok(out),
+         Ok(()) => {
+            record_indexes(store);
+            resp::write_ok(out)
+         }
          Err(e) => resp::write_err(out, e),
       },
       Err((e, _)) => resp::write_err(out, e),

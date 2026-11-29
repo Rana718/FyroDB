@@ -1,7 +1,8 @@
+use crate::commands::args::{ScanArgs, random_count, tri};
 use crate::storage::store::Store;
 use crate::storage::zset::ZAggregate;
 use crate::utils::resp;
-use crate::{parse_float, parse_int, store_ok, wt};
+use crate::{parse_int, parse_score, store_ok, wt};
 
 pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, rest @ ..] = parts else {
@@ -54,7 +55,7 @@ pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if n <= STACK_MEMBERS {
       let mut stack = [(0.0f64, ""); STACK_MEMBERS];
       for (j, &[s_str, m_str]) in score_members.as_chunks::<2>().0.iter().enumerate() {
-         let score = parse_float!(out, s_str);
+         let score = parse_score!(out, s_str);
          stack[j] = (score, m_str);
       }
       resp::write_integer(
@@ -64,7 +65,7 @@ pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    } else {
       let mut members = Vec::with_capacity(n);
       for &[s_str, m_str] in score_members.as_chunks::<2>().0 {
-         let score = parse_float!(out, s_str);
+         let score = parse_score!(out, s_str);
          members.push((score, m_str));
       }
       resp::write_integer(out, store_ok!(out, store.zadd(key, &members, opts)) as i64);
@@ -139,7 +140,7 @@ pub fn zincrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, incr, member] = parts else {
       return resp::write_wrong_args(out, "zincrby");
    };
-   let by = parse_float!(out, incr);
+   let by = parse_score!(out, incr);
    resp::write_float(out, store_ok!(out, store.zincrby(key, by, member)));
 }
 
@@ -266,7 +267,7 @@ pub fn zunionstore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zunionstore");
    };
    let numkeys = parse_int!(out, numkeys_str, usize);
-   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, out);
+   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, false, out);
    if keys.is_empty() {
       return;
    }
@@ -281,7 +282,7 @@ pub fn zinterstore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zinterstore");
    };
    let numkeys = parse_int!(out, numkeys_str, usize);
-   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, out);
+   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, false, out);
    if keys.is_empty() {
       return;
    }
@@ -295,11 +296,11 @@ pub fn zrandmember(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let (key, count, withscores, single) = match parts {
       [_, key] => (*key, 1i64, false, true),
       [_, key, cnt] => {
-         let c = parse_int!(out, cnt);
+         let c = tri!(out, random_count(cnt));
          (*key, c, false, false)
       }
       [_, key, cnt, ws] if ws.eq_ignore_ascii_case("WITHSCORES") => {
-         let c = parse_int!(out, cnt);
+         let c = tri!(out, random_count(cnt));
          (*key, c, true, false)
       }
       _ => return resp::write_wrong_args(out, "zrandmember"),
@@ -340,8 +341,13 @@ fn parse_score_bound(s: &str, default: f64) -> f64 {
 fn parse_store_args<'a>(
    rest: &'a [&'a str],
    numkeys: usize,
+   takes_scores: bool,
    out: &mut Vec<u8>,
 ) -> (Vec<&'a str>, Vec<f64>, ZAggregate) {
+   if numkeys == 0 {
+      resp::write_err(out, "at least 1 input key is needed");
+      return (vec![], vec![], ZAggregate::Sum);
+   }
    if rest.len() < numkeys {
       resp::write_wrong_args(out, "z*store");
       return (vec![], vec![], ZAggregate::Sum);
@@ -380,6 +386,8 @@ fn parse_store_args<'a>(
                return (vec![], vec![], ZAggregate::Sum);
             }
          };
+         i += 1;
+      } else if takes_scores && rest[i].eq_ignore_ascii_case("WITHSCORES") {
          i += 1;
       } else {
          resp::write_err(out, "syntax error");
@@ -455,7 +463,7 @@ pub fn zunion(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zunion");
    };
    let numkeys = parse_int!(out, numkeys_str, usize);
-   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, out);
+   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, true, out);
    if keys.is_empty() {
       return;
    }
@@ -472,7 +480,7 @@ pub fn zinter(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "zinter");
    };
    let numkeys = parse_int!(out, numkeys_str, usize);
-   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, out);
+   let (keys, weights, aggregate) = parse_store_args(rest, numkeys, true, out);
    if keys.is_empty() {
       return;
    }
@@ -485,52 +493,27 @@ pub fn zinter(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn zscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, key, cursor_str, rest @ ..] = parts else {
+   let [_, key, cursor, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zscan");
    };
-   let _cursor = parse_int!(out, cursor_str, usize);
-   let mut pattern: Option<&str> = None;
-   let mut i = 0;
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("MATCH") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         pattern = Some(rest[i]);
-      } else if rest[i].eq_ignore_ascii_case("COUNT") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let _ = parse_int!(out, rest[i], usize);
-      } else {
-         return resp::write_err(out, "syntax error");
-      }
-      i += 1;
-   }
-
-   let Some(e) = store.data.get_ref(key) else {
+   let args = tri!(out, ScanArgs::parse(cursor, rest));
+   let Some(e) = store.data.get_ref(key).filter(|e| !e.is_expired()) else {
       return resp::write_scan_cursor_header(out, "0", 0);
    };
-   if e.is_expired() {
-      return resp::write_scan_cursor_header(out, "0", 0);
-   }
-   match e.value.as_zset() {
-      Some(z) => {
-         let pairs: Vec<(&crate::storage::value::SmallStr, f64)> = z
-            .iter()
-            .map(|e| (&e.member, e.score))
-            .filter(|(m, _)| pattern.is_none_or(|p| crate::utils::util::glob_match(p, m.as_str())))
-            .collect();
-         resp::write_scan_cursor_header(out, "0", pairs.len() * 2);
-         for (m, s) in pairs {
-            resp::write_bulk(out, m);
-            resp::write_float(out, s);
+   let Some(zset) = e.value.as_zset() else {
+      return resp::write_wrong_type(out);
+   };
+   ScanArgs::reply(out, |out| {
+      let mut elements = 0;
+      let next = zset.scan(args.cursor, args.count, |member, score| {
+         if args.matches(member) {
+            member.write_resp(out);
+            resp::write_float(out, score);
+            elements += 2;
          }
-      }
-      None => resp::write_wrong_type(out),
-   }
+      });
+      (next, elements)
+   });
 }
 
 pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -545,9 +528,7 @@ pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       z.insert(*score, member.as_str());
    }
    let count = z.len();
-   store
-      .data
-      .insert_str(dst, crate::storage::value::StoreValue::zset(z));
+   store.store_collection(dst, crate::storage::value::StoreValue::zset(z));
    resp::write_integer(out, count as i64);
 }
 

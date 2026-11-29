@@ -4,26 +4,14 @@
 //! 0..i), so no temporary set is ever built; `LIMIT` stops early.
 
 use crate::storage::store::Store;
-use crate::storage::value::{SetInner, SetMemberRef, StoreValue};
-use crate::utils::int_format::write_i64_to;
+use crate::storage::value::{SetInner, StoreValue};
 
 type SetRef<'a> = customhash::ValueRef<'a, StoreValue>;
-
-#[inline]
-fn contains(set: &SetInner, member: SetMemberRef<'_>) -> bool {
-   match member {
-      SetMemberRef::String(s) => set.contains(s.as_str()),
-      SetMemberRef::Integer(n) => {
-         let mut buf = [0u8; 20];
-         set.contains(write_i64_to(&mut buf, n))
-      }
-   }
-}
 
 impl Store {
    /// Read guards for every key; absent or expired keys are empty sets.
    /// Type errors are reported before any counting, as Redis does.
-   fn set_refs(&self, keys: &[&str]) -> Result<Vec<Option<SetRef<'_>>>, &'static str> {
+   pub(super) fn set_refs(&self, keys: &[&str]) -> Result<Vec<Option<SetRef<'_>>>, &'static str> {
       keys
          .iter()
          .map(|k| match self.data.get_ref(k) {
@@ -44,7 +32,7 @@ impl Store {
       let mut count = 0usize;
       for (i, set) in sets.iter().enumerate() {
          for m in set.iter() {
-            if !sets[..i].iter().any(|earlier| contains(earlier, m)) {
+            if !sets[..i].iter().any(|earlier| earlier.contains_member(m)) {
                count += 1;
                if count >= cap {
                   return Ok(cap);
@@ -71,7 +59,7 @@ impl Store {
       let cap = if limit == 0 { usize::MAX } else { limit };
       let mut count = 0usize;
       for m in base.iter() {
-         if !others.iter().any(|o| contains(o, m)) {
+         if !others.iter().any(|o| o.contains_member(m)) {
             count += 1;
             if count >= cap {
                return Ok(cap);

@@ -785,9 +785,12 @@ pub fn validate_compiled(schema: &CompiledSchema, value: &Value) -> Result<(), V
       errors: Vec::new(),
       steps: 0,
    };
-   if ctx.check(schema.root, value, "", 0, true) {
+   if ctx.check(schema.root, value, "", 0, false) {
       Ok(())
    } else {
+      // Only a rejected document pays for error paths.
+      ctx.steps = 0;
+      ctx.check(schema.root, value, "", 0, true);
       if ctx.errors.is_empty() {
          ctx.errors.push("/: value does not match schema".into());
       }

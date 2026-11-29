@@ -10,7 +10,7 @@ impl Store {
    fn list_pop_n(&self, key: &str, left: bool, count: usize) -> Result<(Vec<String>, bool), &'static str> {
       let mut taken = Vec::new();
       let mut empty = false;
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Ok(());
          }
@@ -50,7 +50,7 @@ impl Store {
          }
       };
       loop {
-         let r = self.data.update_with(key, |val| {
+         let r = self.update_collection(key, |val| {
             if val.is_expired() {
                let mut l = ListInner::new();
                push(&mut l);

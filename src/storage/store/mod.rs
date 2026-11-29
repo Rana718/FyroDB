@@ -22,12 +22,16 @@ pub use memory::*;
 use ttl::TtlCounters;
 pub use watch::WatchedKey;
 
-// Per-thread script snapshot: (epoch, normalized sha1, script). Re-entrant
-// callers (nested EVAL) fall back to the shared map.
+/// Store id, script epoch, normalized sha1 and text of the last script.
+type LastScript = Option<(u64, u64, String, Arc<str>)>;
+
+// Re-entrant callers (nested EVAL) fall back to the shared map.
 thread_local! {
-   static SCRIPT_TL: std::cell::RefCell<Option<(u64, String, Arc<str>)>> =
+   static SCRIPT_TL: std::cell::RefCell<LastScript> =
       const { std::cell::RefCell::new(None) };
 }
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
    pub(crate) data: CustomMap<StoreValue>,
@@ -49,6 +53,7 @@ pub struct Store {
    cluster_meta_path: ArcSwapOption<String>,
    metrics: Box<ClusterMetrics>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
+   pub(crate) store_id: u64,
    pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, Arc<str>>>,
    pub(crate) script_epoch: std::sync::atomic::AtomicU64,
    isolation: isolation::Isolation,
@@ -128,6 +133,7 @@ impl Store {
          metrics: Box::new(ClusterMetrics::new()),
          blocking: Default::default(),
          dbcache_manager: OnceLock::new(),
+         store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
          script_cache: Default::default(),
          script_epoch: std::sync::atomic::AtomicU64::new(0),
          isolation: isolation::Isolation::new(workers),
@@ -160,14 +166,11 @@ impl Store {
             return;
          }
       }
-      // Invalidate per-thread snapshots so the next lookup repopulates.
-      self
-         .script_epoch
-         .fetch_add(1, std::sync::atomic::Ordering::Release);
       self
          .script_cache
          .write()
-         .insert(Arc::from(sha1), Arc::from(script));
+         .entry(Arc::from(sha1))
+         .or_insert_with(|| Arc::from(script));
    }
 
    pub fn with_script<R>(&self, sha1: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -178,7 +181,8 @@ impl Store {
       let fast = SCRIPT_TL.try_with(|cell| {
          let mut slot = cell.try_borrow_mut().ok()?;
          let epoch = self.script_epoch.load(std::sync::atomic::Ordering::Acquire);
-         if let Some((cached_epoch, key, script)) = slot.as_ref()
+         if let Some((cached_store, cached_epoch, key, script)) = slot.as_ref()
+            && *cached_store == self.store_id
             && *cached_epoch == epoch
             && key.as_str() == norm
          {
@@ -189,7 +193,7 @@ impl Store {
             let read = self.script_cache.read();
             read.get(norm).map(Arc::clone)?
          };
-         *slot = Some((epoch, norm.to_owned(), Arc::clone(&script)));
+         *slot = Some((self.store_id, epoch, norm.to_owned(), Arc::clone(&script)));
          Some((f.take().unwrap())(script.as_ref()))
       });
       if let Ok(Some(result)) = fast {
@@ -211,7 +215,8 @@ impl Store {
       SCRIPT_TL.with(|cell| {
          let mut slot = cell.borrow_mut();
          let epoch = self.script_epoch.load(std::sync::atomic::Ordering::Acquire);
-         if let Some((cached_epoch, key, _)) = slot.as_ref()
+         if let Some((cached_store, cached_epoch, key, _)) = slot.as_ref()
+            && *cached_store == self.store_id
             && *cached_epoch == epoch
             && key.as_str() == norm
          {
@@ -220,7 +225,7 @@ impl Store {
          let read = self.script_cache.read();
          let hit = read.contains_key(norm);
          if hit && let Some(script) = read.get(norm).map(Arc::clone) {
-            *slot = Some((epoch, norm.to_owned(), script));
+            *slot = Some((self.store_id, epoch, norm.to_owned(), script));
          }
          hit
       })

@@ -1,9 +1,21 @@
+//! HyperLogLog over string values: sparse `(register, rho)` triplets while
+//! small, then 16 KiB of dense registers.
+
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, SmallStr, StoreValue};
 
-const HLL_REGISTERS: usize = 16384;
-const HLL_HEADER: usize = 4;
-const HLL_ENCODED_LEN: usize = HLL_HEADER + HLL_REGISTERS;
+const REGISTERS: usize = 16384;
+const HEADER: usize = 4;
+const DENSE: &[u8; HEADER] = b"HLL\x01";
+const SPARSE: &[u8; HEADER] = b"HLL\x02";
+const DENSE_LEN: usize = HEADER + REGISTERS;
+/// `u16` register (little endian) then its rho, sorted by register.
+const TRIPLET: usize = 3;
+/// Past 3 KiB of triplets the dense form is faster and not much larger.
+const MAX_SPARSE_LEN: usize = HEADER + 1024 * TRIPLET;
+const MAX_RHO: u32 = 51;
+
+const ERR_NOT_HLL: &str = "WRONGTYPE Key is not a valid HyperLogLog string value.";
 
 #[derive(Clone)]
 pub struct HllData {
@@ -16,117 +28,39 @@ impl Default for HllData {
    }
 }
 
-const RECIP_2_POW: [f64; 64] = {
-   let mut table = [0.0f64; 64];
-   let mut i = 0;
-   let mut val = 1.0f64;
-   while i < 64 {
-      table[i] = val;
-      val *= 0.5f64;
-      i += 1;
-   }
-   table
-};
-
 impl HllData {
    pub fn new() -> Self {
       Self {
-         registers: vec![0u8; HLL_REGISTERS],
+         registers: vec![0u8; REGISTERS],
       }
    }
 
    pub fn add(&mut self, element: &[u8]) -> bool {
-      let hash = hll_hash(element);
-      let idx = (hash & 0x3FFF) as usize;
-      let w = hash >> 14;
-      let rho = leading_zeros_after(w) + 1;
-      if rho > self.registers[idx] {
-         self.registers[idx] = rho;
-         true
-      } else {
-         false
-      }
-   }
-
-   /// Register byte offset and rho value to mutate raw register buffer in place
-   /// without decoding the full 16 KB array into `HllData`.
-   #[inline]
-   fn add_target(element: &[u8]) -> (usize, u8) {
-      let hash = hll_hash(element);
-      let idx = (hash & 0x3FFF) as usize;
-      let w = hash >> 14;
-      (idx, leading_zeros_after(w) + 1)
-   }
-
-   /// Applies one element directly to a raw `HLL\x01`-prefixed register
-   /// buffer (as stored in a value). Returns true if a register changed.
-   #[inline]
-   fn add_in_place(buf: &mut [u8], element: &[u8]) -> bool {
-      let (idx, rho) = Self::add_target(element);
-      let reg = &mut buf[HLL_HEADER + idx];
-      if rho > *reg {
-         *reg = rho;
-         true
-      } else {
-         false
-      }
+      let (idx, rho) = target(element);
+      raise(&mut self.registers[idx], rho)
    }
 
    pub fn count(&self) -> u64 {
-      let mut sum0 = 0.0f64;
-      let mut sum1 = 0.0f64;
-      let mut sum2 = 0.0f64;
-      let mut sum3 = 0.0f64;
-      let mut zeros = 0u32;
-      #[allow(clippy::chunks_exact_to_as_chunks)]
-      let chunks = self.registers.chunks_exact(4);
-      for chunk in chunks {
-         sum0 += RECIP_2_POW[(chunk[0] as usize).min(63)];
-         sum1 += RECIP_2_POW[(chunk[1] as usize).min(63)];
-         sum2 += RECIP_2_POW[(chunk[2] as usize).min(63)];
-         sum3 += RECIP_2_POW[(chunk[3] as usize).min(63)];
-         zeros += (chunk[0] == 0) as u32
-            + (chunk[1] == 0) as u32
-            + (chunk[2] == 0) as u32
-            + (chunk[3] == 0) as u32;
-      }
-      let sum = (sum0 + sum1) + (sum2 + sum3);
-      let m = HLL_REGISTERS as f64;
-      let alpha = 0.7213 / (1.0 + 1.079 / m);
-      let raw = alpha * m * m / sum;
-
-      let estimate = if raw <= 2.5 * m && zeros > 0 {
-         m * (m / zeros as f64).ln()
-      } else {
-         raw
-      };
-
-      estimate.round() as u64
+      count_dense(&self.registers)
    }
 
    pub fn merge(&mut self, other: &HllData) {
-      #[cfg(target_arch = "x86_64")]
-      {
-         if std::is_x86_feature_detected!("avx2") {
-            unsafe {
-               use std::arch::x86_64::{_mm256_loadu_si256, _mm256_max_epu8, _mm256_storeu_si256};
-               let dst = self.registers.as_mut_ptr();
-               let src = other.registers.as_ptr();
-               for i in (0..HLL_REGISTERS).step_by(32) {
-                  let v1 = _mm256_loadu_si256(dst.add(i).cast());
-                  let v2 = _mm256_loadu_si256(src.add(i).cast());
-                  let max = _mm256_max_epu8(v1, v2);
-                  _mm256_storeu_si256(dst.add(i).cast(), max);
-               }
-               return;
-            }
-         }
-      }
-      for i in 0..HLL_REGISTERS {
-         if other.registers[i] > self.registers[i] {
-            self.registers[i] = other.registers[i];
-         }
-      }
+      merge_dense(&mut self.registers, &other.registers);
+   }
+}
+
+#[inline]
+fn raise(register: &mut u8, rho: u8) -> bool {
+   let higher = rho > *register;
+   if higher {
+      *register = rho;
+   }
+   higher
+}
+
+fn merge_dense(into: &mut [u8], from: &[u8]) {
+   for (a, &b) in into.iter_mut().zip(from) {
+      *a = (*a).max(b);
    }
 }
 
@@ -144,190 +78,319 @@ fn hll_hash(data: &[u8]) -> u64 {
    h
 }
 
+/// Register index and rho of an element.
+#[inline]
+fn target(element: &[u8]) -> (usize, u8) {
+   let hash = hll_hash(element);
+   let zeros = (hash >> 14).trailing_zeros().min(MAX_RHO - 1);
+   ((hash & 0x3FFF) as usize, zeros as u8 + 1)
+}
+
+/// `(Σ 2^-rho over nonzero registers, zero registers)`, summed exactly as integers.
 #[inline(always)]
-fn leading_zeros_after(w: u64) -> u8 {
-   if w == 0 {
-      50
+fn harmonic(registers: &[u8]) -> (f64, usize) {
+   let mut sum = 0.0;
+   let mut zeros = 0usize;
+   // 4096 terms of at most 2^50 fit a u64.
+   for block in registers.chunks(4096) {
+      let (mut scaled, mut empty) = (0u64, 0u64);
+      for &rho in block {
+         let set = u64::from(rho != 0);
+         scaled += (set << MAX_RHO) >> u32::from(rho).min(63);
+         empty += 1 - set;
+      }
+      sum += scaled as f64;
+      zeros += empty as usize;
+   }
+   (sum / (1u64 << MAX_RHO) as f64, zeros)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn harmonic_avx2(registers: &[u8]) -> (f64, usize) {
+   harmonic(registers)
+}
+
+fn estimate(sum: f64, zeros: usize) -> u64 {
+   let m = REGISTERS as f64;
+   let alpha = 0.7213 / (1.0 + 1.079 / m);
+   let raw = alpha * m * m / (sum + zeros as f64);
+   let estimate = if raw <= 2.5 * m && zeros > 0 {
+      m * (m / zeros as f64).ln()
    } else {
-      (w.trailing_zeros() as u8).min(50)
+      raw
+   };
+   estimate.round() as u64
+}
+
+fn count_dense(registers: &[u8]) -> u64 {
+   #[cfg(target_arch = "x86_64")]
+   if std::is_x86_feature_detected!("avx2") {
+      // SAFETY: the feature was just detected.
+      let (sum, zeros) = unsafe { harmonic_avx2(registers) };
+      return estimate(sum, zeros);
+   }
+   let (sum, zeros) = harmonic(registers);
+   estimate(sum, zeros)
+}
+
+fn triplets(sparse: &[u8]) -> impl Iterator<Item = (usize, u8)> {
+   let (triplets, _) = sparse[HEADER..].as_chunks::<TRIPLET>();
+   triplets
+      .iter()
+      .map(|&[low, high, rank]| (u16::from_le_bytes([low, high]) as usize, rank))
+}
+
+/// A stored value's bytes, once they are known to be a well-formed HLL.
+enum View<'a> {
+   Dense(&'a [u8]),
+   Sparse(&'a [u8]),
+}
+
+impl<'a> View<'a> {
+   fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
+      if bytes.len() == DENSE_LEN && bytes.starts_with(DENSE) {
+         return Ok(Self::Dense(&bytes[HEADER..]));
+      }
+      let sparse = bytes.starts_with(SPARSE)
+         && bytes.len() <= MAX_SPARSE_LEN
+         && (bytes.len() - HEADER).is_multiple_of(TRIPLET)
+         && triplets(bytes).all(|(register, _)| register < REGISTERS);
+      if sparse { Ok(Self::Sparse(bytes)) } else { Err(ERR_NOT_HLL) }
+   }
+
+   fn count(&self) -> u64 {
+      match self {
+         Self::Dense(registers) => count_dense(registers),
+         Self::Sparse(bytes) => {
+            let mut zeros = REGISTERS;
+            let mut sum = 0.0;
+            for (_, rho) in triplets(bytes) {
+               zeros -= 1;
+               sum += 0.5f64.powi(i32::from(rho));
+            }
+            estimate(sum, zeros)
+         }
+      }
+   }
+
+   fn merge_into(&self, registers: &mut [u8]) {
+      match self {
+         Self::Dense(from) => merge_dense(registers, from),
+         Self::Sparse(bytes) => {
+            for (register, rho) in triplets(bytes) {
+               raise(&mut registers[register], rho);
+            }
+         }
+      }
    }
 }
 
-impl Store {
-   pub fn pfadd(&self, key: &str, elements: &[&str]) -> Result<bool, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            let mut hll = HllData::new();
-            let mut changed = false;
-            for elem in elements {
-               if hll.add(elem.as_bytes()) {
-                  changed = true;
-               }
-            }
-            let encoded = encode_hll(&hll);
-            val.value = FyroDB::String(encoded);
-            val.expires_ms = 0;
-            return Ok(changed);
-         }
-         match val.value.as_string_mut() {
-            Some(s) => {
-               // Mutate registers in-place: avoids 16 KB alloc + re-encode on every PFADD.
-               if is_hll_buffer(s.as_bytes()) {
-                  let buf = s.as_bytes_mut();
-                  let mut changed = false;
-                  for elem in elements {
-                     if HllData::add_in_place(buf, elem.as_bytes()) {
-                        changed = true;
-                     }
-                  }
-                  return Ok(changed);
-               }
-               // Legacy / malformed buffer: fall back to decode + re-encode.
-               let mut hll = decode_hll(s.as_bytes());
-               let mut changed = false;
-               for elem in elements {
-                  if hll.add(elem.as_bytes()) {
-                     changed = true;
-                  }
-               }
-               if changed {
-                  *s = encode_hll(&hll);
-               }
-               Ok(changed)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
+fn empty() -> SmallStr {
+   SmallStr::from_slice(SPARSE)
+}
 
-      match result {
-         Some(r) => r,
-         None => {
-            let mut hll = HllData::new();
-            let mut changed = false;
-            for elem in elements {
-               if hll.add(elem.as_bytes()) {
-                  changed = true;
-               }
+fn dense(registers: &[u8]) -> SmallStr {
+   let mut out = Vec::with_capacity(DENSE_LEN);
+   out.extend_from_slice(DENSE);
+   out.extend_from_slice(registers);
+   SmallStr::from_bytes(out)
+}
+
+/// The smallest form holding `registers`.
+fn encode(registers: &[u8]) -> SmallStr {
+   let used = registers.iter().filter(|&&rho| rho != 0).count();
+   if HEADER + used * TRIPLET > MAX_SPARSE_LEN {
+      return dense(registers);
+   }
+   let mut out = Vec::with_capacity(HEADER + used * TRIPLET);
+   out.extend_from_slice(SPARSE);
+   for (register, &rho) in registers.iter().enumerate().filter(|(_, rho)| **rho != 0) {
+      out.extend_from_slice(&(register as u16).to_le_bytes());
+      out.push(rho);
+   }
+   SmallStr::from_bytes(out)
+}
+
+/// Adds one element to a stored HLL, growing it to the dense form when due.
+fn add_to(value: &mut SmallStr, element: &[u8]) -> bool {
+   let (register, rho) = target(element);
+   if value.as_bytes().starts_with(DENSE) {
+      return raise(&mut value.as_bytes_mut()[HEADER + register], rho);
+   }
+   let bytes = value.as_bytes();
+   let (mut lo, mut hi) = (0, (bytes.len() - HEADER) / TRIPLET);
+   while lo < hi {
+      let mid = (lo + hi) / 2;
+      let at = HEADER + mid * TRIPLET;
+      if (u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize) < register {
+         lo = mid + 1;
+      } else {
+         hi = mid;
+      }
+   }
+   let at = HEADER + lo * TRIPLET;
+   let present = bytes
+      .get(at..at + 2)
+      .is_some_and(|r| u16::from_le_bytes([r[0], r[1]]) as usize == register);
+   if present {
+      return raise(&mut value.as_bytes_mut()[at + 2], rho);
+   }
+   if bytes.len() + TRIPLET > MAX_SPARSE_LEN {
+      let mut registers = vec![0u8; REGISTERS];
+      for (register, rho) in triplets(bytes) {
+         registers[register] = rho;
+      }
+      registers[register] = rho;
+      *value = dense(&registers);
+      return true;
+   }
+   let old_len = bytes.len();
+   value.push_bytes(&[0; TRIPLET]);
+   let bytes = value.as_bytes_mut();
+   bytes.copy_within(at..old_len, at + TRIPLET);
+   bytes[at..at + 2].copy_from_slice(&(register as u16).to_le_bytes());
+   bytes[at + 2] = rho;
+   true
+}
+
+impl Store {
+   /// Runs `f` on the HLL at `key`, creating an empty one when absent.
+   fn hll_update<R>(
+      &self,
+      key: &str,
+      mut f: impl FnMut(&mut SmallStr) -> R,
+   ) -> Result<R, &'static str> {
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |val| {
+            if val.is_expired() {
+               had_ttl = val.expires_ms != 0;
+               *val = StoreValue::string_small(empty());
             }
-            let encoded = encode_hll(&hll);
-            self.data.insert_str(key, StoreValue::string_small(encoded));
-            Ok(changed)
+            let FyroDB::String(s) = &mut val.value else {
+               return Err("WRONGTYPE");
+            };
+            View::parse(s.as_bytes())?;
+            Ok(f(s))
+         });
+         if had_ttl {
+            self.sub_ttl();
+         }
+         if let Some(result) = result {
+            return result;
+         }
+         let mut fresh = empty();
+         let out = f(&mut fresh);
+         if self.data.insert_if_absent_str(key, StoreValue::string_small(fresh)) {
+            return Ok(out);
          }
       }
+   }
+
+   pub fn pfadd(&self, key: &str, elements: &[&str]) -> Result<bool, &'static str> {
+      let created = elements.is_empty() && !self.exists(key);
+      let changed = self.hll_update(key, |hll| {
+         elements.iter().fold(false, |changed, e| add_to(hll, e.as_bytes()) | changed)
+      })?;
+      Ok(changed || created)
    }
 
    // A later duplicate of an element added earlier in the same run still reports 0.
    pub fn pfadd_run(&self, key: &str, elements: &[&str]) -> Result<Vec<bool>, &'static str> {
-      let apply = |buf: &mut [u8]| -> Vec<bool> {
-         let mut flags = Vec::with_capacity(elements.len());
-         for elem in elements {
-            flags.push(HllData::add_in_place(buf, elem.as_bytes()));
-         }
-         flags
-      };
+      self.hll_update(key, |hll| elements.iter().map(|e| add_to(hll, e.as_bytes())).collect())
+   }
 
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            let mut encoded = encode_hll(&HllData::new()).into_bytes();
-            let flags = apply(&mut encoded);
-            val.value = FyroDB::String(SmallStr::from_string(unsafe {
-               String::from_utf8_unchecked(encoded)
-            }));
-            val.expires_ms = 0;
-            return Ok(flags);
+   fn with_hll<R>(
+      &self,
+      key: &str,
+      f: impl FnOnce(View<'_>) -> R,
+   ) -> Result<Option<R>, &'static str> {
+      match self.data.get_ref(key) {
+         Some(e) if !e.is_expired() => {
+            let s = e.value.as_string().ok_or("WRONGTYPE")?;
+            View::parse(s.as_bytes()).map(|view| Some(f(view)))
          }
-         match val.value.as_string_mut() {
-            Some(s) => {
-               if is_hll_buffer(s.as_bytes()) {
-                  Ok(apply(s.as_bytes_mut()))
-               } else {
-                  // Legacy/malformed: normalize to a fresh buffer, then apply.
-                  let mut encoded = encode_hll(&decode_hll(s.as_bytes())).into_bytes();
-                  let flags = apply(&mut encoded);
-                  *s = SmallStr::from_string(unsafe { String::from_utf8_unchecked(encoded) });
-                  Ok(flags)
-               }
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut encoded = encode_hll(&HllData::new()).into_bytes();
-            let flags = apply(&mut encoded);
-            self
-               .data
-               .insert_str(key, StoreValue::string_small(SmallStr::from_bytes(encoded)));
-            Ok(flags)
-         }
+         _ => Ok(None),
       }
    }
 
-   fn merge_hll_keys(&self, keys: &[&str]) -> Result<HllData, &'static str> {
-      let mut merged = HllData::new();
-      for &k in keys {
-         match self.data.get_ref(k) {
-            None => {}
-            Some(e) if e.is_expired() => {}
-            Some(e) => match e.value.as_string() {
-               Some(s) => {
-                  let hll = decode_hll(s.as_bytes());
-                  merged.merge(&hll);
-               }
-               None => return Err("WRONGTYPE"),
-            },
-         }
+   fn merged_registers(&self, keys: &[&str]) -> Result<Vec<u8>, &'static str> {
+      let mut registers = vec![0u8; REGISTERS];
+      for key in keys {
+         self.with_hll(key, |view| view.merge_into(&mut registers))?;
       }
-      Ok(merged)
+      Ok(registers)
    }
 
    pub fn pfcount(&self, keys: &[&str]) -> Result<u64, &'static str> {
-      if keys.len() == 1 {
-         match self.data.get_ref(keys[0]) {
-            None => Ok(0),
-            Some(e) if e.is_expired() => Ok(0),
-            Some(e) => match e.value.as_string() {
-               Some(s) => Ok(decode_hll(s.as_bytes()).count()),
-               None => Err("WRONGTYPE"),
-            },
-         }
-      } else {
-         Ok(self.merge_hll_keys(keys)?.count())
+      match keys {
+         [key] => Ok(self.with_hll(key, |view| view.count())?.unwrap_or(0)),
+         _ => Ok(count_dense(&self.merged_registers(keys)?)),
       }
    }
 
+   /// Merges `sources` into `dest`, which keeps what it already counted.
    pub fn pfmerge(&self, dest: &str, sources: &[&str]) -> Result<(), &'static str> {
-      let merged = self.merge_hll_keys(sources)?;
-      let encoded = encode_hll(&merged);
-      self
-         .data
-         .insert_str(dest, StoreValue::string_small(encoded));
-      Ok(())
+      let merged = self.merged_registers(sources)?;
+      self.hll_update(dest, |hll| {
+         let mut registers = merged.clone();
+         if let Ok(view) = View::parse(hll.as_bytes()) {
+            view.merge_into(&mut registers);
+         }
+         *hll = encode(&registers);
+      })
    }
 }
 
-fn encode_hll(hll: &HllData) -> SmallStr {
-   let mut out = Vec::with_capacity(HLL_ENCODED_LEN);
-   out.extend_from_slice(b"HLL\x01");
-   out.extend_from_slice(&hll.registers);
-   SmallStr::from_bytes(out)
-}
+#[cfg(test)]
+mod tests {
+   use super::*;
 
-/// True when `data` is a well-formed `HLL\x01` register buffer that can be
-/// mutated in place (correct magic and exact length).
-#[inline]
-fn is_hll_buffer(data: &[u8]) -> bool {
-   data.len() == HLL_ENCODED_LEN && &data[..HLL_HEADER] == b"HLL\x01"
-}
+   /// The sequential table sum the estimator used before.
+   fn reference(registers: &[u8]) -> u64 {
+      let zeros = registers.iter().filter(|&&r| r == 0).count();
+      let sum: f64 = registers.iter().filter(|&&r| r != 0).map(|&r| 0.5f64.powi(r as i32)).sum();
+      estimate(sum, zeros)
+   }
 
-fn decode_hll(data: &[u8]) -> HllData {
-   if data.len() >= HLL_ENCODED_LEN && &data[..HLL_HEADER] == b"HLL\x01" {
-      HllData {
-         registers: data[HLL_HEADER..HLL_ENCODED_LEN].to_vec(),
+   #[test]
+   fn sparse_and_dense_agree_with_a_plain_register_array_at_every_size() {
+      let mut value = empty();
+      let mut plain = HllData::new();
+      for i in 0..60_000u32 {
+         let element = format!("e{}", i.wrapping_mul(2_654_435_761) % 40_000);
+         assert_eq!(add_to(&mut value, element.as_bytes()), plain.add(element.as_bytes()), "{i}");
+         if i < 2_000 || i % 5_000 == 0 {
+            let view = View::parse(value.as_bytes()).unwrap();
+            assert_eq!(view.count(), plain.count(), "{i}");
+            assert_eq!(plain.count(), reference(&plain.registers));
+            let mut merged = vec![0; REGISTERS];
+            view.merge_into(&mut merged);
+            assert_eq!(merged, plain.registers);
+         }
       }
-   } else {
-      HllData::new()
+      assert_eq!(value.len(), DENSE_LEN);
+   }
+
+   #[test]
+   fn extreme_registers_do_not_overflow_the_sum() {
+      for rho in [1u8, 51, 63, 255] {
+         let registers = vec![rho; REGISTERS];
+         let (sum, zeros) = harmonic(&registers);
+         assert_eq!(zeros, 0);
+         if rho <= 51 {
+            assert_eq!(sum, REGISTERS as f64 * 0.5f64.powi(rho as i32));
+         }
+         count_dense(&registers);
+      }
+   }
+
+   #[test]
+   fn one_element_costs_bytes_not_sixteen_kilobytes() {
+      let mut value = empty();
+      add_to(&mut value, b"only_one");
+      assert_eq!(value.len(), 7);
+      assert!(value.is_inline());
    }
 }

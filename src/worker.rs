@@ -68,6 +68,8 @@ fn worker_loop<const BATCH_SEND: bool>(
 ) {
    // One map-admission writer stripe per worker; see customhash::access.
    customhash::bind_thread_stripe(worker_index);
+   crate::storage::persistence::aof::commit_with_replies();
+   Store::defer_bulky_records(true);
    let mut listener = make_listener(port, bind, worker_index);
 
    let mut poll = Poll::new().unwrap();
@@ -105,11 +107,14 @@ fn worker_loop<const BATCH_SEND: bool>(
    const IDLE_COLLECT_MS: u64 = 1_000;
    // Millisecond deadline (process clock), pushed back on every busy pass.
    let mut collect_due_ms: Option<u64> = None;
+   // Connections wait to be accepted; kept set while accepting fails.
+   let mut accept_due = false;
    #[cfg(feature = "io-uring")]
    let mut sent: Vec<(u64, i32)> = Vec::new();
 
    loop {
       if SHUTDOWN.load(Ordering::Acquire) {
+         store.settle_records();
          for conn in conns.iter_mut().flatten() {
             let _ = conn.do_write();
          }
@@ -146,6 +151,10 @@ fn worker_loop<const BATCH_SEND: bool>(
          );
          timeout = Some(timeout.map_or(until, |t| t.min(until)));
       }
+      if accept_due {
+         const RETRY_ACCEPT: std::time::Duration = std::time::Duration::from_millis(50);
+         timeout = Some(timeout.map_or(RETRY_ACCEPT, |t| t.min(RETRY_ACCEPT)));
+      }
       let poll_res = poll.poll(&mut events, timeout);
 
       match poll_res {
@@ -168,53 +177,7 @@ fn worker_loop<const BATCH_SEND: bool>(
 
       for event in events.iter() {
          match event.token() {
-            // Edge-triggered accept loop must drain until WouldBlock.
-            LISTENER_TOKEN => loop {
-               match listener.accept() {
-                  Ok(mut stream) => {
-                     let current = store.connected_clients();
-                     let max = MAX_CLIENTS.load(Ordering::Relaxed);
-                     if current >= max {
-                        let _ = std::io::Write::write_all(
-                           &mut stream,
-                           b"-ERR max number of clients reached\r\n",
-                        );
-                        drop(stream);
-                        continue;
-                     }
-
-                     match stream {
-                        Stream::Tcp(ref tcp) => {
-                           let sock_ref = socket2::SockRef::from(tcp);
-                           let _ = sock_ref.set_tcp_nodelay(true);
-                           // See `socket_buffer_bytes` for the default and override.
-                           if let Some(bytes) = socket_buffer_bytes() {
-                              let _ = sock_ref.set_send_buffer_size(bytes);
-                              let _ = sock_ref.set_recv_buffer_size(bytes);
-                           }
-                        }
-                        #[cfg(feature = "unix-sockets")]
-                        Stream::Unix(_) => {}
-                     }
-                     let id = alloc_slot(&mut free, &mut next_token, &mut conns);
-                     poll
-                        .registry()
-                        .register(&mut stream, Token(id), Interest::READABLE)
-                        .unwrap();
-                     conns[id] = Some(Conn::new(
-                        stream,
-                        store,
-                        pubsub,
-                        id,
-                        &notifier,
-                        auth,
-                        worker_index,
-                     ));
-                  }
-                  Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                  Err(_) => break,
-               }
-            },
+            LISTENER_TOKEN => accept_due = true,
 
             WAKER_TOKEN => {
                if notifier.take_fanout_overflow() {
@@ -281,8 +244,11 @@ fn worker_loop<const BATCH_SEND: bool>(
             token => {
                let id = token.0;
                if let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) {
+                  // The last bytes may carry the close, which is not signalled again.
+                  conn.peer_closed |= event.is_read_closed();
                   let close = (event.is_readable() && !conn.do_read_with::<BATCH_SEND>())
-                     || (event.is_writable() && !conn.do_write());
+                     || (event.is_writable() && !conn.do_write())
+                     || !conn.in_use();
                   if !close {
                      let wants_writable = conn.has_pending_write();
                      if wants_writable {
@@ -293,6 +259,71 @@ fn worker_loop<const BATCH_SEND: bool>(
                   } else {
                      close_conn(&mut conns, &mut poll, &mut free, id);
                   }
+               }
+            }
+         }
+      }
+
+      if std::mem::take(&mut accept_due) {
+         loop {
+            match listener.accept() {
+               Ok(mut stream) => {
+                  let current = store.connected_clients();
+                  let max = MAX_CLIENTS.load(Ordering::Relaxed);
+                  if current >= max {
+                     let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"-ERR max number of clients reached\r\n",
+                     );
+                     drop(stream);
+                     continue;
+                  }
+
+                  match stream {
+                     Stream::Tcp(ref tcp) => {
+                        let sock_ref = socket2::SockRef::from(tcp);
+                        let _ = sock_ref.set_tcp_nodelay(true);
+                        // See `socket_buffer_bytes` for the default and override.
+                        if let Some(bytes) = socket_buffer_bytes() {
+                           let _ = sock_ref.set_send_buffer_size(bytes);
+                           let _ = sock_ref.set_recv_buffer_size(bytes);
+                        }
+                     }
+                     #[cfg(feature = "unix-sockets")]
+                     Stream::Unix(_) => {}
+                  }
+                  let id = alloc_slot(&mut free, &mut next_token, &mut conns);
+                  let registered = poll
+                     .registry()
+                     .register(&mut stream, Token(id), Interest::READABLE);
+                  if registered.is_err() {
+                     free.push(id);
+                     continue;
+                  }
+                  conns[id] = Some(Conn::new(
+                     stream,
+                     store,
+                     pubsub,
+                     id,
+                     &notifier,
+                     auth,
+                     worker_index,
+                  ));
+               }
+               Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+               // The client gave up, or a signal came: the queue may hold more.
+               Err(ref e)
+                  if matches!(
+                     e.kind(),
+                     std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                  ) =>
+               {
+                  continue;
+               }
+               // Out of descriptors or memory; a full queue signals nothing more.
+               Err(_) => {
+                  accept_due = true;
+                  break;
                }
             }
          }
@@ -314,6 +345,7 @@ fn worker_loop<const BATCH_SEND: bool>(
          }
       }
 
+      store.settle_records();
       store.write_replication_journal();
       crate::storage::persistence::aof::flush_local();
       if dirty.len() == 2 {
@@ -327,7 +359,7 @@ fn worker_loop<const BATCH_SEND: bool>(
          dirty.dedup();
       }
       #[cfg(feature = "io-uring")]
-      if BATCH_SEND && let Some(ring) = send_ring.as_mut() {
+      let used_ring = if BATCH_SEND && let Some(ring) = send_ring.as_mut() {
          sent.clear();
          sub_dirty.sort_unstable();
          sub_dirty.dedup();
@@ -362,35 +394,32 @@ fn worker_loop<const BATCH_SEND: bool>(
             let keep = conns
                .get_mut(id)
                .and_then(|s| s.as_mut())
-               .is_some_and(|conn| conn.finish_send(res));
+               .is_some_and(|conn| conn.finish_send(res) && conn.in_use());
             if !keep {
                close_conn(&mut conns, &mut poll, &mut free, id);
             } else {
                sync_write_interest(&mut conns, &mut poll, id);
             }
          }
-         dirty.retain(|&id| {
-            conns
-               .get(id)
-               .and_then(|s| s.as_ref())
-               .is_some_and(|c| c.has_pending_write())
-         });
-         sub_dirty.retain(|&id| {
-            conns
-               .get(id)
-               .and_then(|s| s.as_ref())
-               .is_some_and(|c| c.has_pending_write())
-         });
-      }
-      for id in dirty.drain(..) {
-         let close = match conns.get_mut(id).and_then(|s| s.as_mut()) {
-            Some(conn) => !conn.do_write(),
-            None => continue,
-         };
-         if close {
-            close_conn(&mut conns, &mut poll, &mut free, id);
-         } else {
-            sync_write_interest(&mut conns, &mut poll, id);
+         dirty.clear();
+         sub_dirty.clear();
+         true
+      } else {
+         false
+      };
+      #[cfg(not(feature = "io-uring"))]
+      let used_ring = false;
+      if !used_ring {
+         for id in dirty.drain(..) {
+            let close = match conns.get_mut(id).and_then(|s| s.as_mut()) {
+               Some(conn) => !conn.do_write() || !conn.in_use(),
+               None => continue,
+            };
+            if close {
+               close_conn(&mut conns, &mut poll, &mut free, id);
+            } else {
+               sync_write_interest(&mut conns, &mut poll, id);
+            }
          }
       }
 
@@ -434,7 +463,8 @@ fn worker_loop<const BATCH_SEND: bool>(
             conns.pop();
          }
          free.retain(|&id| id < conns.len());
-         next_token = conns.len();
+         // Token 0 is the listener's.
+         next_token = conns.len().max(1);
          conns.shrink_to_fit();
       }
    }

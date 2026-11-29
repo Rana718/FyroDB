@@ -117,9 +117,6 @@ pub(super) fn read_stream_v1(r: &mut impl Read, bounded: bool) -> io::Result<Str
    } else {
       read_u32(r)?
    } as usize;
-   if count > 10_000_000 {
-      return Err(bad("stream too large"));
-   }
    let mut s = StreamData::new();
    for _ in 0..count {
       let id = read_id(r)?;

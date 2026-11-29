@@ -83,6 +83,10 @@ impl<'a> ByteReader<'a> {
       Ok(out)
    }
 
+   pub fn remaining(&self) -> usize {
+      self.buf.len() - self.pos
+   }
+
    pub fn u8(&mut self) -> io::Result<u8> {
       Ok(self.take(1)?[0])
    }

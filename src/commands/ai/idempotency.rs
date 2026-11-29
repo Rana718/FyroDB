@@ -29,7 +29,7 @@ pub fn acquire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Acquire::Exists(v) => {
          resp::write_array_header(out, 2);
          resp::write_integer(out, 0);
-         resp::write_bulk(out, &v);
+         resp::write_bulk_bytes(out, v.as_bytes());
       }
    }
 }

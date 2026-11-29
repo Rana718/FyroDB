@@ -26,6 +26,63 @@ pub fn int(s: &str) -> Result<i64, &'static str> {
    s.parse().map_err(|_| ERR_NOT_INT)
 }
 
+/// Arguments of `HSCAN`, `SSCAN` and `ZSCAN` after the key.
+pub struct ScanArgs<'a> {
+   pub cursor: u64,
+   pub pattern: Option<&'a str>,
+   pub count: usize,
+}
+
+impl<'a> ScanArgs<'a> {
+   pub fn parse(cursor: &str, mut rest: &[&'a str]) -> Result<Self, &'static str> {
+      let mut args = Self {
+         cursor: uint(cursor)?,
+         pattern: None,
+         count: 10,
+      };
+      while let [name, value, tail @ ..] = rest {
+         if eq(name, "MATCH") {
+            args.pattern = Some(value);
+         } else if eq(name, "COUNT") {
+            args.count = usize_arg(value)?;
+         } else {
+            return Err(ERR_SYNTAX);
+         }
+         rest = tail;
+      }
+      if rest.is_empty() { Ok(args) } else { Err(ERR_SYNTAX) }
+   }
+
+   pub fn matches(&self, name: &str) -> bool {
+      self
+         .pattern
+         .is_none_or(|p| crate::utils::util::glob_match(p, name))
+   }
+
+   /// Runs `scan`, which writes elements and returns the next cursor with
+   /// their number, and puts the reply header in front.
+   pub fn reply(out: &mut Vec<u8>, scan: impl FnOnce(&mut Vec<u8>) -> (u64, usize)) {
+      let at = out.len();
+      let (next, elements) = scan(out);
+      let body_end = out.len();
+      let mut digits = [0u8; 20];
+      let next = crate::utils::int_format::write_u64_to(&mut digits, next);
+      crate::utils::resp::write_scan_cursor_header(out, next, elements);
+      let header = out.len() - body_end;
+      out[at..].rotate_right(header);
+   }
+}
+
+/// Count of a `*RANDMEMBER`/`HRANDFIELD`; a negative one repeats members, so
+/// it is bounded to keep the reply in memory.
+pub fn random_count(s: &str) -> Result<i64, &'static str> {
+   const MAX_REPEATS: i64 = 1 << 24;
+   match int(s)? {
+      n if n < -MAX_REPEATS => Err("ERR value is out of range"),
+      n => Ok(n),
+   }
+}
+
 pub fn uint(s: &str) -> Result<u64, &'static str> {
    s.parse().map_err(|_| ERR_NOT_INT)
 }
@@ -113,6 +170,51 @@ pub fn ms_to_secs_rounded(ms: u64) -> i64 {
    (ms.saturating_add(500) / 1000) as i64
 }
 
+/// Stand-ins for arguments that aren't UTF-8; told apart by address.
+static MARKS: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+thread_local! {
+   static BLOBS: std::cell::RefCell<Vec<(*const u8, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Binary arguments of the command being dispatched on this thread.
+pub struct Blobs(());
+
+impl Blobs {
+   pub fn begin() -> Self {
+      BLOBS.with_borrow_mut(|b| b.clear());
+      Self(())
+   }
+
+   /// A placeholder for `blob`, or `None` when the command has too many.
+   /// `blob` must stay valid until `self` is dropped.
+   pub fn add(&mut self, blob: &[u8]) -> Option<&'static str> {
+      BLOBS.with_borrow_mut(|b| {
+         let mark = MARKS.get(b.len()..b.len() + 1)?;
+         b.push((blob.as_ptr(), blob.len()));
+         Some(mark)
+      })
+   }
+}
+
+impl Drop for Blobs {
+   fn drop(&mut self) {
+      BLOBS.with_borrow_mut(|b| b.clear());
+   }
+}
+
+/// The bytes of an argument that may be binary.
+#[inline]
+pub fn bytes(arg: &str) -> &[u8] {
+   let offset = (arg.as_ptr() as usize).wrapping_sub(MARKS.as_ptr() as usize);
+   if arg.len() != 1 || offset >= MARKS.len() {
+      return arg.as_bytes();
+   }
+   let blob = BLOBS.with_borrow(|b| b.get(offset).copied());
+   // SAFETY: `Blobs` outlives the dispatch that `arg` belongs to.
+   blob.map_or(arg.as_bytes(), |(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
 /// Parses `VALUES n f1..fn`, `FP32 <blob>`, comma/space list, or JSON `[f1, ...]`.
 /// Returns `(vector, args_consumed)`.
 pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
@@ -134,7 +236,7 @@ pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
    }
    if eq(first, "FP32") {
       let blob = args.get(1).ok_or("ERR FP32 requires a blob")?;
-      return Ok((fp32_blob(blob.as_bytes())?, 2));
+      return Ok((fp32_blob(bytes(blob))?, 2));
    }
    Ok((float_list(first)?, 1))
 }

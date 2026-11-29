@@ -14,6 +14,8 @@ const UNBOUND: usize = usize::MAX;
 
 struct ReadState {
    count: AtomicUsize,
+   /// Writers held back by readers; opportunistic readers let them go first.
+   waiting: AtomicUsize,
    id: u64,
 }
 
@@ -93,6 +95,7 @@ impl Access {
       Self {
          readers: CachePadded::new(ReadState {
             count: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             id,
          }),
          writers: Box::new(std::array::from_fn(|_| CachePadded::default())),
@@ -138,6 +141,11 @@ impl Access {
             && !OTHER_WRITES.with_borrow(|others| others.iter().any(|w| w.0 == self.readers.id)),
          "read epoch inside a write epoch"
       );
+      // Bounded, so a stream of blocking readers can't starve writers either.
+      let courtesy = crossbeam_utils::Backoff::new();
+      while self.readers.waiting.load(Ordering::Relaxed) != 0 && !courtesy.is_completed() {
+         courtesy.snooze();
+      }
       self.readers.count.fetch_add(1, Ordering::SeqCst);
       let backoff = crossbeam_utils::Backoff::new();
       for stripe in self.writers.iter() {
@@ -155,6 +163,9 @@ impl Access {
    #[inline]
    pub(crate) fn try_read(&self) -> Option<ReadEpochGuard<'_>> {
       if READING.get() != 0 {
+         return None;
+      }
+      if self.readers.waiting.load(Ordering::Relaxed) != 0 {
          return None;
       }
       // Dekker handshake against writer registration.
@@ -187,6 +198,7 @@ impl Access {
          })
       {
          let stripe = &self.writers[stripe()];
+         let mut announced = false;
          loop {
             if stripe.started.fetch_add(1, Ordering::SeqCst) >= u64::MAX / 2 {
                self.stamps_disabled.store(true, Ordering::SeqCst);
@@ -196,10 +208,17 @@ impl Access {
             }
             // Withdraw before waiting so an admitted snapshot can drain active writers.
             stripe.finished.fetch_add(1, Ordering::SeqCst);
+            if !announced {
+               announced = true;
+               self.readers.waiting.fetch_add(1, Ordering::Relaxed);
+            }
             let backoff = crossbeam_utils::Backoff::new();
             while self.readers.count.load(Ordering::Acquire) != 0 {
                backoff.snooze();
             }
+         }
+         if announced {
+            self.readers.waiting.fetch_sub(1, Ordering::Relaxed);
          }
          WRITING.set((self.readers.id, 1));
       }

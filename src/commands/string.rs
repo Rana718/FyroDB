@@ -1,6 +1,7 @@
+use crate::commands::args;
 use crate::storage::{
    store::Store,
-   value::{SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
+   value::{FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
 };
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
@@ -51,64 +52,26 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
+   let value = args::bytes(value);
    if nx || xx || get {
-      // (did_set, old value). `update_with` itself returns None when the
-      // key is absent, which falls to the insert path below.
-      let result = store.data.update_with(key, |current| {
-         let key_exists = !current.is_expired();
-         let old_val = if key_exists && get {
-            current.value.as_string().cloned()
-         } else {
-            None
-         };
-
-         if nx && key_exists {
-            return (false, if get { old_val } else { None });
-         }
-         if xx && !key_exists {
-            return (false, None);
-         }
-
-         current.value = crate::storage::value::FyroDB::String(SmallStr::new(value));
-         current.expires_ms = expires_ms;
-         (true, old_val)
-      });
-
-      match result {
-         Some((did_set, old_val)) => {
-            if get {
-               match old_val {
-                  Some(s) => s.write_resp(out),
-                  None => resp::write_nil(out),
-               }
-            } else if did_set {
-               resp::write_ok(out);
-            } else {
-               resp::write_nil(out);
-            }
-         }
-         None => {
-            if xx {
-               return resp::write_nil(out);
-            }
-            store.data.insert_str(
-               key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
-                  expires_ms,
-               },
-            );
-            if get {
-               resp::write_nil(out);
-            } else {
-               resp::write_ok(out);
-            }
-         }
+      if nx && xx {
+         return resp::write_err(out, "syntax error");
+      }
+      let may_set = |exists| if exists { !nx } else { !xx };
+      let (stored, old) = wt!(out, store.set_if(key, value, expires_ms, get, may_set));
+      match (get, old) {
+         (true, Some(old)) => old.write_resp(out),
+         (false, _) if stored => resp::write_ok(out),
+         _ => resp::write_nil(out),
       }
       return;
    }
 
-   match store.try_set_string(key, value, expires_ms) {
+   let fresh = StoreValue {
+      value: FyroDB::String(SmallStr::from_slice(value)),
+      expires_ms,
+   };
+   match store.try_set_value(key, fresh) {
       Ok(_) => resp::write_ok(out),
       Err(e) => resp::write_err(out, &e.to_string()),
    }
@@ -116,7 +79,7 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn setnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => resp::write_boolean(out, store.setnx(key, value)),
+      [_, key, value] => resp::write_boolean(out, store.setnx(key, args::bytes(value))),
       _ => resp::write_wrong_args(out, "setnx"),
    }
 }
@@ -142,7 +105,7 @@ fn set_with_expiry(
       return resp::write_err(out, err_msg);
    };
    let sv = StoreValue {
-      value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+      value: FyroDB::String(SmallStr::from_slice(args::bytes(value))),
       expires_ms,
    };
    match store.try_set_value(key, sv) {
@@ -180,7 +143,7 @@ pub fn get(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn getdel(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key] => match store.getdel(key) {
+      [_, key] => match wt!(out, store.try_getdel(key)) {
          Some(s) => s.write_resp(out),
          None => resp::write_nil(out),
       },
@@ -190,7 +153,7 @@ pub fn getdel(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn getset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => match store.getset(key, value) {
+      [_, key, value] => match wt!(out, store.try_getset(key, args::bytes(value))) {
          Some(s) => s.write_resp(out),
          None => resp::write_nil(out),
       },
@@ -241,46 +204,32 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+fn set_pairs(pairs: &[[&str; 2]], store: &Store) {
+   for &[key, value] in pairs {
+      store.set_string_auto_bytes(key.as_bytes(), None, std::ptr::null(), args::bytes(value), 0);
+   }
+}
+
 pub fn mset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, items @ ..] if !items.is_empty() && items.len() % 2 == 0 => {
-         let pairs = items.as_chunks::<2>().0;
-         for &[key, val] in pairs {
-            store.set_string(key, val, 0);
-         }
+         set_pairs(items.as_chunks::<2>().0, store);
          resp::write_ok(out);
       }
       _ => resp::write_wrong_args(out, "mset"),
    }
 }
 
+/// Runs under the exclusive guard, so check-then-set can't race.
 pub fn msetnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, items @ ..] if !items.is_empty() && items.len() % 2 == 0 => {
          let pairs = items.as_chunks::<2>().0;
-         let mut failed_idx = None;
-
-         for (i, &[key, val]) in pairs.iter().enumerate() {
-            let store_val = StoreValue {
-               value: crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new(
-                  val,
-               )),
-               expires_ms: 0,
-            };
-            if !store.data.insert_if_absent_str(key, store_val) {
-               failed_idx = Some(i);
-               break;
-            }
+         if pairs.iter().any(|[key, _]| store.exists(key)) {
+            return out.extend_from_slice(resp::ZERO);
          }
-
-         if let Some(failed) = failed_idx {
-            for &[key, _] in &pairs[..failed] {
-               store.data.remove(key);
-            }
-            out.extend_from_slice(resp::ZERO);
-         } else {
-            out.extend_from_slice(resp::ONE);
-         }
+         set_pairs(pairs, store);
+         out.extend_from_slice(resp::ONE);
       }
       _ => resp::write_wrong_args(out, "msetnx"),
    }
@@ -310,8 +259,20 @@ pub fn mget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let view = store.data.read_view();
    let now = crate::storage::value::approx_now_ms();
    out.reserve((rest.len() + 1) * 16);
-   for key in &parts[1..] {
-      write_mget_value(view.get(key), now, out);
+   let keys = &parts[1..];
+   if keys.len() <= 3 {
+      for key in keys {
+         write_mget_value(view.get(key), now, out);
+      }
+      return;
+   }
+   let mut hashes = [0u64; customhash::PREFETCH_BATCH];
+   let mut entries = [std::ptr::null(); customhash::PREFETCH_BATCH];
+   for chunk in keys.chunks(customhash::PREFETCH_BATCH) {
+      view.prefetch_batch(chunk, &mut hashes, &mut entries);
+      for (i, key) in chunk.iter().enumerate() {
+         write_mget_value(view.get_hinted(key, hashes[i], entries[i]), now, out);
+      }
    }
 }
 
@@ -366,7 +327,7 @@ pub fn incrbyfloat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn append(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => resp::write_integer(out, wt!(out, store.append(key, value)) as i64),
+      [_, key, value] => resp::write_integer(out, wt!(out, store.append(key, args::bytes(value))) as i64),
       _ => resp::write_wrong_args(out, "append"),
    }
 }
@@ -395,7 +356,7 @@ pub fn setrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if o < 0 {
       return resp::write_err(out, "offset is out of range");
    }
-   match store.setrange(key, o as usize, value) {
+   match store.setrange(key, o as usize, args::bytes(value)) {
       Ok(n) => resp::write_integer(out, n as i64),
       Err(e) => resp::write_store_err(out, e),
    }

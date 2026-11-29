@@ -1,6 +1,6 @@
 use crate::storage::store::Store;
 use crate::utils::resp;
-use crate::{parse_float, parse_int, wt};
+use crate::{parse_float, parse_int};
 
 pub fn json_set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, path, value, rest @ ..] = parts else {
@@ -28,9 +28,10 @@ pub fn json_get(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, paths @ ..] = parts else {
       return resp::write_wrong_args(out, "json.get");
    };
-   match wt!(out, store.json_get_to_buf(key, paths, out)) {
-      true => {}
-      false => resp::write_nil(out),
+   match store.json_get_to_buf(key, paths, out) {
+      Ok(true) => {}
+      Ok(false) => resp::write_nil(out),
+      Err(e) => resp::write_store_err(out, e),
    }
 }
 
@@ -266,7 +267,7 @@ pub fn json_mget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let keys = &parts[1..parts.len() - 1];
    resp::write_array_header(out, keys.len());
    for &k in keys {
-      match wt!(out, store.json_get_to_buf(k, &[path], out)) {
+      match store.json_get_to_buf(k, &[path], out).unwrap_or(false) {
          true => {}
          false => resp::write_nil(out),
       }
@@ -279,8 +280,9 @@ pub fn json_resp(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       [_, key, path] => (*key, *path),
       _ => return resp::write_wrong_args(out, "json.resp"),
    };
-   match wt!(out, store.json_get_to_buf(key, &[path], out)) {
-      true => {}
-      false => resp::write_nil(out),
+   match store.json_get_to_buf(key, &[path], out) {
+      Ok(true) => {}
+      Ok(false) => resp::write_nil(out),
+      Err(e) => resp::write_store_err(out, e),
    }
 }

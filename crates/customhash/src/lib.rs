@@ -81,6 +81,32 @@ impl<V: Clone + Send + Sync + 'static> ReadView<'_, V> {
       // The view pins this occupied entry and excludes value mutation for the returned borrow.
       Some(unsafe { (*entry.value.get()).assume_init_ref() })
    }
+
+   #[inline]
+   pub fn prefetch_batch(&self, keys: &[&str], hashes: &mut [u64], entries: &mut [*const ()]) {
+      let n = keys.len().min(PREFETCH_BATCH).min(hashes.len()).min(entries.len());
+      if n == 0 {
+         return;
+      }
+      let mut tables: [*const (); PREFETCH_BATCH] = [std::ptr::null(); PREFETCH_BATCH];
+      self.map.prefetch_slots(&keys[..n], &mut hashes[..n], &mut tables[..n]);
+      self.map.probe_and_prefetch_entries(&tables[..n], &hashes[..n], &mut entries[..n]);
+   }
+
+   #[inline]
+   pub fn get_hinted(&self, key: &str, hash: u64, hint: *const ()) -> Option<&V> {
+      if !hint.is_null() {
+         let e = unsafe { &*hint.cast::<Entry<V>>() };
+         let state = e.state.load(Ordering::Acquire);
+         let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
+         if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED)) == expected && e.key.eq_str(key) {
+            return Some(unsafe { (*e.value.get()).assume_init_ref() });
+         }
+      }
+      let idx = self.map.shard_of(hash);
+      let entry = self.map.shards[idx].find(key, hash)?;
+      Some(unsafe { (*entry.value.get()).assume_init_ref() })
+   }
 }
 
 pub struct ValueRef<'a, V> {
@@ -854,10 +880,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      ebr::with_pin(|_| {
-         Shard::find_fast(slots, mask, key, h)
-            .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-      })
+      Shard::find_fast(slots, mask, key, h)
+         .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
    }
 
    #[inline(always)]
@@ -916,9 +940,20 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn read_pinned_bytes<'g>(
       &'g self,
       key: &[u8],
-      _pin: &'g Guard,
+      pin: &'g Guard,
    ) -> Option<EntryReadGuard<'g, V>> {
       let (hash, idx) = self.locate_bytes(key);
+      self.read_pinned_hashed(key, hash, idx, pin)
+   }
+
+   #[inline]
+   pub fn read_pinned_hashed<'g>(
+      &'g self,
+      key: &[u8],
+      hash: u64,
+      idx: usize,
+      _pin: &'g Guard,
+   ) -> Option<EntryReadGuard<'g, V>> {
       let (slots, mask) = self.shard_fast[idx].layout();
       Shard::find_fast_bytes(slots, mask, key, hash)?.read()
    }
@@ -1259,6 +1294,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
+               std::sync::atomic::fence(Ordering::Release);
                self.snap_before_write(e);
                unsafe { (*e.value.get()).assume_init_drop() };
                unsafe { (*e.value.get()).write(value) };
@@ -1293,7 +1329,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
-               self.snap.before_write(e);
+               std::sync::atomic::fence(Ordering::Release);
+               self.snap_before_write(e);
                let res = f(unsafe { (*e.value.get()).assume_init_mut() });
                unlock_write(&e.state, locked, true);
                self.touched(key);
@@ -1311,7 +1348,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
-               self.snap.before_write(e);
+               std::sync::atomic::fence(Ordering::Release);
+               self.snap_before_write(e);
                let res = f(unsafe { (*e.value.get()).assume_init_mut() });
                unlock_write(&e.state, locked, true);
                self.touched(key);
@@ -1412,7 +1450,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return None;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       let value = unsafe { (*entry.value.get()).assume_init_ref().clone() };
       unsafe { (*entry.value.get()).assume_init_drop() };
@@ -1448,7 +1486,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return false;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       write_end(&entry.state, false);
@@ -1472,7 +1510,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       write_end(&entry.state, false);
@@ -1494,7 +1532,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let (new_val, result) = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       unsafe { (*entry.value.get()).write(new_val) };
@@ -1518,7 +1556,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
       match result {
          Some((new_val, r)) => {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             unsafe { (*entry.value.get()).write(new_val) };
@@ -1558,7 +1596,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return None;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
       write_end(&entry.state, true);

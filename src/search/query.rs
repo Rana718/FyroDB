@@ -357,13 +357,41 @@ fn parse_expr(def: &IndexDef, s: &str, depth: usize) -> Result<Cond, String> {
    if depth > 64 {
       return Err("query nesting too deep".into());
    }
-   let mut clauses: Vec<(bool, Cond)> = Vec::new();
+   // Accumulate AND-chains split by `|` so implicit AND binds tighter than OR.
+   let mut groups: Vec<Cond> = Vec::new();
+   let mut cur_and: Option<Cond> = None;
+   let mut saw_or = false;
+   let mut pending_neg = false;
    let mut i = skip_space(s, 0);
    let b = s.as_bytes();
+
+   fn push_cond(groups: &mut Vec<Cond>, cur_and: &mut Option<Cond>, saw_or: &mut bool, cond: Cond) {
+      if *saw_or {
+         if let Some(prev) = cur_and.take() {
+            groups.push(prev);
+         }
+         *cur_and = Some(cond);
+         *saw_or = false;
+      } else {
+         *cur_and = Some(match cur_and.take() {
+            Some(prev) => Cond::And(Box::new(prev), Box::new(cond)),
+            None => cond,
+         });
+      }
+   }
 
    loop {
       if i >= b.len() {
          break;
+      }
+      if b[i] == b'|' {
+         if saw_or || (cur_and.is_none() && groups.is_empty()) {
+            return Err("syntax error near '|'".into());
+         }
+         saw_or = true;
+         pending_neg = false;
+         i = skip_space(s, i + 1);
+         continue;
       }
       if b[i] == b'(' {
          let mut depth_p = 1;
@@ -390,14 +418,14 @@ fn parse_expr(def: &IndexDef, s: &str, depth: usize) -> Result<Cond, String> {
             return Err("unbalanced parens".into());
          }
          let inner = &s[i + 1..j - 1];
-         let neg = peek_neg_prefix(s, i);
+         let neg = std::mem::take(&mut pending_neg);
          let cond = parse_expr(def, inner, depth + 1)?;
-         clauses.push((false, apply_neg(cond, neg)));
+         push_cond(&mut groups, &mut cur_and, &mut saw_or, apply_neg(cond, neg));
          i = skip_space(s, j);
       } else {
          let clause_start = i;
          let mut j = i;
-         while j < b.len() && b[j] != b' ' && b[j] != b'\t' {
+         while j < b.len() && b[j] != b' ' && b[j] != b'\t' && b[j] != b'|' {
             if b[j] == b'(' || b[j] == b')' {
                break;
             }
@@ -407,44 +435,40 @@ fn parse_expr(def: &IndexDef, s: &str, depth: usize) -> Result<Cond, String> {
             return Err("syntax error".into());
          }
          let token = &s[clause_start..j];
-         let neg = token == "-";
-         if neg {
+         if token == "-" {
+            pending_neg = true;
             i = skip_space(s, j);
             continue;
          }
+         let neg = std::mem::take(&mut pending_neg);
          let (cond, consumed) = parse_clause(def, s, i, depth)?;
-         clauses.push((false, cond));
+         push_cond(&mut groups, &mut cur_and, &mut saw_or, apply_neg(cond, neg));
          i = skip_space(s, consumed);
       }
 
       if i < b.len() && b[i] == b'|' {
-         let last = clauses.last_mut();
-         if let Some(c) = last {
-            c.0 = true;
+         if saw_or || (cur_and.is_none() && groups.is_empty()) {
+            return Err("syntax error near '|'".into());
          }
+         saw_or = true;
          i = skip_space(s, i + 1);
       }
    }
 
-   match clauses.len() {
-      0 => Ok(Cond::MatchAll),
-      1 => Ok(clauses.pop().map(|(_, c)| c).unwrap()),
-      _ => {
-         let mut result = clauses.remove(0).1;
-         for (is_or, cond) in clauses {
-            result = if is_or {
-               Cond::Or(Box::new(result), Box::new(cond))
-            } else {
-               Cond::And(Box::new(result), Box::new(cond))
-            };
-         }
-         Ok(result)
-      }
+   if saw_or || pending_neg {
+      return Err("syntax error: dangling operator in query".into());
    }
-}
-
-fn peek_neg_prefix(_s: &str, _i: usize) -> bool {
-   false
+   if let Some(last) = cur_and {
+      groups.push(last);
+   }
+   let mut it = groups.into_iter();
+   let Some(mut result) = it.next() else {
+      return Ok(Cond::MatchAll);
+   };
+   for g in it {
+      result = Cond::Or(Box::new(result), Box::new(g));
+   }
+   Ok(result)
 }
 
 fn apply_neg(cond: Cond, neg: bool) -> Cond {
@@ -453,9 +477,11 @@ fn apply_neg(cond: Cond, neg: bool) -> Cond {
    }
    match cond {
       Cond::Tag { field, any } => Cond::TagNeg { field, any },
+      Cond::TagNeg { field, any } => Cond::Tag { field, any },
       Cond::Text { field, terms } => Cond::TextNeg { field, terms },
-      Cond::And(a, b) => Cond::And(Box::new(apply_neg(*a, true)), Box::new(apply_neg(*b, true))),
-      Cond::Or(a, b) => Cond::Or(Box::new(apply_neg(*a, true)), Box::new(apply_neg(*b, true))),
+      Cond::TextNeg { field, terms } => Cond::Text { field, terms },
+      Cond::And(a, b) => Cond::Or(Box::new(apply_neg(*a, true)), Box::new(apply_neg(*b, true))),
+      Cond::Or(a, b) => Cond::And(Box::new(apply_neg(*a, true)), Box::new(apply_neg(*b, true))),
       other => other,
    }
 }
@@ -478,7 +504,7 @@ fn parse_clause(
    }
 
    let field_start = i;
-   while i < b.len() && b[i] != b':' && b[i] != b' ' && b[i] != b'\t' {
+   while i < b.len() && b[i] != b':' && b[i] != b' ' && b[i] != b'\t' && b[i] != b'|' {
       i += 1;
    }
    if i >= b.len() || b[i] != b':' {
@@ -676,17 +702,26 @@ fn parse_text_cond(s: &str, i: usize, field: &str) -> Result<(Cond, usize), Stri
       };
       return Ok((cond, (j + 1).min(s.len())));
    }
-   let mut j = i;
-   while j < b.len() && b[j] != b' ' && b[j] != b'\t' {
-      j += 1;
-   }
-   let term = s[i..j].trim_matches('"');
+   let (term, next) = if i < b.len() && b[i] == b'"' {
+      let start = i + 1;
+      let mut j = start;
+      while j < b.len() && b[j] != b'"' {
+         j += 1;
+      }
+      (&s[start..j], (j + 1).min(b.len()))
+   } else {
+      let mut j = i;
+      while j < b.len() && b[j] != b' ' && b[j] != b'\t' && b[j] != b'|' {
+         j += 1;
+      }
+      (&s[i..j], j)
+   };
    Ok((
       Cond::Text {
          field: Some(field.to_string()),
          terms: vec![term.to_string()],
       },
-      j,
+      next,
    ))
 }
 
@@ -772,7 +807,7 @@ mod tests {
    fn parses_tag_and_numeric_intersection() {
       let def = test_def();
       let pq = parse_query(&def, "@category:{tech} @views:[50 200]").unwrap();
-      assert!(pq.filter.is_some());
+      assert!(matches!(pq.filter, Some(Cond::And(_, _))));
    }
 
    #[test]
@@ -807,6 +842,27 @@ mod tests {
    fn parses_negation_and_union() {
       let def = test_def();
       let pq = parse_query(&def, "(-@category:{a} | @category:{b})").unwrap();
-      assert!(pq.filter.is_some());
+      match pq.filter {
+         Some(Cond::Or(lhs, rhs)) => {
+            assert!(matches!(*lhs, Cond::TagNeg { .. }));
+            assert!(matches!(*rhs, Cond::Tag { .. }));
+         }
+         other => panic!("expected Or, got {other:?}"),
+      }
+
+      let pq2 = parse_query(&def, "@title:foo @views:[1 10] | @category:{b}").unwrap();
+      match pq2.filter {
+         Some(Cond::Or(lhs, rhs)) => {
+            assert!(matches!(*lhs, Cond::And(_, _)));
+            assert!(matches!(*rhs, Cond::Tag { .. }));
+         }
+         other => panic!("expected (And) | Tag, got {other:?}"),
+      }
+
+      let pq3 = parse_query(&def, "@title:foo|@title:bar").unwrap();
+      assert!(matches!(pq3.filter, Some(Cond::Or(_, _))));
+      assert!(parse_query(&def, "@title:foo |").is_err());
+      assert!(parse_query(&def, "| @title:foo").is_err());
+      assert!(parse_query(&def, "@title:foo | | @title:bar").is_err());
    }
 }

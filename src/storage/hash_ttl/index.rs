@@ -43,7 +43,10 @@ impl FieldExpiryIndex {
       let mut shard = self.shards[shard_of(key)].lock();
       match deadline {
          Some(at) => {
-            if shard.insert(key.to_owned(), at).is_none() {
+            if let Some(tracked) = shard.get_mut(key) {
+               *tracked = at;
+            } else {
+               shard.insert(key.to_owned(), at);
                self.tracked.fetch_add(1, Ordering::Relaxed);
             }
          }
