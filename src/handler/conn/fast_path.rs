@@ -52,6 +52,30 @@ pub(super) enum CmdId {
    Publish,
    JsonSet,
    JsonGet,
+   Ttl,
+   Pttl,
+   Type,
+   Hlen,
+   Llen,
+   Scard,
+   Zcard,
+   Exists,
+   Strlen,
+   Hexists,
+   Sismember,
+   Zscore,
+   Zrank,
+   Zcount,
+   Zrange,
+   Lrange,
+   Lindex,
+   Hmget,
+   Hgetall,
+   Smembers,
+   Mget,
+   Getrange,
+   Getbit,
+   Xlen,
 }
 
 impl CmdId {
@@ -119,21 +143,52 @@ const W_BITCOUNT: u64 = cmd_word(b"bitcount");
 const W_PUBLISH: u64 = cmd_word(b"publish");
 const W_JSONSET: u64 = cmd_word(b"json.set");
 const W_JSONGET: u64 = cmd_word(b"json.get");
+const W_TTL: u64 = cmd_word(b"ttl");
+const W_PTTL: u64 = cmd_word(b"pttl");
+const W_TYPE: u64 = cmd_word(b"type");
+const W_HLEN: u64 = cmd_word(b"hlen");
+const W_LLEN: u64 = cmd_word(b"llen");
+const W_SCARD: u64 = cmd_word(b"scard");
+const W_ZCARD: u64 = cmd_word(b"zcard");
+const W_EXISTS: u64 = cmd_word(b"exists");
+const W_STRLEN: u64 = cmd_word(b"strlen");
+const W_HEXISTS: u64 = cmd_word(b"hexists");
+const W_ZSCORE: u64 = cmd_word(b"zscore");
+const W_ZRANK: u64 = cmd_word(b"zrank");
+const W_ZCOUNT: u64 = cmd_word(b"zcount");
+const W_ZRANGE: u64 = cmd_word(b"zrange");
+const W_LRANGE: u64 = cmd_word(b"lrange");
+const W_LINDEX: u64 = cmd_word(b"lindex");
+const W_HMGET: u64 = cmd_word(b"hmget");
+const W_HGETALL: u64 = cmd_word(b"hgetall");
+const W_SMEMBERS: u64 = cmd_word(b"smembers");
+const W_MGET: u64 = cmd_word(b"mget");
+const W_GETRANGE: u64 = cmd_word(b"getrange");
+const W_GETBIT: u64 = cmd_word(b"getbit");
+const W_XLEN: u64 = cmd_word(b"xlen");
 
 #[inline(always)]
 pub(super) fn cmd_id(cmd: &[u8]) -> CmdId {
    let n = cmd.len();
    if n == 0 || n > 8 || cmd[n - 1] <= b' ' {
-      return CmdId::Other;
+      return if n == 9 && cmd.eq_ignore_ascii_case(b"SISMEMBER") {
+         CmdId::Sismember
+      } else {
+         CmdId::Other
+      };
    }
-   let mut w = [b' '; 8];
-   unsafe {
-      std::ptr::copy_nonoverlapping(cmd.as_ptr(), w.as_mut_ptr(), n);
-   }
-   // Bit 5 is the ASCII case bit: setting it folds uppercase letters and
-   // leaves the digits and '.' in command names untouched.
-   let w = u64::from_le_bytes(w) | 0x2020_2020_2020_2020;
-   match w {
+   // Two overlapping loads; a variable-length copy costs more than the match.
+   let w = if n >= 4 {
+      let word = |at: usize| u32::from_le_bytes([cmd[at], cmd[at + 1], cmd[at + 2], cmd[at + 3]]);
+      u64::from(word(0)) | u64::from(word(n - 4)) << (8 * (n - 4))
+   } else {
+      u64::from(cmd[0])
+         | u64::from(cmd[n / 2]) << (8 * (n / 2))
+         | u64::from(cmd[n - 1]) << (8 * (n - 1))
+   };
+   // Bit 5 is the ASCII case bit: setting it folds uppercase letters, leaves the
+   // digits and '.' in command names untouched and pads a short name with spaces.
+   match w | 0x2020_2020_2020_2020 {
       W_GET => CmdId::Get,
       W_SET => CmdId::Set,
       W_DEL => CmdId::Del,
@@ -159,6 +214,29 @@ pub(super) fn cmd_id(cmd: &[u8]) -> CmdId {
       W_GEODIST => CmdId::Geodist,
       W_PUBLISH => CmdId::Publish,
       W_BITCOUNT => CmdId::Bitcount,
+      W_TTL => CmdId::Ttl,
+      W_PTTL => CmdId::Pttl,
+      W_TYPE => CmdId::Type,
+      W_HLEN => CmdId::Hlen,
+      W_LLEN => CmdId::Llen,
+      W_SCARD => CmdId::Scard,
+      W_ZCARD => CmdId::Zcard,
+      W_EXISTS => CmdId::Exists,
+      W_STRLEN => CmdId::Strlen,
+      W_HEXISTS => CmdId::Hexists,
+      W_ZSCORE => CmdId::Zscore,
+      W_ZRANK => CmdId::Zrank,
+      W_ZCOUNT => CmdId::Zcount,
+      W_ZRANGE => CmdId::Zrange,
+      W_LRANGE => CmdId::Lrange,
+      W_LINDEX => CmdId::Lindex,
+      W_HMGET => CmdId::Hmget,
+      W_HGETALL => CmdId::Hgetall,
+      W_SMEMBERS => CmdId::Smembers,
+      W_MGET => CmdId::Mget,
+      W_GETRANGE => CmdId::Getrange,
+      W_GETBIT => CmdId::Getbit,
+      W_XLEN => CmdId::Xlen,
       W_JSONSET if cmd[4] == b'.' => CmdId::JsonSet,
       W_JSONGET if cmd[4] == b'.' => CmdId::JsonGet,
       _ => CmdId::Other,
@@ -726,6 +804,8 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
                   std::sync::atomic::Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     // Optimistic readers must see the lock before any new byte.
+                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                      conn.store.data.snap_before_write(e);
                      let val = unsafe { (*e.value.get()).assume_init_mut() };
                      let old_expires = val.expires_ms;
@@ -966,47 +1046,6 @@ pub(super) fn dispatch_setbit_run(conn: &mut Conn<'_>, first: &[(*const u8, usiz
    }
 }
 
-pub(super) fn dispatch_hget_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
-   let Some(key) = part_str(&mut conn.parser.wbuf, first[1]) else {
-      return;
-   };
-   let Some(field) = part_str(&mut conn.parser.wbuf, first[2]) else {
-      return;
-   };
-   let mut count = 1;
-   while count < 256 {
-      let start = conn.parser.pos;
-      match conn.parser.parse_one() {
-         ParseResult::Complete => {
-            let next = &conn.parser.parts_raw;
-            if next.len() == 3
-               && cmd_id(unsafe { part_bytes(next[0]) }) == CmdId::Hget
-               && unsafe { part_bytes(next[1]) } == key.as_bytes()
-               && unsafe { part_bytes(next[2]) } == field.as_bytes()
-            {
-               count += 1;
-            } else {
-               conn.parser.pos = start;
-               break;
-            }
-         }
-         ParseResult::Incomplete => break,
-         ParseResult::Error => {
-            conn.parser.pos = start;
-            break;
-         }
-      }
-   }
-   let out = &mut conn.parser.wbuf;
-   let start = out.len();
-   match conn.store.hget_to_buf(key, field, out) {
-      Ok(true) => {}
-      Ok(false) => crate::utils::resp::write_nil(out),
-      Err(_) => crate::utils::resp::write_wrong_type(out),
-   }
-   crate::utils::resp::repeat_reply(out, start, count);
-}
-
 pub(super) fn dispatch_json_get_run(
    conn: &mut Conn<'_>,
    first_raw: &[(*const u8, usize)],
@@ -1131,15 +1170,58 @@ pub(super) fn dispatch_json_get_run(
    true
 }
 
+type ReadHandler = fn(&[&str], &Store, &mut Vec<u8>);
+
+/// Reads whose handler is all that `dispatch` would run for them.
+#[inline]
+fn plain_read(id: CmdId) -> Option<ReadHandler> {
+   use crate::commands::{bitmap, connection, hash, keys, list, set, stream, string, zset};
+   Some(match id {
+      CmdId::Exists => keys::exists_check,
+      CmdId::Ttl => keys::ttl_check,
+      CmdId::Pttl => keys::pttl_check,
+      CmdId::Type => connection::type_of,
+      CmdId::Strlen => string::strlen,
+      CmdId::Hlen => hash::hlen,
+      CmdId::Llen => list::llen,
+      CmdId::Scard => set::scard,
+      CmdId::Zcard => zset::zcard,
+      CmdId::Hexists => hash::hexists,
+      CmdId::Sismember => set::sismember,
+      CmdId::Zscore => zset::zscore,
+      CmdId::Zrank => zset::zrank,
+      CmdId::Zcount => zset::zcount,
+      CmdId::Zrange => zset::zrange,
+      CmdId::Lrange => list::lrange,
+      CmdId::Lindex => list::lindex,
+      CmdId::Hmget => hash::hmget,
+      CmdId::Hgetall => hash::hgetall,
+      CmdId::Smembers => set::smembers,
+      CmdId::Mget => string::mget,
+      CmdId::Getrange => string::getrange,
+      CmdId::Getbit => bitmap::getbit,
+      CmdId::Xlen => stream::xlen,
+      _ => return None,
+   })
+}
+
 #[inline]
 pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
+   if raw.is_empty() {
+      return;
+   }
+   dispatch_raw_id(conn, raw, cmd_id(unsafe { part_bytes(raw[0]) }));
+}
+
+/// `id` is `cmd_id` of `raw[0]`.
+#[inline]
+pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], id: CmdId) {
    if raw.is_empty() {
       return;
    }
 
    let cmd_len = raw[0].1;
    let cmd: &[u8] = unsafe { part_bytes(raw[0]) };
-   let id = cmd_id(cmd);
 
    if is_null_store() {
       let out = &mut conn.parser.wbuf;
@@ -1638,7 +1720,16 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             }
             return;
          }
-         _ => {}
+         _ => {
+            if let Some(handler) = plain_read(id) {
+               let store = conn.store;
+               let out = &mut conn.parser.wbuf;
+               if !with_text_parts(raw, |parts| handler(parts, store, out)) {
+                  crate::utils::resp::write_err(out, "invalid UTF-8 in request");
+               }
+               return;
+            }
+         }
       }
    }
 
@@ -2534,6 +2625,11 @@ mod cmd_id_tests {
       assert_eq!(cmd_id(b"json.set"), CmdId::JsonSet);
       assert_eq!(cmd_id(b"LPUSH"), CmdId::Lpush);
       assert_eq!(cmd_id(b"BITCOUNT"), CmdId::Bitcount);
+      assert_eq!(cmd_id(b"ExIsTs"), CmdId::Exists);
+      assert_eq!(cmd_id(b"hexists"), CmdId::Hexists);
+      assert_eq!(cmd_id(b"PTTL"), CmdId::Pttl);
+      assert_eq!(cmd_id(b"TYPE "), CmdId::Other);
+      assert_eq!(cmd_id(b"HPTTL"), CmdId::Other);
       assert_eq!(cmd_id(b""), CmdId::Other);
       assert_eq!(cmd_id(b"GETX"), CmdId::Other);
       assert_eq!(cmd_id(b"GET\0"), CmdId::Other);

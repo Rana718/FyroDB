@@ -82,6 +82,16 @@ impl Store {
    /// `workers` sizes the per-worker write-fence counters, so it must be at
    /// least the number of workers that will call `begin_write`.
    pub fn with_config_workers(shards: usize, max_keys: usize, workers: usize) -> Self {
+      Self::with_shard_capacity(shards, max_keys, workers, None)
+   }
+
+   /// `shard_capacity`: slots of a shard's first table, `None` for the default.
+   pub fn with_shard_capacity(
+      shards: usize,
+      max_keys: usize,
+      workers: usize,
+      shard_capacity: Option<usize>,
+   ) -> Self {
       rust_zmalloc::configure_allocator();
       let cluster = crate::cluster::ClusterConfig::from_env()
          .unwrap_or_else(|error| panic!("invalid cluster configuration: {error}"));
@@ -97,7 +107,7 @@ impl Store {
       let replication_log_capacity = cluster.replication_log_capacity;
       let initial_topology = cluster.topology.clone();
       let failure_quorum = cluster.failure_quorum;
-      let data = CustomMap::with_capacity(shards, max_keys);
+      let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.
       let watches = Arc::new(watch::WatchRegistry::new(data.observing_handle()));

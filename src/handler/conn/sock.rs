@@ -166,9 +166,8 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
-                  if id == CmdId::Hget && raw.len() == 3 {
-                     dispatch_hget_run(self, raw);
-                     prefetched = self.parser.pos;
+                  if id.read_run_arity() == raw.len() && !is_null_store() {
+                     dispatch_read_run(self, id, raw, &pin);
                      continue;
                   }
                   if id == CmdId::JsonGet && dispatch_json_get_run(self, raw, read_only) {
@@ -185,7 +184,6 @@ impl<'a> Conn<'a> {
                      && raw.len() <= 8
                   {
                      dispatch_repeated_read_run(self, raw);
-                     prefetched = self.parser.pos;
                      continue;
                   }
 
@@ -221,7 +219,7 @@ impl<'a> Conn<'a> {
                      continue;
                   }
                }
-               dispatch_raw(self, raw);
+               dispatch_raw_id(self, raw, id);
             }
             ParseResult::Incomplete => break,
             ParseResult::Error => return false,

@@ -326,7 +326,7 @@ mod tests {
 
    #[test]
    fn full_width_keys_survive_growth_updates_scans_and_deletions() {
-      let map = std::sync::Arc::new(crate::CustomMap::build(2, 8, usize::MAX));
+      let map = std::sync::Arc::new(crate::CustomMap::build(2, 8, 0, usize::MAX));
       std::thread::scope(|scope| {
          for worker in 0..4u64 {
             let map = std::sync::Arc::clone(&map);

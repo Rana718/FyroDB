@@ -4,6 +4,10 @@ const BATCH: usize = customhash::PREFETCH_BATCH;
 
 #[inline]
 fn read_int(buf: &[u8], mut i: usize) -> Option<(usize, usize)> {
+   // Almost every length in a command frame is one digit.
+   if let Some(&[d @ b'0'..=b'9', b'\r', b'\n']) = buf.get(i..i + 3) {
+      return Some(((d - b'0') as usize, i + 3));
+   }
    let mut n = 0usize;
    let start = i;
    while i < buf.len() {
@@ -25,7 +29,18 @@ fn read_int(buf: &[u8], mut i: usize) -> Option<(usize, usize)> {
 
 #[inline(always)]
 fn names_key(c: &[u8]) -> bool {
-   if c.len() <= 3 {
+   // Length and first letter of every entry below, so most names skip the list.
+   let listed = match c.first().map_or(0, |b| b | 0x20) {
+      b'p' => matches!(c.len(), 4 | 7 | 10 | 12),
+      b's' => matches!(c.len(), 6 | 8 | 9),
+      b'u' => c.len() == 11,
+      b'e' | b'a' | b'i' => c.len() == 4,
+      b'h' | b'm' => c.len() == 5,
+      b'c' => matches!(c.len(), 6 | 7),
+      b'f' => matches!(c.len(), 7 | 9 | 12),
+      _ => false,
+   };
+   if !listed {
       return true;
    }
    const NON_KEY: &[&[u8]] = &[
@@ -107,6 +122,31 @@ pub(super) fn scan_keys<'a>(buf: &'a [u8], out: &mut [&'a [u8]; BATCH]) -> (usiz
       pos = i;
    }
    (count, pos)
+}
+
+/// Whether the first two frames are the same run command, which prefetches for itself.
+#[inline]
+fn starts_read_run(buf: &[u8]) -> bool {
+   let (Some((argc, name)), b'*') = (read_int(buf, 1), buf[0]) else {
+      return false;
+   };
+   let Some((len, body)) = read_int(buf, name + 1) else {
+      return false;
+   };
+   let head = body + len + 2;
+   if !matches!(argc, 2 | 3)
+      || buf.get(body..head - 2).is_none_or(|cmd| cmd_id(cmd).read_run_arity() != argc)
+   {
+      return false;
+   }
+   let mut at = head;
+   for _ in 1..argc {
+      let Some((len, body)) = read_int(buf, at + 1) else {
+         return false;
+      };
+      at = body + len + 2;
+   }
+   buf.get(at..).is_some_and(|rest| rest.starts_with(&buf[..head]))
 }
 
 pub(super) fn peek_cmd_key(buf: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -203,6 +243,13 @@ impl Conn<'_> {
                return p.pos;
             }
          }
+      }
+      if starts_read_run(buf) {
+         if let Some(pf) = self.prefetch.as_mut() {
+            pf.hint_n = 0;
+            pf.hint_idx = 0;
+         }
+         return p.pos;
       }
       let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
       let (n, used) = scan_keys(buf, &mut keys);

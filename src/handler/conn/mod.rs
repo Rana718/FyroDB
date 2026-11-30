@@ -70,11 +70,13 @@ mod coalesce;
 pub(crate) mod fast_path;
 pub mod park;
 mod prefetch;
+mod read_run;
 mod sock;
 mod transaction;
 
 use coalesce::*;
 use fast_path::*;
+use read_run::dispatch_read_run;
 
 pub enum ConnMode {
    Normal,

@@ -2,7 +2,7 @@ use crate::storage::{
    store::Store,
    value::{FyroDB, SmallStr, StoreValue},
 };
-use customhash::Full;
+use customhash::{Full, Peeked};
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
@@ -1096,13 +1096,10 @@ impl Store {
    }
 
    pub fn strlen(&self, key: &str) -> Result<usize, &'static str> {
-      match self.data.get_ref(key) {
-         None => Ok(0),
-         Some(e) if e.is_expired() => Ok(0),
-         Some(e) => match e.value.as_string() {
-            Some(s) => Ok(s.len()),
-            None => Err("WRONGTYPE"),
-         },
+      match unsafe { self.data.peek_with(key, |e| Some(e.strlen())) } {
+         Peeked::Missing => Ok(0),
+         Peeked::Answer(reply) => reply,
+         Peeked::Unknown => self.data.get_ref(key).map_or(Ok(0), |e| e.strlen()),
       }
    }
 

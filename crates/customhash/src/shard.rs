@@ -35,6 +35,7 @@ pub(crate) const LOAD_DEN: usize = 3;
 // 10 M-key insert phase): ~10% slower inserts from extra growth pauses and
 // ~150 MiB higher peak RSS from retired tables, so shards start at 8,192.
 pub(crate) const INITIAL_SHARD_CAPACITY: usize = 8_192;
+pub(crate) const MAX_INITIAL_SHARD_CAPACITY: usize = 1 << 24;
 pub(crate) const GROWING: usize = 1usize << (usize::BITS - 1);
 
 /// Smallest power-of-two capacity holding `live + 1` entries below load factor.
@@ -733,6 +734,8 @@ pub(crate) struct Shard<V> {
    pub(crate) fast: AtomicPtr<ShardFast<V>>,
    pub(crate) snap: std::sync::Arc<crate::snap::SnapCtl<V>>,
    pub(crate) initial_capacity: usize,
+   /// The first table grows to at least this many slots; 0 for no minimum.
+   pub(crate) first_growth: usize,
    pub(crate) grow_lock: parking_lot::Mutex<()>,
    pub(crate) counters: CachePadded<ShardCounters>,
 }
@@ -764,7 +767,11 @@ impl Drop for InsertGuard<'_> {
 }
 
 impl<V: Clone + Send + Sync + 'static> Shard<V> {
-   pub(crate) fn new(cap: usize, snap: std::sync::Arc<crate::snap::SnapCtl<V>>) -> Self {
+   pub(crate) fn new(
+      cap: usize,
+      first_growth: usize,
+      snap: std::sync::Arc<crate::snap::SnapCtl<V>>,
+   ) -> Self {
       let t = SlotTable::new(cap);
       let slots = t.slots;
       let mask = t.mask;
@@ -778,6 +785,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          fast: AtomicPtr::new(ptr::null_mut()),
          snap,
          initial_capacity: cap,
+         first_growth,
          grow_lock: parking_lot::Mutex::new(()),
          counters: CachePadded::new(ShardCounters::default()),
       }
@@ -1871,6 +1879,9 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             // at 17% load with a megabyte of slots.
             new_cap = old_cap * 4;
          }
+         if new_cap > old_cap && old_cap == self.initial_capacity {
+            new_cap = new_cap.max(self.first_growth);
+         }
          self.rebuild_to(old_ptr, new_cap);
       }
       self.insert_gate.fetch_and(!GROWING, Ordering::Release);
@@ -2045,7 +2056,7 @@ mod tests {
    /// cache line, and one hot key would serialize every writer on that shard.
    #[test]
    fn overwrites_leave_the_insert_gate_untouched() {
-      let shard = Shard::<u32>::new(64, std::sync::Arc::new(crate::snap::SnapCtl::new()));
+      let shard = Shard::<u32>::new(64, 0, std::sync::Arc::new(crate::snap::SnapCtl::new()));
       let hash = 0x1234_5678_9abc_def0;
       assert!(matches!(
          shard.probe_or_insert(hash, "hot", || 1),
