@@ -1,4 +1,4 @@
-use customhash::CustomMap;
+use customhash::{CustomMap, Peeked};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone)]
@@ -60,4 +60,49 @@ fn a_peeked_copy_is_never_torn() {
       }
    });
    assert!(seen.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn a_probed_entry_answers_only_while_it_holds_the_key() {
+   let map = CustomMap::<Words>::with_capacity(1, 16);
+   map.set_str("a", Words([7; 4]));
+   let pin = customhash::pin();
+   let (mut hashes, mut tables, mut entries) =
+      ([0; 2], [std::ptr::null(); 2], [std::ptr::null(); 2]);
+   map.prefetch_slots(&["a", "nope"], &mut hashes, &mut tables);
+   map.probe_and_prefetch_entries(&tables, &hashes, &mut entries);
+   let peek = |key: &[u8], i: usize| unsafe {
+      map.peek_entry(key, hashes[i], entries[i], &pin, |w| Some(w.0[0]))
+   };
+   let read = |key: &[u8], i: usize| unsafe {
+      map.read_entry(key, hashes[i], entries[i], &pin)
+         .map(|w| w.0[0])
+   };
+   assert_eq!((peek(b"a", 0), read(b"a", 0)), (Some(7), Some(7)));
+   assert_eq!((peek(b"b", 0), read(b"b", 0)), (None, None));
+   assert_eq!((peek(b"nope", 1), read(b"nope", 1)), (None, None));
+   // Readers share the entry: a lock already held by one sends a peek to it.
+   let held = unsafe { map.read_entry(b"a", hashes[0], entries[0], &pin) }.unwrap();
+   assert_eq!((peek(b"a", 0), read(b"a", 0)), (None, Some(7)));
+   drop(held);
+   map.remove_no_clone("a");
+   assert_eq!((peek(b"a", 0), read(b"a", 0)), (None, None));
+   map.set_str("a", Words([8; 4]));
+   assert!(matches!(peek(b"a", 0), None | Some(8)));
+   assert!(matches!(read(b"a", 0), None | Some(8)));
+}
+
+#[test]
+fn peek_with_tells_missing_from_declined() {
+   let map = CustomMap::<Words>::with_capacity(1, 16);
+   map.set_str("a", Words([7; 4]));
+   let look = |key: &str, take: bool| unsafe { map.peek_with(key, |w| take.then_some(w.0[0])) };
+   assert!(matches!(look("a", true), Peeked::Answer(7)));
+   assert!(matches!(look("a", false), Peeked::Unknown));
+   assert!(matches!(look("b", true), Peeked::Missing));
+   let held = map.get_ref("a").unwrap();
+   assert!(matches!(look("a", true), Peeked::Unknown));
+   drop(held);
+   map.remove_no_clone("a");
+   assert!(matches!(look("a", true), Peeked::Missing));
 }

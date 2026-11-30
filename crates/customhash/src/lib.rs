@@ -109,6 +109,14 @@ impl<V: Clone + Send + Sync + 'static> ReadView<'_, V> {
    }
 }
 
+/// What `CustomMap::peek_with` found.
+pub enum Peeked<R> {
+   Missing,
+   Answer(R),
+   /// A writer holds the entry, or the closure declined: take the lock.
+   Unknown,
+}
+
 pub struct ValueRef<'a, V> {
    read: EntryReadGuard<'a, V>,
    _guard: ebr::Guard,
@@ -260,26 +268,51 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Self::build(
          n.next_power_of_two().max(1),
          INITIAL_SHARD_CAPACITY,
+         0,
          usize::MAX,
       )
    }
 
    pub fn with_capacity(shard_count: usize, expected_keys: usize) -> Self {
+      Self::with_initial_capacity(shard_count, expected_keys, None)
+   }
+
+   /// `initial` is the slots of a shard's first table (rounded up to a power of two).
+   /// A smaller one than usual grows straight to the usual size, at most 8,192.
+   pub fn with_initial_capacity(
+      shard_count: usize,
+      expected_keys: usize,
+      initial: Option<usize>,
+   ) -> Self {
       let n = shard_count.next_power_of_two().max(1);
-      let per_shard = if expected_keys == usize::MAX || expected_keys == 0 {
+      let unlimited = expected_keys == usize::MAX || expected_keys == 0;
+      let per_shard = if unlimited {
          INITIAL_SHARD_CAPACITY
       } else {
          let target = expected_keys.saturating_mul(LOAD_DEN) / LOAD_NUM / n;
          target.next_power_of_two().max(8)
       };
-      Self::build(n, per_shard, expected_keys)
+      let Some(initial) = initial else {
+         return Self::build(n, per_shard, 0, expected_keys);
+      };
+      let initial = initial
+         .clamp(8, MAX_INITIAL_SHARD_CAPACITY)
+         .next_power_of_two();
+      // A key limit never needs more slots than it was going to get.
+      let first = if unlimited {
+         initial
+      } else {
+         initial.min(per_shard)
+      };
+      let first_growth = per_shard.min(INITIAL_SHARD_CAPACITY);
+      Self::build(n, first, first_growth, expected_keys)
    }
 
-   fn build(n: usize, per_shard: usize, max_keys: usize) -> Self {
+   fn build(n: usize, per_shard: usize, first_growth: usize, max_keys: usize) -> Self {
       let hasher = RandomState::default();
       let snap = std::sync::Arc::new(snap::SnapCtl::new());
       let shards: Vec<_> = (0..n)
-         .map(|_| Shard::new(per_shard, snap.clone()))
+         .map(|_| Shard::new(per_shard, first_growth, snap.clone()))
          .collect();
       let shard_fast: Box<[ShardFast<V>]> = shards
          .iter()
@@ -919,6 +952,71 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          _guard: ebr::pin(),
          _map: PhantomData,
       })
+   }
+
+   /// Looks at a value without its lock; `f` answers `None` to decline.
+   ///
+   /// # Safety
+   /// `f` may read only the value's own bytes: what they point to may be freed.
+   #[inline]
+   pub unsafe fn peek_with<R>(&self, key: &str, f: impl FnOnce(&V) -> Option<R>) -> Peeked<R> {
+      let (h, idx) = self.locate(key);
+      let _guard = ebr::pin();
+      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
+      let (slots, mask) = sf.layout();
+      let Some(e) = Shard::find_fast(slots, mask, key, h) else {
+         return Peeked::Missing;
+      };
+      let state = e.state.load(Ordering::Acquire);
+      if state & (STATE_OCCUPIED | STATE_LOCK) != STATE_OCCUPIED {
+         return Peeked::Unknown;
+      }
+      match e.peek(state).and_then(|copy| f(&copy)) {
+         Some(answer) => Peeked::Answer(answer),
+         None => Peeked::Unknown,
+      }
+   }
+
+   /// `peek_with` on an entry `probe_and_prefetch_entries` returned for `key`.
+   ///
+   /// # Safety
+   /// As for `peek_with`, and `entry` was probed under `_pin`.
+   #[inline(always)]
+   pub unsafe fn peek_entry<R>(
+      &self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      _pin: &ebr::Guard,
+      f: impl FnOnce(&V) -> Option<R>,
+   ) -> Option<R> {
+      let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
+      let state = e.state.load(Ordering::Acquire);
+      if state & STATE_MATCH_MASK != (u64::from(hash as u32) << 32) | STATE_OCCUPIED
+         || !e.key.eq_bytes(key)
+      {
+         return None;
+      }
+      f(&*e.peek(state)?)
+   }
+
+   /// Read lock on such an entry; `None` when it no longer holds `key`.
+   ///
+   /// # Safety
+   /// `entry` was probed under `_pin`.
+   #[inline(always)]
+   pub unsafe fn read_entry<'g>(
+      &'g self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      _pin: &'g ebr::Guard,
+   ) -> Option<EntryReadGuard<'g, V>> {
+      let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
+      let state = e.state.load(Ordering::Acquire);
+      let matches = state & STATE_MATCH_MASK & !STATE_LOCK
+         == (u64::from(hash as u32) << 32) | STATE_OCCUPIED;
+      if matches && e.key.eq_bytes(key) { e.read() } else { None }
    }
 
    #[inline]
@@ -1806,10 +1904,23 @@ mod tests {
 
    #[test]
    fn snapshot_is_point_in_time_under_concurrent_writes() {
+      check_snapshot(|| CustomMap::with_capacity(16, 1 << 20), 20_000);
+   }
+
+   /// 625 keys per shard, so the writer's inserts grow the 1,024-slot tables mid-snapshot.
+   #[test]
+   fn snapshot_is_point_in_time_while_small_first_tables_grow() {
+      check_snapshot(
+         || CustomMap::with_initial_capacity(16, usize::MAX, Some(1_024)),
+         10_000,
+      );
+   }
+
+   fn check_snapshot(new: impl Fn() -> CustomMap<i64>, keys: i64) {
       use parking_lot::Mutex;
       for round in 0..3 {
-         let map = Arc::new(CustomMap::<i64>::with_capacity(16, 1 << 20));
-         for i in 0..20_000i64 {
+         let map = Arc::new(new());
+         for i in 0..keys {
             map.insert(format!("k{i}"), i);
          }
          let side: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1821,10 +1932,10 @@ mod tests {
          let writer = {
             let map = Arc::clone(&map);
             std::thread::spawn(move || {
-               for i in 0..20_000i64 {
+               for i in 0..keys {
                   map.update_with(&format!("k{i}"), |v| *v += 1_000_000);
                   if i % 7 == 0 {
-                     map.remove(&format!("k{}", (i * 13) % 20_000));
+                     map.remove(&format!("k{}", (i * 13) % keys));
                   }
                   if i % 5 == 0 {
                      map.insert(format!("n{i}"), -1);
@@ -1840,7 +1951,7 @@ mod tests {
          map.end_snapshot();
          saved.extend(side.lock().drain(..));
          saved.sort();
-         let mut want: Vec<(String, i64)> = (0..20_000i64).map(|i| (format!("k{i}"), i)).collect();
+         let mut want: Vec<(String, i64)> = (0..keys).map(|i| (format!("k{i}"), i)).collect();
          want.sort();
          assert_eq!(saved.len(), want.len(), "round {round}");
          assert_eq!(saved, want, "round {round}");
@@ -1909,7 +2020,16 @@ mod tests {
 
    #[test]
    fn concurrent_readers_survive_repeated_growth() {
-      let map = Arc::new(CustomMap::with_capacity(1, 1));
+      check_readers_during_growth(CustomMap::with_capacity(1, 1));
+   }
+
+   #[test]
+   fn concurrent_readers_survive_growth_from_a_small_first_table() {
+      check_readers_during_growth(CustomMap::with_initial_capacity(1, usize::MAX, Some(1_024)));
+   }
+
+   fn check_readers_during_growth(map: CustomMap<i32>) {
+      let map = Arc::new(map);
       for i in 0..128 {
          map.insert(format!("stable-{i}"), i);
       }
@@ -1997,6 +2117,52 @@ mod tests {
       assert_eq!(map.shard_fast[untouched].layout().0, empty);
       map.set_str("new", 2);
       assert_eq!(map.get("new"), Some(2));
+   }
+
+   #[test]
+   fn the_first_table_size_is_a_setting() {
+      let grow = |map: &CustomMap<u64>| {
+         let first = map.shard_slot_count(0);
+         let mut n = 0;
+         while map.shard_slot_count(0) == first {
+            map.insert_str(&format!("k{n}"), n);
+            n += 1;
+         }
+         assert!((0..n).all(|i| map.get(&format!("k{i}")) == Some(i)));
+         (first, map.shard_slot_count(0))
+      };
+      // Unset, nothing changes: 8,192 slots, and x4 at the first growth.
+      assert_eq!(grow(&CustomMap::with_shards(1)), (8_192, 32_768));
+      assert_eq!(grow(&CustomMap::with_capacity(1, usize::MAX)), (8_192, 32_768));
+      let sized = |keys, slots| CustomMap::<u64>::with_initial_capacity(1, keys, Some(slots));
+      assert_eq!(grow(&sized(usize::MAX, 1_024)), (1_024, 8_192));
+      assert_eq!(grow(&sized(usize::MAX, 1_000)), (1_024, 8_192));
+      assert_eq!(grow(&sized(usize::MAX, 4_096)), (4_096, 16_384));
+      assert_eq!(sized(usize::MAX, 16_384).shard_slot_count(0), 16_384);
+      assert_eq!(sized(usize::MAX, 1).shard_slot_count(0), 8);
+      // With a key limit the setting only makes the first table smaller.
+      assert_eq!(CustomMap::<u64>::with_capacity(1, 1_500).shard_slot_count(0), 4_096);
+      assert_eq!(grow(&sized(1_500, 1_024)), (1_024, 4_096));
+      assert_eq!(sized(100, 1_024).shard_slot_count(0), 256);
+   }
+
+   #[test]
+   fn clear_goes_back_to_the_configured_first_table() {
+      let map = CustomMap::<u64>::with_initial_capacity(2, usize::MAX, Some(1_024));
+      let _pin = crate::pin();
+      let pristine: Vec<_> = map.shard_fast.iter().map(|s| s.layout().0).collect();
+      map.clear();
+      let kept: Vec<_> = map.shard_fast.iter().map(|s| s.layout().0).collect();
+      assert_eq!(kept, pristine, "empty first tables are reused");
+      for round in 0..3 {
+         for i in 0..4_000 {
+            map.insert_str(&format!("{round}:{i}"), i);
+         }
+         assert!(map.shard_layout_matches(&[8_192, 8_192]));
+         map.clear();
+         assert!(map.shard_layout_matches(&[1_024, 1_024]));
+         assert_eq!(map.len(), 0);
+      }
    }
 
    #[test]
@@ -2116,7 +2282,7 @@ mod tests {
    /// Churn rebuilds table in place without expanding capacity.
    #[test]
    fn churn_rebuilds_in_place_instead_of_growing() {
-      let map = CustomMap::<u64>::build(1, 32, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 32, 0, usize::MAX);
       assert_eq!(map.shard_slot_count(0), 32);
       for round in 0..6u64 {
          for i in 0..10u64 {
@@ -2143,7 +2309,7 @@ mod tests {
    /// must not rebuild anything.
    #[test]
    fn compact_shard_reclaims_sparse_shards_only() {
-      let map = CustomMap::<u64>::build(1, 32, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 32, 0, usize::MAX);
       map.set("a", 1, || "a".to_owned());
       map.compact_shard(0);
       assert_eq!(map.shard_slot_count(0), 8);
@@ -2160,7 +2326,7 @@ mod tests {
    #[test]
    fn fused_probe_or_insert_reports_both_outcomes() {
       use crate::FastSet;
-      let map = CustomMap::<u64>::build(1, 1024, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 1024, 0, usize::MAX);
       let (hash, _) = map.locate_key("alpha");
 
       match map.probe_or_insert_fast(hash, "alpha", || 1) {

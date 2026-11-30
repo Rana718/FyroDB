@@ -93,10 +93,11 @@ fn main() {
    let affinity = fyro_db::utils::affinity::from_env(workers);
    let search_cores = affinity.search.clone().or_else(|| affinity.workers.clone());
    fyro_db::search::configure_pool(Some(workers), search_cores);
-   let store = Arc::new(Store::with_config_workers(
+   let store = Arc::new(Store::with_shard_capacity(
       config.shards,
       config.max_keys,
       config.workers,
+      config.shard_capacity,
    ));
    let pubsub = PubSub::new();
 
@@ -318,6 +319,7 @@ struct Config {
    port: u16,
    workers: usize,
    shards: usize,
+   shard_capacity: Option<usize>,
    max_keys: usize,
    max_clients: usize,
    rdb_path: String,
@@ -419,6 +421,7 @@ impl Config {
          port,
          workers,
          shards,
+         shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),

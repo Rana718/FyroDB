@@ -1,5 +1,6 @@
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, StoreValue, now_ms};
+use customhash::Peeked;
 use crate::utils::util::glob_match;
 use std::time::Duration;
 
@@ -76,6 +77,11 @@ impl Store {
    }
 
    pub fn exists(&self, key: &str) -> bool {
+      match unsafe { self.data.peek_with(key, StoreValue::peek_exists) } {
+         Peeked::Missing => return false,
+         Peeked::Answer(live) => return live,
+         Peeked::Unknown => {}
+      }
       matches!(self.data.get_ref(key), Some(e) if !e.is_expired_precise() && !e.value.is_drained_collection())
    }
 
@@ -157,16 +163,11 @@ impl Store {
    }
 
    pub fn ttl_value_ms(&self, key: &str) -> i64 {
-      let data = match self.data.get_ref(key) {
-         Some(data) => data,
-         None => return -2,
-      };
-      if data.is_expired() {
-         return -2;
+      match unsafe { self.data.peek_with(key, |e| Some(e.ttl_value_ms())) } {
+         Peeked::Missing => -2,
+         Peeked::Answer(ms) => ms,
+         Peeked::Unknown => self.data.get_ref(key).map_or(-2, |e| e.ttl_value_ms()),
       }
-      data
-         .ttl_ms()
-         .map_or(-1, |ms| ms.min(i64::MAX as u64) as i64)
    }
 
    pub fn rename(&self, old_key: &str, new_key: &str) -> bool {
