@@ -148,9 +148,16 @@ pub fn zrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrange");
    };
+   let mut withscores = false;
+   for opt in rest {
+      if opt.eq_ignore_ascii_case("WITHSCORES") {
+         withscores = true;
+      } else {
+         return resp::write_err(out, "syntax error");
+      }
+   }
    let s = parse_int!(out, start);
    let e = parse_int!(out, stop);
-   let withscores = rest.iter().any(|r| r.eq_ignore_ascii_case("WITHSCORES"));
    wt!(out, store.zrange_to_buf(key, s, e, withscores, out));
 }
 

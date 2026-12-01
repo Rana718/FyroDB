@@ -460,3 +460,32 @@ fn zcard_wrong_type() {
    set_str(&s, "k", "val");
    assert_eq!(s.zcard("k"), Err("WRONGTYPE"));
 }
+
+#[test]
+fn zrange_bad_option_returns_syntax_error_before_wrongtype() {
+   let s = store();
+   set_str(&s, "strk", "val");
+   zadd_simple(&s, "zk", &[(1.0, "a"), (2.0, "b")]);
+   let run = |parts: &[&str]| {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      String::from_utf8(out).unwrap()
+   };
+
+   assert_eq!(run(&["ZRANGE", "strk", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
+   assert_eq!(run(&["ZRANGE", "strk", "bad", "1", "BADOPT"]), "-ERR syntax error\r\n");
+   assert_eq!(run(&["ZRANGE", "missing", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
+   assert_eq!(run(&["ZRANGE", "zk", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
+   assert_eq!(
+      run(&["ZRANGE", "strk", "0", "1", "WITHSCORES", "BADOPT"]),
+      "-ERR syntax error\r\n"
+   );
+   assert_eq!(
+      run(&["ZRANGE", "strk", "0", "1", "WITHSCORES"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert_eq!(
+      run(&["ZRANGE", "zk", "0", "1", "WITHSCORES"]),
+      "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n"
+   );
+}

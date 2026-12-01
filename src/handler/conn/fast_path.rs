@@ -1191,7 +1191,7 @@ type ReadHandler = fn(&[&str], &Store, &mut Vec<u8>);
 /// Reads whose handler is all that `dispatch` would run for them.
 #[inline]
 fn plain_read(id: CmdId) -> Option<ReadHandler> {
-   use crate::commands::{bitmap, connection, hash, keys, list, set, stream, string, zset};
+   use crate::commands::{bitmap, connection, hash, json, keys, list, set, stream, string, zset};
    Some(match id {
       CmdId::Exists => keys::exists_check,
       CmdId::Ttl => keys::ttl_check,
@@ -1217,6 +1217,7 @@ fn plain_read(id: CmdId) -> Option<ReadHandler> {
       CmdId::Getrange => string::getrange,
       CmdId::Getbit => bitmap::getbit,
       CmdId::Xlen => stream::xlen,
+      CmdId::JsonGet => json::json_get,
       _ => return None,
    })
 }
@@ -1713,21 +1714,18 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             }
             return;
          }
-         CmdId::JsonGet if raw.len() >= 2 => {
+         CmdId::JsonGet if raw.len() == 2 || raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let Some(key) = part_str(out, raw[1]) else {
                return;
             };
             let res = if raw.len() == 2 {
                conn.store.json_get_to_buf(key, &[], out)
-            } else if raw.len() == 3 {
+            } else {
                let Some(path) = part_str(out, raw[2]) else {
                   return;
                };
                conn.store.json_get_to_buf(key, &[path], out)
-            } else {
-               crate::utils::resp::write_wrong_args(out, "json.get");
-               return;
             };
             match res {
                Ok(true) => {}

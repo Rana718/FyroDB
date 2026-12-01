@@ -380,3 +380,27 @@ fn setrange_is_binary_safe_and_never_half_applies() {
    s.get_to_buf("k", &mut out);
    assert_eq!(out, b"$4\r\n\xc3x\xff\xfe\r\n");
 }
+
+#[test]
+fn getrange_wrong_type_returns_wrongtype() {
+   let s = store();
+   let run = |parts: &[&str]| {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      String::from_utf8(out).unwrap()
+   };
+   s.rpush("l", &["a"]).unwrap();
+   assert_eq!(
+      run(&["GETRANGE", "l", "0", "1"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert_eq!(
+      run(&["SUBSTR", "l", "0", "1"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert_eq!(
+      run(&["GETRANGE", "l", "bad", "1"]),
+      "-ERR value is not an integer\r\n"
+   );
+   assert_eq!(run(&["GETRANGE", "missing", "0", "1"]), "$0\r\n\r\n");
+}

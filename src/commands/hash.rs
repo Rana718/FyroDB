@@ -180,13 +180,14 @@ pub fn hscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, cursor, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "hscan");
    };
-   let args = tri!(out, ScanArgs::parse(cursor, rest));
+   let cursor = tri!(out, crate::commands::args::uint(cursor));
    let Some(e) = store.data.get_ref(key).filter(|e| !e.is_expired()) else {
       return resp::write_scan_cursor_header(out, "0", 0);
    };
    let Some(hash) = e.value.as_hash() else {
       return resp::write_wrong_type(out);
    };
+   let args = tri!(out, ScanArgs::parse_options(cursor, rest));
    ScanArgs::reply(out, |out| {
       let mut elements = 0;
       let now = crate::storage::value::now_ms();

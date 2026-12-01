@@ -78,6 +78,132 @@ fn format_i64(n: i64, buf: &mut [u8; 32]) -> &str {
    unsafe { std::str::from_utf8_unchecked(&buf[idx..32]) }
 }
 
+/// Formats a Lua float using Valkey's `ld2string`/`fpconv` rules for `redis.call`.
+#[inline]
+fn format_lua_number<'a>(f: f64, buf: &'a mut [u8; 32], rbuf: &mut ryu::Buffer) -> &'a str {
+   if f == 0.0 {
+      return "0";
+   }
+   if f.is_nan() {
+      return if f.is_sign_negative() { "-nan" } else { "nan" };
+   }
+   if f.is_infinite() {
+      return if f.is_sign_negative() { "-inf" } else { "inf" };
+   }
+   if f.abs() <= (i64::MAX / 2) as f64 && f.fract() == 0.0 {
+      return format_i64(f as i64, buf);
+   }
+   let raw = rbuf.format(f).as_bytes();
+   let mut i = 0;
+   let neg = raw.first() == Some(&b'-');
+   if neg {
+      i += 1;
+   }
+   let mut digits = [0u8; 24];
+   let mut ndigits = 0usize;
+   let mut seen_dot = false;
+   let mut frac_digits = 0i32;
+   while i < raw.len() && raw[i] != b'e' && raw[i] != b'E' {
+      let b = raw[i];
+      i += 1;
+      if b == b'.' {
+         seen_dot = true;
+      } else {
+         if ndigits != 0 || b != b'0' {
+            digits[ndigits] = b;
+            ndigits += 1;
+         }
+         if seen_dot {
+            frac_digits += 1;
+         }
+      }
+   }
+   let mut exp = if i < raw.len() {
+      let exp_str = unsafe { std::str::from_utf8_unchecked(&raw[i + 1..]) };
+      exp_str.parse::<i32>().unwrap_or(0)
+   } else {
+      0
+   };
+   exp -= frac_digits;
+   while ndigits > 1 && digits[ndigits - 1] == b'0' {
+      ndigits -= 1;
+      exp += 1;
+   }
+
+   let k = ndigits as i32 + exp;
+   let use_decimal = if exp >= 0 {
+      exp <= 7
+   } else {
+      k >= -2 || exp >= -6
+   };
+
+   let mut pos = 0usize;
+   if neg {
+      buf[pos] = b'-';
+      pos += 1;
+   }
+   if use_decimal {
+      if exp >= 0 {
+         buf[pos..pos + ndigits].copy_from_slice(&digits[..ndigits]);
+         pos += ndigits;
+         for _ in 0..exp {
+            buf[pos] = b'0';
+            pos += 1;
+         }
+      } else if k > 0 {
+         let k = k as usize;
+         buf[pos..pos + k].copy_from_slice(&digits[..k]);
+         pos += k;
+         buf[pos] = b'.';
+         pos += 1;
+         let rest = ndigits - k;
+         buf[pos..pos + rest].copy_from_slice(&digits[k..ndigits]);
+         pos += rest;
+      } else {
+         buf[pos..pos + 2].copy_from_slice(b"0.");
+         pos += 2;
+         for _ in 0..(-k) {
+            buf[pos] = b'0';
+            pos += 1;
+         }
+         buf[pos..pos + ndigits].copy_from_slice(&digits[..ndigits]);
+         pos += ndigits;
+      }
+   } else {
+      buf[pos] = digits[0];
+      pos += 1;
+      if ndigits > 1 {
+         buf[pos] = b'.';
+         pos += 1;
+         buf[pos..pos + ndigits - 1].copy_from_slice(&digits[1..ndigits]);
+         pos += ndigits - 1;
+      }
+      let sci_exp = k - 1;
+      buf[pos] = b'e';
+      pos += 1;
+      buf[pos] = if sci_exp >= 0 { b'+' } else { b'-' };
+      pos += 1;
+      let mut tmp = [0u8; 4];
+      let mut ti = 4;
+      let mut v = sci_exp.unsigned_abs();
+      if v == 0 {
+         ti -= 1;
+         tmp[ti] = b'0';
+      } else {
+         while v > 0 {
+            ti -= 1;
+            tmp[ti] = b'0' + (v % 10) as u8;
+            v /= 10;
+         }
+      }
+      let elen = 4 - ti;
+      buf[pos..pos + elen].copy_from_slice(&tmp[ti..4]);
+      pos += elen;
+   }
+   // SAFETY: All written bytes are ASCII digits, '.', '-', '+', or 'e'.
+   unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
+}
+
 struct ScratchBuffers {
    resp_buf: Vec<u8>,
    num_strings: Vec<String>,
@@ -337,16 +463,11 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
    if args_len <= STACK_ARGS_CAP {
       let mut stack_parts: [&str; STACK_ARGS_CAP] = [""; STACK_ARGS_CAP];
       let mut num_bufs = [[0u8; 32]; STACK_ARGS_CAP];
-      let mut ryu_bufs: [ryu::Buffer; STACK_ARGS_CAP] = std::array::from_fn(|_| ryu::Buffer::new());
+      let mut rbuf = ryu::Buffer::new();
       let mut borrowed_strs: [Option<mlua::BorrowedStr>; STACK_ARGS_CAP] =
          [const { None }; STACK_ARGS_CAP];
 
-      for (i, ((val, buf), rbuf)) in args
-         .iter()
-         .zip(num_bufs.iter_mut())
-         .zip(ryu_bufs.iter_mut())
-         .enumerate()
-      {
+      for (i, (val, buf)) in args.iter().zip(num_bufs.iter_mut()).enumerate() {
          match val {
             LuaValue::String(s) => {
                borrowed_strs[i] = Some(s.to_str()?);
@@ -355,7 +476,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
                stack_parts[i] = format_i64(*n, buf);
             }
             LuaValue::Number(f) => {
-               stack_parts[i] = rbuf.format(*f);
+               stack_parts[i] = format_lua_number(*f, buf, &mut rbuf);
             }
             LuaValue::Boolean(b) => {
                stack_parts[i] = if *b { "1" } else { "0" };
@@ -405,6 +526,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       SCRATCH.with_borrow_mut(|scratch| {
          scratch.prepare_for_cmd();
          let mut float_buf = ryu::Buffer::new();
+         let mut num_buf = [0u8; 32];
 
          for val in &args {
             match val {
@@ -416,7 +538,9 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
                   scratch.num_strings.push(i.to_string());
                }
                LuaValue::Number(f) => {
-                  scratch.num_strings.push(float_buf.format(*f).to_owned());
+                  scratch
+                     .num_strings
+                     .push(format_lua_number(*f, &mut num_buf, &mut float_buf).to_owned());
                }
                LuaValue::Boolean(b) => {
                   scratch.num_strings.push(if *b { "1" } else { "0" }.into());

@@ -207,3 +207,44 @@ fn string_values_and_packed_vectors_may_be_binary() {
    );
    assert!(s.pipeline(&[&[b"VEMB", b"vs", b"el"]]).contains("0.25"));
 }
+
+#[test]
+fn json_get_multi_path_matches_inside_and_outside_multi() {
+   let s = Server::start();
+   assert_eq!(
+      s.pipeline(&[&[b"JSON.SET", b"j", b"$", br#"{"a":1,"b":2,"c":3}"#]]),
+      "+OK|"
+   );
+   assert_eq!(
+      s.pipeline(&[&[b"SET", b"str", b"hello"]]),
+      "+OK|"
+   );
+
+   let forms: &[&[&[u8]]] = &[
+      &[b"JSON.GET", b"j"],
+      &[b"JSON.GET", b"j", b"$.a"],
+      &[b"JSON.GET", b"j", b"$.a", b"$.b"],
+      &[b"JSON.GET", b"j", b"$.a", b"$.b", b"$.z"],
+      &[b"JSON.GET", b"missing", b"$.a", b"$.b"],
+      &[b"JSON.GET", b"str", b"$.a", b"$.b"],
+   ];
+
+   for cmd in forms {
+      let outside = s.pipeline(&[cmd]);
+      let tx: [&[&[u8]]; 3] = [&[b"MULTI"], cmd, &[b"EXEC"]];
+      let inside = s.pipeline(&tx);
+      let after_exec = inside
+         .strip_prefix("+OK|+QUEUED|*1|")
+         .unwrap_or_else(|| panic!("unexpected MULTI reply for {cmd:?}: {inside:?}"));
+      assert_eq!(outside, after_exec, "mismatch for {cmd:?}");
+   }
+
+   assert_eq!(
+      s.pipeline(&[&[b"JSON.GET", b"j", b"$.a", b"$.b"]]),
+      "$17|{\"$.a\":1,\"$.b\":2}|"
+   );
+   assert_eq!(
+      s.pipeline(&[&[b"JSON.GET"]]),
+      "-ERR wrong number of arguments for 'json.get' command|"
+   );
+}
