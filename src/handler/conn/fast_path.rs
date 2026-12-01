@@ -417,7 +417,14 @@ fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
 
 #[inline(always)]
 fn same_parts(a: &[u8], b: &[u8]) -> bool {
-   a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+   let len = a.len();
+   if len != b.len() {
+      return false;
+   }
+   if std::ptr::eq(a.as_ptr(), b.as_ptr()) || len == 0 {
+      return true;
+   }
+   (unsafe { *a.as_ptr().add(len - 1) == *b.as_ptr().add(len - 1) }) && a == b
 }
 
 #[inline(always)]
@@ -761,19 +768,21 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
       &mut entries[..prefetched],
    );
    let write_epoch = store.data.write_epoch();
+   let has_replication = store.has_replication();
+   let observing = store.data.observing();
    let out = &mut conn.parser.wbuf;
    out.reserve(count * 5);
    let old_len = out.len();
    let mut i = 0;
    while i < count {
       let mut end = i + 1;
-      while end < count && keys[end] == keys[i] {
+      while end < count && same_parts(keys[end], keys[i]) {
          end += 1;
       }
 
       let p = entries[i];
       let mut updated = false;
-      if !p.is_null() && !conn.store.has_replication() {
+      if !p.is_null() && !has_replication {
          let e = unsafe { &*p.cast::<customhash::Entry<crate::storage::value::StoreValue>>() };
          let mut current = e.state.load(std::sync::atomic::Ordering::Relaxed);
          let expected = ((hashes[i] as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
@@ -818,7 +827,9 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
                         );
                      }
                      customhash::unlock_write(&e.state, locked, true);
-                     conn.store.data.touched_bytes(keys[i]);
+                     if observing {
+                        conn.store.data.touched_bytes(keys[i]);
+                     }
                      if old_expires != 0 {
                         conn.store.sub_ttl();
                      }
@@ -843,33 +854,38 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
          for k in i..end {
             let key_bytes = keys[k];
             let val_bytes = unsafe { std::slice::from_raw_parts(vals[k].0, vals[k].1) };
-            if entries[k].is_null() && !conn.store.has_replication() {
+            if entries[k].is_null() && !has_replication {
                let written = unsafe {
-                  store.data.insert_slot_fast_located_pinned_bytes(
+                  store.data.insert_slot_fast_located_pinned_bytes_with(
                      hashes[k],
                      store.data.shard_of(hashes[k]),
                      key_bytes,
-                     crate::storage::value::StoreValue::string_small(
-                        crate::storage::value::SmallStr::from_slice(val_bytes),
-                     ),
+                     || {
+                        crate::storage::value::StoreValue::string_small(
+                           crate::storage::value::SmallStr::from_slice(val_bytes),
+                        )
+                     },
                      &write_epoch,
                      pin,
                   )
                };
                if written {
-                  store.data.touched_bytes(key_bytes);
+                  if observing {
+                     store.data.touched_bytes(key_bytes);
+                  }
                } else {
                   store.set_string_fast_bytes(key_bytes, hashes[k], val_bytes);
                }
             } else {
-               conn.store.set_string_auto_bytes(
+               conn.store.set_string_auto_bytes_pinned(
                   key_bytes,
                   Some(hashes[k]),
                   entries[k],
                   val_bytes,
                   0,
+                  pin,
                );
-               if conn.store.has_replication() {
+               if has_replication {
                   conn.store.record_current_value_bytes(key_bytes);
                }
             }

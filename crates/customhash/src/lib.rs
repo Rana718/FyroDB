@@ -1281,15 +1281,30 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       epoch: &WriteEpochGuard<'_>,
       pin: &ebr::Guard,
    ) -> bool {
+      unsafe { self.insert_slot_fast_located_pinned_bytes_with(hash, idx, key, || value, epoch, pin) }
+   }
+
+   /// # Safety
+   /// `idx` must be valid, with this map's write epoch and an active EBR pin.
+   #[inline(always)]
+   pub unsafe fn insert_slot_fast_located_pinned_bytes_with<F: FnOnce() -> V>(
+      &self,
+      hash: u64,
+      idx: usize,
+      key: &[u8],
+      make_value: F,
+      epoch: &WriteEpochGuard<'_>,
+      pin: &ebr::Guard,
+   ) -> bool {
       debug_assert!(epoch.guards(&self.access));
       let shard = unsafe { self.shards.get_unchecked(idx) };
-      match shard.insert_or_update_slot_fast_bytes(hash, key, value, pin) {
-         InsertFastResult::Inserted => {
+      match shard.insert_or_update_slot_fast_bytes_with(hash, key, make_value, pin) {
+         Some(true) => {
             self.bump(idx, true);
             true
          }
-         InsertFastResult::Updated => true,
-         InsertFastResult::Fallback(_) => false,
+         Some(false) => true,
+         None => false,
       }
    }
 
