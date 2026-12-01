@@ -36,7 +36,7 @@ pub(super) fn decode_hash_ttl(bytes: &[u8]) -> io::Result<HashInner> {
    let mut r = ByteReader::new(bytes);
    let n = r.len()?;
    let now = now_ms();
-   let mut h = HashInner::with_capacity(n.min(1 << 16));
+   let mut h = HashInner::with_capacity(n.min(1024));
    for _ in 0..n {
       let field = r.string()?;
       let value = r.bytes()?;

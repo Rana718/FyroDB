@@ -192,7 +192,10 @@ impl FilterIndex {
          let Some(raw) = h.get(&def.fields[fi].name) else {
             continue;
          };
-         let mut toks: Vec<&str> = raw.as_str().split(sep).collect();
+         let Ok(raw) = raw.try_as_str() else {
+            continue;
+         };
+         let mut toks: Vec<&str> = raw.split(sep).collect();
          toks.sort_unstable();
          toks.dedup();
          for t in &toks {
@@ -207,7 +210,8 @@ impl FilterIndex {
       }
       for &fi in &self.num_fields {
          if let Some(raw) = h.get(&def.fields[fi].name)
-            && let Ok(v) = raw.as_str().parse::<f64>()
+            && let Ok(raw) = raw.try_as_str()
+            && let Ok(v) = raw.parse::<f64>()
          {
             if v.is_nan() && !self.nan_fields.contains(&fi) {
                self.nan_fields.push(fi);
@@ -218,8 +222,10 @@ impl FilterIndex {
       for &fi in &self.text_fields {
          let mut counts: FxHashMap<Box<str>, u16> = FxHashMap::default();
          let mut len = 0u32;
-         if let Some(raw) = h.get(&def.fields[fi].name) {
-            for t in super::tokens(raw.as_str()) {
+         if let Some(raw) = h.get(&def.fields[fi].name)
+            && let Ok(raw) = raw.try_as_str()
+         {
+            for t in super::tokens(raw) {
                len += 1;
                let c = counts.entry(t.into()).or_insert(0);
                *c = c.saturating_add(1);

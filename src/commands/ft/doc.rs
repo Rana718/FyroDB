@@ -141,6 +141,11 @@ pub(super) fn cond_matches(cond: &Cond, val: &StoreValue, def: &IndexDef) -> boo
    }
 }
 
+/// A field's text; binary values match no text or tag.
+fn hash_text<'a>(h: &'a crate::storage::value::HashInner, field: &str) -> Option<&'a str> {
+   h.get(field).and_then(|v| v.try_as_str().ok())
+}
+
 /// Tag predicate without per-document allocations: splits stored values in place.
 /// Used by filtered KNN and filter scans.
 pub(super) fn tag_cond(
@@ -152,11 +157,8 @@ pub(super) fn tag_cond(
 ) -> bool {
    let sep = def.field(field).map(|f| f.separator).unwrap_or(',');
    let hit = match (&val.value, def.storage) {
-      (FyroDB::Hash(h), StorageKind::Hash) => h.get(field).is_some_and(|raw| {
-         raw.as_str()
-            .split(sep)
-            .any(|t| any.iter().any(|a| tag_match(a, t)))
-      }),
+      (FyroDB::Hash(h), StorageKind::Hash) => hash_text(h, field)
+         .is_some_and(|raw| raw.split(sep).any(|t| any.iter().any(|a| tag_match(a, t)))),
       (FyroDB::Json(s), StorageKind::Json) => {
          let Some(json) = crate::storage::value::JsonValue::parse(s) else {
             return !negated;
@@ -183,18 +185,15 @@ pub(super) fn text_cond(
 ) -> bool {
    let hit = match (&val.value, def.storage) {
       (FyroDB::Hash(h), StorageKind::Hash) => match field {
-         Some(f) => match h.get(f) {
-            Some(text) => terms.iter().all(|t| text_match(t, text.as_str())),
+         Some(f) => match hash_text(h, f) {
+            Some(text) => terms.iter().all(|t| text_match(t, text)),
             None => false,
          },
          None => terms.iter().all(|t| {
             def.fields
                .iter()
                .filter(|f| f.field_type == crate::search::FieldType::Text && !f.no_index)
-               .any(|f| {
-                  h.get(&f.name)
-                     .is_some_and(|text| text_match(t, text.as_str()))
-               })
+               .any(|f| hash_text(h, &f.name).is_some_and(|text| text_match(t, text)))
          }),
       },
       (FyroDB::Json(s), StorageKind::Json) => {

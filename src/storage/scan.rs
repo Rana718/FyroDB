@@ -4,6 +4,8 @@ use crate::utils::util::glob_match;
 /// Slots one call may visit, so a pattern that matches little cannot walk
 /// the whole keyspace on a worker.
 const MIN_VISITS: usize = 1 << 18;
+/// Marks a cursor whose low half is a position of `CustomMap::scan_group`.
+const POSITION: usize = 1 << 52;
 
 impl Store {
    pub fn scan(&self, cursor: usize, pattern: Option<&str>, count: usize) -> (usize, Vec<String>) {
@@ -12,7 +14,8 @@ impl Store {
       (next, keys)
    }
 
-   /// Calls `emit` for up to `count` live keys and returns the next cursor.
+   /// Calls `emit` for up to `count` live keys and returns the next cursor. A key present
+   /// from the first call to the last is emitted, however its shard is rebuilt meanwhile.
    pub fn scan_with(
       &self,
       cursor: usize,
@@ -21,29 +24,35 @@ impl Store {
       mut emit: impl FnMut(&str),
    ) -> usize {
       let shards = self.data.shard_count();
-      let (mut shard, mut slot) = (cursor >> 32, cursor & 0xFFFF_FFFF);
+      // Older servers put a slot number here; such a cursor starts its shard over.
+      let (mut shard, mut position) = match cursor & POSITION {
+         0 => (cursor >> 32, 0),
+         _ => ((cursor & (POSITION - 1)) >> 32, cursor as u64 & 0xFFFF_FFFF),
+      };
+      let count = count.max(1);
       let mut visits = count.saturating_mul(10).max(MIN_VISITS);
       let mut found = 0;
+      let mut group = Vec::new();
       let _pin = customhash::pin();
       while shard < shards {
-         let slots = self.data.shard_slot_count(shard);
-         while slot < slots {
+         while position < customhash::SCAN_END {
             if found >= count || visits == 0 {
-               return (shard << 32) | slot;
+               return POSITION | (shard << 32) | position as usize;
             }
-            visits -= 1;
-            let hit = self.data.peek_slot_with(shard, slot, |k, v| {
+            let left = count - found;
+            let (next, slots) = self.data.scan_group(shard, position, left, &mut group, |k, v| {
                let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
                if live {
                   emit(k);
+                  found += 1;
                }
                live
             });
-            found += (hit == Some(true)) as usize;
-            slot += 1;
+            visits = visits.saturating_sub(slots);
+            position = next;
          }
          shard += 1;
-         slot = 0;
+         position = 0;
       }
       0
    }

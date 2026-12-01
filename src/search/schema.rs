@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicU64;
 
 /// Hard caps enforced by the schema parser.
 const MAX_FIELDS: usize = 512;
-const MAX_DIMS: usize = 32768;
+pub const MAX_DIMS: usize = 32768;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldType {

@@ -185,9 +185,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
             let mut z = crate::storage::value::ZSetData::new();
             for _ in 0..n {
                let member = read_string_bounded(&mut r)?;
-               let score_bits = read_u64(&mut r)?;
-               let score = f64::from_bits(score_bits);
-               z.insert(score, member.as_str());
+               z.insert(read_score(&mut r)?, member.as_str());
             }
             StoreValue {
                value: FyroDB::ZSet(Box::new(z)),
@@ -238,6 +236,15 @@ pub fn restore(store: &Store, key: &str, value: StoreValue) {
    }
    after_load(store, key, &value.value);
    store.data.insert_str(key, value);
+}
+
+/// A member without an order cannot be found again.
+fn read_score(r: &mut impl Read) -> io::Result<f64> {
+   let score = f64::from_bits(read_u64(r)?);
+   if score.is_nan() {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "bad zset score"));
+   }
+   Ok(score)
 }
 
 fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner> {
@@ -300,7 +307,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
          let mut zset = crate::storage::value::ZSetData::new();
          for _ in 0..count {
             let member = read_string_bounded(&mut reader)?;
-            zset.insert(f64::from_bits(read_u64(&mut reader)?), &member);
+            zset.insert(read_score(&mut reader)?, &member);
          }
          FyroDB::ZSet(Box::new(zset))
       }

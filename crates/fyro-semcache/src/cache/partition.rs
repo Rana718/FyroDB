@@ -52,7 +52,7 @@ impl Entry {
 
    pub fn touch(&self) -> u64 {
       self.referenced.store(true, Ordering::Relaxed);
-      self.hits.fetch_add(1, Ordering::Relaxed) + 1
+      self.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1)
    }
 
    pub fn hit_count(&self) -> u64 {

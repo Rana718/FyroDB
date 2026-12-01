@@ -753,7 +753,7 @@ pub fn object_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          Some(e) => {
             let encoding = match &e.value {
                crate::storage::value::FyroDB::String(s) => {
-                  if s.parse::<i64>().is_ok() {
+                  if s.try_as_str().is_ok_and(|s| s.parse::<i64>().is_ok()) {
                      "int"
                   } else {
                      "embstr"

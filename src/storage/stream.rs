@@ -456,7 +456,7 @@ impl ConsumerGroup {
             }
             p.delivery_time = now;
             if bump {
-               p.delivery_count += 1;
+               p.delivery_count = p.delivery_count.saturating_add(1);
             }
          }
          None => {
@@ -626,7 +626,7 @@ impl StreamData {
       last.get_mut().push(master, id, fields);
       self.len += 1;
       self.last_id = id;
-      self.entries_added += 1;
+      self.entries_added = self.entries_added.saturating_add(1);
    }
 
    #[inline]
@@ -954,13 +954,13 @@ impl StreamData {
       }
       if let Some(&(last, _)) = out.last() {
          g.last_delivered = last;
-         g.entries_read = Some(g.entries_read.unwrap_or(0) + out.len() as u64);
+         g.entries_read = Some(g.entries_read.unwrap_or(0).saturating_add(out.len() as u64));
       }
       if !noack {
          for (id, _, prior) in &redelivered {
             g.assign(*id, consumer, now, true);
             if let Some(p) = g.pel.get_mut(id) {
-               p.delivery_count = prior + 1;
+               p.delivery_count = prior.saturating_add(1);
             }
          }
          for (id, _) in &out {

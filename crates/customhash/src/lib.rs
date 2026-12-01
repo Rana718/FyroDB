@@ -3,6 +3,7 @@ pub use access::{ReadEpochGuard, ReadStamp, WriteEpochGuard, bind_thread_stripe}
 mod ebr;
 mod key;
 mod ops;
+pub use ops::SCAN_END;
 mod shard;
 mod snap;
 pub use snap::SnapSink;
