@@ -37,10 +37,9 @@ impl Headers {
    }
 
    pub fn has_token(&self, name: &str, token: &str) -> bool {
-      self.get(name).is_some_and(|v| {
-         v.split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case(token))
-      })
+      self
+         .get(name)
+         .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
    }
 
    /// Iterate headers excluding hop-by-hop and framing headers without allocating.
@@ -56,7 +55,8 @@ impl Headers {
          "content-length",
          "host",
       ];
-      self.0
+      self
+         .0
          .iter()
          .filter(|(k, _)| !HOP.iter().any(|h| k.eq_ignore_ascii_case(h)))
          .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -118,7 +118,9 @@ fn read_line_into<'a>(
    while matches!(buf.last(), Some(b'\n' | b'\r')) {
       buf.pop();
    }
-   std::str::from_utf8(buf).map(Some).map_err(|_| bad("non-UTF-8 request head"))
+   std::str::from_utf8(buf)
+      .map(Some)
+      .map_err(|_| bad("non-UTF-8 request head"))
 }
 
 #[inline]
@@ -143,12 +145,14 @@ pub fn read_headers(r: &mut impl BufRead, budget: &mut usize) -> io::Result<Head
    let mut headers = Headers::default();
    let mut buf = Vec::with_capacity(128);
    loop {
-      let line = read_line_into(r, budget, &mut buf)?
-         .ok_or_else(|| bad("unexpected end of headers"))?;
+      let line =
+         read_line_into(r, budget, &mut buf)?.ok_or_else(|| bad("unexpected end of headers"))?;
       if line.is_empty() {
          return Ok(headers);
       }
-      let (name, value) = line.split_once(':').ok_or_else(|| bad("malformed header"))?;
+      let (name, value) = line
+         .split_once(':')
+         .ok_or_else(|| bad("malformed header"))?;
       if headers.0.len() >= MAX_HEADERS {
          return Err(bad("too many headers"));
       }
@@ -158,7 +162,10 @@ pub fn read_headers(r: &mut impl BufRead, budget: &mut usize) -> io::Result<Head
 
 /// Parses one complete request directly from a framed byte slice, returning `(req, bytes_consumed)`.
 pub fn parse_request_slice(raw: &[u8], max_body: usize) -> io::Result<Option<(Request, usize)>> {
-   let lead = raw.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count();
+   let lead = raw
+      .iter()
+      .take_while(|b| matches!(b, b'\r' | b'\n'))
+      .count();
    let buf = &raw[lead..];
    if buf.is_empty() {
       return Ok(None);
@@ -191,7 +198,9 @@ pub fn parse_request_slice(raw: &[u8], max_body: usize) -> io::Result<Option<(Re
       if line.is_empty() {
          break;
       }
-      let (name, value) = line.split_once(':').ok_or_else(|| bad("malformed header"))?;
+      let (name, value) = line
+         .split_once(':')
+         .ok_or_else(|| bad("malformed header"))?;
       if headers.0.len() >= MAX_HEADERS {
          return Err(bad("too many headers"));
       }
@@ -364,7 +373,13 @@ impl Response {
    }
 
    pub fn write_to(&self, w: &mut impl Write, keep_alive: bool) -> io::Result<()> {
-      write_head(w, self.status, &self.headers, Some(self.body.len()), keep_alive)?;
+      write_head(
+         w,
+         self.status,
+         &self.headers,
+         Some(self.body.len()),
+         keep_alive,
+      )?;
       w.write_all(&self.body)?;
       w.flush()
    }
@@ -428,7 +443,10 @@ mod tests {
       let mut r = BufReader::new(&raw[..]);
       let mut sink = Vec::new();
       let a = read_request(&mut r, &mut sink, 1024).unwrap().unwrap();
-      assert_eq!((a.method.as_str(), a.route(), a.body.as_slice()), ("POST", "/v1/chat/completions", &b"body"[..]));
+      assert_eq!(
+         (a.method.as_str(), a.route(), a.body.as_slice()),
+         ("POST", "/v1/chat/completions", &b"body"[..])
+      );
       assert!(a.keep_alive());
       let b = read_request(&mut r, &mut sink, 1024).unwrap().unwrap();
       assert_eq!(b.body, b"abc");

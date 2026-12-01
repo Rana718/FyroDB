@@ -87,7 +87,10 @@ impl Store {
          if xx {
             return Ok(false);
          }
-         if self.data.insert_if_absent_str(key, StoreValue::json_str(value)) {
+         if self
+            .data
+            .insert_if_absent_str(key, StoreValue::json_str(value))
+         {
             return Ok(true);
          }
       }
@@ -133,7 +136,11 @@ impl Store {
                return Ok(true);
             }
             if xx {
-               return if json_scan::is_valid(raw) { Ok(false) } else { Err(ERR_CORRUPT) };
+               return if json_scan::is_valid(raw) {
+                  Ok(false)
+               } else {
+                  Err(ERR_CORRUPT)
+               };
             }
             let (range, mut target) = parse_at(raw, parent)?.ok_or(ERR_NO_PATH)?;
             if json_scan::index_part(last).is_some() || !matches!(target, JsonValue::Object(_)) {
@@ -565,7 +572,10 @@ impl Store {
          JsonValue::Array(arr) => {
             let from = clamp_index(start, arr.len());
             let past = if stop < 0 {
-               (arr.len() as i64).saturating_add(stop).saturating_add(1).max(0) as usize
+               (arr.len() as i64)
+                  .saturating_add(stop)
+                  .saturating_add(1)
+                  .max(0) as usize
             } else {
                (stop as usize).saturating_add(1).min(arr.len())
             };
@@ -647,9 +657,12 @@ mod tests {
       for parts in commands {
          s.data.insert_str("k", corrupt.clone());
          let mut out = Vec::new();
-            crate::commands::execute(parts, &s, &mut out);
-            let reply = String::from_utf8_lossy(&out);
-         assert!(reply.starts_with("-ERR stored value is not valid JSON"), "{parts:?} -> {reply}");
+         crate::commands::execute(parts, &s, &mut out);
+         let reply = String::from_utf8_lossy(&out);
+         assert!(
+            reply.starts_with("-ERR stored value is not valid JSON"),
+            "{parts:?} -> {reply}"
+         );
       }
    }
 }

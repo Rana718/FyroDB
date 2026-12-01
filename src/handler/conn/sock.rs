@@ -88,9 +88,7 @@ impl<'a> Conn<'a> {
       let mut read_only = true;
       let mut dispatches = 0u32;
       loop {
-         // Re-take the shared guard every few dispatches: an exclusive command
-         // (EVAL/EXEC/WATCH) on another worker waits for this guard, and
-         // holding it for a whole read buffer made that wait unbounded.
+         // Re-take the shared guard every few dispatches so exclusive EVAL/EXEC/WATCH waits stay bounded.
          dispatches += 1;
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
             drop(batch_guard.take());

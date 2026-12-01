@@ -788,7 +788,11 @@ impl Store {
          return Ok(Vec::new());
       }
       let refs = self.zset_refs(keys)?;
-      let zsets: Vec<&ZSetData> = refs.iter().flatten().filter_map(|e| e.value.as_zset()).collect();
+      let zsets: Vec<&ZSetData> = refs
+         .iter()
+         .flatten()
+         .filter_map(|e| e.value.as_zset())
+         .collect();
       if zsets.len() < keys.len() || zsets.iter().any(|z| z.is_empty()) {
          return Ok(Vec::new());
       }
@@ -1073,14 +1077,15 @@ impl Store {
    /// Members of the first set that no other set holds, in order.
    fn subtract_zsets(&self, keys: &[&str]) -> Result<Vec<(f64, SmallStr)>, &'static str> {
       let refs = self.zset_refs(keys)?;
-      let mut zsets = refs.iter().map(|r| r.as_ref().and_then(|r| r.value.as_zset()));
+      let mut zsets = refs
+         .iter()
+         .map(|r| r.as_ref().and_then(|r| r.value.as_zset()));
       let Some(Some(first)) = zsets.next() else {
          return Ok(Vec::new());
       };
       let others: Vec<&ZSetData> = zsets.flatten().collect();
-      let kept = |e: &&crate::storage::value::ZEntry| {
-         !others.iter().any(|z| z.contains(e.member.as_str()))
-      };
+      let kept =
+         |e: &&crate::storage::value::ZEntry| !others.iter().any(|z| z.contains(e.member.as_str()));
       let hits = first.iter().filter(kept);
       Ok(hits.map(|e| (e.score, e.member.clone())).collect())
    }

@@ -22,9 +22,19 @@ impl Server {
       reservation.set_reuse_address(true).unwrap();
       reservation.set_reuse_port(true).unwrap();
       reservation
-         .bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into())
+         .bind(
+            &"127.0.0.1:0"
+               .parse::<std::net::SocketAddr>()
+               .unwrap()
+               .into(),
+         )
          .unwrap();
-      let port = reservation.local_addr().unwrap().as_socket().unwrap().port();
+      let port = reservation
+         .local_addr()
+         .unwrap()
+         .as_socket()
+         .unwrap()
+         .port();
       std::fs::create_dir_all(&directory).unwrap();
       let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
       for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {
@@ -52,7 +62,10 @@ impl Server {
             drop(reservation);
             return server;
          }
-         assert!(server.child.try_wait().unwrap().is_none(), "server exited early");
+         assert!(
+            server.child.try_wait().unwrap().is_none(),
+            "server exited early"
+         );
          assert!(Instant::now() < deadline, "server startup timed out");
          std::thread::sleep(Duration::from_millis(10));
       }
@@ -87,8 +100,12 @@ impl Client {
    fn connect(port: u16) -> Self {
       let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
       stream.set_nodelay(true).unwrap();
-      stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-      stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+      stream
+         .set_read_timeout(Some(Duration::from_secs(10)))
+         .unwrap();
+      stream
+         .set_write_timeout(Some(Duration::from_secs(10)))
+         .unwrap();
       let reader = BufReader::new(stream.try_clone().unwrap());
       Self { stream, reader }
    }
@@ -153,19 +170,45 @@ fn tcp_atomic_cms_merge_and_ai_task_blackboard() {
    let srv = Server::start(dir, true);
    let mut c = Client::connect(srv.port);
 
-   assert_eq!(c.call(&["CMS.INITBYDIM", "cm1", "1024", "4"]), Resp::Simple("OK".into()));
-   assert_eq!(c.call(&["CMS.INITBYDIM", "cm2", "1024", "4"]), Resp::Simple("OK".into()));
+   assert_eq!(
+      c.call(&["CMS.INITBYDIM", "cm1", "1024", "4"]),
+      Resp::Simple("OK".into())
+   );
+   assert_eq!(
+      c.call(&["CMS.INITBYDIM", "cm2", "1024", "4"]),
+      Resp::Simple("OK".into())
+   );
    c.call(&["CMS.INCRBY", "cm1", "tok", "5"]);
    c.call(&["CMS.INCRBY", "cm2", "tok", "7"]);
    // Exercises non-blocking TCP worker dispatch on multi-key atomic commands.
    assert_eq!(
-      c.call(&["CMS.MERGE", "cm_out", "2", "cm1", "cm2", "WEIGHTS", "1", "2"]),
+      c.call(&[
+         "CMS.MERGE",
+         "cm_out",
+         "2",
+         "cm1",
+         "cm2",
+         "WEIGHTS",
+         "1",
+         "2"
+      ]),
       Resp::Simple("OK".into())
    );
-   assert_eq!(c.call(&["CMS.QUERY", "cm_out", "tok"]), Resp::Array(Some(vec![Resp::Integer(19)])));
+   assert_eq!(
+      c.call(&["CMS.QUERY", "cm_out", "tok"]),
+      Resp::Array(Some(vec![Resp::Integer(19)]))
+   );
 
    assert_eq!(
-      c.call(&["AI.TASK.PUSH", "board", "work", "PRIORITY", "10", "ID", "job1"]),
+      c.call(&[
+         "AI.TASK.PUSH",
+         "board",
+         "work",
+         "PRIORITY",
+         "10",
+         "ID",
+         "job1"
+      ]),
       Resp::Bulk(Some(b"job1".to_vec()))
    );
    // Duplicate ID must not advance or fail on anything except conflict.
@@ -173,17 +216,30 @@ fn tcp_atomic_cms_merge_and_ai_task_blackboard() {
       c.call(&["AI.TASK.PUSH", "board", "dup", "ID", "job1"]),
       Resp::Error(_)
    ));
-   let Resp::Array(Some(claimed)) = c.call(&["AI.TASK.CLAIM", "board", "w1", "LEASE", "10000"]) else {
+   let Resp::Array(Some(claimed)) = c.call(&["AI.TASK.CLAIM", "board", "w1", "LEASE", "10000"])
+   else {
       panic!("expected claimed array");
    };
    assert_eq!(claimed.len(), 1);
    // Missing CONSUMER or mismatched owner cannot mutate a leased task.
    assert_eq!(c.call(&["AI.TASK.ACK", "board", "job1"]), Resp::Integer(0));
-   assert_eq!(c.call(&["AI.TASK.ACK", "board", "job1", "CONSUMER", "w2"]), Resp::Integer(0));
-   assert_eq!(c.call(&["AI.TASK.EXTEND", "board", "job1", "15000", "CONSUMER", "w1"]), Resp::Integer(1));
-   assert_eq!(c.call(&["AI.TASK.NACK", "board", "job1", "CONSUMER", "w1"]), Resp::Integer(1));
+   assert_eq!(
+      c.call(&["AI.TASK.ACK", "board", "job1", "CONSUMER", "w2"]),
+      Resp::Integer(0)
+   );
+   assert_eq!(
+      c.call(&["AI.TASK.EXTEND", "board", "job1", "15000", "CONSUMER", "w1"]),
+      Resp::Integer(1)
+   );
+   assert_eq!(
+      c.call(&["AI.TASK.NACK", "board", "job1", "CONSUMER", "w1"]),
+      Resp::Integer(1)
+   );
    let _ = c.call(&["AI.TASK.CLAIM", "board", "w2", "LEASE", "10000"]);
-   assert_eq!(c.call(&["AI.TASK.ACK", "board", "job1", "CONSUMER", "w2"]), Resp::Integer(1));
+   assert_eq!(
+      c.call(&["AI.TASK.ACK", "board", "job1", "CONSUMER", "w2"]),
+      Resp::Integer(1)
+   );
 }
 
 #[test]
@@ -198,7 +254,9 @@ fn tcp_extensions_and_bounds() {
    assert!(cnt >= 160, "expected full command count, got {cnt}");
 
    assert_eq!(
-      c.call(&["HSETEX", "hv", "PX", "50000", "FIELDS", "2", "a", "1", "b", "2"]),
+      c.call(&[
+         "HSETEX", "hv", "PX", "50000", "FIELDS", "2", "a", "1", "b", "2"
+      ]),
       Resp::Integer(1)
    );
    let Resp::Array(Some(hvals)) = c.call(&["HGETALL", "hv"]) else {
@@ -206,7 +264,10 @@ fn tcp_extensions_and_bounds() {
    };
    assert_eq!(hvals.len(), 4);
 
-   assert_eq!(c.call(&["VADD", "vq8", "1,0,0", "p1", "Q8"]), Resp::Integer(1));
+   assert_eq!(
+      c.call(&["VADD", "vq8", "1,0,0", "p1", "Q8"]),
+      Resp::Integer(1)
+   );
    assert!(matches!(c.call(&["VEMB", "vq8", "p1"]), Resp::Array(Some(v)) if v.len() == 3));
    let deep_filter = format!("{} .x == 1 {}", "(".repeat(80), ")".repeat(80));
    assert!(matches!(
@@ -214,16 +275,25 @@ fn tcp_extensions_and_bounds() {
       Resp::Error(_)
    ));
 
-   assert_eq!(c.call(&["CF.RESERVE", "cf", "64"]), Resp::Simple("OK".into()));
+   assert_eq!(
+      c.call(&["CF.RESERVE", "cf", "64"]),
+      Resp::Simple("OK".into())
+   );
    for i in 0..500 {
-      assert_eq!(c.call(&["CF.ADD", "cf", &format!("i{i}")]), Resp::Integer(1));
+      assert_eq!(
+         c.call(&["CF.ADD", "cf", &format!("i{i}")]),
+         Resp::Integer(1)
+      );
    }
    assert!(matches!(
       c.call(&["BF.RESERVE", "bf_huge", "0.0001", "100000000000"]),
       Resp::Error(_)
    ));
 
-   assert_eq!(c.call(&["TOPK.RESERVE", "tk", "2", "16", "4", "0.9"]), Resp::Simple("OK".into()));
+   assert_eq!(
+      c.call(&["TOPK.RESERVE", "tk", "2", "16", "4", "0.9"]),
+      Resp::Simple("OK".into())
+   );
    c.call(&["TOPK.INCRBY", "tk", "hot", "70000", "cold", "70000"]);
    assert!(matches!(c.call(&["TOPK.LIST", "tk"]), Resp::Array(Some(v)) if !v.is_empty()));
 
@@ -232,7 +302,10 @@ fn tcp_extensions_and_bounds() {
    assert_eq!(c.call(&["SUNIONCARD", "2", "s1", "s2"]), Resp::Integer(3));
 
    c.call(&["LPUSH", "src", "x"]);
-   assert_eq!(c.call(&["LMOVEM", "src", "dst", "LEFT", "RIGHT", "1"]), Resp::Array(Some(vec![Resp::Bulk(Some(b"x".to_vec()))])));
+   assert_eq!(
+      c.call(&["LMOVEM", "src", "dst", "LEFT", "RIGHT", "1"]),
+      Resp::Array(Some(vec![Resp::Bulk(Some(b"x".to_vec()))]))
+   );
    assert_eq!(c.call(&["EXISTS", "src"]), Resp::Integer(0));
 }
 
@@ -251,16 +324,37 @@ fn tcp_ai_commands_and_rdb_roundtrip() {
       };
       assert_eq!(dry[0], Resp::Integer(1));
       assert_eq!(c.call(&["AI.THROTTLE.INFO", "t1"]), Resp::Bulk(None));
-      c.call(&["AI.THROTTLE", "t1", "RPM", "5", "TPM", "100", "TOKENS_REQUESTED", "40"]);
-      assert!(matches!(c.call(&["AI.THROTTLE.INFO", "t1"]), Resp::Array(Some(_))));
+      c.call(&[
+         "AI.THROTTLE",
+         "t1",
+         "RPM",
+         "5",
+         "TPM",
+         "100",
+         "TOKENS_REQUESTED",
+         "40",
+      ]);
+      assert!(matches!(
+         c.call(&["AI.THROTTLE.INFO", "t1"]),
+         Resp::Array(Some(_))
+      ));
 
       assert_eq!(
          c.call(&["AI.IDEMPOTENT", "idem:1", "TTL", "60"]),
          Resp::Array(Some(vec![Resp::Integer(1), Resp::Bulk(None)]))
       );
-      assert_eq!(c.call(&["AI.IDEMPOTENT.COMPLETE", "idem:1", "done"]), Resp::Integer(1));
-      assert_eq!(c.call(&["AI.IDEMPOTENT.RELEASE", "idem:1", "IFEQ", "wrong"]), Resp::Integer(0));
-      assert_eq!(c.call(&["AI.IDEMPOTENT.RELEASE", "idem:1", "IFEQ", "done"]), Resp::Integer(1));
+      assert_eq!(
+         c.call(&["AI.IDEMPOTENT.COMPLETE", "idem:1", "done"]),
+         Resp::Integer(1)
+      );
+      assert_eq!(
+         c.call(&["AI.IDEMPOTENT.RELEASE", "idem:1", "IFEQ", "wrong"]),
+         Resp::Integer(0)
+      );
+      assert_eq!(
+         c.call(&["AI.IDEMPOTENT.RELEASE", "idem:1", "IFEQ", "done"]),
+         Resp::Integer(1)
+      );
 
       assert_eq!(
          c.call(&[
@@ -271,7 +365,11 @@ fn tcp_ai_commands_and_rdb_roundtrip() {
          Resp::Simple("OK".into())
       );
       assert!(matches!(
-         c.call(&["AI.SCHEMA.SET", "cyc", r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}}"##]),
+         c.call(&[
+            "AI.SCHEMA.SET",
+            "cyc",
+            r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}}"##
+         ]),
          Resp::Error(_)
       ));
       assert!(matches!(
@@ -279,20 +377,42 @@ fn tcp_ai_commands_and_rdb_roundtrip() {
          Resp::Error(e) if e.contains("SCHEMAVIOLATION")
       ));
       assert_eq!(
-         c.call(&["AI.TOOLRESULT.SET", "tr:1", "tool", r#"{"ok":true}"#, "EX", "300"]),
+         c.call(&[
+            "AI.TOOLRESULT.SET",
+            "tr:1",
+            "tool",
+            r#"{"ok":true}"#,
+            "EX",
+            "300"
+         ]),
          Resp::Simple("OK".into())
       );
 
-      assert!(matches!(c.call(&["AI.MEMORY.APPEND", "sess", "user", "hi", "WINDOW", "0"]), Resp::Error(_)));
-      assert_eq!(c.call(&["AI.MEMORY.APPEND", "sess", "user", "hi", "WINDOW", "4"]), Resp::Integer(1));
-      assert_eq!(c.call(&["AI.MEMORY.REMEMBER", "sess", "f1", "prefers rust"]), Resp::Integer(1));
+      assert!(matches!(
+         c.call(&["AI.MEMORY.APPEND", "sess", "user", "hi", "WINDOW", "0"]),
+         Resp::Error(_)
+      ));
+      assert_eq!(
+         c.call(&["AI.MEMORY.APPEND", "sess", "user", "hi", "WINDOW", "4"]),
+         Resp::Integer(1)
+      );
+      assert_eq!(
+         c.call(&["AI.MEMORY.REMEMBER", "sess", "f1", "prefers rust"]),
+         Resp::Integer(1)
+      );
       assert!(matches!(
          c.call(&["AI.MEMORY.CONTEXT", "sess", "TEXT", "rust", "FORMAT", "JSON"]),
          Resp::Bulk(Some(b)) if std::str::from_utf8(&b).unwrap().contains("prefers rust")
       ));
 
       assert!(matches!(
-         c.call(&["AI.CACHE.STORE", "acme", "gpt", "How to reset password?", "Click reset."]),
+         c.call(&[
+            "AI.CACHE.STORE",
+            "acme",
+            "gpt",
+            "How to reset password?",
+            "Click reset."
+         ]),
          Resp::Integer(_)
       ));
       assert_eq!(c.call(&["SAVE"]), Resp::Simple("OK".into()));

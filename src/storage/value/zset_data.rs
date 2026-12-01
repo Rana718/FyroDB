@@ -608,9 +608,7 @@ impl ZSetData {
       }
       let mut chunks = Vec::with_capacity(len.div_ceil(CHUNK_MAX));
       let mut fingerprint = 0u64;
-      let mut index = (len > INDEX_ON).then(|| {
-         Box::new(Index::with_capacity(len))
-      });
+      let mut index = (len > INDEX_ON).then(|| Box::new(Index::with_capacity(len)));
       let mut cur = Vec::with_capacity(len.min(CHUNK_MAX));
       for (score, member) in entries {
          fingerprint |= member_bloom_bit(member.as_bytes());
@@ -733,7 +731,9 @@ impl ZSetData {
    ) -> Vec<&ZEntry> {
       if let Some((start, end)) = self.lex_ranks(min, max, min_exclusive, max_exclusive) {
          let start = start.saturating_add(offset).min(end);
-         return self.span(start, start.saturating_add(count).min(end)).collect();
+         return self
+            .span(start, start.saturating_add(count).min(end))
+            .collect();
       }
       self
          .iter()
@@ -1006,9 +1006,8 @@ mod tests {
             check(&z, &model);
          }
       }
-      let bulk = ZSetData::from_sorted_entries(
-         model.iter().map(|(m, s)| (*s, SmallStr::new(m))).collect(),
-      );
+      let bulk =
+         ZSetData::from_sorted_entries(model.iter().map(|(m, s)| (*s, SmallStr::new(m))).collect());
       check(&bulk, &model);
       check(&z, &model);
       for step in 0..58_000u64 {
@@ -1016,12 +1015,20 @@ mod tests {
             0 => drop(model.remove(z.pop_min().unwrap().member.as_str())),
             1 => drop(model.remove(z.pop_max().unwrap().member.as_str())),
             2 => {
-               let m = z.get(next(z.len() as u64) as usize).unwrap().member.to_string();
+               let m = z
+                  .get(next(z.len() as u64) as usize)
+                  .unwrap()
+                  .member
+                  .to_string();
                assert!(z.remove(&m).is_some());
                model.remove(&m);
             }
             _ => {
-               let m = z.get(next(z.len() as u64) as usize).unwrap().member.to_string();
+               let m = z
+                  .get(next(z.len() as u64) as usize)
+                  .unwrap()
+                  .member
+                  .to_string();
                let score = next(4000) as f64 - 1000.0;
                z.insert(score, &m);
                model.insert(m, score);

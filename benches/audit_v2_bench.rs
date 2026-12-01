@@ -24,7 +24,12 @@ fn make_store() -> Arc<Store> {
 fn exec(store: &Arc<Store>, parts: &[&str], out: &mut Vec<u8>) {
    out.clear();
    commands::execute(parts, store, out);
-   assert!(!out.starts_with(b"-"), "cmd {:?} err: {}", parts.first(), String::from_utf8_lossy(out));
+   assert!(
+      !out.starts_with(b"-"),
+      "cmd {:?} err: {}",
+      parts.first(),
+      String::from_utf8_lossy(out)
+   );
 }
 
 fn live_alloc() -> usize {
@@ -50,17 +55,16 @@ fn bench_n1_lua_multi_script() {
    let store = make_store();
    let mut out = Vec::with_capacity(256);
    let scripts: Vec<String> = (0..16)
-      .map(|i| {
-         format!(
-            "local s = 0\nfor k = 1, 10 do s = s + k + {i} end\nreturn s"
-         )
-      })
+      .map(|i| format!("local s = 0\nfor k = 1, 10 do s = s + k + {i} end\nreturn s"))
       .collect();
    let mut shas = Vec::with_capacity(16);
    for s in &scripts {
       exec(&store, &["SCRIPT", "LOAD", s], &mut out);
       let resp = String::from_utf8(out.clone()).unwrap();
-      let sha = resp.trim_start_matches("$40\r\n").trim_end_matches("\r\n").to_string();
+      let sha = resp
+         .trim_start_matches("$40\r\n")
+         .trim_end_matches("\r\n")
+         .to_string();
       shas.push(sha);
    }
    for s in &shas {
@@ -86,7 +90,22 @@ fn bench_n2_n3_n18_search() {
    let mut out = Vec::with_capacity(4096);
    exec(
       &store,
-      &["FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:", "SCHEMA", "tag", "TAG", "body", "TEXT", "price", "NUMERIC"],
+      &[
+         "FT.CREATE",
+         "idx",
+         "ON",
+         "HASH",
+         "PREFIX",
+         "1",
+         "doc:",
+         "SCHEMA",
+         "tag",
+         "TAG",
+         "body",
+         "TEXT",
+         "price",
+         "NUMERIC",
+      ],
       &mut out,
    );
    for i in 0..5_000 {
@@ -98,34 +117,103 @@ fn bench_n2_n3_n18_search() {
          "delta epsilon zeta storage engine index"
       };
       let price = format!("{}", (i * 17) % 1000);
-      exec(&store, &["HSET", &key, "tag", &tag, "body", body, "price", &price], &mut out);
+      exec(
+         &store,
+         &["HSET", &key, "tag", &tag, "body", body, "price", &price],
+         &mut out,
+      );
    }
    // Warm inverted index once before adding an unrelated TTL key.
-   exec(&store, &["FT.SEARCH", "idx", "@tag:{t0} @body:alpha", "NOCONTENT", "LIMIT", "0", "10"], &mut out);
-   exec(&store, &["SET", "unrelated:ttl", "1", "EX", "3600"], &mut out);
+   exec(
+      &store,
+      &[
+         "FT.SEARCH",
+         "idx",
+         "@tag:{t0} @body:alpha",
+         "NOCONTENT",
+         "LIMIT",
+         "0",
+         "10",
+      ],
+      &mut out,
+   );
+   exec(
+      &store,
+      &["SET", "unrelated:ttl", "1", "EX", "3600"],
+      &mut out,
+   );
 
    let ops = 200;
    let t = Instant::now();
    for i in 0..ops {
       let q = format!("@tag:{{t{}}} @body:alpha", (i % 10) * 2);
-      exec(&store, &["FT.SEARCH", "idx", &q, "NOCONTENT", "LIMIT", "0", "10"], &mut out);
+      exec(
+         &store,
+         &["FT.SEARCH", "idx", &q, "NOCONTENT", "LIMIT", "0", "10"],
+         &mut out,
+      );
    }
-   report("N2 FT.SEARCH (5k docs + 1 TTL key) x200", ops, t.elapsed(), 0);
+   report(
+      "N2 FT.SEARCH (5k docs + 1 TTL key) x200",
+      ops,
+      t.elapsed(),
+      0,
+   );
 
    exec(&store, &["DEL", "unrelated:ttl"], &mut out);
    let ops_bm25 = 500;
    let t_bm = Instant::now();
    for _ in 0..ops_bm25 {
-      exec(&store, &["FT.SEARCH", "idx", "@body:alpha beta gamma rust", "NOCONTENT", "LIMIT", "0", "10"], &mut out);
+      exec(
+         &store,
+         &[
+            "FT.SEARCH",
+            "idx",
+            "@body:alpha beta gamma rust",
+            "NOCONTENT",
+            "LIMIT",
+            "0",
+            "10",
+         ],
+         &mut out,
+      );
    }
-   report("N3 FT.SEARCH 4-term BM25 (5k docs) x500", ops_bm25, t_bm.elapsed(), 0);
+   report(
+      "N3 FT.SEARCH 4-term BM25 (5k docs) x500",
+      ops_bm25,
+      t_bm.elapsed(),
+      0,
+   );
 
    let ops_agg = 100;
    let t_agg = Instant::now();
    for _ in 0..ops_agg {
-      exec(&store, &["FT.AGGREGATE", "idx", "*", "LOAD", "1", "@price", "SORTBY", "2", "@price", "DESC", "LIMIT", "0", "10"], &mut out);
+      exec(
+         &store,
+         &[
+            "FT.AGGREGATE",
+            "idx",
+            "*",
+            "LOAD",
+            "1",
+            "@price",
+            "SORTBY",
+            "2",
+            "@price",
+            "DESC",
+            "LIMIT",
+            "0",
+            "10",
+         ],
+         &mut out,
+      );
    }
-   report("N18 FT.AGGREGATE * SORTBY 5k x100", ops_agg, t_agg.elapsed(), 0);
+   report(
+      "N18 FT.AGGREGATE * SORTBY 5k x100",
+      ops_agg,
+      t_agg.elapsed(),
+      0,
+   );
 }
 
 fn bench_n4_zinterstore() {
@@ -141,7 +229,11 @@ fn bench_n4_zinterstore() {
    let ops = 10;
    let t = Instant::now();
    for _ in 0..ops {
-      exec(&store, &["ZINTERSTORE", "z:dst", "2", "z:a", "z:b"], &mut out);
+      exec(
+         &store,
+         &["ZINTERSTORE", "z:dst", "2", "z:a", "z:b"],
+         &mut out,
+      );
    }
    report("N4 ZINTERSTORE 8k x 8k x10", ops, t.elapsed(), 0);
 
@@ -152,7 +244,11 @@ fn bench_n4_zinterstore() {
    let ops_s = 100;
    let t_s = Instant::now();
    for _ in 0..ops_s {
-      exec(&store, &["ZINTERSTORE", "z:dst2", "2", "z:a", "z:small"], &mut out);
+      exec(
+         &store,
+         &["ZINTERSTORE", "z:dst2", "2", "z:a", "z:small"],
+         &mut out,
+      );
    }
    report("N4 ZINTERSTORE 8k x 100 x100", ops_s, t_s.elapsed(), 0);
 }
@@ -160,7 +256,9 @@ fn bench_n4_zinterstore() {
 fn bench_n5_n21_intset_sunioncard() {
    let store = make_store();
    let mut out = Vec::with_capacity(256);
-   let members: Vec<String> = (0..12_000).map(|i| ((i * 7919) % 100_000).to_string()).collect();
+   let members: Vec<String> = (0..12_000)
+      .map(|i| ((i * 7919) % 100_000).to_string())
+      .collect();
    let t = Instant::now();
    for m in &members {
       exec(&store, &["SADD", "iset:a", m], &mut out);
@@ -175,7 +273,12 @@ fn bench_n5_n21_intset_sunioncard() {
    for _ in 0..ops_c {
       exec(&store, &["SUNIONCARD", "2", "iset:a", "iset:b"], &mut out);
    }
-   report("N21 SUNIONCARD int sets [12k, 2k] x500", ops_c, t_c.elapsed(), 0);
+   report(
+      "N21 SUNIONCARD int sets [12k, 2k] x500",
+      ops_c,
+      t_c.elapsed(),
+      0,
+   );
 }
 
 fn bench_n6_smallstr_append_setbit_hash() {
@@ -184,7 +287,11 @@ fn bench_n6_smallstr_append_setbit_hash() {
    let ops_app = 1_500;
    let t_a = Instant::now();
    for _ in 0..ops_app {
-      exec(&store, &["APPEND", "grow:app", "0123456789abcdef0123456789abcdef"], &mut out);
+      exec(
+         &store,
+         &["APPEND", "grow:app", "0123456789abcdef0123456789abcdef"],
+         &mut out,
+      );
    }
    report("N6 APPEND 32B -> 48KiB x1500", ops_app, t_a.elapsed(), 0);
 
@@ -196,7 +303,9 @@ fn bench_n6_smallstr_append_setbit_hash() {
    }
    report("N6 SETBIT sparse 0->64KiB x2000", ops_sb, t_s.elapsed(), 0);
 
-   let keys: Vec<String> = (0..10_000).map(|i| format!("key:long:utf8:prefix:{i:08}")).collect();
+   let keys: Vec<String> = (0..10_000)
+      .map(|i| format!("key:long:utf8:prefix:{i:08}"))
+      .collect();
    for k in &keys {
       store.set_string(k, "val", 0);
    }
@@ -206,7 +315,12 @@ fn bench_n6_smallstr_append_setbit_hash() {
       out.clear();
       black_box(store.get_to_buf(&keys[i % keys.len()], &mut out));
    }
-   report("N6 SmallStr get_to_buf 29B key 1M", probe_ops, t_h.elapsed(), 0);
+   report(
+      "N6 SmallStr get_to_buf 29B key 1M",
+      probe_ops,
+      t_h.elapsed(),
+      0,
+   );
 }
 
 fn bench_n7_geo() {
@@ -221,7 +335,9 @@ fn bench_n7_geo() {
       let lat = (((seed >> 32) as f64) / (u32::MAX as f64)) * 150.0 - 75.0;
       pts.push((lon, lat, member.as_str()));
    }
-   store.geoadd("geo:world", &pts, false, false, false).unwrap();
+   store
+      .geoadd("geo:world", &pts, false, false, false)
+      .unwrap();
 
    let ops = 400;
    let t = Instant::now();
@@ -235,7 +351,12 @@ fn bench_n7_geo() {
       };
       black_box(store.geosearch("geo:world", q).unwrap());
    }
-   report("N7 GEOSEARCH 10k radius 25km K=10 x400", ops, t.elapsed(), 0);
+   report(
+      "N7 GEOSEARCH 10k radius 25km K=10 x400",
+      ops,
+      t.elapsed(),
+      0,
+   );
 }
 
 fn bench_n8_hll() {
@@ -253,7 +374,12 @@ fn bench_n8_hll() {
    for _ in 0..ops {
       exec(&store, &["PFCOUNT", "hll:0"], &mut out);
    }
-   report("N8 PFCOUNT 1k HLLs(1 elem) x20k", ops, t.elapsed(), mem_delta);
+   report(
+      "N8 PFCOUNT 1k HLLs(1 elem) x20k",
+      ops,
+      t.elapsed(),
+      mem_delta,
+   );
 }
 
 fn bench_n9_n11_contention_mget() {
@@ -265,7 +391,13 @@ fn bench_n9_n11_contention_mget() {
    let mget_ops = 100_000;
    let t_m = Instant::now();
    for _ in 0..mget_ops {
-      exec(&store, &["MGET", "k:1", "k:2", "k:3", "k:4", "k:5", "k:6", "k:7", "k:8"], &mut out);
+      exec(
+         &store,
+         &[
+            "MGET", "k:1", "k:2", "k:3", "k:4", "k:5", "k:6", "k:7", "k:8",
+         ],
+         &mut out,
+      );
    }
    report("N9 MGET 8 keys x100k", mget_ops, t_m.elapsed(), 0);
 
@@ -292,9 +424,23 @@ fn bench_n9_n11_contention_mget() {
             for i in 0..per {
                let idx = (tid * 997 + i) % 10_000;
                if i % 10 == 0 {
-                  exec(&s, &["SET", &format!("k:{idx}"), "fedcba9876543210"], &mut buf);
+                  exec(
+                     &s,
+                     &["SET", &format!("k:{idx}"), "fedcba9876543210"],
+                     &mut buf,
+                  );
                } else if i % 20 == 1 {
-                  exec(&s, &["MSET", &format!("k:{idx}"), "a", &format!("k:{}", (idx + 1) % 10_000), "b"], &mut buf);
+                  exec(
+                     &s,
+                     &[
+                        "MSET",
+                        &format!("k:{idx}"),
+                        "a",
+                        &format!("k:{}", (idx + 1) % 10_000),
+                        "b",
+                     ],
+                     &mut buf,
+                  );
                } else {
                   exec(&s, &["GET", &format!("k:{idx}")], &mut buf);
                }
@@ -307,7 +453,12 @@ fn bench_n9_n11_contention_mget() {
       sweeper.join().unwrap();
       sum
    });
-   report("N9/N11 4T mixed GET/SET/MSET + exp", total_ops, t.elapsed(), 0);
+   report(
+      "N9/N11 4T mixed GET/SET/MSET + exp",
+      total_ops,
+      t.elapsed(),
+      0,
+   );
 }
 
 fn bench_n12_dbcache() {
@@ -319,7 +470,9 @@ fn bench_n12_dbcache() {
          name: "id".into(),
          type_oid: 23,
       }],
-      rows: vec![DbRow { values: vec![DbValue::Text("42".into())] }],
+      rows: vec![DbRow {
+         values: vec![DbValue::Text("42".into())],
+      }],
       rows_affected: 1,
    };
    let tables = vec!["users".to_string()];
@@ -335,7 +488,12 @@ fn bench_n12_dbcache() {
       black_box(mgr.get_encoded("q", "users", hot_fp));
    }
    let a1 = live_alloc();
-   report("N12 dbcache get_encoded w/ fills x200k", ops, t.elapsed(), a1 as isize - a0 as isize);
+   report(
+      "N12 dbcache get_encoded w/ fills x200k",
+      ops,
+      t.elapsed(),
+      a1 as isize - a0 as isize,
+   );
 }
 
 fn bench_n14_n15_stream_json() {
@@ -343,21 +501,38 @@ fn bench_n14_n15_stream_json() {
    let mut out = Vec::with_capacity(16 * 1024);
    for i in 1..=300 {
       let id = format!("{i}-0");
-      exec(&store, &["XADD", "st:rng", &id, "f1", "val1", "f2", "val2", "f3", "val3"], &mut out);
+      exec(
+         &store,
+         &[
+            "XADD", "st:rng", &id, "f1", "val1", "f2", "val2", "f3", "val3",
+         ],
+         &mut out,
+      );
    }
    let ops_st = 2_000;
    let t_st = Instant::now();
    for _ in 0..ops_st {
-      exec(&store, &["XRANGE", "st:rng", "-", "+", "COUNT", "50"], &mut out);
+      exec(
+         &store,
+         &["XRANGE", "st:rng", "-", "+", "COUNT", "50"],
+         &mut out,
+      );
    }
-   report("N14 XRANGE COUNT 50 (3 fields) x2k", ops_st, t_st.elapsed(), 0);
+   report(
+      "N14 XRANGE COUNT 50 (3 fields) x2k",
+      ops_st,
+      t_st.elapsed(),
+      0,
+   );
 
    let mut json = String::from("{");
    for i in 0..64 {
       if i > 0 {
          json.push(',');
       }
-      json.push_str(&format!("\"k{i}\":{{\"sub\":\"hello world {i}\",\"num\":{i}}}"));
+      json.push_str(&format!(
+         "\"k{i}\":{{\"sub\":\"hello world {i}\",\"num\":{i}}}"
+      ));
    }
    json.push('}');
    exec(&store, &["JSON.SET", "j:doc", ".", &json], &mut out);
@@ -367,13 +542,20 @@ fn bench_n14_n15_stream_json() {
       exec(&store, &["JSON.GET", "j:doc", "$.k32.num"], &mut out);
       exec(&store, &["JSON.SET", "j:doc", "$.k32.num", "999"], &mut out);
    }
-   report("N15 JSON.GET+JSON.SET (64-key doc) x5k", ops_j * 2, t_j.elapsed(), 0);
+   report(
+      "N15 JSON.GET+JSON.SET (64-key doc) x5k",
+      ops_j * 2,
+      t_j.elapsed(),
+      0,
+   );
 }
 
 fn bench_n19_n21_cosine_volatile_crc() {
    let mut s = 42u64;
    let mut lcg = || {
-      s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      s = s
+         .wrapping_mul(6364136223846793005)
+         .wrapping_add(1442695040888963407);
       ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
    };
    let n = 10_000;
@@ -393,19 +575,42 @@ fn bench_n19_n21_cosine_volatile_crc() {
    for i in 0..ops_h {
       black_box(g.search(&vecs[i % vecs.len()], 10, 64));
    }
-   report("N19 Cosine HNSW search 10k (ef=64) x2k", ops_h, t_s.elapsed(), 0);
+   report(
+      "N19 Cosine HNSW search 10k (ef=64) x2k",
+      ops_h,
+      t_s.elapsed(),
+      0,
+   );
 
    let store = make_store();
    let mut out = Vec::with_capacity(256);
    for i in 0..1_000 {
-      exec(&store, &["HSETEX", "vh:1", "EX", "3600", "FIELDS", "1", &format!("f:{i}"), "v"], &mut out);
+      exec(
+         &store,
+         &[
+            "HSETEX",
+            "vh:1",
+            "EX",
+            "3600",
+            "FIELDS",
+            "1",
+            &format!("f:{i}"),
+            "v",
+         ],
+         &mut out,
+      );
    }
    let ops_vh = 20_000;
    let t_vh = Instant::now();
    for _ in 0..ops_vh {
       exec(&store, &["HLEN", "vh:1"], &mut out);
    }
-   report("N21 VolatileHash HLEN (1k fields) x20k", ops_vh, t_vh.elapsed(), 0);
+   report(
+      "N21 VolatileHash HLEN (1k fields) x20k",
+      ops_vh,
+      t_vh.elapsed(),
+      0,
+   );
 
    let ops_l = 10_000;
    for i in 0..ops_l {

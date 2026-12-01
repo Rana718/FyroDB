@@ -161,14 +161,22 @@ impl VolatileHash {
             let old = *slot;
             *slot = at_ms;
             if at_ms < old {
-               self.earliest = if self.earliest == 0 { at_ms } else { self.earliest.min(at_ms) };
+               self.earliest = if self.earliest == 0 {
+                  at_ms
+               } else {
+                  self.earliest.min(at_ms)
+               };
             } else if old == self.earliest {
                self.refresh_earliest(old);
             }
          }
          None => {
             self.ttls.insert(SmallStr::new(field), at_ms);
-            self.earliest = if self.earliest == 0 { at_ms } else { self.earliest.min(at_ms) };
+            self.earliest = if self.earliest == 0 {
+               at_ms
+            } else {
+               self.earliest.min(at_ms)
+            };
          }
       }
       true

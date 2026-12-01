@@ -1,0 +1,57 @@
+---
+title: Vector Set Commands
+description: VADD, VREM, VSIM, VQUERY, VINFO and HNSW vector set operations.
+order: 20.5
+---
+
+Vector sets store named vectors with optional JSON attributes and tenant partitions for HNSW similarity search. Defaults: `METRIC COSINE`, `M 16`, `EF 200`, `f32` precision.
+
+## VADD / VREM
+
+```bash
+VADD vecs VALUES 3 0.1 0.2 0.3 doc1 SETATTR '{"tag":"news"}'
+VADD vecs VALUES 3 0.4 0.5 0.6 doc2 Q8 EF 200 M 16 METRIC COSINE TENANT acme
+VREM vecs doc1
+```
+
+Full syntax:
+
+```text
+VADD key [VALUES n x...|FP32 blob] element [CAS] [NOQUANT|Q8|BIN] [EF n] [M n] [METRIC COSINE|L2|IP] [SETATTR json] [TENANT t]
+VREM key element
+```
+
+## VSIM / VQUERY
+
+```bash
+VSIM vecs VALUES 3 0.1 0.2 0.3 COUNT 5 WITHSCORES
+VSIM vecs ELE doc1 COUNT 5 FILTER '.tag == "news"'
+VQUERY vecs KNN 5 0.1 0.2 0.3
+VQUERY vecs RANGE 0.5 0.1 0.2 0.3 LIMIT 10
+```
+
+Full syntax:
+
+```text
+VSIM key (VALUES n x...|ELE e|FP32 blob) [WITHSCORES] [WITHATTRIBS] [COUNT n] [EF n] [FILTER expr] [FILTER-EF n] [EPSILON e] [RANGE r] [TENANT t] [TRUTH] [NOTHREAD]
+VQUERY key KNN k vector
+VQUERY key RANGE r vector [LIMIT n]
+```
+
+## Inspection & Attributes
+
+```bash
+VCARD vecs
+VDIM vecs
+VEMB vecs doc1
+VEMB vecs doc1 RAW
+VGETATTR vecs doc1
+VSETATTR vecs doc1 '{"tag":"updated"}'
+VISMEMBER vecs doc1
+VRANDMEMBER vecs 3
+VINFO vecs
+```
+
+## Compatibility Notes
+
+- Missing commands: `VLINKS`, `VRANGE`.

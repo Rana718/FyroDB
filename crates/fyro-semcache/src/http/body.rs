@@ -31,7 +31,10 @@ pub enum BodyReader {
 
 impl BodyReader {
    pub fn is_keep_alive_reusable(&self) -> bool {
-      matches!(self, Self::Empty | Self::Length(0) | Self::Chunked(Chunk::Done))
+      matches!(
+         self,
+         Self::Empty | Self::Length(0) | Self::Chunked(Chunk::Done)
+      )
    }
 
    /// Requests without framing headers have no body.
@@ -40,7 +43,9 @@ impl BodyReader {
          return Ok(Self::Chunked(Chunk::Size));
       }
       match h.get("content-length") {
-         Some(v) => Ok(Self::Length(v.trim().parse().map_err(|_| bad("bad content-length"))?)),
+         Some(v) => Ok(Self::Length(
+            v.trim().parse().map_err(|_| bad("bad content-length"))?,
+         )),
          None => Ok(Self::Empty),
       }
    }
@@ -54,7 +59,9 @@ impl BodyReader {
          return Ok(Self::Chunked(Chunk::Size));
       }
       match h.get("content-length") {
-         Some(v) => Ok(Self::Length(v.trim().parse().map_err(|_| bad("bad content-length"))?)),
+         Some(v) => Ok(Self::Length(
+            v.trim().parse().map_err(|_| bad("bad content-length"))?,
+         )),
          None => Ok(Self::UntilClose),
       }
    }
@@ -68,7 +75,10 @@ impl BodyReader {
             let want = (*left).min(buf.len() as u64) as usize;
             let n = r.read(&mut buf[..want])?;
             if n == 0 {
-               return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "body truncated"));
+               return Err(io::Error::new(
+                  io::ErrorKind::UnexpectedEof,
+                  "body truncated",
+               ));
             }
             *left -= n as u64;
             Ok(n)
@@ -80,7 +90,10 @@ impl BodyReader {
                Chunk::Size => {
                   let mut line = String::new();
                   if r.read_line(&mut line)? == 0 {
-                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "chunk size missing"));
+                     return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "chunk size missing",
+                     ));
                   }
                   let hex = line.trim().split(';').next().unwrap_or("");
                   let size = u64::from_str_radix(hex, 16).map_err(|_| bad("bad chunk size"))?;
@@ -106,7 +119,10 @@ impl BodyReader {
                   let want = (*left).min(buf.len() as u64) as usize;
                   let n = r.read(&mut buf[..want])?;
                   if n == 0 {
-                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "chunk truncated"));
+                     return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "chunk truncated",
+                     ));
                   }
                   *left -= n as u64;
                   if *left == 0 {

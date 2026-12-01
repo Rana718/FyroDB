@@ -135,7 +135,9 @@ fn starts_read_run(buf: &[u8]) -> bool {
    };
    let head = body + len + 2;
    if !matches!(argc, 2 | 3)
-      || buf.get(body..head - 2).is_none_or(|cmd| cmd_id(cmd).read_run_arity() != argc)
+      || buf
+         .get(body..head - 2)
+         .is_none_or(|cmd| cmd_id(cmd).read_run_arity() != argc)
    {
       return false;
    }
@@ -146,7 +148,8 @@ fn starts_read_run(buf: &[u8]) -> bool {
       };
       at = body + len + 2;
    }
-   buf.get(at..).is_some_and(|rest| rest.starts_with(&buf[..head]))
+   buf.get(at..)
+      .is_some_and(|rest| rest.starts_with(&buf[..head]))
 }
 
 pub(super) fn peek_cmd_key(buf: &[u8]) -> Option<(&[u8], &[u8])> {

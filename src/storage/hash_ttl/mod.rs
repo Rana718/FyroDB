@@ -78,10 +78,9 @@ impl Store {
          h.purge_expired(now);
          let result = (f.take().expect("hash_mutate runs once"))(h);
          let empty = h.is_empty();
-         self.hash_field_index().track(
-            key,
-            if empty { None } else { h.next_field_deadline() },
-         );
+         self
+            .hash_field_index()
+            .track(key, if empty { None } else { h.next_field_deadline() });
          Ok(Some((result, empty)))
       });
       let Some((result, empty)) = outcome.transpose()?.flatten() else {
@@ -166,7 +165,11 @@ impl Store {
 
    /// Returns each field's value and deletes it in the same locked step;
    /// the key goes away with its last field.
-   pub fn hgetdel(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<SmallStr>>, &'static str> {
+   pub fn hgetdel(
+      &self,
+      key: &str,
+      fields: &[&str],
+   ) -> Result<Vec<Option<SmallStr>>, &'static str> {
       let values = self.hash_mutate(key, |h| fields.iter().map(|f| h.remove_small(f)).collect())?;
       Ok(values.unwrap_or_else(|| vec![None; fields.len()]))
    }
@@ -333,7 +336,9 @@ mod tests {
 
    fn store_with_hash() -> Store {
       let store = Store::new();
-      store.hset("h", &[("a", "1"), ("b", "2"), ("c", "3")]).unwrap();
+      store
+         .hset("h", &[("a", "1"), ("b", "2"), ("c", "3")])
+         .unwrap();
       store
    }
 
@@ -348,19 +353,27 @@ mod tests {
          vec![reply::UPDATED, reply::NO_FIELD]
       );
       assert_eq!(
-         store.hexpire_at("h", later, ExpireCond::Nx, &["a"]).unwrap(),
+         store
+            .hexpire_at("h", later, ExpireCond::Nx, &["a"])
+            .unwrap(),
          vec![reply::NOT_MET]
       );
       assert_eq!(
-         store.hexpire_at("h", later + 1, ExpireCond::Gt, &["a", "b"]).unwrap(),
+         store
+            .hexpire_at("h", later + 1, ExpireCond::Gt, &["a", "b"])
+            .unwrap(),
          vec![reply::UPDATED, reply::NOT_MET]
       );
       assert_eq!(
-         store.hexpire_at("h", later, ExpireCond::Lt, &["b"]).unwrap(),
+         store
+            .hexpire_at("h", later, ExpireCond::Lt, &["b"])
+            .unwrap(),
          vec![reply::UPDATED]
       );
       assert_eq!(
-         store.hexpire_at("h", 1, ExpireCond::Always, &["c"]).unwrap(),
+         store
+            .hexpire_at("h", 1, ExpireCond::Always, &["c"])
+            .unwrap(),
          vec![reply::DELETED]
       );
       assert_eq!(store.hlen("h").unwrap(), 2);
@@ -374,7 +387,10 @@ mod tests {
    fn hgetdel_removes_fields_and_finally_the_key() {
       let store = store_with_hash();
       let got = store.hgetdel("h", &["a", "nope"]).unwrap();
-      assert_eq!(got[0].as_ref().map(|v| v.as_str().to_string()), Some("1".into()));
+      assert_eq!(
+         got[0].as_ref().map(|v| v.as_str().to_string()),
+         Some("1".into())
+      );
       assert!(got[1].is_none());
       store.hgetdel("h", &["b", "c"]).unwrap();
       assert!(!store.exists("h"));
@@ -412,9 +428,17 @@ mod tests {
    fn hgetex_sets_and_clears_deadlines() {
       let store = store_with_hash();
       let at = now_ms() + 5_000;
-      store.hgetex("h", &["a"], GetExAction::ExpireAt(at)).unwrap();
-      assert!(matches!(store.hfield_ttls("h", &["a"]).unwrap()[0], FieldTtl::At(_)));
+      store
+         .hgetex("h", &["a"], GetExAction::ExpireAt(at))
+         .unwrap();
+      assert!(matches!(
+         store.hfield_ttls("h", &["a"]).unwrap()[0],
+         FieldTtl::At(_)
+      ));
       store.hgetex("h", &["a"], GetExAction::Persist).unwrap();
-      assert_eq!(store.hfield_ttls("h", &["a"]).unwrap()[0], FieldTtl::Persistent);
+      assert_eq!(
+         store.hfield_ttls("h", &["a"]).unwrap()[0],
+         FieldTtl::Persistent
+      );
    }
 }

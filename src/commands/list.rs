@@ -20,13 +20,7 @@ pub fn rpush(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
-fn pop_impl(
-   parts: &[&str],
-   store: &Store,
-   out: &mut Vec<u8>,
-   back: bool,
-   cmd_name: &'static str,
-) {
+fn pop_impl(parts: &[&str], store: &Store, out: &mut Vec<u8>, back: bool, cmd_name: &'static str) {
    if let [_, key] = parts {
       return match wt!(out, store.pop_one_to_buf(key, back, out)) {
          true => {}

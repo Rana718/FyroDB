@@ -75,9 +75,7 @@ pub(super) fn dispatch_set_expire_pair(
    {
       return PairOutcome::FallThrough;
    }
-   // `set` borrows the parser's argument array, which parsing the EXPIRE
-   // overwrites; keep SET's (pointer, length) parts, which point into the
-   // read buffer and stay valid.
+   // set borrows the parser's arg array, which EXPIRE parsing overwrites; keep SET's read-buffer slices.
    let (key_part, value_part) = (set[1], set[2]);
 
    match conn.parser.parse_one() {
@@ -181,10 +179,7 @@ pub(super) fn is_publish_run(raw: &[(*const u8, usize)]) -> bool {
    raw.len() == 3
 }
 
-pub(super) fn dispatch_publish_run(
-   conn: &mut Conn<'_>,
-   first: &[(*const u8, usize)],
-) {
+pub(super) fn dispatch_publish_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
    // Validate the channel the same way the single-command path would.
    let out = &mut conn.parser.wbuf;
    let Some(channel) = part_str(out, first[1]) else {
@@ -352,10 +347,7 @@ fn try_fast_tail(
 
 /// Execute a same-key write run with one lock acquisition; any
 /// non-matching command ends the run and dispatches normally.
-pub(super) fn dispatch_write_run(
-   conn: &mut Conn<'_>,
-   first: &[(*const u8, usize)],
-) {
+pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op = WriteOp::parse(first_cmd).expect("is_write_run checked the first command");
 
@@ -680,7 +672,11 @@ pub(super) fn execute_write_run(
             }
             replied += 1;
             // Nothing stored: don't leave an empty stream behind.
-            if replied == cmds && added == 0 { Err("") } else { Ok(()) }
+            if replied == cmds && added == 0 {
+               Err("")
+            } else {
+               Ok(())
+            }
          });
          if let Err(e) = res {
             for _ in replied..cmds {
@@ -754,10 +750,7 @@ pub(super) fn is_coalescible_queue(raw: &[(*const u8, usize)], id: CmdId) -> boo
    }
 }
 
-pub(super) fn dispatch_queue_run(
-   conn: &mut Conn<'_>,
-   first: &[(*const u8, usize)],
-) {
+pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op =
       QueueOp::from_id(cmd_id(first_cmd)).expect("is_coalescible_queue checked the first command");

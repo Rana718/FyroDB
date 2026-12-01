@@ -59,7 +59,12 @@ pub fn plan(req: &Request, cfg: &SemCacheConfig, cache: &SemanticCache) -> Plan 
 }
 
 /// Plans and executes in one go (thread-per-connection and pool jobs).
-pub fn serve(req: &Request, cfg: &SemCacheConfig, cache: &SemanticCache, sink: &mut dyn ResponseSink) -> io::Result<()> {
+pub fn serve(
+   req: &Request,
+   cfg: &SemCacheConfig,
+   cache: &SemanticCache,
+   sink: &mut dyn ResponseSink,
+) -> io::Result<()> {
    match plan(req, cfg, cache) {
       Plan::Respond(resp) => send_response(sink, &resp),
       Plan::Forward { store, label } => forward(req, cfg, cache, sink, store, label),
@@ -79,7 +84,11 @@ fn admin_invalidate(req: &Request, cache: &SemanticCache) -> Response {
    ) else {
       return Response::error(400, "expected {\"id\"} or {\"tenant\", \"prompt\"}");
    };
-   let scope = body.get("scope").and_then(Value::as_str).map(hash_str).unwrap_or(0);
+   let scope = body
+      .get("scope")
+      .and_then(Value::as_str)
+      .map(hash_str)
+      .unwrap_or(0);
    match cache.invalidate_prompt(tenant, scope, prompt) {
       Ok(n) => Response::json(200, &json!({"invalidated": n, "blocked": true})),
       Err(e) => Response::error(500, &e),
@@ -89,7 +98,11 @@ fn admin_invalidate(req: &Request, cache: &SemanticCache) -> Response {
 /// Tenant: explicit header, then the request `user`, then a fingerprint
 /// of the API key (different keys never share answers), then `default`.
 fn tenant_of(req: &Request, cfg: &SemCacheConfig, key: &CacheKey) -> String {
-   if let Some(t) = req.headers.get(&cfg.tenant_header).filter(|t| !t.is_empty()) {
+   if let Some(t) = req
+      .headers
+      .get(&cfg.tenant_header)
+      .filter(|t| !t.is_empty())
+   {
       return format!("h:{t}");
    }
    if let Some(u) = key.user.as_deref().filter(|u| !u.is_empty()) {
@@ -104,7 +117,9 @@ fn tenant_of(req: &Request, cfg: &SemCacheConfig, key: &CacheKey) -> String {
 fn client_bypass(req: &Request) -> bool {
    let h = &req.headers;
    h.get("x-fyro-cache").is_some_and(|v| {
-      v.eq_ignore_ascii_case("bypass") || v.eq_ignore_ascii_case("no-store") || v.eq_ignore_ascii_case("off")
+      v.eq_ignore_ascii_case("bypass")
+         || v.eq_ignore_ascii_case("no-store")
+         || v.eq_ignore_ascii_case("off")
    }) || h.has_token("cache-control", "no-store")
       || h.has_token("cache-control", "no-cache")
 }
@@ -152,13 +167,18 @@ fn plan_completion(req: &Request, cfg: &SemCacheConfig, cache: &SemanticCache, c
          headers.set("x-fyro-cache-id", hit.id.to_string());
          headers.set("x-fyro-cache-similarity", format!("{:.4}", hit.similarity));
          headers.set("x-fyro-cache-age-ms", hit.age_ms.to_string());
-         headers.set("x-fyro-cache-match", if hit.exact { "exact" } else { "semantic" });
+         headers.set(
+            "x-fyro-cache-match",
+            if hit.exact { "exact" } else { "semantic" },
+         );
          let body: Arc<[u8]> = if key.stream {
             headers.set("content-type", "text/event-stream");
             headers.set("cache-control", "no-cache");
             let parsed: Option<Value> = serde_json::from_slice(&hit.response).ok();
             let sse = match parsed.as_ref() {
-               Some(v) if v.get("choices").is_some_and(Value::is_array) => openai::completion_to_sse(v),
+               Some(v) if v.get("choices").is_some_and(Value::is_array) => {
+                  openai::completion_to_sse(v)
+               }
                _ => {
                   // Wrap non-OpenAI values from AI.CACHE.STORE as one SSE assistant message.
                   let text = String::from_utf8_lossy(&hit.response);
@@ -232,7 +252,10 @@ pub fn forward(
       Ok(r) => r,
       Err(e) => {
          Stats::bump(&cache.stats.upstream_errors);
-         return send_response(sink, &Response::error(502, &format!("upstream unavailable: {e}")));
+         return send_response(
+            sink,
+            &Response::error(502, &format!("upstream unavailable: {e}")),
+         );
       }
    };
    if resp.is_event_stream() {
@@ -252,7 +275,10 @@ fn relay_buffered(
    started: Instant,
 ) -> io::Result<()> {
    if sink.is_cancelled() {
-      return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client went away"));
+      return Err(io::Error::new(
+         io::ErrorKind::BrokenPipe,
+         "client went away",
+      ));
    }
    let status = resp.status;
    let mut headers = resp.headers.end_to_end();
@@ -260,19 +286,34 @@ fn relay_buffered(
       Ok(b) => b,
       Err(e) => {
          Stats::bump(&cache.stats.upstream_errors);
-         return send_response(sink, &Response::error(502, &format!("upstream response failed: {e}")));
+         return send_response(
+            sink,
+            &Response::error(502, &format!("upstream response failed: {e}")),
+         );
       }
    };
    if sink.is_cancelled() {
-      return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client went away"));
+      return Err(io::Error::new(
+         io::ErrorKind::BrokenPipe,
+         "client went away",
+      ));
    }
-   cache.stats.record_upstream(started.elapsed().as_millis() as u64);
+   cache
+      .stats
+      .record_upstream(started.elapsed().as_millis() as u64);
    headers.set("x-fyro-cache", label);
    let body: Arc<[u8]> = Arc::from(body);
    if let Some(ctx) = store
       && status == 200
       && openai::is_cacheable_completion_bytes(&body)
-      && let Some(id) = cache.store_vector(&ctx.tenant, ctx.scope, &ctx.prompt, &ctx.vector, Arc::clone(&body), None)
+      && let Some(id) = cache.store_vector(
+         &ctx.tenant,
+         ctx.scope,
+         &ctx.prompt,
+         &ctx.vector,
+         Arc::clone(&body),
+         None,
+      )
    {
       headers.set("x-fyro-cache-id", id.to_string());
    }
@@ -299,7 +340,8 @@ fn relay_stream(
    let mut headers = resp.headers.end_to_end();
    headers.set("x-fyro-cache", label);
    sink.head(status, &headers, None)?;
-   let mut collector = (store.is_some() && cfg.cache_streaming && status == 200).then(SseCollector::default);
+   let mut collector =
+      (store.is_some() && cfg.cache_streaming && status == 200).then(SseCollector::default);
    let mut buf = [0u8; 8 * 1024];
    loop {
       let n = match resp.read_body(&mut buf) {
@@ -319,7 +361,9 @@ fn relay_stream(
       }
    }
    sink.finish()?;
-   cache.stats.record_upstream(started.elapsed().as_millis() as u64);
+   cache
+      .stats
+      .record_upstream(started.elapsed().as_millis() as u64);
    if let (Some(ctx), Some(c)) = (store, collector)
       && let Some(completion) = c.into_completion()
       && openai::is_cacheable_completion(&completion)

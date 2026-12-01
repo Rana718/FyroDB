@@ -11,7 +11,9 @@ fn spawn_server() -> u16 {
    drop(probe);
    let store = Arc::new(fyro_db::storage::store::Store::with_config(2, usize::MAX));
    let pubsub = Arc::new(fyro_db::pubsub::PubSub::new());
-   std::thread::spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, 0));
+   std::thread::spawn(move || {
+      fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, 0)
+   });
    std::thread::sleep(Duration::from_millis(500));
    port
 }
@@ -44,7 +46,10 @@ fn check(port: u16, script: &[(&str, &str)]) {
    let echo = frame("ECHO ~done~");
    let end = "$6\r\n~done~\r\n";
    let want: String = script.iter().map(|(_, reply)| *reply).collect();
-   let mut pipeline: Vec<u8> = script.iter().flat_map(|(command, _)| frame(command)).collect();
+   let mut pipeline: Vec<u8> = script
+      .iter()
+      .flat_map(|(command, _)| frame(command))
+      .collect();
    pipeline.extend_from_slice(&echo);
    s.write_all(&frame("FLUSHALL")).unwrap();
    assert_eq!(read_until(&mut s, b"+OK\r\n"), "+OK\r\n");
@@ -53,8 +58,13 @@ fn check(port: u16, script: &[(&str, &str)]) {
    s.write_all(&frame("FLUSHALL")).unwrap();
    assert_eq!(read_until(&mut s, b"+OK\r\n"), "+OK\r\n");
    for (command, reply) in script.iter().take_while(|(command, _)| *command != "MULTI") {
-      s.write_all(&[frame(command), echo.clone()].concat()).unwrap();
-      assert_eq!(read_until(&mut s, end.as_bytes()), format!("{reply}{end}"), "{command}");
+      s.write_all(&[frame(command), echo.clone()].concat())
+         .unwrap();
+      assert_eq!(
+         read_until(&mut s, end.as_bytes()),
+         format!("{reply}{end}"),
+         "{command}"
+      );
    }
 }
 
@@ -167,7 +177,8 @@ fn a_deadline_can_be_replaced_or_already_past() {
    );
    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-   s.write_all(&[frame("SET gone v PX 1"), frame("SET live v")].concat()).unwrap();
+   s.write_all(&[frame("SET gone v PX 1"), frame("SET live v")].concat())
+      .unwrap();
    assert_eq!(read_until(&mut s, b"+OK\r\n+OK\r\n"), "+OK\r\n+OK\r\n");
    std::thread::sleep(Duration::from_millis(20));
    for (command, reply) in [
@@ -180,7 +191,11 @@ fn a_deadline_can_be_replaced_or_already_past() {
    }
    std::thread::sleep(Duration::from_millis(20));
    s.write_all(&frame("DEL gone")).unwrap();
-   assert_eq!(read_until(&mut s, b"\r\n"), ZERO, "an expired key is not counted");
+   assert_eq!(
+      read_until(&mut s, b"\r\n"),
+      ZERO,
+      "an expired key is not counted"
+   );
 }
 
 #[test]
@@ -200,7 +215,10 @@ fn a_key_of_another_type_is_left_alone() {
          ("SET k v", OK),
          ("RENAMENX k k", ZERO),
          ("RENAMENX none none", "-ERR no such key\r\n"),
-         ("COPY k k", "-ERR source and destination objects are the same\r\n"),
+         (
+            "COPY k k",
+            "-ERR source and destination objects are the same\r\n",
+         ),
       ],
    );
 }

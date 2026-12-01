@@ -71,10 +71,7 @@ impl Topology {
    /// a slot claimed by two primaries goes to the higher-ranked claimant,
    /// mirroring how Redis settles slot claims by config epoch.
    pub fn merge_concurrent(a: &Topology, b: &Topology) -> Topology {
-      // A node in only one view either joined there during the concurrent
-      // change (MEET stamps it with that epoch) or predates it and was
-      // removed in the other view (FORGET). Only the former survives, so a
-      // concurrent change elsewhere cannot bring a forgotten node back.
+      // A node in only one view joined during the concurrent change, so keep it; removed nodes stay forgotten.
       let changed_at = a.epoch.min(b.epoch);
       let in_both =
          |id: &str| a.nodes.iter().any(|n| n.id == id) && b.nodes.iter().any(|n| n.id == id);

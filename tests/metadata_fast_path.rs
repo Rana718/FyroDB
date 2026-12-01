@@ -473,7 +473,11 @@ fn a_volatile_key_reports_its_remaining_time() {
 fn ttl_rounds_to_the_nearest_second_on_every_path() {
    let mut fast = Client::new(spawn_server(usize::MAX, None));
    let (_, mut slow) = spawn_full();
-   for (ms, want) in [(100_800, ":101\r\n"), (100_300, ":100\r\n"), (1_999_800, ":2000\r\n")] {
+   for (ms, want) in [
+      (100_800, ":101\r\n"),
+      (100_300, ":100\r\n"),
+      (1_999_800, ":2000\r\n"),
+   ] {
       let ttl = text("TTL vol");
       let set = text(&format!("PEXPIRE vol {ms}"));
       assert_eq!(fast.run(&format!("SET vol v PX {ms}")), b"+OK\r\n");

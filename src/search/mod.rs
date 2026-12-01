@@ -10,8 +10,8 @@ pub use fyro_vector::distance::{
 };
 pub use graph::GraphEntry;
 pub use schema::{
-   DistanceMetric, FieldDef, FieldType, IndexDef, MAX_DIMS, StorageKind, VectorAttrs, canonical_dtype,
-   parse_field_defs,
+   DistanceMetric, FieldDef, FieldType, IndexDef, MAX_DIMS, StorageKind, VectorAttrs,
+   canonical_dtype, parse_field_defs,
 };
 
 use crate::storage::store::Store;

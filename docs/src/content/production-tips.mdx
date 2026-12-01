@@ -6,17 +6,11 @@ order: 13
 
 ## Pre-warming the Hash Table
 
-FyroDB starts with minimal shard tables (8 slots per shard) to keep idle memory at ~5 MB. When you first load 1M+ keys, the tables grow dynamically through several doublings (8→16→32→...→32768). Each growth pauses that shard briefly.
+FyroDB starts with 8,192 slots per shard by default (`FYRODB_SHARD_CAPACITY=0`). For small keyspaces (under ~350k keys on a 512-shard server) or many small instances, set `FYRODB_SHARD_CAPACITY=1024` to reduce idle/small-table memory by about 30 MB per server; keep `8192` for large keyspaces to avoid extra table growth pauses past ~350k keys.
 
-To avoid growth pauses during peak traffic, pre-warm the server after startup:
+If you want to warm tables before routing traffic, insert your expected key count directly rather than relying on `DEBUG POPULATE` (`DEBUG` is not supported):
 
-```bash
-# Pre-warm with dummy keys, then delete them
-redis-cli -p 8000 DEBUG POPULATE 100000
-redis-cli -p 8000 FLUSHALL
-```
-
-Or insert your expected key count at deployment time before routing traffic. Benchmark the first-load and preloaded phases separately; the current suite reports insertion and overwrite rates as different metrics. FLUSHALL may release/replace warmed tables, so verify retained capacity rather than assuming that dummy insertion followed by a flush preserves it.
+Benchmark the first-load and preloaded phases separately; the current suite reports insertion and overwrite rates as different metrics. FLUSHALL may release/replace warmed tables, so verify retained capacity rather than assuming that dummy insertion followed by a flush preserves it.
 
 ## Choose workers from measurements
 
@@ -30,8 +24,8 @@ More workers can increase shared-counter traffic, cache/memory pressure and allo
 ### High-Throughput (dedicated server, 8+ cores)
 
 ```bash
-FYRODB_WORKERS=0          # auto-detect CPU cores
-FYRODB_SHARDS=0           # auto (workers × 4)
+FYRODB_WORKERS=0          # auto-detect allowed CPU cores
+FYRODB_SHARDS=0           # auto: max(512, workers × 32), power of 2
 FYRODB_MAX_KEYS=10000000  # 10M keys
 FYRODB_MAX_CLIENTS=50000
 ```
@@ -40,7 +34,8 @@ FYRODB_MAX_CLIENTS=50000
 
 ```bash
 FYRODB_WORKERS=2
-FYRODB_SHARDS=8
+FYRODB_SHARDS=512
+FYRODB_SHARD_CAPACITY=1024
 FYRODB_MAX_KEYS=1000000
 FYRODB_MAX_CLIENTS=5000
 ```
@@ -49,7 +44,8 @@ FYRODB_MAX_CLIENTS=5000
 
 ```bash
 FYRODB_WORKERS=4
-FYRODB_SHARDS=16
+FYRODB_SHARDS=512
+FYRODB_SHARD_CAPACITY=1024
 FYRODB_MAX_KEYS=100000
 ```
 
@@ -122,12 +118,13 @@ For thousands of idle connections, memory per connection is minimal. Under load,
 
 ## Persistence
 
-- RDB saves every 300 seconds by default (`FYRODB_RDB_INTERVAL`)
+- RDB v5 snapshots save every 300 seconds by default (`FYRODB_RDB_INTERVAL`) with a trailing CRC-32 checksum
 - Saves are atomic: temp file → fsync → rename
-- BGSAVE runs in a background thread (no fork, no copy-on-write spike)
-- On SIGTERM/Ctrl+C, a final save is performed before shutdown
+- On SIGTERM/Ctrl+C, a final save is performed after draining client writes
+- Damaged snapshots or AOF files are refused at startup unless `FYRODB_RECOVER=1` is set
+- Enable AOF (`FYRODB_AOF=1`, `FYRODB_AOF_FSYNC=everysec`) for per-write durability across crashes (see [Persistence](/docs/persistence))
 
-For write-heavy workloads, increase the interval:
+For write-heavy workloads, increase the RDB interval:
 ```bash
 FYRODB_RDB_INTERVAL=600  # save every 10 minutes
 ```

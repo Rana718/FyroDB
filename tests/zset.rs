@@ -270,11 +270,19 @@ fn zrange_out_of_range_and_empty_buf() {
    assert!(s.zrevrange("k", 5, 10).unwrap().is_empty());
    assert!(s.zrevrange("k", -10, -5).unwrap().is_empty());
    assert_eq!(
-      s.zrange("k", -10, 1, false).unwrap().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+      s.zrange("k", -10, 1, false)
+         .unwrap()
+         .into_iter()
+         .map(|(m, _)| m)
+         .collect::<Vec<_>>(),
       vec!["a", "b"]
    );
    assert_eq!(
-      s.zrange("k", 1, 100, false).unwrap().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+      s.zrange("k", 1, 100, false)
+         .unwrap()
+         .into_iter()
+         .map(|(m, _)| m)
+         .collect::<Vec<_>>(),
       vec!["b", "c"]
    );
 
@@ -286,7 +294,12 @@ fn zrange_out_of_range_and_empty_buf() {
    ] {
       let mut out = Vec::new();
       fyro_db::commands::zset::zrange(&args, &s, &mut out);
-      assert_eq!(out, b"*0\r\n", "{name}: {:?}", String::from_utf8_lossy(&out));
+      assert_eq!(
+         out,
+         b"*0\r\n",
+         "{name}: {:?}",
+         String::from_utf8_lossy(&out)
+      );
    }
 
    let mut rev_out = Vec::new();

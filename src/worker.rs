@@ -99,11 +99,7 @@ fn worker_loop<const BATCH_SEND: bool>(
       .filter(|&us| us > 0)
       .map(std::time::Duration::from_micros);
    let mut last_active = std::time::Instant::now();
-   // Memory a worker frees stays in its allocator heap until the worker
-   // allocates again, and an idle worker sleeps in epoll indefinitely. After
-   // IDLE_COLLECT with no events, collect the heap once so freed buffers
-   // (closed connections, drained pipelines) return to the OS. Busy workers
-   // never pay for it.
+   // After IDLE_COLLECT with no events, return freed heap pages to the OS; busy workers skip this.
    const IDLE_COLLECT_MS: u64 = 1_000;
    // Millisecond deadline (process clock), pushed back on every busy pass.
    let mut collect_due_ms: Option<u64> = None;
@@ -293,9 +289,10 @@ fn worker_loop<const BATCH_SEND: bool>(
                      Stream::Unix(_) => {}
                   }
                   let id = alloc_slot(&mut free, &mut next_token, &mut conns);
-                  let registered = poll
-                     .registry()
-                     .register(&mut stream, Token(id), Interest::READABLE);
+                  let registered =
+                     poll
+                        .registry()
+                        .register(&mut stream, Token(id), Interest::READABLE);
                   if registered.is_err() {
                      free.push(id);
                      continue;
@@ -769,9 +766,7 @@ fn alloc_slot(
    let id = *next_token;
    *next_token += 1;
    if id >= conns.len() {
-      // No allocator purge here: `mi_collect(true)` walks this worker's heap
-      // and stalls every connection on it; mimalloc's purge delay returns
-      // the retired array's pages on its own.
+      // No purge here: mi_collect(true) stalls every connection; mimalloc's purge delay reclaims pages.
       conns.resize_with(id + 1, || None);
    }
    id

@@ -477,7 +477,11 @@ impl Store {
       mut emit: impl FnMut(SetMemberRef<'_>) -> bool,
    ) -> Result<(), &'static str> {
       let refs = self.set_refs(keys)?;
-      let mut sets: Vec<&SetInner> = refs.iter().flatten().filter_map(|r| r.value.as_set()).collect();
+      let mut sets: Vec<&SetInner> = refs
+         .iter()
+         .flatten()
+         .filter_map(|r| r.value.as_set())
+         .collect();
       if sets.len() < keys.len() {
          return Ok(());
       }
@@ -500,7 +504,9 @@ impl Store {
       mut emit: impl FnMut(SetMemberRef<'_>),
    ) -> Result<(), &'static str> {
       let refs = self.set_refs(keys)?;
-      let mut sets = refs.iter().map(|r| r.as_ref().and_then(|r| r.value.as_set()));
+      let mut sets = refs
+         .iter()
+         .map(|r| r.as_ref().and_then(|r| r.value.as_set()));
       let Some(Some(first)) = sets.next() else {
          return Ok(());
       };

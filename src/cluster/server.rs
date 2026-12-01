@@ -191,12 +191,7 @@ fn handle_peer(
          current_topology = topology;
       }
       let topology = current_topology.as_ref();
-      // No blanket epoch filter: peers stamp frames with their live epoch,
-      // which legitimately runs ahead of or behind ours while a topology
-      // change propagates. Dropping those frames silently stopped
-      // replication, heartbeats and failover after the first change. Each
-      // message is checked against the live topology below instead
-      // (replication source, import source, failure quorum epoch).
+      // Don't filter by epoch: a peer's live epoch legitimately lags or leads during changes; check live topology per message.
       let current_epoch = state.epoch();
       match frame.message_type {
          MessageType::Ping => {
@@ -280,9 +275,7 @@ fn handle_peer(
                   last_offset_checkpoint = Instant::now();
                }
             }
-            // A batch is always acknowledged, even when it stopped at a gap,
-            // so the primary rewinds to our offset at once instead of waiting
-            // for a timeout.
+            // Always ack a batch, even at a gap, so the primary rewinds at once instead of waiting for a timeout.
             if let Ok(payload) = encode_replication_message(&super::ReplicationMessage::Ack {
                applied_offset: replica_applier.applied_offset(),
             }) {
@@ -575,9 +568,7 @@ mod tests {
       let topology = peer.receive().unwrap();
       assert_eq!(topology.message_type, MessageType::Topology);
 
-      // A peer behind us (epoch 1) or ahead of us (epoch 9) while a topology
-      // change propagates is still answered; only the live topology decides
-      // what a frame may do, so heartbeats never stall on an epoch mismatch.
+      // Answer peers whose epoch differs; the live topology decides what a frame may do, so heartbeats don't stall.
       for (request_id, epoch) in [(12, 1), (13, 9)] {
          peer
             .send(&Frame {

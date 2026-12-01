@@ -8,7 +8,11 @@ pub mod topk;
 use crate::utils::resp;
 
 /// Writes an `Ok` value with `w`, or the error.
-pub(crate) fn reply<T>(out: &mut Vec<u8>, r: Result<T, &'static str>, w: impl FnOnce(&mut Vec<u8>, T)) {
+pub(crate) fn reply<T>(
+   out: &mut Vec<u8>,
+   r: Result<T, &'static str>,
+   w: impl FnOnce(&mut Vec<u8>, T),
+) {
    match r {
       Ok(v) => w(out, v),
       Err(e) => resp::write_store_err(out, e),
@@ -39,7 +43,9 @@ pub(crate) fn write_info(out: &mut Vec<u8>, pairs: &[(&str, i64)]) {
 }
 
 /// The values after an `ITEMS` keyword, which must be present and non-empty.
-pub(crate) fn items_after<'a>(args: &'a [&'a str]) -> Result<(&'a [&'a str], &'a [&'a str]), &'static str> {
+pub(crate) fn items_after<'a>(
+   args: &'a [&'a str],
+) -> Result<(&'a [&'a str], &'a [&'a str]), &'static str> {
    let pos = args
       .iter()
       .position(|a| a.eq_ignore_ascii_case("ITEMS"))

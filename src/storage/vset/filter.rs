@@ -346,7 +346,11 @@ struct FilterCache {
 static FILTER_CACHE: OnceLock<RwLock<FilterCache>> = OnceLock::new();
 
 fn tenant_node(tenant: &str) -> Node {
-   Node::EqFieldStr(Box::from("tenant"), Box::from(tenant), tenant.parse::<f64>().ok())
+   Node::EqFieldStr(
+      Box::from("tenant"),
+      Box::from(tenant),
+      tenant.parse::<f64>().ok(),
+   )
 }
 
 impl Node {
@@ -422,7 +426,11 @@ impl Filter {
       if toks.is_empty() {
          return Err("empty filter expression".into());
       }
-      let mut p = Parser { toks, pos: 0, depth: 0 };
+      let mut p = Parser {
+         toks,
+         pos: 0,
+         depth: 0,
+      };
       let root = p.or()?;
       if p.pos != p.toks.len() {
          return Err("trailing tokens in filter expression".into());
@@ -431,12 +439,15 @@ impl Filter {
    }
 
    /// Returns a cached compiled filter optionally scoped to `tenant`, avoiding re-parsing.
-   pub fn cached_scoped(user: Option<&str>, tenant: Option<&str>) -> Result<Option<Arc<Self>>, String> {
+   pub fn cached_scoped(
+      user: Option<&str>,
+      tenant: Option<&str>,
+   ) -> Result<Option<Arc<Self>>, String> {
       if user.is_none() && tenant.is_none() {
          return Ok(None);
       }
-      let cacheable = user.is_none_or(|u| u.len() <= MAX_CACHEABLE_LEN)
-         && tenant.is_none_or(|t| t.len() <= 256);
+      let cacheable =
+         user.is_none_or(|u| u.len() <= MAX_CACHEABLE_LEN) && tenant.is_none_or(|t| t.len() <= 256);
       let cache = FILTER_CACHE.get_or_init(|| RwLock::new(FilterCache::default()));
       if cacheable {
          let guard = cache.read();
@@ -454,7 +465,9 @@ impl Filter {
       let parsed_user = user.map(Self::parse).transpose()?;
       let built = Arc::new(match (parsed_user, tenant) {
          (Some(u), None) => u,
-         (None, Some(t)) => Self { root: tenant_node(t) },
+         (None, Some(t)) => Self {
+            root: tenant_node(t),
+         },
          (Some(u), Some(t)) => Self {
             root: Node::And(Box::new(tenant_node(t)), Box::new(u.root)),
          },
@@ -479,7 +492,9 @@ impl Filter {
          }
          (None, Some(t)) => {
             if !guard.scoped.contains_key(t) {
-               guard.scoped.insert(Box::from(t), (Arc::clone(&built), HashMap::default()));
+               guard
+                  .scoped
+                  .insert(Box::from(t), (Arc::clone(&built), HashMap::default()));
                guard.total += 1;
             }
          }
@@ -487,7 +502,9 @@ impl Filter {
             let need_solo = !guard.scoped.contains_key(t);
             let solo = if need_solo {
                guard.total += 1;
-               Some(Arc::new(Self { root: tenant_node(t) }))
+               Some(Arc::new(Self {
+                  root: tenant_node(t),
+               }))
             } else {
                None
             };

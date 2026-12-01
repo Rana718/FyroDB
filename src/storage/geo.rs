@@ -140,12 +140,10 @@ impl Store {
                }
             }
          }
-         let cmp_asc = |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| {
-            a.1.total_cmp(&b.1)
-         };
-         let cmp_desc = |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| {
-            b.1.total_cmp(&a.1)
-         };
+         let cmp_asc =
+            |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| a.1.total_cmp(&b.1);
+         let cmp_desc =
+            |a: &(&str, f64, f64, f64, u64), b: &(&str, f64, f64, f64, u64)| b.1.total_cmp(&a.1);
          if query.count > 0 && candidates.len() > query.count {
             if query.asc {
                candidates.select_nth_unstable_by(query.count, cmp_asc);
@@ -368,7 +366,11 @@ fn eval_geo_entry<'a>(
 }
 
 /// Returns merged 52-bit geohash ranges covering the 3x3 neighbor grid around `shape`.
-fn geohash_search_ranges(clon: f64, clat: f64, shape: &GeoShape) -> Option<([(u64, u64); 9], usize)> {
+fn geohash_search_ranges(
+   clon: f64,
+   clat: f64,
+   shape: &GeoShape,
+) -> Option<([(u64, u64); 9], usize)> {
    const EARTH_RADIUS: f64 = 6372797.560856;
    const LAT_MIN: f64 = -85.05112878;
    const LAT_RANGE: f64 = 85.05112878 * 2.0;

@@ -346,7 +346,8 @@ impl Store {
          return None;
       }
       let value = e.peek(state)?;
-      let inline = matches!(&value.value, FyroDB::String(s) if s.is_inline()) && !value.is_expired();
+      let inline =
+         matches!(&value.value, FyroDB::String(s) if s.is_inline()) && !value.is_expired();
       inline.then(|| {
          let expires = value.expires_ms;
          (value, expires)
@@ -1218,7 +1219,10 @@ impl Store {
          }
          let mut fresh = SmallStr::from_slice(&[]);
          let len = overwrite(&mut fresh);
-         if self.data.insert_if_absent_str(key, StoreValue::string_small(fresh)) {
+         if self
+            .data
+            .insert_if_absent_str(key, StoreValue::string_small(fresh))
+         {
             return Ok(len);
          }
       }

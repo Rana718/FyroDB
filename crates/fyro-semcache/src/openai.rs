@@ -69,7 +69,10 @@ pub fn prompt_norm_eq(a: &str, b: &str) -> bool {
    let (mut pa, mut pb) = (0, 0);
    let (mut sa, mut sb) = (false, false);
    loop {
-      match (next_norm(ab, &mut pa, &mut sa), next_norm(bb, &mut pb, &mut sb)) {
+      match (
+         next_norm(ab, &mut pa, &mut sa),
+         next_norm(bb, &mut pb, &mut sb),
+      ) {
          (Some(x), Some(y)) if x == y => continue,
          (None, None) => return true,
          _ => return false,
@@ -187,7 +190,11 @@ fn scope_hash(body: &Value, model: &str, prefix: &[Value]) -> u64 {
 }
 
 fn common(body: &Value, max_temperature: f64) -> (String, bool, Option<String>, Option<Bypass>) {
-   let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+   let model = body
+      .get("model")
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .to_string();
    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
    let user = body.get("user").and_then(Value::as_str).map(str::to_string);
    let mut bypass = None;
@@ -512,7 +519,12 @@ impl<'a> JsonCursor<'a> {
    }
 }
 
-fn append_json_str(dst: &mut String, inner: &str, escaped: bool, full_quoted: &str) -> Result<(), ()> {
+fn append_json_str(
+   dst: &mut String,
+   inner: &str,
+   escaped: bool,
+   full_quoted: &str,
+) -> Result<(), ()> {
    if !escaped {
       dst.push_str(inner);
       Ok(())
@@ -561,24 +573,40 @@ impl SseAccum {
          };
          match key {
             "id" if self.id.is_none() => {
-               let Ok(span) = cur.scan_val_span() else { return false };
-               let Ok(val) = serde_json::from_str::<Value>(span) else { return false };
+               let Ok(span) = cur.scan_val_span() else {
+                  return false;
+               };
+               let Ok(val) = serde_json::from_str::<Value>(span) else {
+                  return false;
+               };
                self.id = Some(val);
             }
             "model" if self.model.is_none() => {
-               let Ok(span) = cur.scan_val_span() else { return false };
-               let Ok(val) = serde_json::from_str::<Value>(span) else { return false };
+               let Ok(span) = cur.scan_val_span() else {
+                  return false;
+               };
+               let Ok(val) = serde_json::from_str::<Value>(span) else {
+                  return false;
+               };
                self.model = Some(val);
             }
             "created" if self.created.is_none() => {
-               let Ok(span) = cur.scan_val_span() else { return false };
-               let Ok(val) = serde_json::from_str::<Value>(span) else { return false };
+               let Ok(span) = cur.scan_val_span() else {
+                  return false;
+               };
+               let Ok(val) = serde_json::from_str::<Value>(span) else {
+                  return false;
+               };
                self.created = Some(val);
             }
             "usage" => {
-               let Ok(span) = cur.scan_val_span() else { return false };
+               let Ok(span) = cur.scan_val_span() else {
+                  return false;
+               };
                if span != "null" {
-                  let Ok(val) = serde_json::from_str::<Value>(span) else { return false };
+                  let Ok(val) = serde_json::from_str::<Value>(span) else {
+                     return false;
+                  };
                   if !val.is_null() {
                      self.usage = Some(val);
                   }
@@ -635,7 +663,9 @@ impl SseAccum {
                };
                match k {
                   "index" => {
-                     let Ok(s) = cur.scan_val_span() else { return false };
+                     let Ok(s) = cur.scan_val_span() else {
+                        return false;
+                     };
                      idx = s.parse::<usize>().unwrap_or(0);
                   }
                   "delta" => {
@@ -649,7 +679,9 @@ impl SseAccum {
                               };
                               match dk {
                                  "tool_calls" => {
-                                    let Ok(s) = cur.scan_val_span() else { return false };
+                                    let Ok(s) = cur.scan_val_span() else {
+                                       return false;
+                                    };
                                     if s != "null" {
                                        has_tools = true;
                                     }
@@ -658,7 +690,9 @@ impl SseAccum {
                                     cur.skip_ws();
                                     let qstart = cur.pos;
                                     if cur.b.get(cur.pos) == Some(&b'"') {
-                                       let Ok((_, esc)) = cur.scan_str_span() else { return false };
+                                       let Ok((_, esc)) = cur.scan_str_span() else {
+                                          return false;
+                                       };
                                        delta_text = Some((qstart, cur.pos, esc));
                                     } else if cur.scan_val_span().is_err() {
                                        return false;
@@ -687,7 +721,9 @@ impl SseAccum {
                      cur.skip_ws();
                      let qstart = cur.pos;
                      if cur.b.get(cur.pos) == Some(&b'"') {
-                        let Ok((_, esc)) = cur.scan_str_span() else { return false };
+                        let Ok((_, esc)) = cur.scan_str_span() else {
+                           return false;
+                        };
                         legacy_text = Some((qstart, cur.pos, esc));
                      } else if cur.scan_val_span().is_err() {
                         return false;
@@ -696,7 +732,9 @@ impl SseAccum {
                   "finish_reason" => {
                      cur.skip_ws();
                      let fstart = cur.pos;
-                     let Ok(s) = cur.scan_val_span() else { return false };
+                     let Ok(s) = cur.scan_val_span() else {
+                        return false;
+                     };
                      if s != "null" {
                         finish_span = Some((fstart, cur.pos));
                      }
@@ -728,7 +766,14 @@ impl SseAccum {
             }
             if let Some((qs, qe, esc)) = delta_text.or(legacy_text) {
                let quoted = &cur.raw[qs..qe];
-               if append_json_str(&mut self.contents[idx], &cur.raw[qs + 1..qe - 1], esc, quoted).is_err() {
+               if append_json_str(
+                  &mut self.contents[idx],
+                  &cur.raw[qs + 1..qe - 1],
+                  esc,
+                  quoted,
+               )
+               .is_err()
+               {
                   return false;
                }
             }
@@ -756,7 +801,12 @@ impl SseAccum {
       if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
          self.usage = Some(u.clone());
       }
-      for choice in v.get("choices").and_then(Value::as_array).into_iter().flatten() {
+      for choice in v
+         .get("choices")
+         .and_then(Value::as_array)
+         .into_iter()
+         .flatten()
+      {
          let i = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
          if i > 16 {
             self.uncacheable = true;
@@ -767,7 +817,10 @@ impl SseAccum {
             self.finish.resize(i + 1, None);
          }
          let delta = choice.get("delta");
-         if delta.and_then(|d| d.get("tool_calls")).is_some_and(|t| !t.is_null()) {
+         if delta
+            .and_then(|d| d.get("tool_calls"))
+            .is_some_and(|t| !t.is_null())
+         {
             self.uncacheable = true;
          }
          if let Some(text) = delta
@@ -827,7 +880,9 @@ pub fn is_cacheable_completion(v: &Value) -> bool {
    !choices.is_empty()
       && choices.iter().all(|c| {
          c.pointer("/message/tool_calls").is_none_or(Value::is_null)
-            && c.pointer("/message/function_call").is_none_or(Value::is_null)
+            && c
+               .pointer("/message/function_call")
+               .is_none_or(Value::is_null)
       })
 }
 
@@ -848,10 +903,18 @@ mod tests {
       assert_eq!(ka.prompt, "How do I reset my password?");
       assert_ne!(ka.scope, kb.scope);
       assert!(ka.bypass.is_none());
-      let hot = json!({"model": "m", "temperature": 1.5, "messages": [{"role": "user", "content": "x"}]});
-      assert_eq!(chat_key(&hot, 1.0).unwrap().bypass, Some(Bypass::HighTemperature));
-      let image = json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url"}]}]});
-      assert_eq!(chat_key(&image, 1.0).unwrap().bypass, Some(Bypass::NonTextContent));
+      let hot =
+         json!({"model": "m", "temperature": 1.5, "messages": [{"role": "user", "content": "x"}]});
+      assert_eq!(
+         chat_key(&hot, 1.0).unwrap().bypass,
+         Some(Bypass::HighTemperature)
+      );
+      let image =
+         json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url"}]}]});
+      assert_eq!(
+         chat_key(&image, 1.0).unwrap().bypass,
+         Some(Bypass::NonTextContent)
+      );
    }
 
    #[test]

@@ -61,7 +61,13 @@ pub fn lmovem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Ok(s) => s,
       Err(e) => return resp::write_store_err(out, e),
    };
-   match store.lmovem(&spec.src, &spec.dst, spec.left_src, spec.left_dst, spec.count) {
+   match store.lmovem(
+      &spec.src,
+      &spec.dst,
+      spec.left_src,
+      spec.left_dst,
+      spec.count,
+   ) {
       Ok(moved) => write_moved(out, &moved),
       Err(e) => resp::write_store_err(out, e),
    }
@@ -84,7 +90,9 @@ pub fn blmovem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 /// `numkeys key [key ...] [LIMIT limit]` → (keys, limit).
 fn numkeys_limit<'a>(rest: &'a [&'a str], name: &str) -> Result<(&'a [&'a str], usize), String> {
    let [n, rest @ ..] = rest else {
-      return Err(format!("ERR wrong number of arguments for '{name}' command"));
+      return Err(format!(
+         "ERR wrong number of arguments for '{name}' command"
+      ));
    };
    let n = args::usize_arg(n).map_err(String::from)?;
    if n == 0 {
@@ -135,10 +143,18 @@ mod tests {
       let store = Store::new();
       store.rpush("q", &["a", "b", "c"]).unwrap();
       let mut out = Vec::new();
-      lmovem(&["LMOVEM", "q", "w", "LEFT", "RIGHT", "2"], &store, &mut out);
+      lmovem(
+         &["LMOVEM", "q", "w", "LEFT", "RIGHT", "2"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n");
       out.clear();
-      lmovem(&["LMOVEM", "none", "w", "LEFT", "RIGHT", "2"], &store, &mut out);
+      lmovem(
+         &["LMOVEM", "none", "w", "LEFT", "RIGHT", "2"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"$-1\r\n");
       store.sadd("s1", &["1", "2"]).unwrap();
       store.sadd("s2", &["2", "3"]).unwrap();
@@ -146,7 +162,11 @@ mod tests {
       sunioncard(&["SUNIONCARD", "2", "s1", "s2"], &store, &mut out);
       assert_eq!(out, b":3\r\n");
       out.clear();
-      sdiffcard(&["SDIFFCARD", "2", "s1", "s2", "LIMIT", "5"], &store, &mut out);
+      sdiffcard(
+         &["SDIFFCARD", "2", "s1", "s2", "LIMIT", "5"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b":1\r\n");
    }
 }

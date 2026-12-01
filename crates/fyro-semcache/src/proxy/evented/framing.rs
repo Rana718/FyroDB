@@ -40,11 +40,16 @@ fn header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
 
 #[inline]
 fn contains_ascii_ci(hay: &str, needle: &[u8]) -> bool {
-   hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+   hay.as_bytes()
+      .windows(needle.len())
+      .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 pub fn frame(buf: &[u8], max_body: usize) -> Framed {
-   let lead = buf.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count();
+   let lead = buf
+      .iter()
+      .take_while(|b| matches!(b, b'\r' | b'\n'))
+      .count();
    let body = &buf[lead..];
    let Some(end) = head_end(body) else {
       return if body.len() > MAX_HEAD {
@@ -56,8 +61,10 @@ pub fn frame(buf: &[u8], max_body: usize) -> Framed {
       };
    };
    let head = &body[..end];
-   let expects_continue = header_value(head, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
-   let chunked = header_value(head, "transfer-encoding").is_some_and(|v| contains_ascii_ci(v, b"chunked"));
+   let expects_continue =
+      header_value(head, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+   let chunked =
+      header_value(head, "transfer-encoding").is_some_and(|v| contains_ascii_ci(v, b"chunked"));
    if !chunked && let Some(len) = header_value(head, "content-length") {
       let Ok(len) = len.parse::<usize>() else {
          return Framed::Error(400, "bad content-length".into());
@@ -106,7 +113,13 @@ mod tests {
       assert_eq!(r2.route(), "/fyro/health");
       let chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab";
       assert!(matches!(frame(chunked, 1024), Framed::Incomplete { .. }));
-      assert!(matches!(frame(b"POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n", 10), Framed::Error(413, _)));
-      assert!(matches!(frame(b"BROKEN\r\n\r\n", 10), Framed::Error(400, _)));
+      assert!(matches!(
+         frame(b"POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n", 10),
+         Framed::Error(413, _)
+      ));
+      assert!(matches!(
+         frame(b"BROKEN\r\n\r\n", 10),
+         Framed::Error(400, _)
+      ));
    }
 }

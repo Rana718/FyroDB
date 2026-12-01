@@ -19,7 +19,11 @@ pub(crate) struct Opts<'a> {
 }
 
 impl<'a> Opts<'a> {
-   pub fn parse(args: &[&'a str], valued: &[&'static str], flags: &[&'static str]) -> Result<Self, String> {
+   pub fn parse(
+      args: &[&'a str],
+      valued: &[&'static str],
+      flags: &[&'static str],
+   ) -> Result<Self, String> {
       let mut pairs = SmallVec::new();
       let mut set = SmallVec::new();
       let mut i = 0;
@@ -42,7 +46,12 @@ impl<'a> Opts<'a> {
    }
 
    pub fn get(&self, name: &str) -> Option<&'a str> {
-      self.pairs.iter().rev().find(|&&(n, _)| n == name).map(|(_, v)| *v)
+      self
+         .pairs
+         .iter()
+         .rev()
+         .find(|&&(n, _)| n == name)
+         .map(|(_, v)| *v)
    }
 
    pub fn flag(&self, name: &str) -> bool {
@@ -52,14 +61,20 @@ impl<'a> Opts<'a> {
    pub fn uint(&self, name: &str) -> Result<Option<u64>, String> {
       self
          .get(name)
-         .map(|v| v.parse::<u64>().map_err(|_| format!("ERR {name} must be a non-negative integer")))
+         .map(|v| {
+            v.parse::<u64>()
+               .map_err(|_| format!("ERR {name} must be a non-negative integer"))
+         })
          .transpose()
    }
 
    pub fn int(&self, name: &str) -> Result<Option<i64>, String> {
       self
          .get(name)
-         .map(|v| v.parse::<i64>().map_err(|_| format!("ERR {name} must be an integer")))
+         .map(|v| {
+            v.parse::<i64>()
+               .map_err(|_| format!("ERR {name} must be an integer"))
+         })
          .transpose()
    }
 

@@ -233,7 +233,7 @@ redis-cli -p 8000 info | grep cluster_peer_healthy           # expect peers-1
 
 ## Hash Tags and CROSSSLOT
 
-Multi-key commands must stay within one slot. Wrap the part you want hashed in
+Multi-key commands should stay within one slot. Wrap the part you want hashed in
 `{}` to force keys together:
 
 ```bash
@@ -246,6 +246,15 @@ $ redis-cli -c -p 8000 mget '{cart:42}:items' '{cart:42}:total'
 $ redis-cli -p 8000 mget a b
 (error) CROSSSLOT Keys in request don't hash to the same slot
 ```
+
+> **Compatibility warning:** Commands like `MSET` and `DEL` return `CROSSSLOT` across two slots, **but `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`** (other multi-key commands behave similarly). Always use `{...}` hash tags on multi-key commands and Lua scripts.
+
+## Compatibility Notes & Limitations
+
+- **No replica reads**: Replicas do not serve reads — `GET` on a replica returns `MOVED`, and `READONLY` is an unknown command.
+- **Writes and scripts on replicas**: All writes and all Lua scripts (`EVAL`/`EVALSHA`, even `return 1`) return `READONLY` on a replica.
+- **Missing cluster commands**: `WAIT`, `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
+- **No TLS**: Client connections and the cluster bus are unencrypted; `FYRODB_CLUSTER_AUTH` travels in clear text.
 
 ## Upgrading a Cluster
 

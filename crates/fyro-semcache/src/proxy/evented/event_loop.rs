@@ -58,11 +58,17 @@ pub struct EventLoop {
 }
 
 impl EventLoop {
-   pub fn new(listener: std::net::TcpListener, shared: Shared, use_uring: bool) -> io::Result<Self> {
+   pub fn new(
+      listener: std::net::TcpListener,
+      shared: Shared,
+      use_uring: bool,
+   ) -> io::Result<Self> {
       listener.set_nonblocking(true)?;
       let mut listener = TcpListener::from_std(listener);
       let poll = Poll::new()?;
-      poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
+      poll
+         .registry()
+         .register(&mut listener, LISTENER, Interest::READABLE)?;
       let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
       let (tx, rx) = mpsc::channel();
       let inline_plan = router::plan_is_nonblocking(&shared.cfg);
@@ -71,8 +77,11 @@ impl EventLoop {
          match super::uring::SendRing::new(1024) {
             Ok(ring) => {
                let fd = ring.eventfd();
-               poll.registry()
-                  .register(&mut mio::unix::SourceFd(&fd), URING, Interest::READABLE)?;
+               poll.registry().register(
+                  &mut mio::unix::SourceFd(&fd),
+                  URING,
+                  Interest::READABLE,
+               )?;
                Some(ring)
             }
             Err(e) => {
@@ -275,14 +284,19 @@ impl EventLoop {
       let shared = self.shared.clone();
       let job = Box::new(move || {
          let result = match forward {
-            Some((store, label)) => router::forward(&req, &shared.cfg, &shared.cache, &mut sink, store, label),
+            Some((store, label)) => {
+               router::forward(&req, &shared.cfg, &shared.cache, &mut sink, store, label)
+            }
             None => router::serve(&req, &shared.cfg, &shared.cache, &mut sink),
          };
          sink.complete(result);
       });
       if !self.shared.pool.submit(job) {
          if let Some(c) = self.client(slot) {
-            c.queue(&render(&Response::error(503, "upstream workers unavailable"), false));
+            c.queue(&render(
+               &Response::error(503, "upstream workers unavailable"),
+               false,
+            ));
             c.close_after_flush = true;
          }
          return;
@@ -379,7 +393,8 @@ impl EventLoop {
          .enumerate()
          .filter_map(|(i, c)| {
             let c = c.as_ref()?;
-            (c.busy.is_none() && c.output_drained() && c.last_active.elapsed() > IDLE_TIMEOUT).then_some(i)
+            (c.busy.is_none() && c.output_drained() && c.last_active.elapsed() > IDLE_TIMEOUT)
+               .then_some(i)
          })
          .collect();
       for slot in idle {
@@ -402,7 +417,9 @@ impl EventLoop {
    #[cfg(feature = "io-uring")]
    fn flush_uring(&mut self, slot: usize) {
       use std::os::fd::AsRawFd;
-      let Some(ring) = self.ring.as_mut() else { return };
+      let Some(ring) = self.ring.as_mut() else {
+         return;
+      };
       let Some(c) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
          return;
       };
@@ -439,7 +456,9 @@ impl EventLoop {
          if (c.generation & 0xFFFF_FFFF) as u32 != gen32 {
             continue;
          }
-         let Some(buf) = c.inflight.take() else { continue };
+         let Some(buf) = c.inflight.take() else {
+            continue;
+         };
          if res >= 0 {
             let n = res as usize;
             if n < buf.len() {

@@ -360,7 +360,9 @@ impl VsetCore {
                   q,
                   match &allowed {
                      Some(ids) => {
-                        self.graph.search_in_set(q, depth, width, &IdSet::from_ids(ids), true)
+                        self
+                           .graph
+                           .search_in_set(q, depth, width, &IdSet::from_ids(ids), true)
                      }
                      None => self.graph.search(q, depth, width),
                   },
@@ -415,10 +417,18 @@ mod tests {
 
    fn core() -> VsetCore {
       let mut c = VsetCore::new(3, VsetParams::default());
-      c.add("x", &[1.0, 0.0, 0.0], Some(Some(serde_json::json!({"t": "a"}))))
-         .unwrap();
-      c.add("y", &[0.0, 1.0, 0.0], Some(Some(serde_json::json!({"t": "b"}))))
-         .unwrap();
+      c.add(
+         "x",
+         &[1.0, 0.0, 0.0],
+         Some(Some(serde_json::json!({"t": "a"}))),
+      )
+      .unwrap();
+      c.add(
+         "y",
+         &[0.0, 1.0, 0.0],
+         Some(Some(serde_json::json!({"t": "b"}))),
+      )
+      .unwrap();
       c.add("z", &[0.9, 0.1, 0.0], None).unwrap();
       c
    }
@@ -428,7 +438,10 @@ mod tests {
       let c = core();
       let names = |shape: QueryShape, filter: Option<&Filter>| -> Vec<String> {
          let hits = c.query(&[1.0, 0.0, 0.0], &shape, 50, filter).unwrap();
-         hits.iter().map(|&(_, id)| c.element(id).unwrap().0.to_string()).collect()
+         hits
+            .iter()
+            .map(|&(_, id)| c.element(id).unwrap().0.to_string())
+            .collect()
       };
       assert_eq!(names(QueryShape::Knn { k: 2 }, None), ["x", "z"]);
       let f = Filter::parse(".t == 'b'").unwrap();
@@ -444,10 +457,16 @@ mod tests {
    fn exact_search_matches_a_plain_scan_for_every_metric_and_quantization() {
       let mut seed = 7u64;
       let mut next = || {
-         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
          (seed >> 40) as f32 / (1u32 << 23) as f32 - 1.0
       };
-      for metric in [DistanceMetric::Cosine, DistanceMetric::L2, DistanceMetric::Ip] {
+      for metric in [
+         DistanceMetric::Cosine,
+         DistanceMetric::L2,
+         DistanceMetric::Ip,
+      ] {
          for quant in [Quant::None, Quant::Int8, Quant::RaBitQ] {
             let params = VsetParams {
                metric,
@@ -469,15 +488,21 @@ mod tests {
                let mut expected: Vec<(f32, usize)> = (0..c.slots.len())
                   .filter(|&id| {
                      let attrs = c.slot(id).and_then(|s| s.attrs.as_deref());
-                     c.slot(id).is_some() && filter.is_none_or(|f| attrs.is_some_and(|a| f.matches(a)))
+                     c.slot(id).is_some()
+                        && filter.is_none_or(|f| attrs.is_some_and(|a| f.matches(a)))
                   })
                   .map(|id| (c.exact_distance(&q, &c.vector_by_id(id).unwrap()), id))
                   .collect();
                expected.sort_by(|a, b| a.0.total_cmp(&b.0));
-               let hits = c.query(&q, &QueryShape::Knn { k: 10 }, 100, filter).unwrap();
+               let hits = c
+                  .query(&q, &QueryShape::Knn { k: 10 }, 100, filter)
+                  .unwrap();
                assert_eq!(hits.len(), 10);
                for (hit, want) in hits.iter().zip(&expected) {
-                  assert!((hit.0 - want.0).abs() < 1e-4, "{metric:?} {quant:?}: {hit:?} vs {want:?}");
+                  assert!(
+                     (hit.0 - want.0).abs() < 1e-4,
+                     "{metric:?} {quant:?}: {hit:?} vs {want:?}"
+                  );
                }
             }
          }

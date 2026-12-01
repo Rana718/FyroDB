@@ -35,8 +35,15 @@ impl Embedder for UpstreamEmbedder {
       if let Some(key) = &self.api_key {
          h.set("authorization", format!("Bearer {key}"));
       }
-      let resp = client::send(&self.url, "POST", "/v1/embeddings", &h, body.as_bytes(), self.timeout)
-         .map_err(|e| format!("embedding request failed: {e}"))?;
+      let resp = client::send(
+         &self.url,
+         "POST",
+         "/v1/embeddings",
+         &h,
+         body.as_bytes(),
+         self.timeout,
+      )
+      .map_err(|e| format!("embedding request failed: {e}"))?;
       let status = resp.status;
       let raw = resp
          .read_all(64 << 20)
@@ -44,17 +51,24 @@ impl Embedder for UpstreamEmbedder {
       if status != 200 {
          return Err(format!(
             "embedding endpoint returned {status}: {}",
-            String::from_utf8_lossy(&raw).chars().take(200).collect::<String>()
+            String::from_utf8_lossy(&raw)
+               .chars()
+               .take(200)
+               .collect::<String>()
          ));
       }
-      let json: serde_json::Value =
-         serde_json::from_slice(&raw).map_err(|e| format!("embedding response is not JSON: {e}"))?;
+      let json: serde_json::Value = serde_json::from_slice(&raw)
+         .map_err(|e| format!("embedding response is not JSON: {e}"))?;
       let arr = json["data"][0]["embedding"]
          .as_array()
          .ok_or("embedding response has no data[0].embedding")?;
       let mut v: Vec<f32> = arr
          .iter()
-         .map(|x| x.as_f64().map(|f| f as f32).ok_or("non-numeric embedding component"))
+         .map(|x| {
+            x.as_f64()
+               .map(|f| f as f32)
+               .ok_or("non-numeric embedding component")
+         })
          .collect::<Result<_, _>>()?;
       if v.is_empty() {
          return Err("empty embedding".into());

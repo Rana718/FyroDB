@@ -247,8 +247,6 @@ impl Session {
       }
    }
 
-   // ------------------------------------------------------------- startup
-
    fn startup(&mut self) -> io::Result<bool> {
       loop {
          let msg = match self.reader.read_frontend(true) {
@@ -435,8 +433,6 @@ impl Session {
       }
    }
 
-   // --------------------------------------------------------- simple query
-
    fn handle_query(&mut self, sql: &str) -> io::Result<()> {
       let trimmed = sql.trim();
       if trimmed.is_empty() {
@@ -606,8 +602,6 @@ impl Session {
       self.queue_ready();
       self.flush_out()
    }
-
-   // ----------------------------------------------------- extended protocol
 
    fn handle_parse(&mut self, name: String, sql: String, param_oids: Vec<u32>) -> io::Result<()> {
       if self.cycle_error {
@@ -1277,8 +1271,6 @@ impl Session {
       sent
    }
 
-   // --------------------------------------------------------------- sync
-
    fn handle_sync(&mut self) -> io::Result<()> {
       let forwarded = self.cycle_forwarded;
       self.cycle_error = false;
@@ -1363,8 +1355,6 @@ impl Session {
       Ok(())
    }
 
-   // -------------------------------------------------------------- COPY IN
-
    fn pump_copy_in(&mut self, stop: ReplyStop) -> io::Result<()> {
       loop {
          let tag = match self.reader.read_raw() {
@@ -1405,8 +1395,6 @@ impl Session {
       }
       Ok(())
    }
-
-   // ------------------------------------------------------------ helpers
 
    fn reclaim_upstream(&mut self) {
       let Some(upstream) = self.upstream.take() else {
@@ -1552,8 +1540,6 @@ impl Session {
       }
    }
 
-   // ------------------------------------------------------ session context
-
    fn effective_fingerprint(&self, base: u64) -> Option<u64> {
       if self.context_state != ContextState::Trusted {
          return None;
@@ -1657,8 +1643,6 @@ impl Session {
          }
       }
    }
-
-   // ------------------------------------------------------- upkeep (idle)
 
    fn maintain_idle(&mut self) {
       if self.cycle_forwarded

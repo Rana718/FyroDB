@@ -572,9 +572,7 @@ impl ReplicationCoordinator {
 
    pub fn record_at(&self, offset: u64) -> Result<Option<Arc<MutationRecord>>, LogError> {
       let mut state = self.state.lock();
-      // Entries leave for replicas only once they are in the journal file;
-      // the first read past the written prefix writes the whole buffer, so a
-      // batch costs one syscall instead of one per mutation.
+      // Journal write precedes replica send; the first read past the written prefix flushes the whole buffer in one syscall.
       if let Some(journal) = state.journal.as_mut()
          && offset <= journal.pending_through
          && !journal.pending.is_empty()

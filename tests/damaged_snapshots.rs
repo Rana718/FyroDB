@@ -8,7 +8,11 @@ fn run(store: &Arc<Store>, line: &str) {
    let parts: Vec<&str> = line.split(' ').collect();
    let mut out = Vec::new();
    fyro_db::commands::execute(&parts, store, &mut out);
-   assert!(!out.starts_with(b"-"), "{line}: {}", String::from_utf8_lossy(&out));
+   assert!(
+      !out.starts_with(b"-"),
+      "{line}: {}",
+      String::from_utf8_lossy(&out)
+   );
 }
 
 /// One small value of every stored kind.
@@ -62,7 +66,10 @@ fn every_cut_and_every_flipped_bit_of_a_snapshot_is_refused() {
    let file = path("rdb");
    rdb::save(&sample(), file.to_str().unwrap()).unwrap();
    let bytes = std::fs::read(&file).unwrap();
-   assert_eq!(load_bytes(&file, &bytes).unwrap().dbsize(), sample().dbsize());
+   assert_eq!(
+      load_bytes(&file, &bytes).unwrap().dbsize(),
+      sample().dbsize()
+   );
    for cut in 0..bytes.len() {
       assert!(load_bytes(&file, &bytes[..cut]).is_err(), "cut at {cut}");
    }
@@ -70,7 +77,10 @@ fn every_cut_and_every_flipped_bit_of_a_snapshot_is_refused() {
       for bit in 0..8 {
          let mut damaged = bytes.clone();
          damaged[byte] ^= 1 << bit;
-         assert!(load_bytes(&file, &damaged).is_err(), "byte {byte} bit {bit}");
+         assert!(
+            load_bytes(&file, &damaged).is_err(),
+            "byte {byte} bit {bit}"
+         );
       }
    }
    let mut longer = bytes.clone();
@@ -98,7 +108,9 @@ fn old_snapshots_still_load_and_damage_never_panics() {
    let mut seed = 0x5eed_u64;
    for byte in 0..old.len() {
       for step in 0..6 {
-         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
          let mut damaged = old.clone();
          damaged[byte] = match step {
             0 => 0,
@@ -112,7 +124,9 @@ fn old_snapshots_still_load_and_damage_never_panics() {
    for _ in 0..4000 {
       let mut damaged = old.clone();
       for _ in 0..1 + seed % 5 {
-         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
          let at = (seed >> 33) as usize % damaged.len();
          damaged[at] = (seed >> 20) as u8;
       }
@@ -148,22 +162,54 @@ fn damaged_values_never_panic_and_stay_usable() {
    let store = sample();
    let mut seed = 0xfeed_u64;
    let mut next = || {
-      seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      seed = seed
+         .wrapping_mul(6364136223846793005)
+         .wrapping_add(1442695040888963407);
       seed >> 33
    };
    let names = [
-      "str", "hash", "fieldttl", "list", "set", "ints", "zset", "stream", "hll", "bf", "cf", "cms", "topk", "vset", "json",
+      "str", "hash", "fieldttl", "list", "set", "ints", "zset", "stream", "hll", "bf", "cf", "cms",
+      "topk", "vset", "json",
    ];
    let probes: &[&str] = &[
-      "GET", "HGETALL", "LRANGE k 0 -1", "SMEMBERS", "ZRANGE k 0 -1 WITHSCORES", "ZADD k 5 new", "XRANGE k - +", "XINFO STREAM k FULL",
-      "PFCOUNT", "PFADD k z", "BF.EXISTS k a", "BF.ADD k q", "CF.EXISTS k a", "CF.ADD k q", "CF.DEL k a", "CMS.QUERY k a", "CMS.INCRBY k a 1",
-      "TOPK.LIST k", "TOPK.ADD k q", "VSIM k VALUES 2 1 1", "VADD k VALUES 2 1 1 q", "VREM k e1", "JSON.GET", "JSON.ARRLEN k $.a", "HLEN", "SADD k zz",
-      "XADD k * f v", "XREADGROUP GROUP g c COUNT 9 STREAMS k >", "XACK k g 1-0", "XAUTOCLAIM k g c 0 0",
+      "GET",
+      "HGETALL",
+      "LRANGE k 0 -1",
+      "SMEMBERS",
+      "ZRANGE k 0 -1 WITHSCORES",
+      "ZADD k 5 new",
+      "XRANGE k - +",
+      "XINFO STREAM k FULL",
+      "PFCOUNT",
+      "PFADD k z",
+      "BF.EXISTS k a",
+      "BF.ADD k q",
+      "CF.EXISTS k a",
+      "CF.ADD k q",
+      "CF.DEL k a",
+      "CMS.QUERY k a",
+      "CMS.INCRBY k a 1",
+      "TOPK.LIST k",
+      "TOPK.ADD k q",
+      "VSIM k VALUES 2 1 1",
+      "VADD k VALUES 2 1 1 q",
+      "VREM k e1",
+      "JSON.GET",
+      "JSON.ARRLEN k $.a",
+      "HLEN",
+      "SADD k zz",
+      "XADD k * f v",
+      "XREADGROUP GROUP g c COUNT 9 STREAMS k >",
+      "XACK k g 1-0",
+      "XAUTOCLAIM k g c 0 0",
    ];
    for name in names {
       let encoded = encoded_alone(&store, name);
       for cut in 0..encoded.len() {
-         assert!(rdb::decode_single_value(&encoded[..cut]).is_err(), "{name} cut at {cut}");
+         assert!(
+            rdb::decode_single_value(&encoded[..cut]).is_err(),
+            "{name} cut at {cut}"
+         );
       }
       for round in 0..3000usize {
          let mut damaged = encoded.clone();

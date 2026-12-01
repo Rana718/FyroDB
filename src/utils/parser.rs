@@ -2119,7 +2119,11 @@ mod tests {
    fn plain(buf: &[u8]) -> Plain {
       let line = |at: usize| -> Option<(usize, usize)> {
          let nl = at + buf.get(at..)?.iter().position(|&b| b == b'\n')?;
-         let end = if nl > at && buf[nl - 1] == b'\r' { nl - 1 } else { nl };
+         let end = if nl > at && buf[nl - 1] == b'\r' {
+            nl - 1
+         } else {
+            nl
+         };
          Some((end, nl + 1))
       };
       let number = |text: &[u8], max: u64| -> Result<usize, ()> {
@@ -2127,14 +2131,24 @@ mod tests {
          if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
             return Err(());
          }
-         text.parse::<u64>().ok().filter(|&n| n <= max).map(|n| n as usize).ok_or(())
+         text
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n <= max)
+            .map(|n| n as usize)
+            .ok_or(())
       };
       let mut at = 0;
       loop {
-         let Some((end, next)) = line(at) else { return Ok(None) };
+         let Some((end, next)) = line(at) else {
+            return Ok(None);
+         };
          if buf[at] != b'*' {
             let words = buf[at..end].split(|&b| b == b' ' || b == b'\t');
-            let words: Vec<_> = words.filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
+            let words: Vec<_> = words
+               .filter(|w| !w.is_empty())
+               .map(<[u8]>::to_vec)
+               .collect();
             if words.is_empty() {
                at = next;
                continue;
@@ -2149,7 +2163,9 @@ mod tests {
          let mut args = Vec::new();
          let mut pos = next;
          for _ in 0..count {
-            let Some((end, body)) = line(pos) else { return Ok(None) };
+            let Some((end, body)) = line(pos) else {
+               return Ok(None);
+            };
             if buf[pos] != b'$' {
                return Err(());
             }
@@ -2171,14 +2187,29 @@ mod tests {
    fn damaged_frames_agree_with_a_plain_parser_and_stay_in_bounds() {
       let mut seed = 0x2026_1129_u64;
       let mut next = |n: usize| {
-         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
          (seed >> 33) as usize % n
       };
       let commands: &[&[&[u8]]] = &[
-         &[b"PING"], &[b"GET", b"k"], &[b"get", b"longer:key:name"], &[b"SET", b"k", b"v"], &[b"DEL", b"key12"],
-         &[b"HGET", b"h", b"field"], &[b"HSET", b"h", b"f", b""], &[b"ZADD", b"z", b"1.5", b"m"], &[b"LPUSH", b"l", b"x"],
-         &[b"SET", b"k", b"v", b"EX", b"10"], &[b"EXPIRE", b"k", b"100"], &[b"JSON.SET", b"j", b".", b"{}"],
-         &[b"JSON.GET", b"j", b"."], &[b"PUBLISH", b"c", b"m"], &[b"MGET", b"a", b"b", b"c", b"d", b"e", b"f"], &[b""], &[],
+         &[b"PING"],
+         &[b"GET", b"k"],
+         &[b"get", b"longer:key:name"],
+         &[b"SET", b"k", b"v"],
+         &[b"DEL", b"key12"],
+         &[b"HGET", b"h", b"field"],
+         &[b"HSET", b"h", b"f", b""],
+         &[b"ZADD", b"z", b"1.5", b"m"],
+         &[b"LPUSH", b"l", b"x"],
+         &[b"SET", b"k", b"v", b"EX", b"10"],
+         &[b"EXPIRE", b"k", b"100"],
+         &[b"JSON.SET", b"j", b".", b"{}"],
+         &[b"JSON.GET", b"j", b"."],
+         &[b"PUBLISH", b"c", b"m"],
+         &[b"MGET", b"a", b"b", b"c", b"d", b"e", b"f"],
+         &[b""],
+         &[],
       ];
       for round in 0..60_000 {
          let mut wire = Vec::new();
@@ -2215,7 +2246,11 @@ mod tests {
          loop {
             let want = plain(&wire[at..]);
             let got = parser.parse_one();
-            assert!(parser.pos <= parser.filled, "round {round} {:?}", String::from_utf8_lossy(&wire));
+            assert!(
+               parser.pos <= parser.filled,
+               "round {round} {:?}",
+               String::from_utf8_lossy(&wire)
+            );
             let live = parser.rbuf.as_ptr_range();
             let live = live.start..unsafe { live.start.add(parser.filled) };
             match (got, want) {
@@ -2228,7 +2263,12 @@ mod tests {
                         unsafe { std::slice::from_raw_parts(p, len) }
                      })
                      .collect();
-                  assert_eq!(parts, args, "round {round} {:?}", String::from_utf8_lossy(&wire[at..]));
+                  assert_eq!(
+                     parts,
+                     args,
+                     "round {round} {:?}",
+                     String::from_utf8_lossy(&wire[at..])
+                  );
                   at += used;
                   assert_eq!(parser.pos, at, "round {round}");
                }
@@ -2237,11 +2277,16 @@ mod tests {
                (ParseResult::Incomplete, Err(())) | (ParseResult::Error, Ok(None)) => break,
                // Headers ending in a bare LF are only understood on some paths.
                (ParseResult::Incomplete | ParseResult::Error, _)
-                  if wire[at..].windows(2).any(|w| w[1] == b'\n' && w[0] != b'\r') =>
+                  if wire[at..]
+                     .windows(2)
+                     .any(|w| w[1] == b'\n' && w[0] != b'\r') =>
                {
                   break;
                }
-               (_, want) => panic!("round {round} {want:?} {:?}", String::from_utf8_lossy(&wire[at..])),
+               (_, want) => panic!(
+                  "round {round} {want:?} {:?}",
+                  String::from_utf8_lossy(&wire[at..])
+               ),
             }
          }
       }

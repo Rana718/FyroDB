@@ -106,7 +106,11 @@ pub unsafe fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
       }
       if i < n {
          let rem = n - i;
-         let m = if rem == 64 { u64::MAX } else { (1u64 << rem) - 1 };
+         let m = if rem == 64 {
+            u64::MAX
+         } else {
+            (1u64 << rem) - 1
+         };
          let va = _mm512_xor_si512(_mm512_maskz_loadu_epi8(m, pa.add(i)), msb);
          let vb = _mm512_maskz_loadu_epi8(m, pb.add(i));
          acc = _mm512_dpbusd_epi32(acc, va, vb);

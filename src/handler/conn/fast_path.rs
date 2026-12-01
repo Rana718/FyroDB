@@ -1,7 +1,7 @@
 #![allow(clippy::collapsible_if)]
 
-use crate::commands::args;
 use super::*;
+use crate::commands::args;
 
 // Small mixed runs keep entry guards so they do not delay concurrent writes.
 const READ_EPOCH_MIN: usize = 32;
@@ -2423,9 +2423,7 @@ pub(super) fn handle_unauth(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], cmd
 
 #[inline(never)]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-   // The length difference is folded in at full width. It used to be cast
-   // to u8, so inputs whose lengths differed by a multiple of 256 passed the
-   // length check and compared equal when the longer one ended in zero bytes.
+   // Fold the length difference at full width: casting to u8 let lengths differing by 256 compare equal.
    let mut diff = a.len() ^ b.len();
    for i in 0..a.len().max(b.len()) {
       let x = a.get(i).copied().unwrap_or(0);
@@ -2465,24 +2463,36 @@ fn extension_offload(
                .iter()
                .any(|option| name.eq_ignore_ascii_case(option))
             {
-               let n = std::str::from_utf8(unsafe { part_bytes(pair[1]) }).ok()?.parse().ok()?;
+               let n = std::str::from_utf8(unsafe { part_bytes(pair[1]) })
+                  .ok()?
+                  .parse()
+                  .ok()?;
                depth = depth.max(n);
             }
          }
          // A selective filter can degrade to scanning the whole set.
-         let visited = if filtered { len } else { len.min(depth.saturating_mul(32)) };
+         let visited = if filtered {
+            len
+         } else {
+            len.min(depth.saturating_mul(32))
+         };
          (search_offloaded() && visited.saturating_mul(dims) > COMPUTE_FLOATS)
             .then_some(Offload::Compute)
       }
-      14 | 15 if is(b"AI.CACHE.LOOKUP") || is(b"AI.CACHE.STORE") || is(b"AI.CACHE.BLOCK") => {
-         store.ai().semcache().embeds_remotely().then_some(Offload::Remote)
-      }
+      14 | 15 if is(b"AI.CACHE.LOOKUP") || is(b"AI.CACHE.STORE") || is(b"AI.CACHE.BLOCK") => store
+         .ai()
+         .semcache()
+         .embeds_remotely()
+         .then_some(Offload::Remote),
       _ => None,
    }
 }
 
 fn offload_extension(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], offload: Offload) {
-   let owned: Vec<Vec<u8>> = raw.iter().map(|&p| unsafe { part_bytes(p) }.to_vec()).collect();
+   let owned: Vec<Vec<u8>> = raw
+      .iter()
+      .map(|&p| unsafe { part_bytes(p) }.to_vec())
+      .collect();
    let store = Arc::clone(conn.store);
    let run = move |out: &mut Vec<u8>| {
       let raw: Vec<_> = owned.iter().map(|p| (p.as_ptr(), p.len())).collect();

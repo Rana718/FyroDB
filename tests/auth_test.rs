@@ -28,9 +28,7 @@ fn spawn_server(auth: Option<&'static str>) -> u16 {
    port
 }
 
-// Reads one complete RESP value (recursively consuming array/map members) and
-// returns its header line, so bulk payload lines are never mistaken for the
-// next reply.
+// Read one complete RESP value recursively and return its header, so bulk payload lines aren't taken as replies.
 fn read_value(reader: &mut BufReader<TcpStream>) -> String {
    let mut line = String::new();
    reader.read_line(&mut line).expect("read response");

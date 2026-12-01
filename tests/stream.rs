@@ -244,7 +244,13 @@ fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
          model.retain(|&m| m != n - 2);
       }
    }
-   for (by, limit) in [("MAXLEN", 400usize), ("MAXLEN", 399), ("MINID", 333), ("MINID", 333), ("MAXLEN", 7)] {
+   for (by, limit) in [
+      ("MAXLEN", 400usize),
+      ("MAXLEN", 399),
+      ("MINID", 333),
+      ("MINID", 333),
+      ("MAXLEN", 7),
+   ] {
       let before = model.len();
       if by == "MAXLEN" {
          model.drain(..before.saturating_sub(limit));
@@ -252,9 +258,20 @@ fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
          model.retain(|&m| m >= limit as u64);
       }
       let removed = run(&["XTRIM", "x", by, &limit.to_string()]);
-      assert_eq!(removed, format!(":{}\r\n", before - model.len()), "{by} {limit}");
+      assert_eq!(
+         removed,
+         format!(":{}\r\n", before - model.len()),
+         "{by} {limit}"
+      );
       assert_eq!(run(&["XLEN", "x"]), format!(":{}\r\n", model.len()));
-      for (start, end, count) in [("-", "+", 0), ("-", "+", 3), ("500", "600", 0), ("(400-0", "+", 10), ("900", "+", 0), ("700", "1", 0)] {
+      for (start, end, count) in [
+         ("-", "+", 0),
+         ("-", "+", 3),
+         ("500", "600", 0),
+         ("(400-0", "+", 10),
+         ("900", "+", 0),
+         ("700", "1", 0),
+      ] {
          let owned = s.xrange("x", start, end, count).unwrap();
          let count_text = count.to_string();
          let mut parts = vec!["XRANGE", "x", start, end];
@@ -264,7 +281,10 @@ fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
             rev.extend(["COUNT", &count_text]);
          }
          assert_eq!(run(&parts), expected_reply(&owned));
-         assert_eq!(run(&rev), expected_reply(&s.xrevrange("x", end, start, count).unwrap()));
+         assert_eq!(
+            run(&rev),
+            expected_reply(&s.xrevrange("x", end, start, count).unwrap())
+         );
       }
       let first: Vec<u64> = s
          .xrange("x", "-", "+", 0)
@@ -275,7 +295,10 @@ fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
       assert_eq!(first, model);
    }
    let one = expected_reply(&s.xrevrange("x", "+", "-", 1).unwrap());
-   assert_eq!(run(&["XREAD", "STREAMS", "x", "none", "+", "0"]), format!("*1\r\n*2\r\n$1\r\nx\r\n{one}"));
+   assert_eq!(
+      run(&["XREAD", "STREAMS", "x", "none", "+", "0"]),
+      format!("*1\r\n*2\r\n$1\r\nx\r\n{one}")
+   );
    assert_eq!(run(&["XREAD", "STREAMS", "none", "0"]), "*-1\r\n");
    run(&["SET", "str", "v"]);
    assert!(run(&["XREAD", "STREAMS", "x", "str", "0", "0"]).starts_with("-WRONGTYPE"));

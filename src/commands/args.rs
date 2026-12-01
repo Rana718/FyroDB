@@ -50,7 +50,11 @@ impl<'a> ScanArgs<'a> {
          }
          rest = tail;
       }
-      if rest.is_empty() { Ok(args) } else { Err(ERR_SYNTAX) }
+      if rest.is_empty() {
+         Ok(args)
+      } else {
+         Err(ERR_SYNTAX)
+      }
    }
 
    pub fn matches(&self, name: &str) -> bool {
@@ -212,7 +216,9 @@ pub fn bytes(arg: &str) -> &[u8] {
    }
    let blob = BLOBS.with_borrow(|b| b.get(offset).copied());
    // SAFETY: `Blobs` outlives the dispatch that `arg` belongs to.
-   blob.map_or(arg.as_bytes(), |(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
+   blob.map_or(arg.as_bytes(), |(ptr, len)| unsafe {
+      std::slice::from_raw_parts(ptr, len)
+   })
 }
 
 /// Parses `VALUES n f1..fn`, `FP32 <blob>`, comma/space list, or JSON `[f1, ...]`.
@@ -227,7 +233,9 @@ pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
       if n == 0 {
          return Err("ERR VALUES count must be positive");
       }
-      let vals = args.get(2..2 + n).ok_or("ERR VALUES count exceeds arguments")?;
+      let vals = args
+         .get(2..2 + n)
+         .ok_or("ERR VALUES count exceeds arguments")?;
       let v = vals
          .iter()
          .map(|s| s.parse::<f32>().map_err(|_| "ERR invalid vector component"))
@@ -274,13 +282,22 @@ mod tests {
 
    #[test]
    fn parses_fields_blocks_and_vectors() {
-      assert_eq!(fields_block(&["FIELDS", "2", "a", "b"]).unwrap(), &["a", "b"]);
+      assert_eq!(
+         fields_block(&["FIELDS", "2", "a", "b"]).unwrap(),
+         &["a", "b"]
+      );
       assert!(fields_block(&["FIELDS", "3", "a"]).is_err());
       assert!(fields_block(&["NOPE", "1", "a"]).is_err());
-      assert_eq!(vector(&["VALUES", "2", "1", "2", "x"]).unwrap(), (vec![1.0, 2.0], 4));
+      assert_eq!(
+         vector(&["VALUES", "2", "1", "2", "x"]).unwrap(),
+         (vec![1.0, 2.0], 4)
+      );
       assert_eq!(vector(&["[1, 2.5]"]).unwrap(), (vec![1.0, 2.5], 1));
       assert_eq!(vector(&["1,2,3"]).unwrap().0.len(), 3);
-      let blob: Vec<u8> = [1.0f32, -1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+      let blob: Vec<u8> = [1.0f32, -1.0]
+         .iter()
+         .flat_map(|f| f.to_le_bytes())
+         .collect();
       assert_eq!(fp32_blob(&blob).unwrap(), vec![1.0, -1.0]);
       assert!(TimeUnit::Seconds.positive_deadline("0").is_err());
    }

@@ -434,9 +434,7 @@ pub fn start_replication_streams(
 
                     let mut fell_behind = false;
                     while pending.len() < REPLICATION_WINDOW {
-                        // Ship whatever the log already holds, up to a batch
-                        // bound: a lone write still leaves at once, a burst
-                        // leaves as one frame with one ack.
+                        // Ship the log up to a batch bound: lone writes leave immediately, bursts leave as one frame with one ack.
                         let max_records = if replica_batches { REPLICATION_BATCH_RECORDS } else { 1 };
                         let (mut batch, behind) =
                             take_replication_batch(&log, next_to_send, max_records, REPLICATION_BATCH_BYTES);
@@ -444,9 +442,7 @@ pub fn start_replication_streams(
                         let Some(last) = batch.last().map(|record| record.offset) else {
                             break;
                         };
-                        // A single record (an older replica, or one too large to
-                        // share a frame) uses the single-entry frame every
-                        // replica understands.
+                        // A single record (older replica or too large to batch) uses the single-entry frame all replicas understand.
                         let message = if batch.len() == 1 {
                             ReplicationMessage::Entry(batch.pop().expect("one record"))
                         } else {
@@ -521,11 +517,7 @@ pub fn start_replication_streams(
                                 }
                                 next_to_ack = applied_offset.saturating_add(1);
                             } else {
-                                // The replica stopped short (a gap or a failed
-                                // apply) and acked where it is: resend from
-                                // there. If it made no progress since its last
-                                // ack, the record keeps failing to apply, so back
-                                // off instead of resending in a tight loop.
+                                // Replica acked where it is: resend from there, but back off if it made no progress since the last ack.
                                 for (request_id, _) in pending.drain(..) {
                                     manager.cancel_request(&replica_id, request_id);
                                 }
@@ -714,9 +706,7 @@ pub fn start_health_monitor(
             let total = manager.peer_count();
             let mut healthy = 0usize;
             let mut suspect = 0usize;
-            // The live topology, not the startup config: the epoch must match
-            // what promote_replica checks, or failover never fires after the
-            // first topology change.
+            // Use the live topology epoch, not startup config, or promote_replica never fires after a topology change.
             let topology = state.topology_arc();
             let epoch = topology.epoch;
             for node in topology
@@ -1019,9 +1009,7 @@ fn connect_and_handshake(
    if response.message_type != MessageType::Hello || response.payload != node.id.as_bytes() {
       return Err(super::ProtocolError::InvalidHandshake);
    }
-   // A peer whose topology is older than ours is still a valid peer: it is
-   // behind on a change, and the push that follows the handshake updates it.
-   // Rejecting it here kept the two nodes disconnected for good.
+   // An older-topology peer is still valid; the post-handshake push catches it up. Rejecting it disconnected nodes.
    let topology = peer.receive()?;
    if topology.message_type != MessageType::Topology {
       return Err(super::ProtocolError::InvalidHandshake);
@@ -1099,10 +1087,12 @@ mod tests {
    #[test]
    fn a_record_no_frame_can_carry_asks_for_a_snapshot_instead_of_stalling() {
       use crate::cluster::{MutationRecord, ReplicationCoordinator, Slot};
-      let path = std::env::temp_dir().join(format!("fyro-oversized-{}.journal", std::process::id()));
+      let path =
+         std::env::temp_dir().join(format!("fyro-oversized-{}.journal", std::process::id()));
       let _ = std::fs::remove_file(&path);
       let path_str = path.to_str().unwrap();
-      let record = |key: &[u8], len| MutationRecord::replace(Slot(1), key.to_vec(), vec![1; len], None);
+      let record =
+         |key: &[u8], len| MutationRecord::replace(Slot(1), key.to_vec(), vec![1; len], None);
       let log = ReplicationCoordinator::new(1_000);
       log.open_journal(path_str, [7; 16]).unwrap();
       log.append(record(b"a", 10)).unwrap();
@@ -1110,7 +1100,12 @@ mod tests {
       log.append(record(b"b", 10)).unwrap();
 
       let take = |log: &ReplicationCoordinator, from| {
-         take_replication_batch(log, from, REPLICATION_BATCH_RECORDS, REPLICATION_BATCH_BYTES)
+         take_replication_batch(
+            log,
+            from,
+            REPLICATION_BATCH_RECORDS,
+            REPLICATION_BATCH_BYTES,
+         )
       };
       let (batch, behind) = take(&log, 1);
       assert!(!behind && batch.len() == 1 && batch[0].key == b"a");

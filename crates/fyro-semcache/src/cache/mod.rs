@@ -128,7 +128,10 @@ impl SemanticCache {
    }
 
    pub fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-      self.embedder.embed(text).inspect_err(|_| Stats::bump(&self.stats.embed_errors))
+      self
+         .embedder
+         .embed(text)
+         .inspect_err(|_| Stats::bump(&self.stats.embed_errors))
    }
 
    fn shard(&self, tenant: &str) -> &Shard {
@@ -147,7 +150,11 @@ impl SemanticCache {
       if self.numbers.read().len() >= MAX_PARTITIONS {
          self.drop_coldest(|_| true);
       }
-      let scopes = self.shard(tenant).read().get(tenant).map_or(0, HashMap::len);
+      let scopes = self
+         .shard(tenant)
+         .read()
+         .get(tenant)
+         .map_or(0, HashMap::len);
       if scopes >= MAX_SCOPES_PER_TENANT {
          self.drop_coldest(|s| &*s.tenant == tenant);
       }
@@ -156,18 +163,22 @@ impl SemanticCache {
          Some((name, _)) => Arc::clone(name),
          None => Arc::from(tenant),
       };
-      let slot = shard.entry(Arc::clone(&name)).or_default().entry(scope).or_insert_with(|| {
-         let slot = Arc::new(Slot {
-            number: self.next_number.fetch_add(1, Ordering::Relaxed),
-            tenant: name,
-            scope,
-            used_ms: AtomicU64::new(now_ms()),
-            next_seq: AtomicU64::new(1),
-            part: RwLock::new(Partition::new(dims)),
+      let slot = shard
+         .entry(Arc::clone(&name))
+         .or_default()
+         .entry(scope)
+         .or_insert_with(|| {
+            let slot = Arc::new(Slot {
+               number: self.next_number.fetch_add(1, Ordering::Relaxed),
+               tenant: name,
+               scope,
+               used_ms: AtomicU64::new(now_ms()),
+               next_seq: AtomicU64::new(1),
+               part: RwLock::new(Partition::new(dims)),
+            });
+            self.numbers.write().insert(slot.number, Arc::clone(&slot));
+            slot
          });
-         self.numbers.write().insert(slot.number, Arc::clone(&slot));
-         slot
-      });
       Arc::clone(slot)
    }
 
@@ -178,7 +189,12 @@ impl SemanticCache {
          .read()
          .values()
          .filter(|s| matches(s))
-         .min_by_key(|s| (!s.part.read().is_reapable(), s.used_ms.load(Ordering::Relaxed)))
+         .min_by_key(|s| {
+            (
+               !s.part.read().is_reapable(),
+               s.used_ms.load(Ordering::Relaxed),
+            )
+         })
          .cloned();
       if let Some(slot) = victim {
          self.remove_slot(&slot);
@@ -234,11 +250,23 @@ impl SemanticCache {
       Some(self.hit(entry, 1.0, true, now))
    }
 
-   fn vector_in(&self, slot: &Slot, hash: u64, prompt: &str, v: &[f32], threshold: f32, now: u64) -> Lookup {
+   fn vector_in(
+      &self,
+      slot: &Slot,
+      hash: u64,
+      prompt: &str,
+      v: &[f32],
+      threshold: f32,
+      now: u64,
+   ) -> Lookup {
       let part = slot.part.read();
       slot.used_ms.store(now, Ordering::Relaxed);
       match part.probe(hash, prompt, &unit(v), threshold, now) {
-         Probe::Hit { entry, similarity, exact } => self.hit(entry, similarity, exact, now),
+         Probe::Hit {
+            entry,
+            similarity,
+            exact,
+         } => self.hit(entry, similarity, exact, now),
          Probe::Blocked => {
             Stats::bump(&self.stats.negative_blocks);
             Lookup::Blocked
@@ -257,16 +285,36 @@ impl SemanticCache {
    }
 
    /// Lookup with a precomputed embedding; proxy embeds once and reuses it on miss.
-   pub fn lookup_vector(&self, tenant: &str, scope: u64, prompt: &str, v: &[f32], threshold: Option<f32>) -> Lookup {
+   pub fn lookup_vector(
+      &self,
+      tenant: &str,
+      scope: u64,
+      prompt: &str,
+      v: &[f32],
+      threshold: Option<f32>,
+   ) -> Lookup {
       let Some(slot) = self.slot(tenant, scope) else {
          Stats::bump(&self.stats.misses);
          return Lookup::Miss;
       };
       let threshold = threshold.unwrap_or(self.config.threshold);
-      self.vector_in(&slot, prompt_norm_hash(prompt), prompt, v, threshold, now_ms())
+      self.vector_in(
+         &slot,
+         prompt_norm_hash(prompt),
+         prompt,
+         v,
+         threshold,
+         now_ms(),
+      )
    }
 
-   pub fn lookup(&self, tenant: &str, scope: u64, prompt: &str, threshold: Option<f32>) -> Result<Lookup, String> {
+   pub fn lookup(
+      &self,
+      tenant: &str,
+      scope: u64,
+      prompt: &str,
+      threshold: Option<f32>,
+   ) -> Result<Lookup, String> {
       let Some(slot) = self.slot(tenant, scope) else {
          Stats::bump(&self.stats.misses);
          return Ok(Lookup::Miss);
@@ -286,7 +334,12 @@ impl SemanticCache {
    fn insert(&self, slot: &Slot, entry: Entry, v: &[f32]) -> Option<usize> {
       let mut part = slot.part.write();
       let before = part.bytes();
-      let evicted = part.insert(entry, &unit(v), self.config.threshold, self.config.max_entries)?;
+      let evicted = part.insert(
+         entry,
+         &unit(v),
+         self.config.threshold,
+         self.config.max_entries,
+      )?;
       let after = part.bytes();
       drop(part);
       self.bytes.fetch_add(after, Ordering::Relaxed);
@@ -324,7 +377,9 @@ impl SemanticCache {
          if !part.evict_one() {
             break;
          }
-         self.bytes.fetch_sub(before - part.bytes(), Ordering::Relaxed);
+         self
+            .bytes
+            .fetch_sub(before - part.bytes(), Ordering::Relaxed);
          evicted += 1;
       }
       evicted
@@ -342,14 +397,27 @@ impl SemanticCache {
    ) -> Option<u64> {
       let slot = self.slot_or_create(tenant, scope, v.len());
       let now = now_ms();
-      let ttl = ttl.unwrap_or(self.config.ttl).as_millis().min(u64::MAX as u128) as u64;
+      let ttl = ttl
+         .unwrap_or(self.config.ttl)
+         .as_millis()
+         .min(u64::MAX as u128) as u64;
       slot.used_ms.store(now, Ordering::Relaxed);
       let response: Arc<[u8]> = response.into();
       let id = self.new_id(&slot);
-      let entry = Entry::new(id, prompt.to_string(), response, now, now.saturating_add(ttl), 0);
+      let entry = Entry::new(
+         id,
+         prompt.to_string(),
+         response,
+         now,
+         now.saturating_add(ttl),
+         0,
+      );
       let evicted = self.insert(&slot, entry, v)?;
       Stats::bump(&self.stats.stored);
-      self.stats.evicted.fetch_add(evicted as u64, Ordering::Relaxed);
+      self
+         .stats
+         .evicted
+         .fetch_add(evicted as u64, Ordering::Relaxed);
       Some(id)
    }
 
@@ -397,7 +465,12 @@ impl SemanticCache {
    }
 
    /// Blocks a prompt (and drops every cached answer similar to it).
-   pub fn invalidate_prompt(&self, tenant: &str, scope: u64, prompt: &str) -> Result<usize, String> {
+   pub fn invalidate_prompt(
+      &self,
+      tenant: &str,
+      scope: u64,
+      prompt: &str,
+   ) -> Result<usize, String> {
       let embedded = self.embed(prompt)?;
       let v = unit(&embedded);
       let slot = self.slot_or_create(tenant, scope, v.len());
@@ -407,7 +480,10 @@ impl SemanticCache {
          p.block_vector(&v, threshold);
          purged
       });
-      self.stats.invalidated.fetch_add(n as u64, Ordering::Relaxed);
+      self
+         .stats
+         .invalidated
+         .fetch_add(n as u64, Ordering::Relaxed);
       Ok(n)
    }
 
@@ -437,7 +513,10 @@ impl SemanticCache {
             self.unlink(&slot, Partition::is_reapable);
          }
       }
-      self.stats.expired.fetch_add(expired as u64, Ordering::Relaxed);
+      self
+         .stats
+         .expired
+         .fetch_add(expired as u64, Ordering::Relaxed);
       expired
    }
 
@@ -475,7 +554,14 @@ impl SemanticCache {
       let slot = self.slot_or_create(&snap.tenant, snap.scope, snap.vector.len());
       let id = self.new_id(&slot);
       let response: Arc<[u8]> = Arc::from(snap.response);
-      let entry = Entry::new(id, snap.prompt, response, snap.created_ms, snap.expires_ms, snap.hits);
+      let entry = Entry::new(
+         id,
+         snap.prompt,
+         response,
+         snap.created_ms,
+         snap.expires_ms,
+         snap.hits,
+      );
       self.insert(&slot, entry, &snap.vector);
    }
 }
@@ -495,7 +581,13 @@ mod tests {
    fn semantic_hits_are_tenant_and_scope_isolated() {
       let c = cache();
       let id = c
-         .store("acme", 1, "How do I reset my password?", b"{\"a\":1}".to_vec(), None)
+         .store(
+            "acme",
+            1,
+            "How do I reset my password?",
+            b"{\"a\":1}".to_vec(),
+            None,
+         )
          .unwrap()
          .unwrap();
       match c.lookup("acme", 1, "how to reset password", None).unwrap() {
@@ -506,10 +598,18 @@ mod tests {
          }
          other => panic!("expected hit, got {other:?}"),
       }
-      assert!(matches!(c.lookup("globex", 1, "how to reset password", None).unwrap(), Lookup::Miss));
-      assert!(matches!(c.lookup("acme", 2, "how to reset password", None).unwrap(), Lookup::Miss));
       assert!(matches!(
-         c.lookup("acme", 1, "How do I reset my password?", None).unwrap(),
+         c.lookup("globex", 1, "how to reset password", None)
+            .unwrap(),
+         Lookup::Miss
+      ));
+      assert!(matches!(
+         c.lookup("acme", 2, "how to reset password", None).unwrap(),
+         Lookup::Miss
+      ));
+      assert!(matches!(
+         c.lookup("acme", 1, "How do I reset my password?", None)
+            .unwrap(),
          Lookup::Hit(CacheHit { exact: true, .. })
       ));
    }
@@ -522,8 +622,21 @@ mod tests {
          .unwrap()
          .unwrap();
       assert!(c.invalidate(id));
-      assert!(matches!(c.lookup("t", 0, "reset my password", None).unwrap(), Lookup::Blocked));
-      assert_eq!(c.store("t", 0, "totally different topic", b"bad answer".to_vec(), None).unwrap(), None);
+      assert!(matches!(
+         c.lookup("t", 0, "reset my password", None).unwrap(),
+         Lookup::Blocked
+      ));
+      assert_eq!(
+         c.store(
+            "t",
+            0,
+            "totally different topic",
+            b"bad answer".to_vec(),
+            None
+         )
+         .unwrap(),
+         None
+      );
       assert_eq!(c.flush(Some("t")), 0);
       assert_eq!(c.stats().partitions, 0);
    }
@@ -545,14 +658,31 @@ mod tests {
          threshold: 0.8,
          ..Default::default()
       };
-      let c = SemanticCache::with_embedder(config, Box::new(Counting(HashEmbedder::new(384), calls.clone())));
-      c.store("t", 0, "reset my password", &b"a"[..], None).unwrap().unwrap();
-      c.store("t", 0, "weather in tokyo", &b"b"[..], None).unwrap().unwrap();
+      let c = SemanticCache::with_embedder(
+         config,
+         Box::new(Counting(HashEmbedder::new(384), calls.clone())),
+      );
+      c.store("t", 0, "reset my password", &b"a"[..], None)
+         .unwrap()
+         .unwrap();
+      c.store("t", 0, "weather in tokyo", &b"b"[..], None)
+         .unwrap()
+         .unwrap();
       c.invalidate_prompt("t", 0, "reset my password").unwrap();
       let before = calls.load(Ordering::Relaxed);
-      assert!(matches!(c.lookup("t", 0, "Weather in  Tokyo", None).unwrap(), Lookup::Hit(CacheHit { exact: true, .. })));
-      assert_eq!(calls.load(Ordering::Relaxed), before, "an exact hit needs no embedding");
-      assert!(matches!(c.lookup("t", 0, "reset my password", None).unwrap(), Lookup::Blocked));
+      assert!(matches!(
+         c.lookup("t", 0, "Weather in  Tokyo", None).unwrap(),
+         Lookup::Hit(CacheHit { exact: true, .. })
+      ));
+      assert_eq!(
+         calls.load(Ordering::Relaxed),
+         before,
+         "an exact hit needs no embedding"
+      );
+      assert!(matches!(
+         c.lookup("t", 0, "reset my password", None).unwrap(),
+         Lookup::Blocked
+      ));
    }
 
    #[test]
@@ -563,7 +693,8 @@ mod tests {
       });
       for i in 0..400 {
          let prompt = format!("question number {i} about topic {}", i * 7919);
-         c.store(&format!("t{}", i % 5), 0, &prompt, vec![b'x'; 2048], None).unwrap();
+         c.store(&format!("t{}", i % 5), 0, &prompt, vec![b'x'; 2048], None)
+            .unwrap();
          assert!(c.bytes() <= 256 * 1024, "over budget at {i}: {}", c.bytes());
       }
       assert!(c.stats().entries > 0);
@@ -574,12 +705,17 @@ mod tests {
    #[test]
    fn creating_partitions_evicts_the_coldest_of_the_same_tenant_only() {
       let c = cache();
-      c.store("quiet", 1, "keep this answer", &b"kept"[..], None).unwrap().unwrap();
+      c.store("quiet", 1, "keep this answer", &b"kept"[..], None)
+         .unwrap()
+         .unwrap();
       for scope in 0..(MAX_SCOPES_PER_TENANT as u64 + 200) {
          c.invalidate_prompt("noisy", scope, "block me").unwrap();
       }
       assert!(c.stats().partitions <= MAX_SCOPES_PER_TENANT as u64 + 1);
-      assert!(matches!(c.lookup("quiet", 1, "keep this answer", None).unwrap(), Lookup::Hit(_)));
+      assert!(matches!(
+         c.lookup("quiet", 1, "keep this answer", None).unwrap(),
+         Lookup::Hit(_)
+      ));
    }
 
    #[test]
@@ -599,7 +735,9 @@ mod tests {
                   let prompt = format!("prompt {t} {i}");
                   let id = c.store(&tenant, 0, &prompt, &b"answer"[..], None).unwrap();
                   let _ = c.lookup(&tenant, 0, &prompt, None);
-                  if i % 50 == 0 && let Some(id) = id {
+                  if i % 50 == 0
+                     && let Some(id) = id
+                  {
                      c.invalidate(id);
                   }
                   if i % 97 == 0 {

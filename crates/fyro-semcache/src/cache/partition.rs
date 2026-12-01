@@ -35,7 +35,14 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-   pub fn new(id: u64, prompt: String, response: Arc<[u8]>, created_ms: u64, expires_ms: u64, hits: u64) -> Self {
+   pub fn new(
+      id: u64,
+      prompt: String,
+      response: Arc<[u8]>,
+      created_ms: u64,
+      expires_ms: u64,
+      hits: u64,
+   ) -> Self {
       Self {
          id,
          prompt_hash: prompt_norm_hash(&prompt),
@@ -65,7 +72,11 @@ impl Entry {
 }
 
 pub(crate) enum Probe<'a> {
-   Hit { entry: &'a Entry, similarity: f32, exact: bool },
+   Hit {
+      entry: &'a Entry,
+      similarity: f32,
+      exact: bool,
+   },
    /// Close to a prompt an operator invalidated: never serve, never store.
    Blocked,
    Miss,
@@ -103,7 +114,10 @@ impl VectorIndex {
 
    fn vector(&self, slot: usize) -> Option<Vec<f32>> {
       match self {
-         Self::Flat(vecs) => vecs.get(slot).and_then(Option::as_deref).map(<[f32]>::to_vec),
+         Self::Flat(vecs) => vecs
+            .get(slot)
+            .and_then(Option::as_deref)
+            .map(<[f32]>::to_vec),
          Self::Hnsw(g) => g.vector(slot),
       }
    }
@@ -190,10 +204,20 @@ impl Partition {
    }
 
    fn is_blocked(&self, v: &[f32], threshold: f32) -> bool {
-      self.negatives.chunks_exact(self.dims.max(1)).any(|n| dot_f32(n, v) >= threshold)
+      self
+         .negatives
+         .chunks_exact(self.dims.max(1))
+         .any(|n| dot_f32(n, v) >= threshold)
    }
 
-   pub fn probe(&self, prompt_hash: u64, prompt: &str, v: &[f32], threshold: f32, now: u64) -> Probe<'_> {
+   pub fn probe(
+      &self,
+      prompt_hash: u64,
+      prompt: &str,
+      v: &[f32],
+      threshold: f32,
+      now: u64,
+   ) -> Probe<'_> {
       if v.len() != self.dims {
          return Probe::Miss;
       }
@@ -242,10 +266,17 @@ impl Partition {
    }
 
    fn promote_to_hnsw(&mut self) {
-      let VectorIndex::Flat(mut vecs) = std::mem::replace(&mut self.index, VectorIndex::Flat(Vec::new())) else {
+      let VectorIndex::Flat(mut vecs) =
+         std::mem::replace(&mut self.index, VectorIndex::Flat(Vec::new()))
+      else {
          return;
       };
-      let graph = HnswGraph::new(DistanceMetric::Cosine, self.dims, GRAPH_M, GRAPH_EF_CONSTRUCTION);
+      let graph = HnswGraph::new(
+         DistanceMetric::Cosine,
+         self.dims,
+         GRAPH_M,
+         GRAPH_EF_CONSTRUCTION,
+      );
       let mut slots = Vec::with_capacity(self.live);
       let mut kept: Vec<Box<[f32]>> = Vec::with_capacity(self.live);
       let mut remap: HashMap<u32, u32> = HashMap::with_capacity(self.live);
@@ -253,7 +284,9 @@ impl Partition {
       self.by_id.clear();
       for (old, slot) in self.slots.iter_mut().enumerate() {
          let Some(entry) = slot.take() else { continue };
-         let Some(vector) = vecs.get_mut(old).and_then(Option::take) else { continue };
+         let Some(vector) = vecs.get_mut(old).and_then(Option::take) else {
+            continue;
+         };
          let new = slots.len() as u32;
          self.exact.insert(entry.prompt_hash, new);
          self.by_id.insert(entry.id, new);
@@ -276,7 +309,13 @@ impl Partition {
    }
 
    /// Inserts an answer; returns how many entries it displaced, or `None` when blocked.
-   pub fn insert(&mut self, entry: Entry, v: &[f32], threshold: f32, max_entries: usize) -> Option<usize> {
+   pub fn insert(
+      &mut self,
+      entry: Entry,
+      v: &[f32],
+      threshold: f32,
+      max_entries: usize,
+   ) -> Option<usize> {
       if self.closed
          || v.len() != self.dims
          || self.blocked_responses.contains(&entry.response_hash)
@@ -286,7 +325,9 @@ impl Partition {
       }
       let mut removed = 0;
       if let Some(&old) = self.exact.get(&entry.prompt_hash)
-         && self.entry(old).is_some_and(|e| prompt_norm_eq(&e.prompt, &entry.prompt))
+         && self
+            .entry(old)
+            .is_some_and(|e| prompt_norm_eq(&e.prompt, &entry.prompt))
          && let Some(prev) = self.remove_slot(old)
       {
          entry.hits.store(prev.hit_count(), Ordering::Relaxed);
@@ -341,7 +382,10 @@ impl Partition {
 
    fn drop_stale_order(&mut self) {
       let order = std::mem::take(&mut self.order);
-      self.order = order.into_iter().filter(|&(s, id)| self.is_current(s, id)).collect();
+      self.order = order
+         .into_iter()
+         .filter(|&(s, id)| self.is_current(s, id))
+         .collect();
    }
 
    /// Second chance: an entry hit since the hand last passed goes to the back.
@@ -354,7 +398,9 @@ impl Partition {
          if !self.is_current(slot, id) {
             continue;
          }
-         let spared = self.entry(slot).is_some_and(|e| e.referenced.swap(false, Ordering::Relaxed));
+         let spared = self
+            .entry(slot)
+            .is_some_and(|e| e.referenced.swap(false, Ordering::Relaxed));
          if spared {
             self.order.push_back((slot, id));
          } else {
@@ -438,7 +484,8 @@ impl Partition {
 
    /// Whether `sweep` has anything to do: expiries, or a graph worth compacting.
    pub fn sweep_due(&self, now: u64) -> bool {
-      self.next_expiry <= now || matches!(&self.index, VectorIndex::Hnsw(g) if g.deleted_len() * 10 > g.node_count())
+      self.next_expiry <= now
+         || matches!(&self.index, VectorIndex::Hnsw(g) if g.deleted_len() * 10 > g.node_count())
    }
 
    pub fn sweep(&mut self, now: u64) -> usize {
@@ -453,7 +500,13 @@ impl Partition {
          for slot in dead {
             removed += usize::from(self.remove_slot(slot).is_some());
          }
-         self.next_expiry = self.slots.iter().flatten().map(|e| e.expires_ms).min().unwrap_or(u64::MAX);
+         self.next_expiry = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|e| e.expires_ms)
+            .min()
+            .unwrap_or(u64::MAX);
          self.drop_stale_order();
       }
       if let VectorIndex::Hnsw(g) = &self.index {
@@ -478,7 +531,14 @@ mod tests {
    use super::*;
 
    fn entry(id: u64, prompt: &str, response: &str) -> Entry {
-      Entry::new(id, prompt.into(), Arc::from(response.as_bytes()), 0, u64::MAX, 0)
+      Entry::new(
+         id,
+         prompt.into(),
+         Arc::from(response.as_bytes()),
+         0,
+         u64::MAX,
+         0,
+      )
    }
 
    fn probe<'a>(p: &'a Partition, prompt: &str, v: &[f32]) -> Probe<'a> {
@@ -490,10 +550,19 @@ mod tests {
       let mut p = Partition::new(2);
       p.insert(entry(1, "p1", "r1"), &[1.0, 0.0], 0.9, 2).unwrap();
       p.insert(entry(2, "p2", "r2"), &[0.0, 1.0], 0.9, 2).unwrap();
-      assert!(matches!(probe(&p, "p1", &[1.0, 0.0]), Probe::Hit { exact: true, .. }));
-      assert!(matches!(probe(&p, "other", &[0.998, 0.05]), Probe::Hit { exact: false, .. }));
+      assert!(matches!(
+         probe(&p, "p1", &[1.0, 0.0]),
+         Probe::Hit { exact: true, .. }
+      ));
+      assert!(matches!(
+         probe(&p, "other", &[0.998, 0.05]),
+         Probe::Hit { exact: false, .. }
+      ));
       assert!(matches!(probe(&p, "other", &[-1.0, 0.0]), Probe::Miss));
-      assert_eq!(p.insert(entry(3, "p3", "r3"), &[0.707, 0.707], 0.9, 2), Some(1));
+      assert_eq!(
+         p.insert(entry(3, "p3", "r3"), &[0.707, 0.707], 0.9, 2),
+         Some(1)
+      );
       assert_eq!(p.len(), 2);
       assert!(p.invalidate(2, 0.9));
       assert!(!p.invalidate(2, 0.9));
@@ -508,20 +577,35 @@ mod tests {
       let mut p = Partition::new(2);
       for id in 1..=3 {
          let angle = id as f32;
-         p.insert(entry(id, &format!("p{id}"), &format!("r{id}")), &[angle.cos(), angle.sin()], 0.9999, 3)
-            .unwrap();
+         p.insert(
+            entry(id, &format!("p{id}"), &format!("r{id}")),
+            &[angle.cos(), angle.sin()],
+            0.9999,
+            3,
+         )
+         .unwrap();
       }
-      p.probe_exact(prompt_norm_hash("p1"), "p1", 1).unwrap().touch();
-      p.insert(entry(4, "p4", "r4"), &[-1.0, 0.0], 0.9999, 3).unwrap();
-      assert!(p.probe_exact(prompt_norm_hash("p1"), "p1", 1).is_some(), "hit entry stays");
-      assert!(p.probe_exact(prompt_norm_hash("p2"), "p2", 1).is_none(), "oldest unhit entry goes");
+      p.probe_exact(prompt_norm_hash("p1"), "p1", 1)
+         .unwrap()
+         .touch();
+      p.insert(entry(4, "p4", "r4"), &[-1.0, 0.0], 0.9999, 3)
+         .unwrap();
+      assert!(
+         p.probe_exact(prompt_norm_hash("p1"), "p1", 1).is_some(),
+         "hit entry stays"
+      );
+      assert!(
+         p.probe_exact(prompt_norm_hash("p2"), "p2", 1).is_none(),
+         "oldest unhit entry goes"
+      );
    }
 
    #[test]
    fn restoring_the_same_prompt_does_not_grow_the_queue() {
       let mut p = Partition::new(2);
       for id in 0..5_000 {
-         p.insert(entry(id, "same", "r"), &[1.0, 0.0], 0.9, 100).unwrap();
+         p.insert(entry(id, "same", "r"), &[1.0, 0.0], 0.9, 100)
+            .unwrap();
       }
       assert_eq!(p.len(), 1);
       assert!(p.order.len() <= 66, "{}", p.order.len());
@@ -533,7 +617,13 @@ mod tests {
       for id in 0..500u64 {
          let a = id as f32 * 0.37;
          let v = [a.cos(), a.sin(), 0.0, 0.0];
-         p.insert(entry(id, &format!("p{id}"), &format!("r{id}")), &v, 2.0, 200).unwrap();
+         p.insert(
+            entry(id, &format!("p{id}"), &format!("r{id}")),
+            &v,
+            2.0,
+            200,
+         )
+         .unwrap();
       }
       assert_eq!(p.len(), 200);
       let expected: usize = p.slots.iter().flatten().map(|e| e.bytes(4)).sum();

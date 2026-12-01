@@ -68,7 +68,11 @@ mod tests {
    fn replies_value_applied_and_ttl() {
       let store = Store::new();
       let mut out = Vec::new();
-      increx(&["INCREX", "k", "3", "MAX", "5", "EX", "60"], &store, &mut out);
+      increx(
+         &["INCREX", "k", "3", "MAX", "5", "EX", "60"],
+         &store,
+         &mut out,
+      );
       assert!(out.starts_with(b"*3\r\n:3\r\n:1\r\n:"));
       out.clear();
       increx(&["INCREX", "k", "3", "MAX", "5"], &store, &mut out);

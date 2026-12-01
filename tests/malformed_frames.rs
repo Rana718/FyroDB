@@ -11,7 +11,9 @@ fn spawn_server() -> u16 {
    drop(probe);
    let store = Arc::new(fyro_db::storage::store::Store::with_config(2, usize::MAX));
    let pubsub = Arc::new(fyro_db::pubsub::PubSub::new());
-   std::thread::spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, 0));
+   std::thread::spawn(move || {
+      fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, 0)
+   });
    std::thread::sleep(Duration::from_millis(500));
    port
 }
@@ -46,12 +48,21 @@ fn empty_commands_and_bare_line_feeds_keep_the_stream_in_step() {
       (b"*0\r\n*0\r\n\r\n", b""),
    ];
    for (frames, want) in cases {
-      assert_eq!(exchange(port, frames, done), [want, done].concat(), "{:?}", String::from_utf8_lossy(frames));
+      assert_eq!(
+         exchange(port, frames, done),
+         [want, done].concat(),
+         "{:?}",
+         String::from_utf8_lossy(frames)
+      );
    }
    for (i, gap) in [&b"*0\r\n"[..], b"\n", b"\r\n"].iter().enumerate() {
       let frames = [&incr[..], gap, incr, gap, gap, incr].concat();
       let first = i * 3 + 1;
-      let want = format!(":{first}\r\n:{}\r\n:{}\r\n$4\r\ndone\r\n", first + 1, first + 2);
+      let want = format!(
+         ":{first}\r\n:{}\r\n:{}\r\n$4\r\ndone\r\n",
+         first + 1,
+         first + 2
+      );
       assert_eq!(exchange(port, &frames, done), want.as_bytes());
    }
 }
@@ -98,7 +109,11 @@ fn a_client_that_closed_is_forgotten_after_its_replies() {
       s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
       let mut reply = Vec::new();
       s.read_to_end(&mut reply).unwrap();
-      assert_eq!(reply, b"+PONG\r\n".repeat(3), "a half-closed client gets its replies, then the end");
+      assert_eq!(
+         reply,
+         b"+PONG\r\n".repeat(3),
+         "a half-closed client gets its replies, then the end"
+      );
    }
    std::thread::sleep(Duration::from_millis(500));
    let mut probe = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -107,7 +122,10 @@ fn a_client_that_closed_is_forgotten_after_its_replies() {
 
 #[test]
 fn clients_are_served_after_a_thousand_left() {
-   let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+   let mut limit = libc::rlimit {
+      rlim_cur: 0,
+      rlim_max: 0,
+   };
    // SAFETY: plain calls on a local struct.
    unsafe {
       libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
@@ -122,11 +140,14 @@ fn clients_are_served_after_a_thousand_left() {
       s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
       s.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
       let mut reply = [0; 7];
-      s.read_exact(&mut reply).expect("a client was left without service");
+      s.read_exact(&mut reply)
+         .expect("a client was left without service");
       assert_eq!(&reply, b"+PONG\r\n");
    };
    for _ in 0..2 {
-      let mut crowd: Vec<_> = (0..1200).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+      let mut crowd: Vec<_> = (0..1200)
+         .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+         .collect();
       crowd.iter_mut().for_each(ping);
       drop(crowd);
       std::thread::sleep(Duration::from_millis(500));

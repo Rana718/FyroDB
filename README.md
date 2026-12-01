@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <i>Drop-in Redis® wire-compatible &bull; Native Vector Search (HNSW) &bull; Native JSON &bull; PostgreSQL Cache Proxy &bull; Thread-per-core</i>
+  <i>Redis®-compatible (RESP2) &bull; Native Vector Search (HNSW) &bull; Native JSON &bull; PostgreSQL Cache Proxy &bull; Thread-per-core</i>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 ## 🌟 Overview
 
-**FyroDB** is a modern, ultra-high-performance in-memory database and caching layer built from the ground up in Rust. It serves as a seamless, drop-in replacement for Redis® (wire-compatible with both RESP2 and RESP3 protocols) while delivering higher concurrency, lower memory overhead, and multi-model capabilities.
+**FyroDB** is a high-performance in-memory database and caching layer built in Rust. It speaks the Redis® RESP2 wire protocol (`HELLO 3` replies with a RESP3 map; all other commands reply in RESP2) and works with existing Redis clients for the supported command set while offering multi-threaded concurrency and multi-model data structures.
 
 Unlike traditional single-threaded architectures, FyroDB uses a **thread-per-core** model with sharded lock-free hash tables (`customhash`), optimistic zero-copy seqlock reads (`SmallStr`), and epoch-based memory reclamation (EBR).
 
@@ -55,14 +55,14 @@ In addition to standard Key-Value operations, FyroDB natively integrates:
 
 ## ⚡ Key Features
 
-- **🚀 Extreme Throughput & Low Latency**: 20M+ to 97M+ ops/sec in-memory, 200k+ ops/sec over standard loopback TCP sockets per core with p99 latency < 0.2 ms.
-- **🔌 100% Redis® Wire-Compatible**: Speaks standard RESP2/RESP3. Zero code changes required for existing clients (`redis-cli`, `redis-py`, `ioredis`, `go-redis`, `redis-rs`), ORMs, or microservices.
-- **🧠 Native Vector Search (HNSW)**: Approximate Nearest Neighbor (ANN) search with cosine, L2, and IP distance kernels, SIMD acceleration (AVX-512, AVX2, NEON), and scalar quantization.
-- **📄 Native JSON Documents**: Full support for hierarchical JSON storage, path-based access, and atomic mutations.
+- **🚀 High-Concurrency Pipelined Engine**: Thread-per-core `mio` event loops with sub-microsecond pipelined read dispatch on multi-core hosts (see [Performance & Benchmarks](#-performance--benchmarks) and the [Documentation Benchmarks Page](https://fyrodb.vercel.app/docs/benchmarks)).
+- **🔌 Redis® Wire-Compatible (RESP2)**: Speaks RESP2 (`HELLO 3` returns a RESP3 map; other replies remain RESP2). Works with standard clients (`redis-cli`, `redis-py`, `ioredis`, `go-redis`, `redis-rs`) for the supported commands.
+- **🧠 Native Vector Search & Sets (HNSW)**: Approximate Nearest Neighbor (ANN) search (`FT.*`, `VADD`/`VSIM`/`VQUERY`) with cosine, L2, and IP distance kernels, SIMD acceleration (AVX-512, AVX2, NEON), and scalar quantization.
+- **📄 Native JSON, Probabilistic & AI Primitives**: RFC-8259 JSON documents (`JSON.*`), Bloom/Cuckoo/CMS/Top-K sketches, and AI rate limiting, memory, task boards, and an HTTP semantic cache proxy (`AI.*`).
 - **🛡️ Formal Invariant Verification**: Memory safety invariants, non-tearing seqlock reads, CRC routing, and buffer framing are formally proved with **Verus**.
-- **🐘 PostgreSQL Query Cache Proxy**: Transparently intercepts SQL queries in front of Postgres, returning sub-millisecond cache hits with automated table-aware invalidation on `INSERT`/`UPDATE`/`DELETE`.
-- **🌐 Distributed Clustering**: 16,384 hash slots, Raft-based master-replica synchronization, gossip bus, and automated slot migration.
-- **💾 Dual Durability**: Point-in-time snapshotting (RDB) and Append-Only File (AOF) persistence for crash-safe durability.
+- **🐘 PostgreSQL Query Cache Proxy**: Transparently intercepts SQL queries in front of Postgres, returning cache hits from memory with automated table-aware invalidation on `INSERT`/`UPDATE`/`DELETE`.
+- **🌐 Distributed Clustering**: 16,384 hash slots, epoch-based master-replica replication with failure quorum, gossip bus, and slot migration.
+- **💾 Dual Durability**: Point-in-time snapshotting (RDB v5 with CRC-32) and Append-Only File (AOF) persistence for crash-safe durability.
 
 ---
 
@@ -157,7 +157,7 @@ cargo build --release
 
 ## 💻 Connecting with Existing Redis Clients
 
-Because FyroDB is 100% wire-compatible with Redis, you can use your existing client libraries:
+Because FyroDB speaks the Redis RESP2 protocol for the supported commands, you can use your existing client libraries:
 
 ### Python (`redis-py`)
 
@@ -248,12 +248,13 @@ FyroDB implements all primary Redis data structures and popular extensions:
 | **Sorted Sets** | `ZADD`, `ZREM`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZSCORE`, `ZINCRBY` | High-concurrency skip lists with score/lex indexing |
 | **Bitmaps** | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP`, `BITPOS` | SIMD-unrolled popcount with amortized capacity headroom |
 | **Streams** | `XADD`, `XRANGE`, `XREVRANGE`, `XLEN`, `XREAD`, `XACK` | Append-only event streams with monotonic ID generation |
-| **HyperLogLog** | `PFADD`, `PFCOUNT`, `PFMERGE` | Cardinality estimation with 12k register hyperloglogs |
-| **Geospatial** | `GEOADD`, `GEODIST`, `GEOPOS`, `GEORADIUS`, `GEOSEARCH` | 52-bit Geohash encoding mapped onto Sorted Sets |
+| **HyperLogLog** | `PFADD`, `PFCOUNT`, `PFMERGE` | Cardinality estimation (`HLL...` internal format, not exchangeable with Redis) |
+| **Geospatial** | `GEOADD`, `GEODIST`, `GEOPOS`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE` | 52-bit Geohash encoding mapped onto Sorted Sets |
 | **Pub / Sub** | `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`, `UNSUBSCRIBE` | Lockless grouped worker notification rings |
-| **Transactions** | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Optimistic serializable multi-key transaction blocks |
+| **Transactions & Lua** | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `EVAL`, `EVALSHA` | Optimistic serializable multi-key transactions and Lua 5.4 scripting |
 | **JSON** | `JSON.SET`, `JSON.GET`, `JSON.DEL`, `JSON.TYPE`, `JSON.ARRAPPEND` | Native RFC-8259 JSON document manipulation |
-| **Vector Search** | `FT.CREATE`, `FT.SEARCH`, `FT.INFO`, `FT.DROPINDEX` | HNSW ANN search with Cosine, L2, IP metrics & SQ8 |
+| **Vector & Search** | `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`, `VADD`, `VSIM`, `VQUERY` | Full-text/tag/numeric search and HNSW ANN vector sets |
+| **Probabilistic & AI** | `BF.*`, `CF.*`, `CMS.*`, `TOPK.*`, `AI.*` | Sketches, agent memory/tasks, throttling, and semantic cache |
 
 ---
 
@@ -272,44 +273,41 @@ FyroDB can run as an intelligent caching proxy in front of PostgreSQL:
 2. **Table-Aware Invalidation**: Whenever a transaction commits writes (`INSERT`, `UPDATE`, `DELETE`, `DDL`) to a table (e.g., `orders`), all cached queries that touch `orders` are automatically invalidated in real-time.
 3. **Prepared Statements**: Parameterized queries and statement fingerprints are fully cached across connections.
 
-To enable the proxy, start FyroDB with upstream PostgreSQL credentials:
+To enable the proxy, configure upstream PostgreSQL settings via CLI flags or `FYRODB_PROXY_*` environment variables:
 
 ```bash
-fyro_db \
-  --dbcache-upstream-host 127.0.0.1 \
-  --dbcache-upstream-port 5432 \
-  --dbcache-listen-port 6432
+FYRODB_PROXY_ENABLED=true \
+FYRODB_PROXY_PORT=6432 \
+  ./target/release/fyro_db \
+  --db-upstream postgres://user:pass@127.0.0.1:5432/mydb \
+  --db-trust
 ```
 
 ---
 
 ## 📊 Performance & Benchmarks
 
-Measured on a standard modern x86-64 machine (6-core Intel i5-11400H / 12 workers) using in-memory engine benchmarks and real-time loopback TCP socket benchmarks:
+Measured on a Linux x86-64 laptop (Intel i5-11400H, 6 cores / 12 threads, 15 GB RAM) over loopback with `valkey-benchmark` (50 clients, pipeline 16, 4 workers, 1,000 keys; medians of 5 interleaved runs, 5–10% run-to-run noise):
 
-### In-Memory Engine Throughput
+| Command | Server CPU / op (Round 2 → Round 3) |
+| :--- | :--- |
+| **`EXISTS`** | `0.383 us` → `0.292 us` |
+| **`TTL`** | `0.370 us` → `0.290 us` |
+| **`TYPE`** | `0.412 us` → `0.295 us` |
+| **`STRLEN`** | `0.383 us` → `0.295 us` |
+| **`HGET`** | `0.438 us` → `0.318 us` |
+| **`HEXISTS`** | `0.435 us` → `0.328 us` |
+| **`SISMEMBER`** | `0.505 us` → `0.323 us` |
+| **`ZSCORE`** | `0.535 us` → `0.340 us` |
+| **`BITCOUNT`** | `0.785 us` → `0.422 us` |
+| **`PFCOUNT`** | `0.823 us` → `0.455 us` |
+| **`GEODIST`** | `1.062 us` → `0.595 us` |
 
-| Workload | Throughput | Median Latency |
-| :--- | :--- | :--- |
-| **Pipelined GET** | **97.69M ops/sec** | 10 ns |
-| **Pipelined SET** | **77.57M ops/sec** | 13 ns |
-| **Mixed SET / GET (50/50)** | **38.41M ops/sec** | 26 ns |
-| **Pub/Sub Delivery** | **5.69B ops/sec** | 0.2 ns |
-| **Atomic Counters (`INCR`)** | **3.11B ops/sec** | 0.3 ns |
-| **Hot Key Contention (1 Key)** | **122.09M ops/sec** | 8 ns |
-| **JSON.GET Documents** | **65.13M ops/sec** | 15 ns |
-| **HyperLogLog (`PFADD/PFCOUNT`)**| **307.17M ops/sec** | 3 ns |
+- Without pipelining, socket overhead dominates and there is no measurable gain; `GET` and `SET` were unchanged by this pass.
+- At 4M keys, pipeline-16 gains ranged from `-8.5%` (`LRANGE`) to `-41.4%` (`BITCOUNT`) across 3 runs (5 runs for hash commands; `PFCOUNT` and `GEODIST` tested at 1M keys).
+- Crash durability (`kill -9` harness across `always`, `everysec`, and `no` fsync modes, with and without `SAVE`): **48 runs, 4.80M acknowledged writes, 0 lost** (process kill only; no power-cut test).
 
-### Real TCP redis-benchmark (16 concurrent clients over loopback)
-
-| Command | Requests / sec | p50 Latency | p99 Latency |
-| :--- | :--- | :--- | :--- |
-| **SET** | **204,081 req/s** | 0.127 ms | 0.311 ms |
-| **GET** | **195,312 req/s** | 0.119 ms | 0.287 ms |
-| **INCR** | **202,839 req/s** | 0.127 ms | 0.295 ms |
-| **MSET (10 keys)** | **206,185 req/s** | 0.135 ms | 0.325 ms |
-
-*Detailed benchmark methodologies, reproduction scripts, and comparisons are available on our [Documentation Benchmarks Page](https://fyrodb.vercel.app/docs/benchmarks).*
+*Detailed benchmark methodologies and historical suites are available on the [Documentation Benchmarks Page](https://fyrodb.vercel.app/docs/benchmarks).*
 
 ---
 
@@ -321,12 +319,19 @@ All configuration options can be passed via command-line arguments or environmen
 | :--- | :--- | :--- | :--- |
 | `FYRODB_PORT` | `-p`, `--port` | `8000` | Listening port for client connections |
 | `FYRODB_BIND` | `-b`, `--bind` | `0.0.0.0` | IP address or interface to bind |
-| `FYRODB_UNIX_SOCKET` | `--unix-socket` | *None* | Unix domain socket path for zero-overhead local IPC |
-| `FYRODB_WORKERS` | `-w`, `--workers` | Auto (CPUs) | Number of worker event-loop threads |
-| `FYRODB_AUTH` | `--auth` | *None* | Require authentication password (`AUTH <pwd>`) |
-| `FYRODB_MAX_CLIENTS` | `--max-clients` | `10000` | Maximum simultaneous client connections |
-| `FYRODB_RDB_PATH` | `--rdb-path` | `dump.rdb` | Target destination file for point-in-time snapshots |
-| `FYRODB_RDB_INTERVAL` | `--rdb-interval` | `300` | Seconds between background RDB snapshots (0 = disabled) |
+| `FYRODB_UNIX_SOCKET` | `--unix-socket`, `--unixsocket` | *None* | Unix domain socket path for local IPC |
+| `FYRODB_WORKERS` | `-w`, `--workers` | Auto (allowed CPUs) | Number of worker event-loop threads |
+| `FYRODB_SHARDS` | *N/A* | `max(512, workers × 32)` | Hash map shards (rounded up to power of 2) |
+| `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (`8192`) | Initial slots per shard's first table (`1024` saves RSS on small keyspaces) |
+| `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`) |
+| `FYRODB_MAX_CLIENTS` | *N/A* | `10000` | Maximum simultaneous client connections |
+| `FYRODB_RDB_PATH` | *N/A* | `fyrodb.rdb` | Target destination file for point-in-time snapshots |
+| `FYRODB_RDB_INTERVAL` | *N/A* | `300` | Seconds between background RDB snapshots (`0` = disabled) |
+| `FYRODB_AOF` | *N/A* | `false` | Enable Append-Only File durability (`1`/`yes`/`true`) |
+| `FYRODB_AOF_DIR` | *N/A* | `aof` (next to RDB) | Directory for AOF segment files |
+| `FYRODB_AOF_FSYNC` | *N/A* | `everysec` | AOF fsync policy (`always`, `everysec`, `no`) |
+| `FYRODB_RECOVER` | *N/A* | `false` | Copy damaged RDB/AOF (`<file>.damaged-<ms>`) and load readable data |
+| `FYRODB_SCRIPT_TIME_LIMIT_MS` | *N/A* | `10000` | Lua script execution limit in ms (`0` = unlimited) |
 | `FYRODB_IO_URING` | *N/A* | `false` | Enable Linux `io_uring` batched socket sends |
 | `FYRODB_CLUSTER_ENABLED`| *N/A* | `false` | Enable distributed Redis cluster mode |
 

@@ -300,7 +300,10 @@ impl Cursor {
          self.reader.read_to_end(&mut rest)?;
          let (path, pos) = (self.path.display(), self.pos);
          let Some(skip) = find_record(&rest) else {
-            eprintln!("[aof] {path}: dropped {} bytes of an unfinished record at offset {pos}", rest.len());
+            eprintln!(
+               "[aof] {path}: dropped {} bytes of an unfinished record at offset {pos}",
+               rest.len()
+            );
             self.pos = self.len;
             return Ok(());
          };
@@ -424,7 +427,10 @@ pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Resul
    fs::create_dir_all(dir)?;
    let (max_seq, applied) = replay_files(store, dir, salvage)?;
    let max_seq = max_seq.max(read_base(dir));
-   let epoch = open_all(dir)?.last().map_or(0, |(g, _)| *g).saturating_add(1);
+   let epoch = open_all(dir)?
+      .last()
+      .map_or(0, |(g, _)| *g)
+      .saturating_add(1);
    let aof = Aof {
       dir: dir.to_path_buf(),
       fsync,
@@ -794,18 +800,29 @@ mod tests {
       let path = dir.join(file_name(1, 0));
       let (mut file, mut ends) = (Vec::new(), vec![0]);
       for seq in 1..=8u64 {
-         encode(&mut file, seq, &format!("key{seq}"), (seq % 3 != 0).then_some(b"some value"));
+         encode(
+            &mut file,
+            seq,
+            &format!("key{seq}"),
+            (seq % 3 != 0).then_some(b"some value"),
+         );
          ends.push(file.len());
       }
       let whole = |len: usize| ends.iter().filter(|&&e| e <= len).count() as u64 - 1;
       for cut in 0..=file.len() {
          fs::write(&path, &file[..cut]).unwrap();
-         assert_eq!(sequences(&dir, false).unwrap(), (1..=whole(cut)).collect::<Vec<_>>());
+         assert_eq!(
+            sequences(&dir, false).unwrap(),
+            (1..=whole(cut)).collect::<Vec<_>>()
+         );
          // A crash may also leave a zeroed tail.
          let mut zeroed = file[..cut].to_vec();
          zeroed.resize(cut + 4096, 0);
          fs::write(&path, &zeroed).unwrap();
-         assert_eq!(sequences(&dir, false).unwrap(), (1..=whole(cut)).collect::<Vec<_>>());
+         assert_eq!(
+            sequences(&dir, false).unwrap(),
+            (1..=whole(cut)).collect::<Vec<_>>()
+         );
       }
       for byte in 0..file.len() {
          for bit in 0..8 {
@@ -851,7 +868,12 @@ mod tests {
          // A handle that cannot write, as on a full disk, after a partial write.
          let writer = aof.local();
          let mut w = writer.lock();
-         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"torn").unwrap();
+         OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"torn")
+            .unwrap();
          w.file = Some(File::open(&path).unwrap());
          aof.write_out(&mut w);
          assert!(aof.failed() && !w.buf.is_empty());

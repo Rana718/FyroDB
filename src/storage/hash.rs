@@ -506,10 +506,9 @@ impl Store {
                if had_ttls {
                   h.normalize();
                   empty = h.is_empty();
-                  self.hash_field_index().track(
-                     key,
-                     if empty { None } else { h.next_field_deadline() },
-                  );
+                  self
+                     .hash_field_index()
+                     .track(key, if empty { None } else { h.next_field_deadline() });
                }
                Ok(count)
             }
@@ -517,9 +516,9 @@ impl Store {
          }
       });
       if empty {
-         self.data.remove_if(key, |v| {
-            v.value.as_hash().is_some_and(|h| h.is_empty())
-         });
+         self
+            .data
+            .remove_if(key, |v| v.value.as_hash().is_some_and(|h| h.is_empty()));
       }
       result.unwrap_or(Ok(0))
    }

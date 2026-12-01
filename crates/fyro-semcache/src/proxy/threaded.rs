@@ -22,7 +22,11 @@ impl Drop for ThreadSlot {
    }
 }
 
-pub fn start(listener: TcpListener, config: Arc<SemCacheConfig>, cache: Arc<SemanticCache>) -> io::Result<()> {
+pub fn start(
+   listener: TcpListener,
+   config: Arc<SemCacheConfig>,
+   cache: Arc<SemanticCache>,
+) -> io::Result<()> {
    let max_threads = (config.upstream_workers * 8).clamp(64, 4096);
    let active = Arc::new(AtomicUsize::new(0));
    std::thread::Builder::new()
@@ -54,7 +58,11 @@ pub fn start(listener: TcpListener, config: Arc<SemCacheConfig>, cache: Arc<Sema
    Ok(())
 }
 
-fn serve_connection(stream: TcpStream, cfg: &SemCacheConfig, cache: &SemanticCache) -> io::Result<()> {
+fn serve_connection(
+   stream: TcpStream,
+   cfg: &SemCacheConfig,
+   cache: &SemanticCache,
+) -> io::Result<()> {
    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
    let _ = stream.set_nodelay(true);
    let mut reader = BufReader::with_capacity(16 * 1024, stream.try_clone()?);
@@ -64,7 +72,11 @@ fn serve_connection(stream: TcpStream, cfg: &SemCacheConfig, cache: &SemanticCac
          Ok(Some(r)) => r,
          Ok(None) => return Ok(()),
          Err(e) => {
-            let status = if e.to_string().contains("too large") { 413 } else { 400 };
+            let status = if e.to_string().contains("too large") {
+               413
+            } else {
+               400
+            };
             let mut sink = WriterSink::new(&mut writer, false);
             let _ = send_response(&mut sink, &Response::error(status, &e.to_string()));
             return Ok(());

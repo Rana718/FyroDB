@@ -245,9 +245,18 @@ string_enum! {
 /// `CLUSTER` subcommands smart clients poll; they read an immutable snapshot.
 fn cluster_reads_only(parts: &[&str]) -> bool {
    let Some(sub) = parts.get(1) else { return true };
-   ["SLOTS", "SHARDS", "NODES", "INFO", "MYID", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT"]
-      .iter()
-      .any(|name| sub.eq_ignore_ascii_case(name))
+   [
+      "SLOTS",
+      "SHARDS",
+      "NODES",
+      "INFO",
+      "MYID",
+      "KEYSLOT",
+      "COUNTKEYSINSLOT",
+      "GETKEYSINSLOT",
+   ]
+   .iter()
+   .any(|name| sub.eq_ignore_ascii_case(name))
 }
 
 pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {

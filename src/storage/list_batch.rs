@@ -7,7 +7,12 @@ use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, ListInner, StoreValue};
 
 impl Store {
-   fn list_pop_n(&self, key: &str, left: bool, count: usize) -> Result<(Vec<String>, bool), &'static str> {
+   fn list_pop_n(
+      &self,
+      key: &str,
+      left: bool,
+      count: usize,
+   ) -> Result<(Vec<String>, bool), &'static str> {
       let mut taken = Vec::new();
       let mut empty = false;
       let result = self.update_collection(key, |val| {
@@ -31,9 +36,9 @@ impl Store {
       });
       result.unwrap_or(Ok(()))?;
       if empty {
-         self.data.remove_if(key, |v| {
-            v.value.as_list().is_some_and(|l| l.is_empty())
-         });
+         self
+            .data
+            .remove_if(key, |v| v.value.as_list().is_some_and(|l| l.is_empty()));
       }
       Ok((taken, empty))
    }
@@ -139,7 +144,10 @@ mod tests {
       for _ in 0..3 {
          b.lmove("src", "dst", true, false).unwrap();
       }
-      assert_eq!(a.lrange("dst", 0, -1).unwrap(), b.lrange("dst", 0, -1).unwrap());
+      assert_eq!(
+         a.lrange("dst", 0, -1).unwrap(),
+         b.lrange("dst", 0, -1).unwrap()
+      );
       assert_eq!(a.lrange("src", 0, -1).unwrap(), vec!["4"]);
       assert_eq!(a.lmovem("nope", "dst", true, true, 2).unwrap().len(), 0);
    }

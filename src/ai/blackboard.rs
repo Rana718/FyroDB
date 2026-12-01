@@ -24,7 +24,11 @@ fn decode_meta(raw: &str) -> Option<TaskMeta> {
       let attempts = parts.next()?.parse().ok()?;
       let has_owner = parts.next()?;
       let owner_raw = parts.next()?;
-      let owner = if has_owner == "1" { Some(owner_raw.to_owned()) } else { None };
+      let owner = if has_owner == "1" {
+         Some(owner_raw.to_owned())
+      } else {
+         None
+      };
       return Some(TaskMeta {
          priority,
          seq,
@@ -110,7 +114,13 @@ impl Store {
       }
    }
 
-   pub fn task_push(&self, board: &str, payload: &str, priority: i64, id: Option<&str>) -> Result<String, String> {
+   pub fn task_push(
+      &self,
+      board: &str,
+      payload: &str,
+      priority: i64,
+      id: Option<&str>,
+   ) -> Result<String, String> {
       let _board = self.ai().lock_board(board);
       let data_k = k(board, "data");
       let meta_k = k(board, "meta");
@@ -133,15 +143,19 @@ impl Store {
          }
       };
       let priority = priority.clamp(0, MAX_PRIORITY);
-      self.hset(&data_k, &[(id.as_str(), payload)]).map_err(String::from)?;
-      self.put_meta_fields(&meta_k, &id, priority, seq, 0, None)
+      self
+         .hset(&data_k, &[(id.as_str(), payload)])
          .map_err(String::from)?;
-      self.zadd(
-         &ready_k,
-         &[(ready_score(priority, seq), id.as_str())],
-         ZAddOptions::default(),
-      )
-      .map_err(String::from)?;
+      self
+         .put_meta_fields(&meta_k, &id, priority, seq, 0, None)
+         .map_err(String::from)?;
+      self
+         .zadd(
+            &ready_k,
+            &[(ready_score(priority, seq), id.as_str())],
+            ZAddOptions::default(),
+         )
+         .map_err(String::from)?;
       self.touch_board_keys(&[&ready_k, &data_k, &meta_k, &seq_k]);
       Ok(id)
    }
@@ -151,12 +165,22 @@ impl Store {
          return Ok(false);
       };
       self.put_meta_fields(meta_k, id, meta.priority, meta.seq, meta.attempts, None)?;
-      self.zadd(ready_k, &[(ready_score(meta.priority, meta.seq), id)], ZAddOptions::default())?;
+      self.zadd(
+         ready_k,
+         &[(ready_score(meta.priority, meta.seq), id)],
+         ZAddOptions::default(),
+      )?;
       Ok(true)
    }
 
    /// Moves tasks whose lease ran out back to `ready`.
-   fn requeue_expired(&self, leased_k: &str, meta_k: &str, ready_k: &str, now: u64) -> Result<usize, &'static str> {
+   fn requeue_expired(
+      &self,
+      leased_k: &str,
+      meta_k: &str,
+      ready_k: &str,
+      now: u64,
+   ) -> Result<usize, &'static str> {
       let expired = self.zrangebyscore(leased_k, f64::NEG_INFINITY, now as f64, 0, usize::MAX)?;
       for (id, _) in &expired {
          self.zrem(leased_k, &[id.as_str()])?;
@@ -191,7 +215,11 @@ impl Store {
          let s = meta.as_ref().map_or(0, |m| m.seq);
          let attempts = meta.as_ref().map_or(0, |m| m.attempts) + 1;
          self.put_meta_fields(&meta_k, &id, p, s, attempts, Some(consumer))?;
-         self.zadd(&leased_k, &[(deadline as f64, id.as_str())], ZAddOptions::default())?;
+         self.zadd(
+            &leased_k,
+            &[(deadline as f64, id.as_str())],
+            ZAddOptions::default(),
+         )?;
          out.push(ClaimedTask {
             priority: p,
             id,
@@ -207,7 +235,14 @@ impl Store {
    }
 
    /// True when lease is live and matches the recorded owner.
-   fn holds_lease(&self, leased_k: &str, meta_k: &str, id: &str, consumer: Option<&str>, now: u64) -> Result<bool, &'static str> {
+   fn holds_lease(
+      &self,
+      leased_k: &str,
+      meta_k: &str,
+      id: &str,
+      consumer: Option<&str>,
+      now: u64,
+   ) -> Result<bool, &'static str> {
       let Some(deadline) = self.zscore(leased_k, id)? else {
          return Ok(false);
       };
@@ -224,7 +259,12 @@ impl Store {
    }
 
    /// Completes a leased task and forgets it.
-   pub fn task_ack(&self, board: &str, id: &str, consumer: Option<&str>) -> Result<bool, &'static str> {
+   pub fn task_ack(
+      &self,
+      board: &str,
+      id: &str,
+      consumer: Option<&str>,
+   ) -> Result<bool, &'static str> {
       let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let data_k = k(board, "data");
@@ -240,7 +280,12 @@ impl Store {
    }
 
    /// Releases a leased task for immediate redelivery, keeping its place.
-   pub fn task_nack(&self, board: &str, id: &str, consumer: Option<&str>) -> Result<bool, &'static str> {
+   pub fn task_nack(
+      &self,
+      board: &str,
+      id: &str,
+      consumer: Option<&str>,
+   ) -> Result<bool, &'static str> {
       let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let meta_k = k(board, "meta");
@@ -255,7 +300,13 @@ impl Store {
    }
 
    /// Extends a lease to `now + lease_ms`.
-   pub fn task_extend(&self, board: &str, id: &str, consumer: Option<&str>, lease_ms: u64) -> Result<bool, &'static str> {
+   pub fn task_extend(
+      &self,
+      board: &str,
+      id: &str,
+      consumer: Option<&str>,
+      lease_ms: u64,
+   ) -> Result<bool, &'static str> {
       let _board = self.ai().lock_board(board);
       let leased_k = k(board, "leased");
       let meta_k = k(board, "meta");

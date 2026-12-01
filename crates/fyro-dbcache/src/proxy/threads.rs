@@ -1,11 +1,4 @@
-// Reusable session threads (a prethreaded server, UNP vol. 1 §30.12).
-//
-// One thread per client stays the concurrency model, but a finished session's
-// thread parks and serves the next connection instead of exiting. Creating a
-// thread per connection was not the expensive part; what it implied was: a
-// fresh stack mapping and a fresh allocator heap that fetched its buffers from
-// the OS and handed them back at exit. That cost ~525 µs of kernel time per
-// connection. A reused thread keeps both warm.
+// Reusable session threads: finished sessions park and serve the next connection, keeping stack and heap warm.
 
 use parking_lot::Mutex;
 use std::io;

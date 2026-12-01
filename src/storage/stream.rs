@@ -1397,9 +1397,9 @@ impl Store {
       let bounds = parse_range_start(start)?.zip(parse_range_end(end)?);
       let at = out.len();
       let written = match bounds {
-         Some((a, b)) => {
-            self.stream_read(key, |s| s.write_entries(a, b, limit, reverse, out))?.unwrap_or(0)
-         }
+         Some((a, b)) => self
+            .stream_read(key, |s| s.write_entries(a, b, limit, reverse, out))?
+            .unwrap_or(0),
          None => 0,
       };
       crate::utils::resp::insert_array_header(out, at, written);
@@ -1422,9 +1422,9 @@ impl Store {
       let written = self.stream_read(key, |s| match after {
          // `+`: the last entry only.
          None => s.write_entries(StreamId::MIN, StreamId::MAX, 1, true, out),
-         Some(id) => id
-            .next()
-            .map_or(0, |start| s.write_entries(start, StreamId::MAX, limit, false, out)),
+         Some(id) => id.next().map_or(0, |start| {
+            s.write_entries(start, StreamId::MAX, limit, false, out)
+         }),
       });
       match written {
          Ok(Some(n)) if n > 0 => {

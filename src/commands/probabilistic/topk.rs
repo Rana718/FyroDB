@@ -14,7 +14,13 @@ const ERR_NO_KEY: &str = "ERR TopK: key does not exist";
 pub fn reserve(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let r = (|| {
       let (key, k, width, depth, decay) = match parts {
-         [_, key, k] => (*key, args::uint(k)?, DEFAULT_WIDTH as u64, DEFAULT_DEPTH as u64, DEFAULT_DECAY),
+         [_, key, k] => (
+            *key,
+            args::uint(k)?,
+            DEFAULT_WIDTH as u64,
+            DEFAULT_DEPTH as u64,
+            DEFAULT_DECAY,
+         ),
          [_, key, k, w, d, decay] => (
             *key,
             args::uint(k)?,
@@ -38,7 +44,11 @@ fn write_expelled(out: &mut Vec<u8>, expelled: &[Option<String>]) {
    }
 }
 
-fn incr_many(store: &Store, key: &str, incs: &[(&str, u64)]) -> Result<Vec<Option<String>>, &'static str> {
+fn incr_many(
+   store: &Store,
+   key: &str,
+   incs: &[(&str, u64)],
+) -> Result<Vec<Option<String>>, &'static str> {
    store
       .sketch_write(key, |s| {
          let t = s.topk_mut()?;
@@ -56,7 +66,9 @@ pub fn add(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "topk.add");
    }
    let incs: Vec<(&str, u64)> = items.iter().map(|i| (*i, 1)).collect();
-   reply(out, incr_many(store, key, &incs), |out, v| write_expelled(out, &v));
+   reply(out, incr_many(store, key, &incs), |out, v| {
+      write_expelled(out, &v)
+   });
 }
 
 pub fn incrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -96,7 +108,10 @@ pub fn count(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let r = store
       .sketch_read(key, |s| {
          let t = s.topk()?;
-         Ok(items.iter().map(|i| t.count(i) as i64).collect::<Vec<i64>>())
+         Ok(items
+            .iter()
+            .map(|i| t.count(i) as i64)
+            .collect::<Vec<i64>>())
       })
       .and_then(|v| v.ok_or(ERR_NO_KEY));
    reply(out, r, |out, v| write_ints(out, &v));
@@ -156,10 +171,23 @@ mod tests {
    #[test]
    fn topk_command_flow() {
       let store = Store::new();
-      assert_eq!(run(reserve, &["TOPK.RESERVE", "t", "2", "50", "4", "0.9"], &store), "+OK\r\n");
-      assert_eq!(run(add, &["TOPK.ADD", "t", "a", "b"], &store), "*2\r\n$-1\r\n$-1\r\n");
+      assert_eq!(
+         run(
+            reserve,
+            &["TOPK.RESERVE", "t", "2", "50", "4", "0.9"],
+            &store
+         ),
+         "+OK\r\n"
+      );
+      assert_eq!(
+         run(add, &["TOPK.ADD", "t", "a", "b"], &store),
+         "*2\r\n$-1\r\n$-1\r\n"
+      );
       run(incrby, &["TOPK.INCRBY", "t", "a", "10"], &store);
-      assert_eq!(run(query, &["TOPK.QUERY", "t", "a", "zz"], &store), "*2\r\n:1\r\n:0\r\n");
+      assert_eq!(
+         run(query, &["TOPK.QUERY", "t", "a", "zz"], &store),
+         "*2\r\n:1\r\n:0\r\n"
+      );
       assert!(run(list, &["TOPK.LIST", "t", "WITHCOUNT"], &store).starts_with("*4\r\n$1\r\na\r\n"));
       assert!(run(add, &["TOPK.ADD", "missing", "a"], &store).starts_with("-ERR TopK"));
    }

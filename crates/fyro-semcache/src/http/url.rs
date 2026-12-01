@@ -18,7 +18,9 @@ impl UpstreamUrl {
       } else if let Some(r) = raw.strip_prefix("http://") {
          (false, r)
       } else {
-         return Err(format!("upstream '{raw}' must start with http:// or https://"));
+         return Err(format!(
+            "upstream '{raw}' must start with http:// or https://"
+         ));
       };
       let (authority, path) = match rest.find('/') {
          Some(i) => (&rest[..i], &rest[i..]),
@@ -100,7 +102,10 @@ mod tests {
       assert_eq!((u.tls, u.port, u.base_path.as_str()), (true, 443, ""));
       assert_eq!(u.join("/v1/chat/completions"), "/v1/chat/completions");
       let u = UpstreamUrl::parse("http://localhost:8000/proxy/").unwrap();
-      assert_eq!((u.host.as_str(), u.port, u.base_path.as_str()), ("localhost", 8000, "/proxy"));
+      assert_eq!(
+         (u.host.as_str(), u.port, u.base_path.as_str()),
+         ("localhost", 8000, "/proxy")
+      );
       assert_eq!(u.host_header(), "localhost:8000");
       let u = UpstreamUrl::parse("http://[::1]:9000").unwrap();
       assert_eq!((u.host.as_str(), u.port), ("::1", 9000));

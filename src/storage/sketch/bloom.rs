@@ -136,7 +136,10 @@ impl ScalableBloom {
 
    pub fn info(&self) -> BloomInfo {
       BloomInfo {
-         capacity: self.layers.iter().fold(0, |n, l| n.saturating_add(l.capacity)),
+         capacity: self
+            .layers
+            .iter()
+            .fold(0, |n, l| n.saturating_add(l.capacity)),
          size: self.memory_bytes(),
          filters: self.layers.len(),
          items: self.items(),
@@ -145,7 +148,9 @@ impl ScalableBloom {
    }
 
    pub(super) fn encode(&self, w: &mut ByteWriter) {
-      w.f64(self.error).u32(self.expansion).u32(self.layers.len() as u32);
+      w.f64(self.error)
+         .u32(self.expansion)
+         .u32(self.layers.len() as u32);
       for l in &self.layers {
          w.u64(l.nbits).u32(l.hashes).u64(l.capacity).u64(l.items);
          w.u32(l.bits.len() as u32);
@@ -168,7 +173,10 @@ impl ScalableBloom {
          let words = r.len()?;
          let known = nbits != 0 && words as u64 == nbits.div_ceil(64);
          if !known || !(1..=MAX_HASHES).contains(&hashes) || words * 8 > r.remaining() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt bloom layer"));
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               "corrupt bloom layer",
+            ));
          }
          let mut bits = Vec::with_capacity(words);
          for _ in 0..words {
@@ -183,7 +191,10 @@ impl ScalableBloom {
          });
       }
       if layers.is_empty() {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "bloom without layers"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bloom without layers",
+         ));
       }
       Ok(Self {
          layers,

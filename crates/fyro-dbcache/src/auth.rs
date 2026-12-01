@@ -337,9 +337,7 @@ fn xor32(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-   // The length difference is folded in at full width. It used to be cast
-   // to u8, so inputs whose lengths differed by a multiple of 256 passed the
-   // length check and compared equal when the longer one ended in zero bytes.
+   // Fold the length difference at full width: casting to u8 let lengths differing by 256 compare equal.
    let mut diff = left.len() ^ right.len();
    for i in 0..left.len().max(right.len()) {
       let x = left.get(i).copied().unwrap_or(0);

@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// SCAN
-
 #[test]
 fn scan_empty_store() {
    let s = store();
@@ -85,7 +83,6 @@ fn test_hscan_sscan_zscan_framing() {
    fyro_db::commands::execute(&["ZSCAN", "empty_zset", "0"], &s, &mut out);
    assert_eq!(out, b"*2\r\n$1\r\n0\r\n*0\r\n");
 
-   // Populated data
    s.hset("h1", &[("f1", "v1"), ("f2", "v2")]).unwrap();
    out.clear();
    fyro_db::commands::execute(&["HSCAN", "h1", "0"], &s, &mut out);

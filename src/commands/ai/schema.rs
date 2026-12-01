@@ -72,7 +72,10 @@ pub fn toolresult_set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Verdict::Valid => resp::write_ok(out),
       Verdict::Invalid(errors) => {
          let more = errors.len().saturating_sub(1);
-         let first = errors.first().map(String::as_str).unwrap_or("invalid document");
+         let first = errors
+            .first()
+            .map(String::as_str)
+            .unwrap_or("invalid document");
          let msg = if more > 0 {
             format!("SCHEMAVIOLATION {first} (and {more} more)")
          } else {
@@ -91,13 +94,25 @@ mod tests {
    fn violations_are_reported_and_not_stored() {
       let store = Store::new();
       let mut out = Vec::new();
-      set(&["AI.SCHEMA.SET", "s", r#"{"type":"object","required":["a"]}"#], &store, &mut out);
+      set(
+         &[
+            "AI.SCHEMA.SET",
+            "s",
+            r#"{"type":"object","required":["a"]}"#,
+         ],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"+OK\r\n");
       out.clear();
       toolresult_set(&["AI.TOOLRESULT.SET", "k", "s", "{}"], &store, &mut out);
       assert!(out.starts_with(b"-SCHEMAVIOLATION"));
       out.clear();
-      toolresult_set(&["AI.TOOLRESULT.SET", "k", "s", r#"{"a":1}"#, "EX", "60"], &store, &mut out);
+      toolresult_set(
+         &["AI.TOOLRESULT.SET", "k", "s", r#"{"a":1}"#, "EX", "60"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"+OK\r\n");
       out.clear();
       validate(&["AI.SCHEMA.VALIDATE", "s", "[]"], &store, &mut out);

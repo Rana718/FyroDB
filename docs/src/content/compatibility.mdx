@@ -1,0 +1,46 @@
+---
+title: Compatibility & Known Limitations
+description: Differences from Redis/Valkey, silent behavior differences, stubs, missing commands, and operational limits.
+order: 21
+---
+
+FyroDB speaks the Redis RESP2 protocol (`HELLO 3` replies with a RESP3 map; all other replies remain RESP2) for the documented command set. This page lists known differences and gaps.
+
+## Silent Differences
+
+> **Warning — behaviors that do not return an error:**
+> - **`ZRANGE` options**: `REV` and `LIMIT` on `ZRANGE` are silently ignored and return wrong results (use `ZREVRANGE`, `ZRANGEBYSCORE`, or `ZREVRANGEBYSCORE`; `BYSCORE` and `BYLEX` on `ZRANGE` are also unsupported).
+> - **Glob character classes**: `[abc]`, `[^a]`, and `\` match nothing in `KEYS`, `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN` (only `*` and `?` work).
+> - **`GET` on wrong type**: `GET` and `GETEX` on a non-string key return `nil`, and `GETRANGE`/`SUBSTR` return an empty string `""` (instead of `WRONGTYPE`).
+> - **`SPOP` determinism**: `SPOP` pops a random member only for larger text sets (over 128 members); integer sets and text sets up to 128 members deterministically pop the last member. Use `SRANDMEMBER` when randomness is needed.
+> - **Cluster `SUNION` / `EVAL`**: `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`. Always use `{...}` hash tags.
+> - **Lua 5.4 floats**: Whole-number floats format with `.0` (for example `10/2` becomes `"5.0"`, failing `EXPIRE`). Use `//` or `math.tointeger`.
+
+## Accepted Stubs
+
+The following commands return `OK` or fixed values without full Redis functionality:
+
+- `CONFIG SET` returns `OK` and changes nothing; `CONFIG GET` returns empty.
+- `ACL SETUSER` returns `OK`; only one full-access user exists (`FYRODB_AUTH` is the only access control).
+- `CLIENT TRACKING` returns `OK` without sending invalidations; `CLIENT SETNAME` returns `OK` while `CLIENT GETNAME` returns `nil`; `CLIENT ID` always returns `1`.
+- `SLOWLOG GET` returns empty.
+- No `maxmemory` eviction policy exists; `FYRODB_MAX_KEYS` is the capacity limit.
+
+## Missing Commands
+
+The following commands return an unknown command error:
+
+- **Keys / Server**: `DUMP`, `RESTORE`, `DEBUG`, `MEMORY`, `MOVE`, `SWAPDB`, `SORT_RO`, `WAIT`, `BGREWRITEAOF`, `MONITOR`, `LATENCY`, `SHUTDOWN`, `LOLWUT`
+- **Cluster / Replication**: `FAILOVER`, `REPLICAOF`, `ROLE`, `READONLY`, `SPUBLISH`, `SSUBSCRIBE`
+- **Lists / Sets / ZSets**: `LMPOP`, `BLMPOP`, `LPUSHX`, `ZMPOP`, `ZINTERCARD`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZADD ... INCR`, `ZRANK ... WITHSCORE`
+- **Scripting**: `EVAL_RO`, `FUNCTION`, `FCALL`
+- **Geo / Bitmap / HLL / Stream / JSON**: `GEORADIUS`, `BITFIELD_RO`, `PFDEBUG`, `XSETID`, `XINFO HELP`, `JSON.MERGE`
+- **Probabilistic / Search / Vector**: `BF.SCANDUMP`, `BF.LOADCHUNK`, `VLINKS`, `VRANGE`, `FT._LIST`, `FT.TAGVALS`, `FT.EXPLAIN`, `FT.PROFILE`, `FT.DICT*`, `FT.SUG*`, `FT.SYN*`, t-digest, time series
+
+## Operational Limits
+
+- **RSS growth under mixed big values**: With many mixed large values under the default allocator setting, RSS can grow for the first 15–20 minutes even when live data does not. Setting `FYRODB_MALLOC_ARENA_RESERVE_MB=64` made RSS plateau in tests.
+- **No TLS**: Client connections and the cluster bus are unencrypted.
+- **No replica reads**: Replicas do not serve reads (`GET` returns `MOVED`; `READONLY` is unknown).
+- **Single database**: Only database `0` is supported (`SELECT 1` errors).
+- **Platform testing**: This release was tested on Linux x86-64 only; ARM and macOS were not verified in this pass.

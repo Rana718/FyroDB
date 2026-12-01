@@ -68,9 +68,7 @@ impl BitField {
 
    fn window(&self, bytes: &[u8]) -> u128 {
       let first = (self.offset / 8) as usize;
-      (first..first + Self::WINDOW).fold(0, |acc, i| {
-         acc << 8 | *bytes.get(i).unwrap_or(&0) as u128
-      })
+      (first..first + Self::WINDOW).fold(0, |acc, i| acc << 8 | *bytes.get(i).unwrap_or(&0) as u128)
    }
 
    fn extend(&self, raw: u128) -> i128 {
@@ -167,7 +165,11 @@ impl Store {
       }
       let writes = ops.iter().filter(|(_, op)| !matches!(op, FieldOp::Get));
       let Some(len) = writes.map(|(field, _)| field.end()).max() else {
-         let read = |bytes: &[u8]| ops.iter().map(|(f, _)| Some(f.load(bytes) as i64)).collect();
+         let read = |bytes: &[u8]| {
+            ops.iter()
+               .map(|(f, _)| Some(f.load(bytes) as i64))
+               .collect()
+         };
          return match self.data.get_ref(key) {
             Some(e) if !e.is_expired() => match e.value.as_string() {
                Some(s) => Ok(read(s.as_bytes())),
@@ -179,7 +181,9 @@ impl Store {
       let run = |s: &mut SmallStr| {
          s.ensure_len(len);
          let bytes = s.as_bytes_mut();
-         ops.iter().map(|(field, op)| field.apply(op, bytes)).collect()
+         ops.iter()
+            .map(|(field, op)| field.apply(op, bytes))
+            .collect()
       };
       loop {
          let done = self.data.update_with(key, |val| {

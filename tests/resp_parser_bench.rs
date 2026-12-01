@@ -1,13 +1,13 @@
 use fyro_db::utils::parser::{ParseResult, RespParser};
 use std::time::Instant;
 
+// Throughput benchmark for the pure RESP parser.
 #[test]
 fn bench_pure_resp_parser_throughput() {
    println!("\n==========================================================================");
    println!("          ⚡ FYRODB REDIS RESP PROTOCOL PARSER BENCHMARK ⚡");
    println!("==========================================================================\n");
 
-   // 1. Prepare raw Redis RESP payloads
    let get_cmd = b"*2\r\n$3\r\nGET\r\n$9\r\nperf:0001\r\n";
    let set_cmd = b"*3\r\n$3\r\nSET\r\n$9\r\nperf:0001\r\n$16\r\n0123456789abcdef\r\n";
    let ping_cmd = b"*1\r\n$4\r\nPING\r\n";

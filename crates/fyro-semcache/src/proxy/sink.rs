@@ -92,6 +92,10 @@ mod tests {
       assert!(text.contains("transfer-encoding: chunked\r\n"));
       assert!(text.ends_with("3\r\nabc\r\n0\r\n\r\n"));
       let fixed = render(&Response::new(200, "text/plain", b"hi".to_vec()), false);
-      assert!(String::from_utf8(fixed).unwrap().ends_with("connection: close\r\n\r\nhi"));
+      assert!(
+         String::from_utf8(fixed)
+            .unwrap()
+            .ends_with("connection: close\r\n\r\nhi")
+      );
    }
 }

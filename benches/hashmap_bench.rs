@@ -15,7 +15,6 @@ fn make_key(i: usize) -> String {
 }
 
 fn bench<F: Fn() -> u64>(label: &str, f: F) {
-   // warm up
    let _ = f();
    let _ = f();
    let t = Instant::now();
@@ -64,7 +63,6 @@ fn main() {
    let keys: Vec<String> = (0..N).map(make_key).collect();
    let miss_keys: Vec<String> = (N..N + N / 10).map(make_key).collect();
 
-   // ── 1. std HashMap (SipHash) ──────────────────────────────────────────────
    let mut std_map: HashMap<String, u64> = HashMap::with_capacity(N);
    for (i, k) in keys.iter().enumerate() {
       std_map.insert(k.clone(), i as u64);
@@ -86,7 +84,6 @@ fn main() {
       sum
    });
 
-   // ── 2. foldhash FixedState ────────────────────────────────────────────────
    let mut fold_map: HashMap<String, u64, FixedState> =
       HashMap::with_capacity_and_hasher(N, FixedState::with_seed(0));
    for (i, k) in keys.iter().enumerate() {
@@ -118,7 +115,6 @@ fn main() {
       c
    };
 
-   // ── 5. CustomMap pinned — server reality ──────────────────────────────────
    // sock.rs holds one pin() per command-dispatch loop; all lookups pay zero
    // EBR atomic ops. Uses table_relaxed() + Relaxed probe loads.
    {
@@ -140,7 +136,6 @@ fn main() {
       });
    }
 
-   // ── 6. CustomMap unpinned — worst case (background/one-shot threads) ──────
    {
       let custom_u = make_custom();
       bench("CustomMap (unpinned)   — hit", || {
@@ -159,7 +154,6 @@ fn main() {
       });
    }
 
-   // ── Memory comparison ─────────────────────────────────────────────────────
    println!("\nMemory footprint ({N} String keys, u64 values):");
    {
       let mut m: HashMap<String, u64> = HashMap::with_capacity(N);

@@ -84,7 +84,12 @@ impl CountMinSketch {
       self.counts.len()
    }
 
-   pub fn merge_accumulate(accum: &mut [i128], total: &mut i128, src: &CountMinSketch, weight: i64) {
+   pub fn merge_accumulate(
+      accum: &mut [i128],
+      total: &mut i128,
+      src: &CountMinSketch,
+      weight: i64,
+   ) {
       let w = weight as i128;
       for (dst, &c) in accum.iter_mut().zip(&src.counts) {
          *dst = dst.saturating_add(c as i128 * w);
@@ -134,7 +139,10 @@ impl CountMinSketch {
       let depth = r.u32()?;
       let total = r.u64()?;
       if (width as u64 * depth as u64).saturating_mul(8) > r.remaining() as u64 {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt CMS dims"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt CMS dims",
+         ));
       }
       let mut cms = Self::new(width, depth)
          .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt CMS dims"))?;

@@ -1,6 +1,6 @@
-use crate::storage::store::Store;
 use crate::commands;
 use crate::pubsub::encode_sub_reply;
+use crate::storage::store::Store;
 use crate::utils::resp;
 
 use super::conn::{Conn, ConnMode};
@@ -314,7 +314,8 @@ pub(crate) fn record_mutation(store: &Store, parts: &[&str], reply: &[u8]) {
       return;
    }
    // `SET .. GET` and `GETSET` store a first value and still answer nil.
-   let old_value = || parts[0].eq_ignore_ascii_case("SET") || parts[0].eq_ignore_ascii_case("GETSET");
+   let old_value =
+      || parts[0].eq_ignore_ascii_case("SET") || parts[0].eq_ignore_ascii_case("GETSET");
    if reply != b"$-1\r\n" || old_value() {
       capture_command_mutation(store, parts);
    }

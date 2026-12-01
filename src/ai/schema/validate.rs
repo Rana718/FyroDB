@@ -9,7 +9,13 @@ const MAX_DEPTH: usize = 64;
 const MAX_ERRORS: usize = 32;
 const MAX_STEPS: usize = 16_384;
 
-const UNSUPPORTED: &[&str] = &["pattern", "patternProperties", "$dynamicRef", "unevaluatedProperties", "unevaluatedItems"];
+const UNSUPPORTED: &[&str] = &[
+   "pattern",
+   "patternProperties",
+   "$dynamicRef",
+   "unevaluatedProperties",
+   "unevaluatedItems",
+];
 
 const TY_NULL: u8 = 1 << 0;
 const TY_BOOL: u8 = 1 << 1;
@@ -55,7 +61,11 @@ fn value_type_bits(v: &Value) -> u8 {
 
 fn resolve_ptr<'a>(root: &'a Value, r: &str) -> Option<&'a Value> {
    let pointer = r.strip_prefix('#')?;
-   if pointer.is_empty() { Some(root) } else { root.pointer(pointer) }
+   if pointer.is_empty() {
+      Some(root)
+   } else {
+      root.pointer(pointer)
+   }
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +116,10 @@ impl PropLookup {
    fn get(&self, key: &str) -> Option<usize> {
       match self {
          Self::Empty => None,
-         Self::Linear(items) => items.iter().find(|(k, _)| k.as_ref() == key).map(|(_, id)| *id),
+         Self::Linear(items) => items
+            .iter()
+            .find(|(k, _)| k.as_ref() == key)
+            .map(|(_, id)| *id),
          Self::Map(m) => m.get(key).copied(),
       }
    }
@@ -173,7 +186,11 @@ fn validate_schema_tree(schema: &Value) -> Result<(), String> {
          let Some(target) = resolve_ptr(root, ptr) else {
             return Ok(());
          };
-         match target.as_object().and_then(|m| m.get("$ref")).and_then(Value::as_str) {
+         match target
+            .as_object()
+            .and_then(|m| m.get("$ref"))
+            .and_then(Value::as_str)
+         {
             Some(next) if next.starts_with('#') => ptr = next,
             _ => return Ok(()),
          }
@@ -209,7 +226,9 @@ fn validate_schema_tree(schema: &Value) -> Result<(), String> {
                }
             }
             if let Some(req) = m.get("required")
-               && !req.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+               && !req
+                  .as_array()
+                  .is_some_and(|a| a.iter().all(Value::is_string))
             {
                return Err(format!("{path}: 'required' must be an array of strings"));
             }
@@ -221,7 +240,9 @@ fn validate_schema_tree(schema: &Value) -> Result<(), String> {
             if let Some(ap) = m.get("additionalProperties")
                && !is_schema_value(ap)
             {
-               return Err(format!("{path}: 'additionalProperties' must be boolean or schema"));
+               return Err(format!(
+                  "{path}: 'additionalProperties' must be boolean or schema"
+               ));
             }
             for kw in ["not", "if", "then", "else"] {
                if let Some(s) = m.get(kw)
@@ -238,7 +259,10 @@ fn validate_schema_tree(schema: &Value) -> Result<(), String> {
                }
             }
             for (k, child) in m {
-               if matches!(k.as_str(), "enum" | "const" | "default" | "examples" | "description" | "title" | "required") {
+               if matches!(
+                  k.as_str(),
+                  "enum" | "const" | "default" | "examples" | "description" | "title" | "required"
+               ) {
                   continue;
                }
                walk(root, child, &format!("{path}/{k}"), depth + 1)?;
@@ -286,40 +310,66 @@ impl<'a> Compiler<'a> {
       let compiled = match v {
          Value::Bool(b) => CompiledNode::Bool(*b),
          Value::Object(m) => {
-            let ref_target = m.get("$ref").and_then(Value::as_str).map(|r| match resolve_ptr(self.root, r) {
-               Some(target) => RefTarget::Node(self.compile_node(target)),
-               None => RefTarget::Unresolved(Box::from(r)),
-            });
+            let ref_target =
+               m.get("$ref")
+                  .and_then(Value::as_str)
+                  .map(|r| match resolve_ptr(self.root, r) {
+                     Some(target) => RefTarget::Node(self.compile_node(target)),
+                     None => RefTarget::Unresolved(Box::from(r)),
+                  });
             let type_check = m.get("type").map(|t| {
                let mask = match t {
                   Value::String(s) => type_bit(s).unwrap_or(0),
-                  Value::Array(a) => a.iter().filter_map(Value::as_str).filter_map(type_bit).fold(0, |acc, b| acc | b),
+                  Value::Array(a) => a
+                     .iter()
+                     .filter_map(Value::as_str)
+                     .filter_map(type_bit)
+                     .fold(0, |acc, b| acc | b),
                   _ => 0,
                };
                let desc = Box::from(t.to_string().replace('"', ""));
                (mask, desc)
             });
-            let enum_vals = m.get("enum").and_then(Value::as_array).map(|a| a.clone().into_boxed_slice());
+            let enum_vals = m
+               .get("enum")
+               .and_then(Value::as_array)
+               .map(|a| a.clone().into_boxed_slice());
             let const_val = m.get("const").map(|c| Box::new(c.clone()));
 
             let min_len = m.get("minLength").and_then(Value::as_u64);
             let max_len = m.get("maxLength").and_then(Value::as_u64);
-            let str_rule = (min_len.is_some() || max_len.is_some()).then_some(StrRule { min_len, max_len });
+            let str_rule =
+               (min_len.is_some() || max_len.is_some()).then_some(StrRule { min_len, max_len });
 
             let min = m.get("minimum").and_then(Value::as_f64);
             let max = m.get("maximum").and_then(Value::as_f64);
             let excl_min = m.get("exclusiveMinimum").and_then(Value::as_f64);
             let excl_max = m.get("exclusiveMaximum").and_then(Value::as_f64);
-            let multiple_of = m.get("multipleOf").and_then(Value::as_f64).filter(|&n| n > 0.0);
-            let num_rule = (min.is_some() || max.is_some() || excl_min.is_some() || excl_max.is_some() || multiple_of.is_some())
-               .then_some(NumRule { min, max, excl_min, excl_max, multiple_of });
+            let multiple_of = m
+               .get("multipleOf")
+               .and_then(Value::as_f64)
+               .filter(|&n| n > 0.0);
+            let num_rule = (min.is_some()
+               || max.is_some()
+               || excl_min.is_some()
+               || excl_max.is_some()
+               || multiple_of.is_some())
+            .then_some(NumRule {
+               min,
+               max,
+               excl_min,
+               excl_max,
+               multiple_of,
+            });
 
             let min_items = m.get("minItems").and_then(Value::as_u64);
             let max_items = m.get("maxItems").and_then(Value::as_u64);
             let unique_items = m.get("uniqueItems").and_then(Value::as_bool) == Some(true);
             let prefix_items = self.compile_list(m.get("prefixItems"));
             let items = match m.get("items") {
-               Some(Value::Array(tuple)) => ItemsRule::Tuple(tuple.iter().map(|s| self.compile_node(s)).collect()),
+               Some(Value::Array(tuple)) => {
+                  ItemsRule::Tuple(tuple.iter().map(|s| self.compile_node(s)).collect())
+               }
                Some(s) => ItemsRule::Single(self.compile_node(s)),
                None => ItemsRule::None,
             };
@@ -348,10 +398,14 @@ impl<'a> Compiler<'a> {
             let props = match m.get("properties").and_then(Value::as_object) {
                Some(pm) if pm.is_empty() => PropLookup::Empty,
                Some(pm) if pm.len() <= 16 => PropLookup::Linear(
-                  pm.iter().map(|(k, s)| (Box::from(k.as_str()), self.compile_node(s))).collect(),
+                  pm.iter()
+                     .map(|(k, s)| (Box::from(k.as_str()), self.compile_node(s)))
+                     .collect(),
                ),
                Some(pm) => PropLookup::Map(
-                  pm.iter().map(|(k, s)| (Box::from(k.as_str()), self.compile_node(s))).collect(),
+                  pm.iter()
+                     .map(|(k, s)| (Box::from(k.as_str()), self.compile_node(s)))
+                     .collect(),
                ),
                None => PropLookup::Empty,
             };
@@ -385,16 +439,20 @@ impl<'a> Compiler<'a> {
                let else_id = m.get("else").map(|s| self.compile_node(s));
                (c_id, then_id, else_id)
             });
-            let logic = (!all_of.is_empty() || !any_of.is_empty() || !one_of.is_empty() || not.is_some() || cond.is_some())
-               .then(|| {
-                  Box::new(LogicRule {
-                     all_of,
-                     any_of,
-                     one_of,
-                     not,
-                     cond,
-                  })
-               });
+            let logic = (!all_of.is_empty()
+               || !any_of.is_empty()
+               || !one_of.is_empty()
+               || not.is_some()
+               || cond.is_some())
+            .then(|| {
+               Box::new(LogicRule {
+                  all_of,
+                  any_of,
+                  one_of,
+                  not,
+                  cond,
+               })
+            });
 
             CompiledNode::Rule(Box::new(RuleNode {
                ref_target,
@@ -513,9 +571,14 @@ fn kind(v: &Value) -> &'static str {
 fn json_eq(a: &Value, b: &Value) -> bool {
    match (a, b) {
       (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-      (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q)),
+      (Value::Array(x), Value::Array(y)) => {
+         x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
+      }
       (Value::Object(x), Value::Object(y)) => {
-         x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+         x.len() == y.len()
+            && x
+               .iter()
+               .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
       }
       _ => a == b,
    }
@@ -530,7 +593,10 @@ struct Ctx<'a> {
 impl<'a> Ctx<'a> {
    fn fail(&mut self, path: &str, msg: String) {
       if self.errors.len() < MAX_ERRORS {
-         self.errors.push(format!("{}: {msg}", if path.is_empty() { "/" } else { path }));
+         self.errors.push(format!(
+            "{}: {msg}",
+            if path.is_empty() { "/" } else { path }
+         ));
       }
    }
 
@@ -665,24 +731,54 @@ impl<'a> Ctx<'a> {
                }
                let skip = ar.prefix_items.len();
                for (i, (&sid, item)) in ar.prefix_items.iter().zip(items).enumerate() {
-                  let child_path = if record { format!("{path}/{i}") } else { String::new() };
-                  if !self.check(sid, item, if record { &child_path } else { path }, depth + 1, record) {
+                  let child_path = if record {
+                     format!("{path}/{i}")
+                  } else {
+                     String::new()
+                  };
+                  if !self.check(
+                     sid,
+                     item,
+                     if record { &child_path } else { path },
+                     depth + 1,
+                     record,
+                  ) {
                      ok = false;
                   }
                }
                match &ar.items {
                   ItemsRule::Tuple(tuple) => {
                      for (i, (&sid, item)) in tuple.iter().zip(items).enumerate() {
-                        let child_path = if record { format!("{path}/{i}") } else { String::new() };
-                        if !self.check(sid, item, if record { &child_path } else { path }, depth + 1, record) {
+                        let child_path = if record {
+                           format!("{path}/{i}")
+                        } else {
+                           String::new()
+                        };
+                        if !self.check(
+                           sid,
+                           item,
+                           if record { &child_path } else { path },
+                           depth + 1,
+                           record,
+                        ) {
                            ok = false;
                         }
                      }
                   }
                   ItemsRule::Single(sid) => {
                      for (i, item) in items.iter().enumerate().skip(skip) {
-                        let child_path = if record { format!("{path}/{i}") } else { String::new() };
-                        if !self.check(*sid, item, if record { &child_path } else { path }, depth + 1, record) {
+                        let child_path = if record {
+                           format!("{path}/{i}")
+                        } else {
+                           String::new()
+                        };
+                        if !self.check(
+                           *sid,
+                           item,
+                           if record { &child_path } else { path },
+                           depth + 1,
+                           record,
+                        ) {
                            ok = false;
                         }
                      }
@@ -712,16 +808,36 @@ impl<'a> Ctx<'a> {
                for (k, child) in obj {
                   match or.props.get(k) {
                      Some(sid) => {
-                        let child_path = if record { format!("{path}/{k}") } else { String::new() };
-                        if !self.check(sid, child, if record { &child_path } else { path }, depth + 1, record) {
+                        let child_path = if record {
+                           format!("{path}/{k}")
+                        } else {
+                           String::new()
+                        };
+                        if !self.check(
+                           sid,
+                           child,
+                           if record { &child_path } else { path },
+                           depth + 1,
+                           record,
+                        ) {
                            ok = false;
                         }
                      }
                      None => match or.additional {
                         AdditionalProps::False => bad!("unexpected property '{k}'"),
                         AdditionalProps::Schema(sid) => {
-                           let child_path = if record { format!("{path}/{k}") } else { String::new() };
-                           if !self.check(sid, child, if record { &child_path } else { path }, depth + 1, record) {
+                           let child_path = if record {
+                              format!("{path}/{k}")
+                           } else {
+                              String::new()
+                           };
+                           if !self.check(
+                              sid,
+                              child,
+                              if record { &child_path } else { path },
+                              depth + 1,
+                              record,
+                           ) {
                               ok = false;
                            }
                         }
@@ -740,7 +856,12 @@ impl<'a> Ctx<'a> {
                ok = false;
             }
          }
-         if !logic.any_of.is_empty() && !logic.any_of.iter().any(|&sid| self.check(sid, v, path, depth + 1, false)) {
+         if !logic.any_of.is_empty()
+            && !logic
+               .any_of
+               .iter()
+               .any(|&sid| self.check(sid, v, path, depth + 1, false))
+         {
             bad!("value matches none of anyOf");
          }
          if !logic.one_of.is_empty() {
@@ -763,7 +884,11 @@ impl<'a> Ctx<'a> {
             bad!("value must not match 'not' schema");
          }
          if let Some((cond_id, then_id, else_id)) = logic.cond {
-            let branch = if self.check(cond_id, v, path, depth + 1, false) { then_id } else { else_id };
+            let branch = if self.check(cond_id, v, path, depth + 1, false) {
+               then_id
+            } else {
+               else_id
+            };
             if let Some(bid) = branch
                && !self.check(bid, v, path, depth + 1, record)
             {
@@ -825,11 +950,25 @@ mod tests {
          "$defs": {"point": {"type": "array", "prefixItems": [{"type": "number"}, {"type": "number"}], "maxItems": 2}}
       });
       compile(&schema).unwrap();
-      assert!(validate(&schema, &json!({"city": "Paris", "temp": 21.5, "unit": "C", "loc": [1, 2]})).is_ok());
-      let errs = validate(&schema, &json!({"city": "", "temp": 500, "extra": 1, "tags": ["a", "a"]})).unwrap_err();
+      assert!(
+         validate(
+            &schema,
+            &json!({"city": "Paris", "temp": 21.5, "unit": "C", "loc": [1, 2]})
+         )
+         .is_ok()
+      );
+      let errs = validate(
+         &schema,
+         &json!({"city": "", "temp": 500, "extra": 1, "tags": ["a", "a"]}),
+      )
+      .unwrap_err();
       assert!(errs.iter().any(|e| e.contains("/city")));
       assert!(errs.iter().any(|e| e.contains("maximum")));
-      assert!(errs.iter().any(|e| e.contains("unexpected property 'extra'")));
+      assert!(
+         errs
+            .iter()
+            .any(|e| e.contains("unexpected property 'extra'"))
+      );
       assert!(errs.iter().any(|e| e.contains("unique")));
       assert!(validate(&schema, &json!({"temp": 1})).unwrap_err()[0].contains("city"));
    }

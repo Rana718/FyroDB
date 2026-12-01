@@ -10,7 +10,7 @@ order: 1
 
 FyroDB is two things in one binary:
 
-1. **A Redis-compatible in-memory KV store** — speaks RESP, works with every Redis client, SDK, and CLI tool without modification. Uses configurable mio workers and a sharded concurrent hash map with guarded value access. Performance depends on payloads, client behavior and CPU allocation; matched measurements are documented in the benchmarks.
+1. **A Redis-compatible in-memory KV store** — speaks RESP2 (`HELLO 3` replies with a RESP3 map; other replies stay RESP2) and works with standard Redis clients, SDKs, and CLI tools for the documented command set. Uses configurable mio workers and a sharded concurrent hash map with guarded value access. Performance depends on payloads, client behavior and CPU allocation; matched measurements are documented in the benchmarks.
 
 2. **A PostgreSQL query caching proxy** — sits in front of any PostgreSQL database and intercepts SELECT queries. Cache hits are served directly from memory over the PostgreSQL wire protocol at 5M+ ops/sec, completely bypassing the database. The proxy speaks full PostgreSQL wire protocol (simple query + extended protocol / prepared statements), so your existing drivers and ORMs connect without any code changes.
 
@@ -20,14 +20,14 @@ Both engines run in one process with separate event loops while sharing CPU, mem
 
 ### KV Engine
 
-- **Redis-compatible** — drop-in replacement, supports all major data types and 150+ commands
+- **Redis-compatible for documented commands** — supports major Redis data types (`COMMAND COUNT` reports 310 command names; see [Compatibility & Known Limitations](/docs/compatibility) for differences and missing commands)
 - **Guarded concurrent reads** — EBR lifetime protection plus entry guards or bounded map read admission
 - **In-place writes** — per-key write guards and reusable value capacity; growth and contention can require allocation or retries
 - **Thread-per-core** — one epoll loop per CPU, SO_REUSEPORT kernel accept
 - **Redis Cluster** — 16384 hash slots, MOVED/ASK redirects, hash tags, gossip bus
 - **Direct GET replies** — serialize protected stored values; eligible large batches use guarded scatter/gather
-- **Full data type support** — String, Hash, List, Set, Sorted Set, JSON, Stream, Bitmap, HyperLogLog, Geospatial
-- **RDB persistence** — automatic snapshots, atomic saves, crash-safe
+- **Multi-model data types** — String, Hash (with field TTLs), List, Set, Sorted Set, JSON, Stream, Bitmap, HyperLogLog, Geospatial, Vector Sets, Probabilistic sketches (`BF.*`, `CF.*`, `CMS.*`, `TOPK.*`), Full-Text Search (`FT.*`), and AI / Semantic Cache (`AI.*`)
+- **RDB v5 & AOF persistence** — checksummed snapshots, append-only files, and `FYRODB_RECOVER=1` recovery
 - **Pub/Sub** — shared encoded frames and grouped worker delivery, with completed recipient counts verified
 
 ### DB Cache Proxy

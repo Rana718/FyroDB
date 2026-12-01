@@ -29,6 +29,8 @@ PEXPIRETIME key            # absolute expiry in milliseconds
 
 ## TTL / PTTL / PERSIST
 
+`TTL` rounds to the nearest second (`(ms + 500) / 1000`), matching Valkey (for example `1500 ms` → `2`, `1499 ms` → `1`, `499 ms` → `0`). `PTTL` is unchanged; `EXPIRETIME` truncates to whole seconds. `EXPIRE` with `<= 0` or a past timestamp deletes the key and returns `1`; `EXPIRE` on a key that already has a TTL returns `1`.
+
 ```bash
 TTL key
 PTTL key
@@ -36,6 +38,8 @@ PERSIST key
 ```
 
 ## RENAME / RENAMENX / COPY
+
+`RENAMENX` and `COPY` on the same key, `TOUCH`, `DEL` of an expired key, and emptied collections (hashes, sets, sorted sets, and lists disappear when emptied; streams remain) follow Redis semantics.
 
 ```bash
 RENAME old new
@@ -52,6 +56,8 @@ RANDOMKEY
 ```
 
 ## KEYS / SCAN
+
+`SCAN` guarantees that any key existing from the first call through the final call is returned, even during concurrent table growth, deletions, or background compaction. Each page contains at most `COUNT` keys (default `10`), with no duplicates on an unchanged keyspace. Cursors are opaque 53-bit integers; a page may be empty with a non-zero cursor — continue until the cursor is `0`.
 
 ```bash
 KEYS *
@@ -70,8 +76,18 @@ SORT key STORE dest
 
 ## OBJECT
 
+`OBJECT ENCODING` returns `embstr` (including for binary values); `OBJECT FREQ`, `OBJECT IDLETIME`, and `OBJECT REFCOUNT` return constants `0`, `0`, and `1`.
+
 ```bash
 OBJECT ENCODING key
 OBJECT REFCOUNT key
 OBJECT IDLETIME key
+OBJECT FREQ key
 ```
+
+## Compatibility Notes
+
+- **Unsupported `EXPIRE` options**: `NX`, `XX`, `GT`, `LT` are not supported (wrong number of arguments).
+- **Unsupported `SCAN` / `KEYS` features**: `SCAN ... TYPE` returns a syntax error; glob character classes `[abc]`, `[^a]`, and `\` match nothing across `KEYS`, `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN` (only `*` and `?` work).
+- **Single database**: Only database `0` exists (`SELECT 1` returns an error).
+- **Missing commands**: `DUMP`, `RESTORE`, `MOVE`, `SWAPDB`, `SORT_RO`, `WAIT`.

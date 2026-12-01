@@ -85,15 +85,12 @@ static TABLE: &[Spec] = &[
    spec("HGETDEL", hash_ttl::hgetdel, First, W),
    spec("HGETEX", hash_ttl::hgetex, First, W),
    spec("HSETEX", hash_ttl::hsetex, First, W),
-   // Streams
    spec("XNACK", xnack::xnack, First, W),
-   // Batch primitives
    spec("INCREX", counter::increx, First, W),
    spec("LMOVEM", batch::lmovem, FirstTwo, Wa),
    spec("BLMOVEM", batch::blmovem, FirstTwo, W),
    spec("SUNIONCARD", batch::sunioncard, NumKeys, R),
    spec("SDIFFCARD", batch::sdiffcard, NumKeys, R),
-   // Vector sets
    spec("VADD", vset::vadd, First, W),
    spec("VREM", vset::vrem, First, W),
    spec("VSETATTR", vset::vsetattr, First, W),
@@ -106,7 +103,6 @@ static TABLE: &[Spec] = &[
    spec("VISMEMBER", vset::vismember, First, R),
    spec("VRANDMEMBER", vset::vrandmember, First, R),
    spec("VINFO", vset::vinfo, First, R),
-   // Bloom
    spec("BF.RESERVE", prob::bloom::reserve, First, W),
    spec("BF.ADD", prob::bloom::add, First, W),
    spec("BF.MADD", prob::bloom::madd, First, W),
@@ -115,7 +111,6 @@ static TABLE: &[Spec] = &[
    spec("BF.MEXISTS", prob::bloom::mexists, First, R),
    spec("BF.CARD", prob::bloom::card, First, R),
    spec("BF.INFO", prob::bloom::info, First, R),
-   // Cuckoo
    spec("CF.RESERVE", prob::cuckoo::reserve, First, W),
    spec("CF.ADD", prob::cuckoo::add, First, W),
    spec("CF.ADDNX", prob::cuckoo::addnx, First, W),
@@ -126,14 +121,12 @@ static TABLE: &[Spec] = &[
    spec("CF.MEXISTS", prob::cuckoo::mexists, First, R),
    spec("CF.COUNT", prob::cuckoo::count, First, R),
    spec("CF.INFO", prob::cuckoo::info, First, R),
-   // Count-Min Sketch
    spec("CMS.INITBYDIM", prob::cms::initbydim, First, W),
    spec("CMS.INITBYPROB", prob::cms::initbyprob, First, W),
    spec("CMS.INCRBY", prob::cms::incrby, First, W),
    spec("CMS.MERGE", prob::cms::merge, DestNumKeys, Wa),
    spec("CMS.QUERY", prob::cms::query, First, R),
    spec("CMS.INFO", prob::cms::info, First, R),
-   // Top-K
    spec("TOPK.RESERVE", prob::topk::reserve, First, W),
    spec("TOPK.ADD", prob::topk::add, First, W),
    spec("TOPK.INCRBY", prob::topk::incrby, First, W),
@@ -146,9 +139,13 @@ static TABLE: &[Spec] = &[
    spec("AI.THROTTLE.ADJUST", ai::throttle::adjust, First, Ws),
    spec("AI.THROTTLE.INFO", ai::throttle::info, First, R),
    spec("AI.THROTTLE.RESET", ai::throttle::reset, First, Ws),
-   // AI: idempotency
    spec("AI.IDEMPOTENT", ai::idempotency::acquire, First, W),
-   spec("AI.IDEMPOTENT.COMPLETE", ai::idempotency::complete, First, W),
+   spec(
+      "AI.IDEMPOTENT.COMPLETE",
+      ai::idempotency::complete,
+      First,
+      W,
+   ),
    spec("AI.IDEMPOTENT.RELEASE", ai::idempotency::release, First, W),
    // AI: schema guardrails (schemas live at __fyro:schema:{name})
    spec("AI.SCHEMA.SET", ai::schema::set, First, Ws),
@@ -156,7 +153,12 @@ static TABLE: &[Spec] = &[
    spec("AI.SCHEMA.DEL", ai::schema::del, First, Ws),
    spec("AI.SCHEMA.LIST", ai::schema::list, Keys::None, R),
    spec("AI.SCHEMA.VALIDATE", ai::schema::validate, First, R),
-   spec("AI.TOOLRESULT.SET", ai::schema::toolresult_set, FirstTwo, Ws),
+   spec(
+      "AI.TOOLRESULT.SET",
+      ai::schema::toolresult_set,
+      FirstTwo,
+      Ws,
+   ),
    // AI: agent memory (keys aimem:{session}:*)
    spec("AI.MEMORY.APPEND", ai::memory::append, First, Ws),
    spec("AI.MEMORY.TURNS", ai::memory::turns, First, R),
@@ -259,7 +261,11 @@ mod tests {
    #[test]
    fn table_is_consistent_and_lookups_ignore_case() {
       assert_eq!(map().len(), TABLE.len(), "duplicate command names");
-      assert!(TABLE.iter().all(|s| s.name.bytes().all(|b| !b.is_ascii_lowercase())));
+      assert!(
+         TABLE
+            .iter()
+            .all(|s| s.name.bytes().all(|b| !b.is_ascii_lowercase()))
+      );
       assert!(lookup(b"hexpire").is_some());
       assert!(lookup(b"Bf.Add").is_some());
       assert!(lookup(b"GET").is_none());
@@ -271,7 +277,10 @@ mod tests {
       let s = lookup(b"SUNIONCARD").unwrap();
       assert_eq!(s.key_indices(&["2", "a", "b", "LIMIT", "1"]), vec![1, 2]);
       let m = lookup(b"CMS.MERGE").unwrap();
-      assert_eq!(m.key_indices(&["dst", "2", "a", "b", "WEIGHTS", "1", "1"]), vec![0, 2, 3]);
+      assert_eq!(
+         m.key_indices(&["dst", "2", "a", "b", "WEIGHTS", "1", "1"]),
+         vec![0, 2, 3]
+      );
       let l = lookup(b"LMOVEM").unwrap();
       assert_eq!(l.key_indices(&["a", "b", "LEFT", "RIGHT", "3"]), vec![0, 1]);
    }

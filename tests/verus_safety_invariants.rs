@@ -17,13 +17,8 @@ use std::thread;
 
 #[test]
 fn verus_rule_resp_bulk_header_soundness_exhaustive() {
-   // Invariant 1: For any len in 0..=2048 and key powers of 2 / decimal thresholds,
-   // format_bulk_header(len, &mut out) MUST:
-   // 1. Return written byte count >= 4 and <= 24.
-   // 2. out[0] == b'$'.
-   // 3. out[written - 2..written] == b"\r\n".
-   // 4. out[1..written - 2] parsed as ASCII decimal == len.
-   // 5. Bytes out[written..24] must remain untouched.
+   // Invariant 1: format_bulk_header(len, &mut out) for len 0..=2048 must write 4..=24 bytes,
+   // start with '$', end with CRLF, encode len in ASCII, and leave bytes past written untouched.
 
    let mut test_lengths: Vec<usize> = (0..=2048).collect();
    test_lengths.extend_from_slice(&[
@@ -121,9 +116,7 @@ fn verus_rule_streaming_large_payload_preservation() {
 
 #[test]
 fn verus_rule_ebr_read_epoch_isolation_under_concurrent_writes() {
-   // Invariant 5: When an EBR ReadEpoch is held, readers observe point-in-time
-   // consistent data without use-after-free or torn reads, even while
-   // concurrent writer threads perform high-frequency overwrites and deletes.
+   // Invariant 5: Holding an EBR ReadEpoch gives point-in-time reads without use-after-free or torn reads under concurrent writers.
 
    let map = Arc::new(CustomMap::<SmallStr>::new());
    let key = "isolated_epoch_key";
@@ -550,9 +543,7 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
 
 #[test]
 fn verus_rule_dbcache_inflight_stampede_coalescing() {
-   // Invariant 18: Inflight cache fills must guarantee exactly one leader thread
-   // acquires the fill guard, and all concurrent waiting threads coalesce and wake
-   // upon completion without stampeding upstream storage.
+   // Invariant 18: Inflight fills elect exactly one leader; waiters coalesce and wake without stampeding upstream.
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store));
    let key = "dbcache:stampede:test";

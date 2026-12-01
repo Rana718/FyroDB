@@ -40,14 +40,16 @@ impl Store {
                return POSITION | (shard << 32) | position as usize;
             }
             let left = count - found;
-            let (next, slots) = self.data.scan_group(shard, position, left, &mut group, |k, v| {
-               let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
-               if live {
-                  emit(k);
-                  found += 1;
-               }
-               live
-            });
+            let (next, slots) = self
+               .data
+               .scan_group(shard, position, left, &mut group, |k, v| {
+                  let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
+                  if live {
+                     emit(k);
+                     found += 1;
+                  }
+                  live
+               });
             visits = visits.saturating_sub(slots);
             position = next;
          }

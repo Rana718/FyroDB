@@ -156,7 +156,11 @@ impl<'a> View<'a> {
          && bytes.len() <= MAX_SPARSE_LEN
          && (bytes.len() - HEADER).is_multiple_of(TRIPLET)
          && triplets(bytes).all(|(register, _)| register < REGISTERS);
-      if sparse { Ok(Self::Sparse(bytes)) } else { Err(ERR_NOT_HLL) }
+      if sparse {
+         Ok(Self::Sparse(bytes))
+      } else {
+         Err(ERR_NOT_HLL)
+      }
    }
 
    fn count(&self) -> u64 {
@@ -282,7 +286,10 @@ impl Store {
          }
          let mut fresh = empty();
          let out = f(&mut fresh);
-         if self.data.insert_if_absent_str(key, StoreValue::string_small(fresh)) {
+         if self
+            .data
+            .insert_if_absent_str(key, StoreValue::string_small(fresh))
+         {
             return Ok(out);
          }
       }
@@ -291,14 +298,18 @@ impl Store {
    pub fn pfadd(&self, key: &str, elements: &[&str]) -> Result<bool, &'static str> {
       let created = elements.is_empty() && !self.exists(key);
       let changed = self.hll_update(key, |hll| {
-         elements.iter().fold(false, |changed, e| add_to(hll, e.as_bytes()) | changed)
+         elements
+            .iter()
+            .fold(false, |changed, e| add_to(hll, e.as_bytes()) | changed)
       })?;
       Ok(changed || created)
    }
 
    // A later duplicate of an element added earlier in the same run still reports 0.
    pub fn pfadd_run(&self, key: &str, elements: &[&str]) -> Result<Vec<bool>, &'static str> {
-      self.hll_update(key, |hll| elements.iter().map(|e| add_to(hll, e.as_bytes())).collect())
+      self.hll_update(key, |hll| {
+         elements.iter().map(|e| add_to(hll, e.as_bytes())).collect()
+      })
    }
 
    fn with_hll<R>(
@@ -350,7 +361,11 @@ mod tests {
    /// The sequential table sum the estimator used before.
    fn reference(registers: &[u8]) -> u64 {
       let zeros = registers.iter().filter(|&&r| r == 0).count();
-      let sum: f64 = registers.iter().filter(|&&r| r != 0).map(|&r| 0.5f64.powi(r as i32)).sum();
+      let sum: f64 = registers
+         .iter()
+         .filter(|&&r| r != 0)
+         .map(|&r| 0.5f64.powi(r as i32))
+         .sum();
       estimate(sum, zeros)
    }
 
@@ -360,7 +375,11 @@ mod tests {
       let mut plain = HllData::new();
       for i in 0..60_000u32 {
          let element = format!("e{}", i.wrapping_mul(2_654_435_761) % 40_000);
-         assert_eq!(add_to(&mut value, element.as_bytes()), plain.add(element.as_bytes()), "{i}");
+         assert_eq!(
+            add_to(&mut value, element.as_bytes()),
+            plain.add(element.as_bytes()),
+            "{i}"
+         );
          if i < 2_000 || i % 5_000 == 0 {
             let view = View::parse(value.as_bytes()).unwrap();
             assert_eq!(view.count(), plain.count(), "{i}");

@@ -489,11 +489,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let t = self.shards[shard].table();
       let group_slots = 1usize << GROUP_BITS;
-      let bits = (t.mask + 1).trailing_zeros().saturating_sub(GROUP_BITS).min(32 - GROUP_BITS);
+      let bits = (t.mask + 1)
+         .trailing_zeros()
+         .saturating_sub(GROUP_BITS)
+         .min(32 - GROUP_BITS);
       let width = 32 - bits;
       let nth = (position >> width) as u32;
       let end = (u64::from(nth) + 1) << width;
-      let group = if bits == 0 { 0 } else { nth.reverse_bits() >> width };
+      let group = if bits == 0 {
+         0
+      } else {
+         nth.reverse_bits() >> width
+      };
       let start = (group as usize) << GROUP_BITS;
       let slots = t.slots();
       let line = &slots[start..(start + group_slots).min(slots.len())];

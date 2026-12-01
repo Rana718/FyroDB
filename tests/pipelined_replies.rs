@@ -9,7 +9,11 @@ struct Server(Child, u16);
 
 impl Server {
    fn start() -> Self {
-      let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+      let port = std::net::TcpListener::bind("127.0.0.1:0")
+         .unwrap()
+         .local_addr()
+         .unwrap()
+         .port();
       let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
       for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {
          cmd.env_remove(name);
@@ -19,7 +23,10 @@ impl Server {
          .env("FYRODB_PORT", port.to_string())
          .env("FYRODB_WORKERS", "2")
          .env("FYRODB_RDB_INTERVAL", "0")
-         .env("FYRODB_RDB_PATH", std::env::temp_dir().join(format!("fyro-pipelined-{port}.rdb")))
+         .env(
+            "FYRODB_RDB_PATH",
+            std::env::temp_dir().join(format!("fyro-pipelined-{port}.rdb")),
+         )
          .stdout(Stdio::null())
          .stderr(Stdio::null())
          .spawn()
@@ -35,7 +42,11 @@ impl Server {
    /// Sends every command in one write; returns the raw reply stream.
    fn pipeline(&self, commands: &[&[&[u8]]]) -> String {
       let mut request = Vec::new();
-      for parts in commands.iter().copied().chain([&[&b"ECHO"[..], b"done"][..]]) {
+      for parts in commands
+         .iter()
+         .copied()
+         .chain([&[&b"ECHO"[..], b"done"][..]])
+      {
          request.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
          for part in parts {
             request.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
@@ -44,13 +55,19 @@ impl Server {
          }
       }
       let mut stream = TcpStream::connect(("127.0.0.1", self.1)).unwrap();
-      stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+      stream
+         .set_read_timeout(Some(Duration::from_secs(5)))
+         .unwrap();
       stream.write_all(&request).unwrap();
       let mut reply = Vec::new();
       let mut buf = [0u8; 4096];
       while !reply.ends_with(b"$4\r\ndone\r\n") {
          let n = stream.read(&mut buf).expect("a reply to every command");
-         assert!(n > 0, "connection closed after {:?}", String::from_utf8_lossy(&reply));
+         assert!(
+            n > 0,
+            "connection closed after {:?}",
+            String::from_utf8_lossy(&reply)
+         );
          reply.extend_from_slice(&buf[..n]);
       }
       reply.truncate(reply.len() - 10);
@@ -99,13 +116,23 @@ fn runs_match_single_commands_even_when_one_fails() {
    assert_eq!(xadds.matches("-ERR").count(), 2, "{xadds}");
    assert_eq!(s.pipeline(&[&[b"XLEN", b"x"]]), ":2|");
    // Only failures: no empty stream may be left behind.
-   s.pipeline(&[&[b"XADD", b"e", b"zz", b"f", b"1"], &[b"XADD", b"e", b"zz", b"f", b"2"]]);
+   s.pipeline(&[
+      &[b"XADD", b"e", b"zz", b"f", b"1"],
+      &[b"XADD", b"e", b"zz", b"f", b"2"],
+   ]);
    assert_eq!(s.pipeline(&[&[b"EXISTS", b"e"]]), ":0|");
 
    let err = "-ERR invalid UTF-8 in request|";
-   for (name, replies) in [(&b"LPUSH"[..], [":1|", ":2|"]), (b"RPUSH", [":1|", ":2|"]), (b"SADD", [":1|", ":1|"])] {
+   for (name, replies) in [
+      (&b"LPUSH"[..], [":1|", ":2|"]),
+      (b"RPUSH", [":1|", ":2|"]),
+      (b"SADD", [":1|", ":1|"]),
+   ] {
       let run: &[&[&[u8]]] = &[&[name, name, b"a"], &[name, name, BAD], &[name, name, b"b"]];
-      assert_eq!(s.pipeline(run), format!("{}{err}{}", replies[0], replies[1]));
+      assert_eq!(
+         s.pipeline(run),
+         format!("{}{err}{}", replies[0], replies[1])
+      );
    }
    let zadds: &[&[&[u8]]] = &[
       &[b"ZADD", b"z", b"1", b"a"],
@@ -113,11 +140,23 @@ fn runs_match_single_commands_even_when_one_fails() {
       &[b"ZADD", b"z", b"3", BAD],
       &[b"ZADD", b"z", b"4", b"d"],
    ];
-   assert_eq!(s.pipeline(zadds), format!(":1|-ERR value is not a valid float|{err}:1|"));
+   assert_eq!(
+      s.pipeline(zadds),
+      format!(":1|-ERR value is not a valid float|{err}:1|")
+   );
    for name in [&b"LPUSH"[..], b"SADD", b"INCR", b"PUBLISH"] {
-      let one: &[&[u8]] = if name == b"INCR" { &[name, BAD] } else { &[name, BAD, b"v"] };
+      let one: &[&[u8]] = if name == b"INCR" {
+         &[name, BAD]
+      } else {
+         &[name, BAD, b"v"]
+      };
       let reply = s.pipeline(&[one, one]);
-      assert_eq!(reply.matches('|').count(), 2, "{} -> {reply}", String::from_utf8_lossy(name));
+      assert_eq!(
+         reply.matches('|').count(),
+         2,
+         "{} -> {reply}",
+         String::from_utf8_lossy(name)
+      );
    }
 }
 
@@ -142,14 +181,29 @@ fn string_values_and_packed_vectors_may_be_binary() {
    for key in [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i"] {
       assert_eq!(get(key), expect, "{}", String::from_utf8_lossy(key));
    }
-   assert_eq!(s.pipeline(&[&[b"MULTI"], &[b"SETEX", b"m", b"9", BAD], &[b"EXEC"]]), "+OK|+QUEUED|*1|+OK|");
+   assert_eq!(
+      s.pipeline(&[&[b"MULTI"], &[b"SETEX", b"m", b"9", BAD], &[b"EXEC"]]),
+      "+OK|+QUEUED|*1|+OK|"
+   );
    assert_eq!(get(b"m"), expect);
    // Commands that still need text say so and keep the connection.
-   assert!(s.pipeline(&[&[b"SETEX", b"k", BAD, b"v"]]).starts_with("-ERR"));
+   assert!(
+      s.pipeline(&[&[b"SETEX", b"k", BAD, b"v"]])
+         .starts_with("-ERR")
+   );
 
-   let blob: Vec<u8> = [0.25f32, -1.5, 3.0e-9, 7.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+   let blob: Vec<u8> = [0.25f32, -1.5, 3.0e-9, 7.0]
+      .iter()
+      .flat_map(|f| f.to_le_bytes())
+      .collect();
    assert!(std::str::from_utf8(&blob).is_err());
-   assert_eq!(s.pipeline(&[&[b"VADD", b"vs", b"FP32", &blob, b"el"]]), ":1|");
-   assert_eq!(s.pipeline(&[&[b"VSIM", b"vs", b"FP32", &blob]]), "*1|$2|el|");
+   assert_eq!(
+      s.pipeline(&[&[b"VADD", b"vs", b"FP32", &blob, b"el"]]),
+      ":1|"
+   );
+   assert_eq!(
+      s.pipeline(&[&[b"VSIM", b"vs", b"FP32", &blob]]),
+      "*1|$2|el|"
+   );
    assert!(s.pipeline(&[&[b"VEMB", b"vs", b"el"]]).contains("0.25"));
 }

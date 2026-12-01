@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// DBSIZE
-
 #[test]
 fn dbsize_empty() {
    let s = store();
@@ -17,8 +15,6 @@ fn dbsize_counts_keys() {
    assert_eq!(s.dbsize(), 2);
 }
 
-// FLUSH
-
 #[test]
 fn flush_clears_all_keys() {
    let s = store();
@@ -27,8 +23,6 @@ fn flush_clears_all_keys() {
    s.flush();
    assert_eq!(s.dbsize(), 0);
 }
-
-// TYPE
 
 #[test]
 fn type_of_string_key() {
@@ -58,8 +52,6 @@ fn type_of_expired_key_returns_none() {
    assert_eq!(s.type_of("k"), "none");
 }
 
-// CONNECTED CLIENTS
-
 #[test]
 fn client_counter_increments_and_decrements() {
    let s = store();
@@ -70,8 +62,6 @@ fn client_counter_increments_and_decrements() {
    s.client_disconnected();
    assert_eq!(s.connected_clients(), 1);
 }
-
-// CLEANUP EXPIRED
 
 #[test]
 fn cleanup_expired_removes_stale_keys() {

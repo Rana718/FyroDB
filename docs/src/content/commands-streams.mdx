@@ -59,12 +59,14 @@ XGROUP DESTROY events mygroup
 XGROUP SETID events mygroup $
 ```
 
-## XACK
+## XACK / XNACK
 
-Acknowledge processed messages:
+Acknowledge processed messages, or return entries to the pending delivery queue for the next `XREADGROUP >`:
 
 ```bash
 XACK events mygroup 1700000000000-0
+XNACK events mygroup worker-1 1700000000000-0
+XNACK events mygroup worker-1 1700000000000-0 RETRYCOUNT 1
 ```
 
 ## XINFO
@@ -74,6 +76,12 @@ XINFO STREAM events
 XINFO GROUPS events
 XINFO CONSUMERS events mygroup
 ```
+
+## Compatibility Notes
+
+- Emptied streams remain in the keyspace (unlike hashes, sets, sorted sets, and lists).
+- Stream field names and values must be valid UTF-8 (`ERR invalid UTF-8 in request`).
+- Missing commands: `XSETID`, `XINFO HELP`.
 
 ## Use Cases
 

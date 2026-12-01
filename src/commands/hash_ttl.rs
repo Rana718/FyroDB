@@ -230,7 +230,11 @@ mod tests {
       let store = Store::new();
       store.hset("h", &[("a", "1"), ("b", "2")]).unwrap();
       assert_eq!(
-         run(hexpire, &["HEXPIRE", "h", "100", "FIELDS", "2", "a", "z"], &store),
+         run(
+            hexpire,
+            &["HEXPIRE", "h", "100", "FIELDS", "2", "a", "z"],
+            &store
+         ),
          "*2\r\n:1\r\n:-2\r\n"
       );
       assert_eq!(
@@ -246,12 +250,23 @@ mod tests {
          "*1\r\n$1\r\n1\r\n"
       );
       assert_eq!(
-         run(hsetex, &["HSETEX", "h", "FNX", "EX", "10", "FIELDS", "1", "c", "3"], &store),
+         run(
+            hsetex,
+            &["HSETEX", "h", "FNX", "EX", "10", "FIELDS", "1", "c", "3"],
+            &store
+         ),
          ":1\r\n"
       );
-      assert_eq!(run(hsetex, &["HSETEX", "h", "d", "4", "PX", "5000"], &store), ":1\r\n");
       assert_eq!(
-         run(hgetex, &["HGETEX", "h", "PERSIST", "FIELDS", "1", "c"], &store),
+         run(hsetex, &["HSETEX", "h", "d", "4", "PX", "5000"], &store),
+         ":1\r\n"
+      );
+      assert_eq!(
+         run(
+            hgetex,
+            &["HGETEX", "h", "PERSIST", "FIELDS", "1", "c"],
+            &store
+         ),
          "*1\r\n$1\r\n3\r\n"
       );
       assert!(run(hexpire, &["HEXPIRE", "h", "1", "FIELDS", "3", "a"], &store).starts_with('-'));

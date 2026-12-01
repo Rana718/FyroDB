@@ -20,14 +20,23 @@ pub fn hash64(data: &[u8], seed: u64) -> u64 {
    let (chunks, rem) = data.as_chunks::<8>();
    for &c in chunks {
       let lane = u64::from_le_bytes(c);
-      h ^= lane.wrapping_mul(PRIME_2).rotate_left(31).wrapping_mul(PRIME_1);
-      h = h.rotate_left(27).wrapping_mul(PRIME_1).wrapping_add(PRIME_3);
+      h ^= lane
+         .wrapping_mul(PRIME_2)
+         .rotate_left(31)
+         .wrapping_mul(PRIME_1);
+      h = h
+         .rotate_left(27)
+         .wrapping_mul(PRIME_1)
+         .wrapping_add(PRIME_3);
    }
    let mut tail = 0u64;
    for (i, &b) in rem.iter().enumerate() {
       tail |= (b as u64) << (i * 8);
    }
-   h ^= tail.wrapping_mul(PRIME_1).rotate_left(23).wrapping_mul(PRIME_2);
+   h ^= tail
+      .wrapping_mul(PRIME_1)
+      .rotate_left(23)
+      .wrapping_mul(PRIME_2);
    fmix64(h)
 }
 

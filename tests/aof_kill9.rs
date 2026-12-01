@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 struct Server(Child, u16);
 
 fn start(dir: &Path, fsync: &str) -> Server {
-   let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+   let port = std::net::TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
    for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {
       cmd.env_remove(name);
@@ -49,7 +53,9 @@ struct Client(BufReader<TcpStream>);
 impl Client {
    fn new(port: u16) -> Self {
       let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-      stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+      stream
+         .set_read_timeout(Some(Duration::from_secs(20)))
+         .unwrap();
       Self(BufReader::new(stream))
    }
 
@@ -66,7 +72,9 @@ impl Client {
    }
 
    fn run(&mut self, parts: &[&str]) -> String {
-      self.pipeline(&[parts.iter().map(|p| p.to_string()).collect()]).remove(0)
+      self
+         .pipeline(&[parts.iter().map(|p| p.to_string()).collect()])
+         .remove(0)
    }
 
    fn reply(&mut self) -> String {
@@ -132,13 +140,39 @@ fn survives(fsync: &str, dir: PathBuf) {
                   let mut push = |parts: &[String]| commands.push(parts.to_vec());
                   for i in 0..20 {
                      let n = batch * 20 + i;
-                     push(&["HSET".into(), format!("h{t}"), format!("f{n}"), format!("v{n}")]);
+                     push(&[
+                        "HSET".into(),
+                        format!("h{t}"),
+                        format!("f{n}"),
+                        format!("v{n}"),
+                     ]);
                      push(&["RPUSH".into(), format!("l{t}"), format!("e{n}")]);
-                     push(&["ZADD".into(), format!("z{t}"), format!("{n}"), format!("m{n}")]);
-                     push(&["XADD".into(), format!("x{t}"), format!("{}-0", n + 1), "f".into(), format!("{n}")]);
-                     push(&["JSON.SET".into(), format!("j{t}"), format!("$.k{n}"), format!("{n}")]);
+                     push(&[
+                        "ZADD".into(),
+                        format!("z{t}"),
+                        format!("{n}"),
+                        format!("m{n}"),
+                     ]);
+                     push(&[
+                        "XADD".into(),
+                        format!("x{t}"),
+                        format!("{}-0", n + 1),
+                        "f".into(),
+                        format!("{n}"),
+                     ]);
+                     push(&[
+                        "JSON.SET".into(),
+                        format!("j{t}"),
+                        format!("$.k{n}"),
+                        format!("{n}"),
+                     ]);
                      push(&["SET".into(), format!("s{t}"), format!("{n}")]);
-                     push(&["HSET".into(), format!("gone{t}"), format!("f{n}"), "x".into()]);
+                     push(&[
+                        "HSET".into(),
+                        format!("gone{t}"),
+                        format!("f{n}"),
+                        "x".into(),
+                     ]);
                   }
                   push(&["DEL".into(), format!("gone{t}")]);
                   let replies = client.pipeline(&commands);
@@ -161,13 +195,19 @@ fn survives(fsync: &str, dir: PathBuf) {
 
 #[test]
 fn acknowledged_writes_survive_kill_9_with_always() {
-   survives("always", std::env::temp_dir().join(format!("fyro-kill9-always-{}", std::process::id())));
+   survives(
+      "always",
+      std::env::temp_dir().join(format!("fyro-kill9-always-{}", std::process::id())),
+   );
 }
 
 /// The kernel keeps written pages when only the process dies.
 #[test]
 fn acknowledged_writes_survive_a_process_crash_with_everysec() {
-   survives("everysec", std::env::temp_dir().join(format!("fyro-kill9-sec-{}", std::process::id())));
+   survives(
+      "everysec",
+      std::env::temp_dir().join(format!("fyro-kill9-sec-{}", std::process::id())),
+   );
 }
 
 #[test]
@@ -214,7 +254,11 @@ fn every_kind_of_write_is_logged() {
    let server = start(&dir, "everysec");
    let mut c = Client::new(server.1);
    for (case, want) in cases.iter().zip(want) {
-      assert_eq!(c.pipeline(&[words(case.rsplit('|').next().unwrap())]), want, "{case}");
+      assert_eq!(
+         c.pipeline(&[words(case.rsplit('|').next().unwrap())]),
+         want,
+         "{case}"
+      );
    }
    drop(server);
    let _ = std::fs::remove_dir_all(&dir);
@@ -227,7 +271,16 @@ fn keys_replayed_with_a_deadline_still_expire_on_their_own() {
    std::fs::create_dir_all(&dir).unwrap();
    let mut server = start(&dir, "everysec");
    let set: Vec<Vec<String>> = (0..20)
-      .map(|i| ["SET".into(), format!("k{i}"), "v".into(), "PX".into(), "3000".into()].to_vec())
+      .map(|i| {
+         [
+            "SET".into(),
+            format!("k{i}"),
+            "v".into(),
+            "PX".into(),
+            "3000".into(),
+         ]
+         .to_vec()
+      })
       .collect();
    Client::new(server.1).pipeline(&set);
    server.0.kill().unwrap();
@@ -237,7 +290,10 @@ fn keys_replayed_with_a_deadline_still_expire_on_their_own() {
    let deadline = Instant::now() + Duration::from_secs(30);
    // DBSIZE does not touch the keys, so only active expiry can remove them.
    while c.run(&["DBSIZE"]) != "0" {
-      assert!(Instant::now() < deadline, "expired keys stay in memory after a restart");
+      assert!(
+         Instant::now() < deadline,
+         "expired keys stay in memory after a restart"
+      );
       std::thread::sleep(Duration::from_millis(100));
    }
    drop(server);

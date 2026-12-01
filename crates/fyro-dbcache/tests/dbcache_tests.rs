@@ -210,7 +210,6 @@ fn test_cache_storage_and_table_invalidation() {
       .expect("must be cached");
    assert_eq!(cached.rows.len(), 1);
 
-   // Invalidation on write
    let write = parse_sql("UPDATE accounts SET balance = 0 WHERE id = 10;");
    let evicted = manager.invalidate_tables(&write.tables);
    assert_eq!(evicted, 1);
@@ -946,8 +945,6 @@ fn test_bus_propagates_invalidations_between_managers() {
    drop((bus_a, bus_b));
 }
 
-// ── ParsedQueryCache deep tests ───────────────────────────────────────────────
-
 #[test]
 fn test_parse_cache_same_arc_on_repeated_calls() {
    let cache = ParsedQueryCache::default();
@@ -1034,8 +1031,6 @@ fn test_analyze_bound_different_params_produce_different_fingerprints() {
    let (_, fp99) = manager.analyze_bound(sql, &[p99], &[]);
    assert_ne!(fp42, fp99);
 }
-
-// ── Encoded cache deep tests ──────────────────────────────────────────────────
 
 #[test]
 fn test_get_encoded_returns_none_on_miss() {
@@ -1143,8 +1138,6 @@ fn test_encoded_cache_concurrent_readers() {
    }
 }
 
-// ── Cache invalidation deep tests ─────────────────────────────────────────────
-
 #[test]
 fn test_invalidate_single_table_leaves_others_intact() {
    let storage = Arc::new(MemoryStorage::default());
@@ -1217,8 +1210,6 @@ fn test_flush_all_clears_encoded_and_json_caches() {
    }
 }
 
-// ── Fingerprint correctness ───────────────────────────────────────────────────
-
 #[test]
 fn test_fingerprint_normalizes_whitespace() {
    // Normalizer collapses multiple spaces between tokens and lowercases keywords.
@@ -1261,8 +1252,6 @@ fn test_parameterized_fingerprint_stable_across_calls() {
    let fp2 = compute_fingerprint_with_params(&parsed.normalized, std::slice::from_ref(&param), &[]);
    assert_eq!(fp1, fp2);
 }
-
-// ── analyze() hot-path throughput ────────────────────────────────────────────
 
 #[test]
 fn test_analyze_cache_hot_path_completes_quickly() {
@@ -1313,8 +1302,6 @@ fn test_encoded_cache_hot_path_completes_quickly() {
       elapsed.as_millis()
    );
 }
-
-// ── Utility ───────────────────────────────────────────────────────────────────
 
 fn make_one_row_result() -> DbResultSet {
    DbResultSet {
