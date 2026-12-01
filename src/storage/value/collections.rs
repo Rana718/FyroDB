@@ -4,8 +4,10 @@ use super::table::{Table, random_below, shuffle_front};
 use foldhash::HashMap;
 
 pub(crate) const COMPACT_THRESHOLD: usize = 128;
-/// Past this a sorted insert moves more memory than a hash insert costs.
+/// Past this an out-of-order sorted insert moves more memory than a hash insert costs.
 const INTSET_MAX_ENTRIES: usize = 2048;
+/// Ascending appends do not shift; keep the compact i64 array up to this limit.
+const INTSET_APPEND_MAX_ENTRIES: usize = 65_536;
 
 #[cfg(test)]
 mod allocation_tests {
@@ -30,6 +32,39 @@ mod allocation_tests {
          assert_eq!(hash.len(), fields + 1);
          assert_eq!(hash.get("field:1").unwrap().as_bytes(), &[b'a'; 256]);
       }
+   }
+
+   #[test]
+   fn intset_conversion_at_both_limits_and_non_int() {
+      let mut asc = SetInner::new();
+      for i in 0..INTSET_APPEND_MAX_ENTRIES {
+         assert!(asc.insert(i.to_string()));
+      }
+      assert!(matches!(asc, SetInner::Integers(_)));
+      // Duplicate out-of-order member must not trigger promotion.
+      assert!(!asc.insert("42".into()));
+      assert!(matches!(asc, SetInner::Integers(_)));
+      assert!(asc.insert(INTSET_APPEND_MAX_ENTRIES.to_string()));
+      assert!(matches!(asc, SetInner::Full(_)));
+      assert_eq!(asc.len(), INTSET_APPEND_MAX_ENTRIES + 1);
+
+      let mut ooo = SetInner::new();
+      for i in 0..INTSET_MAX_ENTRIES {
+         assert!(ooo.insert(i.to_string()));
+      }
+      assert!(matches!(ooo, SetInner::Integers(_)));
+      assert!(ooo.insert("-1".into()));
+      assert!(matches!(ooo, SetInner::Full(_)));
+      assert_eq!(ooo.len(), INTSET_MAX_ENTRIES + 1);
+
+      let mut non_int = SetInner::new();
+      for i in 0..COMPACT_THRESHOLD {
+         assert!(non_int.insert(i.to_string()));
+      }
+      assert!(matches!(non_int, SetInner::Integers(_)));
+      assert!(non_int.insert("alpha".into()));
+      assert!(matches!(non_int, SetInner::Full(_)));
+      assert_eq!(non_int.len(), COMPACT_THRESHOLD + 1);
    }
 }
 
@@ -589,25 +624,33 @@ impl SetInner {
                if let Some(&last) = v.last() {
                   if n > last {
                      v.push(n);
-                     if v.len() > INTSET_MAX_ENTRIES {
-                        self.promote_integers();
+                     if v.len() > INTSET_APPEND_MAX_ENTRIES {
+                        self.promote_integers_with(None);
                      }
                      return true;
                   }
                   if n == last {
                      return false;
                   }
+               } else {
+                  v.push(n);
+                  return true;
                }
                match v.binary_search(&n) {
                   Ok(_) => false,
                   Err(pos) => {
-                     v.insert(pos, n);
-                     if v.len() > INTSET_MAX_ENTRIES {
-                        self.promote_integers();
+                     if v.len() >= INTSET_MAX_ENTRIES {
+                        // Promote directly to avoid shifting a large sorted vec before hashing.
+                        self.promote_integers_with(Some(SmallStr::from_int(n)));
+                        return true;
                      }
+                     v.insert(pos, n);
                      true
                   }
                }
+            } else if v.len() >= COMPACT_THRESHOLD {
+               self.promote_integers_with(Some(member));
+               true
             } else {
                let mut strings = Vec::with_capacity(v.len() + 1);
                strings.extend(v.drain(..).map(SmallStr::from_int));
@@ -792,9 +835,15 @@ impl SetInner {
       }
    }
 
-   fn promote_integers(&mut self) {
+   fn promote_integers_with(&mut self, extra: Option<SmallStr>) {
       if let Self::Integers(v) = self {
-         let set = v.drain(..).map(|n| (SmallStr::from_int(n), ())).collect();
+         let mut set = Table::with_capacity(v.len() + usize::from(extra.is_some()));
+         for n in v.drain(..) {
+            set.insert_unique(SmallStr::from_int(n), ());
+         }
+         if let Some(member) = extra {
+            set.insert(member, ());
+         }
          *self = Self::Full(Box::new(set));
       }
    }

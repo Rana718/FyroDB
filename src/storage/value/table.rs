@@ -122,6 +122,18 @@ impl<V> Table<V> {
       None
    }
 
+   /// Inserts a key known not to be present yet.
+   pub fn insert_unique(&mut self, key: SmallStr, value: V) {
+      if self.raw.len() == self.raw.capacity() {
+         self.epoch = next_epoch();
+      }
+      let hasher = &self.hasher;
+      let h = hash(hasher, key.as_bytes());
+      self
+         .raw
+         .insert_unique(h, (key, value), |(k, _)| hash(hasher, k.as_bytes()));
+   }
+
    /// The value of `key`, or the slot made by `make` and `true`.
    pub fn get_or_insert_with(&mut self, key: &str, make: impl FnOnce() -> V) -> (&mut V, bool) {
       if self.raw.len() == self.raw.capacity() {
