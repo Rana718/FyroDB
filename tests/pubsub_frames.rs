@@ -1,4 +1,6 @@
-use fyro_db::pubsub::{PubSub, SubSlot, WorkerNotifier, frame::encode_batch};
+use fyro_db::pubsub::{PubSub, frame::encode_batch};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use fyro_db::pubsub::{SubSlot, WorkerNotifier};
 use std::sync::Arc;
 
 fn expected(channel: &str, messages: &[&str]) -> Vec<u8> {

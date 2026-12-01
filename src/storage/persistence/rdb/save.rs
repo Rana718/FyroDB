@@ -1,7 +1,7 @@
 use super::*;
 
 fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<()> {
-   let ttl_ms = val.expires_ms;
+   let ttl_ms = val.expires_ms().unwrap_or(0);
    let write_head = |w: &mut W, ty: u8| -> io::Result<()> {
       let mut head_buf = [0u8; 13];
       head_buf[0] = ty;
@@ -164,7 +164,7 @@ pub fn encode_single_value(value: &StoreValue) -> io::Result<Vec<u8>> {
       FyroDB::Json(json) => Vec::with_capacity(13 + json.len()),
       _ => Vec::new(),
    };
-   write_u64(&mut out, value.expires_ms)?;
+   write_u64(&mut out, value.expires_ms().unwrap_or(0))?;
    match &value.value {
       FyroDB::String(s) => {
          write_u8(&mut out, TYPE_STRING)?;

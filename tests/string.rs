@@ -19,12 +19,25 @@ fn get_missing_key_returns_none() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn get_expired_key_returns_none_and_removes() {
    let s = store();
    set_expired(&s, "k", "v");
    std::thread::sleep(std::time::Duration::from_millis(5));
    assert_eq!(s.get("k"), None);
    assert_eq!(s.dbsize(), 0);
+}
+
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn get_deadline_key_when_expiration_disabled() {
+   let s = store();
+   set_expired(&s, "k", "v");
+
+   assert_eq!(s.get("k"), Some("v".into()));
+   assert!(s.exists("k"));
+   assert_eq!(s.dbsize(), 1);
+   assert_eq!(s.ttl("k"), None);
 }
 
 #[test]

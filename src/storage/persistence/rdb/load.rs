@@ -73,6 +73,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
       }
 
       let ttl_ms = read_u64(&mut r)?;
+      reject_unsupported_expiration(ttl_ms)?;
       let key = read_string_bounded(&mut r)?;
 
       if ttl_ms != 0 && ttl_ms <= now {
@@ -122,10 +123,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
       let store_value = match type_byte {
          TYPE_STRING => {
             let val = read_bytes_bounded(&mut r)?;
-            StoreValue {
-               value: FyroDB::String(SmallStr::from_bytes(val)),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::String(SmallStr::from_bytes(val)), ttl_ms)
          }
          TYPE_HASH => {
             let n = read_u32(&mut r)? as usize;
@@ -144,10 +142,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
                   SmallStr::from_bytes(val),
                );
             }
-            StoreValue {
-               value: FyroDB::Hash(Box::new(HashInner::Full(Box::new(h)))),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::Hash(Box::new(HashInner::Full(Box::new(h)))), ttl_ms)
          }
          TYPE_LIST => {
             let n = read_u32(&mut r)? as usize;
@@ -161,10 +156,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
             for _ in 0..n {
                l.push_back(&read_string_bounded(&mut r)?);
             }
-            StoreValue {
-               value: FyroDB::List(Box::new(l)),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::List(Box::new(l)), ttl_ms)
          }
          TYPE_SET => {
             let n = read_u32(&mut r)? as usize;
@@ -174,10 +166,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
                   "set size too large",
                ));
             }
-            StoreValue {
-               value: FyroDB::Set(Box::new(read_set_members(&mut r, n)?)),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::Set(Box::new(read_set_members(&mut r, n)?)), ttl_ms)
          }
          TYPE_ZSET => {
             let n = read_u32(&mut r)? as usize;
@@ -194,17 +183,11 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
                let score = f64::from_bits(score_bits);
                z.insert(score, member.as_str());
             }
-            StoreValue {
-               value: FyroDB::ZSet(Box::new(z)),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::ZSet(Box::new(z)), ttl_ms)
          }
          TYPE_JSON => {
             let json_str = read_string_bounded(&mut r)?;
-            StoreValue {
-               value: FyroDB::Json(json_str.into_boxed_str()),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::Json(json_str.into_boxed_str()), ttl_ms)
          }
          TYPE_STREAM | TYPE_STREAM2 => {
             let stream = if type_byte == TYPE_STREAM2 {
@@ -212,10 +195,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
             } else {
                read_stream_v1(&mut r, false)?
             };
-            StoreValue {
-               value: FyroDB::Stream(Box::new(stream)),
-               expires_ms: ttl_ms,
-            }
+            StoreValue::with_expiry(FyroDB::Stream(Box::new(stream)), ttl_ms)
          }
          _ => {
             return Err(io::Error::new(
@@ -225,7 +205,7 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
          }
       };
 
-      if store_value.expires_ms != 0 {
+      if store_value.expires_ms().is_some() {
          store.add_ttl();
       }
       store.data.insert(key, store_value);
@@ -233,6 +213,17 @@ fn load_with_policy(store: &Store, path: &str, strict: bool) -> io::Result<usize
    }
 
    Ok(count)
+}
+
+#[inline]
+fn reject_unsupported_expiration(deadline: u64) -> io::Result<()> {
+   if !cfg!(feature = "expiration") && deadline != 0 {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         "expiration is disabled",
+      ));
+   }
+   Ok(())
 }
 
 fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner> {
@@ -264,6 +255,7 @@ fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner
 pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
    let mut reader = std::io::Cursor::new(bytes);
    let expires_ms = read_u64(&mut reader)?;
+   reject_unsupported_expiration(expires_ms)?;
    let kind = read_u8(&mut reader)?;
    let value = match kind {
       TYPE_STRING => FyroDB::String(SmallStr::from_bytes(read_bytes_bounded(&mut reader)?)),
@@ -315,7 +307,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
          "trailing value bytes",
       ));
    }
-   Ok(StoreValue { value, expires_ms })
+   Ok(StoreValue::with_expiry(value, expires_ms))
 }
 
 #[cfg(test)]
@@ -324,6 +316,11 @@ mod tests {
 
    #[test]
    fn restore_set_members_from_arbitrary_order() {
+      let deadline = if cfg!(feature = "expiration") {
+         6789
+      } else {
+         0
+      };
       for (members, integers) in [
          (vec!["2", "-3", "2", "1"], true),
          (
@@ -335,14 +332,14 @@ mod tests {
          (vec![], true),
       ] {
          let mut frame = Vec::new();
-         write_u64(&mut frame, 6789).unwrap();
+         write_u64(&mut frame, deadline).unwrap();
          write_u8(&mut frame, TYPE_SET).unwrap();
          write_u32(&mut frame, members.len() as u32).unwrap();
          for member in &members {
             write_bytes(&mut frame, member.as_bytes()).unwrap();
          }
          let value = decode_single_value(&frame).unwrap();
-         assert_eq!(value.expires_ms, 6789);
+         assert_eq!(value.expires_ms(), (deadline != 0).then_some(deadline));
          let set = value.value.as_set().unwrap();
          assert_eq!(matches!(set, SetInner::Integers(_)), integers);
          assert_eq!(
@@ -355,5 +352,61 @@ mod tests {
          assert!(members.iter().all(|member| set.contains(member)));
          assert!(decode_single_value(&frame[..frame.len() - 1]).is_err());
       }
+   }
+
+   #[test]
+   fn single_value_expiration_feature() {
+      for deadline in [0, 1, u64::MAX] {
+         let frame = crate::storage::rdb::encode_string_value(b"value", deadline);
+         let result = decode_single_value(&frame);
+         if cfg!(feature = "expiration") || deadline == 0 {
+            let value = result.unwrap();
+            assert_eq!(value.expires_ms(), (deadline != 0).then_some(deadline));
+            assert_eq!(
+               crate::storage::rdb::encode_single_value(&value).unwrap(),
+               frame
+            );
+         } else {
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+         }
+      }
+   }
+
+   #[test]
+   fn snapshot_expiration_feature() {
+      let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("target")
+         .join(format!("rdb-expiration-feature-{}", std::process::id()));
+      for strict in [false, true] {
+         for deadline in [0, 1, u64::MAX] {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(MAGIC);
+            write_u8(&mut frame, VERSION).unwrap();
+            write_u8(&mut frame, TYPE_STRING).unwrap();
+            write_u64(&mut frame, deadline).unwrap();
+            write_bytes(&mut frame, b"key").unwrap();
+            write_bytes(&mut frame, b"new").unwrap();
+            write_u8(&mut frame, TYPE_EOF).unwrap();
+            fs::write(&path, frame).unwrap();
+            let store = Store::new();
+            store.set("key", StoreValue::string("old".to_owned()));
+            let result = load_with_policy(&store, path.to_str().unwrap(), strict);
+            if !cfg!(feature = "expiration") && deadline != 0 {
+               assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+               assert_eq!(store.get("key").as_deref(), Some("old"));
+            } else if deadline == 1 {
+               assert_eq!(result.unwrap(), 0);
+               assert_eq!(store.get("key").as_deref(), Some("old"));
+            } else {
+               assert_eq!(result.unwrap(), 1);
+               assert_eq!(store.get("key").as_deref(), Some("new"));
+               assert_eq!(
+                  store.data.get_ref("key").unwrap().expires_ms(),
+                  (deadline != 0).then_some(deadline)
+               );
+            }
+         }
+      }
+      fs::remove_file(path).unwrap();
    }
 }

@@ -52,8 +52,8 @@ use std::hash::{BuildHasher, Hasher};
 
 use shard::*;
 pub use shard::{
-   Entry, EntryReadGuard, FastSet, InsertFastResult, STATE_LOCK, STATE_MATCH_MASK, STATE_OCCUPIED,
-   STATE_SEQ_MASK, bump_seq, unlock_write,
+   Entry, EntryReadGuard, FastSet, InsertFastResult, STATE_HASH_OCCUPIED_MASK, STATE_LOCK,
+   STATE_MATCH_MASK, STATE_OCCUPIED, STATE_SEQ_MASK, bump_seq, unlock_write,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,7 +828,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          let e = unsafe { &*p };
          let state = e.state.load(Ordering::Relaxed);
          let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
-         if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED)) == expected && e.key.eq_str(key) {
+         if (state & STATE_HASH_OCCUPIED_MASK) == expected && e.key.eq_str(key) {
             let read = e.read()?;
             return Some(f(&read));
          }

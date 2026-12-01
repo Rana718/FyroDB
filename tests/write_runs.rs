@@ -6,6 +6,11 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "expiration")]
+const EXPIRE_REPLY: &[u8] = b":1\r\n";
+#[cfg(not(feature = "expiration"))]
+const EXPIRE_REPLY: &[u8] = b"-ERR expiration is disabled\r\n";
+
 fn spawn_server() -> u16 {
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let port = probe.local_addr().unwrap().port();
@@ -93,7 +98,22 @@ fn set_run_last_value_wins_all_ok() {
 
    // TTL is cleared by plain SET runs.
    s.write_all(&cmd(&["EXPIRE", "sk", "60"])).unwrap();
-   assert_eq!(read_reply(&mut r), b":1\r\n");
+   assert_eq!(read_reply(&mut r), EXPIRE_REPLY);
+   s.write_all(&cmd(&["TTL", "sk"])).unwrap();
+   let ttl = read_reply(&mut r);
+   #[cfg(feature = "expiration")]
+   {
+      assert_eq!(ttl[0], b':');
+      let secs: i64 = std::str::from_utf8(&ttl[1..])
+         .unwrap()
+         .trim()
+         .parse()
+         .unwrap();
+      assert!((55..=60).contains(&secs));
+   }
+   #[cfg(not(feature = "expiration"))]
+   assert_eq!(ttl, b":-1\r\n");
+
    let mut wire = Vec::new();
    wire.extend_from_slice(&cmd(&["SET", "sk", "fresh"]));
    wire.extend_from_slice(&cmd(&["SET", "sk", "fresh2"]));
@@ -102,6 +122,8 @@ fn set_run_last_value_wins_all_ok() {
    assert_eq!(read_reply(&mut r), b"+OK\r\n");
    s.write_all(&cmd(&["TTL", "sk"])).unwrap();
    assert_eq!(read_reply(&mut r), b":-1\r\n");
+   s.write_all(&cmd(&["GET", "sk"])).unwrap();
+   assert_eq!(read_reply(&mut r), b"$6\r\nfresh2\r\n");
 }
 
 #[test]

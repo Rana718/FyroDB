@@ -1,4 +1,5 @@
 use super::*;
+use std::num::NonZeroU64;
 
 pub(super) struct ClusterMetrics {
    pub(super) peers_total: AtomicUsize,
@@ -65,13 +66,13 @@ impl Store {
       loop {
          if let Some(value) = self.data.get_ref_bytes(key) {
             let mut encoded: Option<Vec<u8>> = None;
-            let mut expire_at_ms: Option<u64> = None;
+            let mut expire_at_ms: Option<NonZeroU64> = None;
             let live = !value.is_expired();
             if live {
                if aof.is_some() {
                   encoded = crate::storage::persistence::aof::encode_live(&value);
                }
-               expire_at_ms = Some(value.expires_ms).filter(|expiry| *expiry != 0);
+               expire_at_ms = value.expires_ms().and_then(NonZeroU64::new);
                if log.is_some() && encoded.is_none() {
                   encoded = crate::storage::rdb::encode_single_value(&value).ok();
                }
@@ -114,7 +115,7 @@ impl Store {
    fn mutation_record(
       key: &[u8],
       encoded: Option<Vec<u8>>,
-      expire_at_ms: Option<u64>,
+      expire_at_ms: Option<NonZeroU64>,
    ) -> crate::cluster::MutationRecord {
       let slot = crate::cluster::hash_slot(key);
       match encoded {
@@ -136,7 +137,7 @@ impl Store {
       self.cluster_state.topology()
    }
 
-   pub fn cluster_topology_arc(&self) -> std::sync::Arc<crate::cluster::Topology> {
+   pub fn cluster_topology_arc(&self) -> Arc<crate::cluster::Topology> {
       self.cluster_state.topology_arc()
    }
 
@@ -227,6 +228,9 @@ impl Store {
       if crate::cluster::hash_slot(record.key.as_slice()) != record.slot {
          return Err(crate::cluster::ApplyError::WrongSlot);
       }
+      if !cfg!(feature = "expiration") && record.expire_at_ms.is_some() {
+         return Err(crate::cluster::ApplyError::InvalidValue);
+      }
       match record.kind {
          crate::cluster::MutationKind::Replace => {
             let value = crate::storage::rdb::decode_single_value(&record.value)
@@ -234,14 +238,14 @@ impl Store {
             let old_has_ttl = self
                .data
                .get_ref(key)
-               .is_some_and(|old| old.expires_ms != 0);
+               .is_some_and(|old| old.expires_ms().is_some());
             if value.is_expired() {
                self.data.remove_no_clone(key);
                if old_has_ttl {
                   self.sub_ttl();
                }
             } else {
-               let new_has_ttl = value.expires_ms != 0;
+               let new_has_ttl = value.expires_ms().is_some();
                self.data.insert_str(key, value);
                self.adjust_replaced_ttl(old_has_ttl, new_has_ttl);
             }
@@ -249,17 +253,15 @@ impl Store {
          crate::cluster::MutationKind::Set => {
             let value = std::str::from_utf8(&record.value)
                .map_err(|_| crate::cluster::ApplyError::InvalidValue)?;
-            let expires_ms = record.expire_at_ms.unwrap_or(0);
-            let store_value = StoreValue {
-               value: crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new(
-                  value,
-               )),
-               expires_ms,
-            };
+            let expires_ms = record.expire_at_ms;
+            let store_value = StoreValue::with_expiry(
+               crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new(value)),
+               expires_ms.map_or(0, NonZeroU64::get),
+            );
             let old_has_ttl = self
                .data
                .get_ref(key)
-               .is_some_and(|old| old.expires_ms != 0);
+               .is_some_and(|old| old.expires_ms().is_some());
             if store_value.is_expired() {
                self.data.remove_no_clone(key);
                if old_has_ttl {
@@ -267,14 +269,14 @@ impl Store {
                }
             } else {
                self.data.set_str(key, store_value);
-               self.adjust_replaced_ttl(old_has_ttl, expires_ms != 0);
+               self.adjust_replaced_ttl(old_has_ttl, expires_ms.is_some());
             }
          }
          crate::cluster::MutationKind::Delete => {
             let old_has_ttl = self
                .data
                .get_ref(key)
-               .is_some_and(|old| old.expires_ms != 0);
+               .is_some_and(|old| old.expires_ms().is_some());
             self.data.remove_no_clone(key);
             if old_has_ttl {
                self.sub_ttl();
@@ -287,8 +289,8 @@ impl Store {
             let became_ttl = self
                .data
                .update_with(key, |value| {
-                  let persistent = value.expires_ms == 0;
-                  value.expires_ms = expires_ms;
+                  let persistent = value.expires_ms().is_none();
+                  value.set_expires_ms(expires_ms.get());
                   persistent
                })
                .unwrap_or(false);
@@ -358,7 +360,7 @@ impl Store {
                slot,
                key.as_bytes().to_vec(),
                encoded,
-               Some(value.expires_ms).filter(|expiry| *expiry != 0),
+               value.expires_ms().and_then(NonZeroU64::new),
             ));
          }
       });
@@ -374,7 +376,7 @@ impl Store {
          if crate::cluster::hash_slot(key.as_bytes()) != slot {
             return true;
          }
-         if value.expires_ms != 0 {
+         if value.expires_ms().is_some() {
             self.sub_ttl();
          }
          removed += 1;
@@ -454,7 +456,7 @@ impl Store {
          .min(shards)
          .max(1);
       let per = shards.div_ceil(threads);
-      let global_found = std::sync::atomic::AtomicUsize::new(0);
+      let global_found = AtomicUsize::new(0);
       let mut keys = std::thread::scope(|scope| {
          let mut handles = Vec::with_capacity(threads);
          for index in 0..threads {
@@ -584,5 +586,145 @@ impl Store {
 
    pub fn set_replica_installing(&self, installing: bool) {
       self.replica_installing.store(installing, Ordering::Release);
+   }
+}
+
+#[cfg(test)]
+mod expiration_tests {
+   use super::*;
+   #[cfg(not(feature = "expiration"))]
+   use crate::cluster::ApplyError;
+   use crate::cluster::{MutationKind, MutationRecord};
+
+   #[test]
+   fn slot_records_preserve_expiration_deadlines() {
+      let store = Store::new();
+      let persistent = "persistent{slot}";
+      let expiring = "expiring{slot}";
+      let slot = crate::cluster::hash_slot(persistent.as_bytes());
+      store.set(persistent, StoreValue::string("value".to_owned()));
+      if cfg!(feature = "expiration") {
+         let mut value = StoreValue::string("value".to_owned());
+         value.set_expires_ms(u64::MAX);
+         store.set(expiring, value);
+      }
+
+      let mut records = Vec::new();
+      store.for_each_slot_record(slot, |record| records.push(record));
+      assert_eq!(
+         records.len(),
+         if cfg!(feature = "expiration") { 2 } else { 1 }
+      );
+      for record in records {
+         let expected = if record.key == expiring.as_bytes() {
+            NonZeroU64::new(u64::MAX)
+         } else {
+            assert_eq!(record.key, persistent.as_bytes());
+            None
+         };
+         assert_eq!(record.expire_at_ms, expected);
+         let value = crate::storage::rdb::decode_single_value(&record.value).unwrap();
+         assert_eq!(value.expires_ms(), expected.map(NonZeroU64::get));
+      }
+   }
+
+   #[test]
+   #[cfg(not(feature = "expiration"))]
+   fn replica_rejects_deadlines_without_mutating_existing_values() {
+      let store = Store::new();
+      let key = b"key";
+      let mut record = MutationRecord {
+         offset: 1,
+         slot: crate::cluster::hash_slot(key),
+         kind: MutationKind::Set,
+         key: key.to_vec(),
+         value: b"old".to_vec(),
+         expire_at_ms: None,
+      };
+      store.apply_replica_mutation(&record).unwrap();
+      for deadline in [1, u64::MAX] {
+         for kind in [
+            MutationKind::Set,
+            MutationKind::Expire,
+            MutationKind::Replace,
+            MutationKind::Delete,
+         ] {
+            record.kind = kind;
+            record.value = if kind == MutationKind::Replace {
+               crate::storage::rdb::encode_string_value(b"new", 0)
+            } else {
+               b"new".to_vec()
+            };
+            record.expire_at_ms = NonZeroU64::new(deadline);
+            assert_eq!(
+               store.apply_replica_mutation(&record),
+               Err(ApplyError::InvalidValue)
+            );
+            assert_eq!(store.get("key").as_deref(), Some("old"));
+         }
+         record.kind = MutationKind::Replace;
+         record.expire_at_ms = None;
+         record.value = crate::storage::rdb::encode_string_value(b"new", deadline);
+         assert_eq!(
+            store.apply_replica_mutation(&record),
+            Err(ApplyError::InvalidValue)
+         );
+         assert_eq!(store.get("key").as_deref(), Some("old"));
+      }
+      record.value = crate::storage::rdb::encode_string_value(b"new", 0);
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key").as_deref(), Some("new"));
+      record.kind = MutationKind::Expire;
+      assert_eq!(
+         store.apply_replica_mutation(&record),
+         Err(ApplyError::InvalidValue)
+      );
+      record.kind = MutationKind::Delete;
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key"), None);
+   }
+
+   #[test]
+   #[cfg(feature = "expiration")]
+   fn replica_applies_expiring_values_when_enabled() {
+      let store = Store::new();
+      let key = b"key";
+      let mut record = MutationRecord {
+         offset: 1,
+         slot: crate::cluster::hash_slot(key),
+         kind: MutationKind::Set,
+         key: key.to_vec(),
+         value: b"one".to_vec(),
+         expire_at_ms: NonZeroU64::new(u64::MAX),
+      };
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key").as_deref(), Some("one"));
+      assert_eq!(store.ttl_live(), 1);
+
+      record.kind = MutationKind::Replace;
+      record.value = crate::storage::rdb::encode_string_value(b"two", u64::MAX);
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key").as_deref(), Some("two"));
+      assert_eq!(store.ttl_live(), 1);
+
+      record.kind = MutationKind::Set;
+      record.expire_at_ms = NonZeroU64::new(1);
+      record.value = b"expired".to_vec();
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key"), None);
+      assert_eq!(store.ttl_live(), 0);
+
+      record.expire_at_ms = None;
+      record.value = b"three".to_vec();
+      store.apply_replica_mutation(&record).unwrap();
+      record.kind = MutationKind::Expire;
+      record.expire_at_ms = NonZeroU64::new(u64::MAX);
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.get("key").as_deref(), Some("three"));
+      assert_eq!(store.ttl_live(), 1);
+      record.kind = MutationKind::Delete;
+      record.expire_at_ms = None;
+      store.apply_replica_mutation(&record).unwrap();
+      assert_eq!(store.ttl_live(), 0);
    }
 }

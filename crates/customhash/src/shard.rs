@@ -489,8 +489,7 @@ impl<V> TaggedSlot<V> {
             };
             let e = unsafe { &*p };
             let state = e.state.load(Ordering::Relaxed);
-            if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED))
-               == (expected_hash | STATE_OCCUPIED)
+            if (state & STATE_HASH_OCCUPIED_MASK) == (expected_hash | STATE_OCCUPIED)
                && e.key.eq_str(key)
             {
                return p;
@@ -525,8 +524,7 @@ impl<V> TaggedSlot<V> {
             };
             let e = unsafe { &*p };
             let state = e.state.load(Ordering::Relaxed);
-            if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED))
-               == (expected_hash | STATE_OCCUPIED)
+            if (state & STATE_HASH_OCCUPIED_MASK) == (expected_hash | STATE_OCCUPIED)
                && e.key.eq_bytes(key)
             {
                return p;
@@ -1888,8 +1886,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       let new_slots = new_table.slots;
       let new_mask = new_table.mask;
 
+      #[cfg(target_arch = "x86_64")]
       const PREFETCH_AHEAD: usize = 16;
       for idx in 0..old_cap {
+         #[cfg(target_arch = "x86_64")]
          if idx + PREFETCH_AHEAD < old_cap {
             let next_word = unsafe {
                (*old_slots.add(idx + PREFETCH_AHEAD))
@@ -1898,7 +1898,6 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             } as usize;
             if next_word != 0 {
                let next_p = TaggedSlot::<V>::decode(next_word);
-               #[cfg(target_arch = "x86_64")]
                unsafe {
                   std::arch::x86_64::_mm_prefetch(
                      next_p as *const i8,
@@ -1985,7 +1984,6 @@ unsafe impl<V: Send> Send for Shard<V> {}
 
 #[cfg(test)]
 mod tests {
-
    #[test]
    fn packed_layout_publishes_the_slot_address_and_mask_together() {
       for capacity in [8, 16, 32, 1024, 32768] {

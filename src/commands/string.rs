@@ -1,6 +1,8 @@
+#[cfg(feature = "expiration")]
+use crate::storage::value::{expiry_from_ms, expiry_from_secs};
 use crate::storage::{
    store::Store,
-   value::{SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
+   value::{SmallStr, StoreValue},
 };
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
@@ -10,7 +12,10 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "set");
    };
 
+   #[cfg(feature = "expiration")]
    let mut expires_ms: u64 = 0;
+   #[cfg(not(feature = "expiration"))]
+   let expires_ms: u64 = 0;
    let mut nx = false;
    let mut xx = false;
    let mut get = false;
@@ -19,25 +24,35 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    while i < rest.len() {
       let opt = rest[i].as_bytes();
       if opt.eq_ignore_ascii_case(b"EX") {
-         i += 1;
-         let s = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if s == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
+         #[cfg(not(feature = "expiration"))]
+         return resp::write_err(out, "expiration is disabled");
+         #[cfg(feature = "expiration")]
+         {
+            i += 1;
+            let s = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
+            if s == 0 {
+               return resp::write_err(out, "invalid expire time in 'set' command");
+            }
+            let Some(exp) = expiry_from_secs(s) else {
+               return resp::write_err(out, "invalid expire time in 'set' command");
+            };
+            expires_ms = exp;
          }
-         let Some(exp) = expiry_from_secs(s) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         };
-         expires_ms = exp;
       } else if opt.eq_ignore_ascii_case(b"PX") {
-         i += 1;
-         let ms = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if ms == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
+         #[cfg(not(feature = "expiration"))]
+         return resp::write_err(out, "expiration is disabled");
+         #[cfg(feature = "expiration")]
+         {
+            i += 1;
+            let ms = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
+            if ms == 0 {
+               return resp::write_err(out, "invalid expire time in 'set' command");
+            }
+            let Some(exp) = expiry_from_ms(ms) else {
+               return resp::write_err(out, "invalid expire time in 'set' command");
+            };
+            expires_ms = exp;
          }
-         let Some(exp) = expiry_from_ms(ms) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         };
-         expires_ms = exp;
       } else if opt.eq_ignore_ascii_case(b"NX") {
          nx = true;
       } else if opt.eq_ignore_ascii_case(b"XX") {
@@ -56,6 +71,9 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       // key is absent, which falls to the insert path below.
       let result = store.data.update_with(key, |current| {
          let key_exists = !current.is_expired();
+         if xx && !key_exists {
+            return (false, None);
+         }
          let old_val = if key_exists && get {
             current.value.as_string().cloned()
          } else {
@@ -65,12 +83,9 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          if nx && key_exists {
             return (false, if get { old_val } else { None });
          }
-         if xx && !key_exists {
-            return (false, None);
-         }
 
          current.value = crate::storage::value::FyroDB::String(SmallStr::new(value));
-         current.expires_ms = expires_ms;
+         current.set_expires_ms(expires_ms);
          (true, old_val)
       });
 
@@ -93,10 +108,10 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             }
             store.data.insert_str(
                key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+               StoreValue::with_expiry(
+                  crate::storage::value::FyroDB::String(SmallStr::new(value)),
                   expires_ms,
-               },
+               ),
             );
             if get {
                resp::write_nil(out);
@@ -121,6 +136,7 @@ pub fn setnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+#[cfg(feature = "expiration")]
 #[inline]
 fn set_with_expiry(
    store: &Store,
@@ -141,28 +157,42 @@ fn set_with_expiry(
       };
       return resp::write_err(out, err_msg);
    };
-   let sv = StoreValue {
-      value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+   let sv = StoreValue::with_expiry(
+      crate::storage::value::FyroDB::String(SmallStr::new(value)),
       expires_ms,
-   };
+   );
    match store.try_set_value(key, sv) {
       Ok(_) => resp::write_ok(out),
       Err(e) => resp::write_err(out, &e.to_string()),
    }
 }
 
-pub fn setex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+pub fn setex(parts: &[&str], _store: &Store, out: &mut Vec<u8>) {
+   #[cfg(not(feature = "expiration"))]
+   match parts {
+      [_, _, _, _] => resp::write_err(out, "expiration is disabled"),
+      _ => resp::write_wrong_args(out, "setex"),
+   }
+
+   #[cfg(feature = "expiration")]
    match parts {
       [_, key, secs, value] => {
-         set_with_expiry(store, out, "setex", key, secs, value, expiry_from_secs)
+         set_with_expiry(_store, out, "setex", key, secs, value, expiry_from_secs)
       }
       _ => resp::write_wrong_args(out, "setex"),
    }
 }
 
-pub fn psetex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+pub fn psetex(parts: &[&str], _store: &Store, out: &mut Vec<u8>) {
+   #[cfg(not(feature = "expiration"))]
    match parts {
-      [_, key, ms, value] => set_with_expiry(store, out, "psetex", key, ms, value, expiry_from_ms),
+      [_, _, _, _] => resp::write_err(out, "expiration is disabled"),
+      _ => resp::write_wrong_args(out, "psetex"),
+   }
+
+   #[cfg(feature = "expiration")]
+   match parts {
+      [_, key, ms, value] => set_with_expiry(_store, out, "psetex", key, ms, value, expiry_from_ms),
       _ => resp::write_wrong_args(out, "psetex"),
    }
 }
@@ -211,24 +241,40 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let expires_ms: u64 = match rest {
       [opt] if opt.eq_ignore_ascii_case("PERSIST") => 0,
       [opt, secs] if opt.eq_ignore_ascii_case("EX") => {
-         let s = parse_int!(out, secs, u64);
-         if s == 0 {
-            return resp::write_err(out, "invalid expire time in 'getex' command");
+         #[cfg(not(feature = "expiration"))]
+         {
+            let _ = secs;
+            return resp::write_err(out, "expiration is disabled");
          }
-         let Some(exp) = expiry_from_secs(s) else {
-            return resp::write_err(out, "invalid expire time in 'getex' command");
-         };
-         exp
+         #[cfg(feature = "expiration")]
+         {
+            let s = parse_int!(out, secs, u64);
+            if s == 0 {
+               return resp::write_err(out, "invalid expire time in 'getex' command");
+            }
+            let Some(exp) = expiry_from_secs(s) else {
+               return resp::write_err(out, "invalid expire time in 'getex' command");
+            };
+            exp
+         }
       }
       [opt, ms] if opt.eq_ignore_ascii_case("PX") => {
-         let m = parse_int!(out, ms, u64);
-         if m == 0 {
-            return resp::write_err(out, "invalid expire time in 'getex' command");
+         #[cfg(not(feature = "expiration"))]
+         {
+            let _ = ms;
+            return resp::write_err(out, "expiration is disabled");
          }
-         let Some(exp) = expiry_from_ms(m) else {
-            return resp::write_err(out, "invalid expire time in 'getex' command");
-         };
-         exp
+         #[cfg(feature = "expiration")]
+         {
+            let m = parse_int!(out, ms, u64);
+            if m == 0 {
+               return resp::write_err(out, "invalid expire time in 'getex' command");
+            }
+            let Some(exp) = expiry_from_ms(m) else {
+               return resp::write_err(out, "invalid expire time in 'getex' command");
+            };
+            exp
+         }
       }
       _ => {
          resp::write_err(out, "syntax error");
@@ -261,12 +307,8 @@ pub fn msetnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          let mut failed_idx = None;
 
          for (i, &[key, val]) in pairs.iter().enumerate() {
-            let store_val = StoreValue {
-               value: crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new(
-                  val,
-               )),
-               expires_ms: 0,
-            };
+            let store_val =
+               StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(val)));
             if !store.data.insert_if_absent_str(key, store_val) {
                failed_idx = Some(i);
                break;
@@ -420,5 +462,55 @@ pub fn lcs(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          Ok(s) => resp::write_bulk_bytes(out, &s),
          Err(e) => resp::write_store_err(out, e),
       }
+   }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+   use super::*;
+
+   #[cfg(not(feature = "expiration"))]
+   #[test]
+   fn disabled_expiry_is_rejected_without_changing_values() {
+      let store = Store::with_config(2, usize::MAX);
+      store.set_string("key", "old", 0);
+      let cases: &[(fn(&[&str], &Store, &mut Vec<u8>), &[&str])] = &[
+         (set, &["SET", "key", "new", "EX", "1"]),
+         (set, &["SET", "key", "new", "XX", "GET", "px", "1"]),
+         (set, &["SET", "missing", "new", "NX", "EX", "1"]),
+         (setex, &["SETEX", "key", "1", "new"]),
+         (psetex, &["PSETEX", "missing", "1", "new"]),
+         (getex, &["GETEX", "key", "EX", "1"]),
+         (getex, &["GETEX", "missing", "PX", "1"]),
+      ];
+      for (command, parts) in cases {
+         let mut out = Vec::new();
+         command(parts, &store, &mut out);
+         assert_eq!(out, b"-ERR expiration is disabled\r\n", "{parts:?}");
+         assert_eq!(store.get("key").as_deref(), Some("old"));
+         assert_eq!(store.get("missing"), None);
+      }
+
+      let mut out = Vec::new();
+      getex(&["GETEX", "key", "PERSIST"], &store, &mut out);
+      assert_eq!(out, b"$3\r\nold\r\n");
+      out.clear();
+      set(&["SET", "key", "new", "XX"], &store, &mut out);
+      assert_eq!(out, b"+OK\r\n");
+      assert_eq!(store.get("key").as_deref(), Some("new"));
+   }
+
+   #[cfg(feature = "expiration")]
+   #[test]
+   fn enabled_expiry_is_retained_and_plain_set_clears_it() {
+      let store = Store::with_config(2, usize::MAX);
+      let mut out = Vec::new();
+      set(&["SET", "key", "value", "EX", "60", "NX"], &store, &mut out);
+      assert_eq!(out, b"+OK\r\n");
+      assert!(store.data.get_ref("key").unwrap().expires_ms().is_some());
+      out.clear();
+      set(&["SET", "key", "new", "XX"], &store, &mut out);
+      assert_eq!(out, b"+OK\r\n");
+      assert_eq!(store.data.get_ref("key").unwrap().expires_ms(), None);
    }
 }

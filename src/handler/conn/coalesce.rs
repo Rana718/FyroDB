@@ -15,14 +15,23 @@ pub(super) enum PairOutcome {
 /// `SET k v` + `EXPIRE k t` pair?
 #[inline(always)]
 pub(super) fn is_set_expire_pair(conn: &Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
-   if raw.len() != 3 {
-      return false;
+   #[cfg(not(feature = "expiration"))]
+   {
+      let _ = (conn, raw);
+      false
    }
-   const EXPIRE_PREFIX: &[u8] = b"*3\r\n$6\r\n";
-   conn
-      .parser
-      .peek_remaining(EXPIRE_PREFIX.len())
-      .starts_with(EXPIRE_PREFIX)
+
+   #[cfg(feature = "expiration")]
+   {
+      if raw.len() != 3 {
+         return false;
+      }
+      const EXPIRE_PREFIX: &[u8] = b"*3\r\n$6\r\n";
+      conn
+         .parser
+         .peek_remaining(EXPIRE_PREFIX.len())
+         .starts_with(EXPIRE_PREFIX)
+   }
 }
 
 /// Plain `EXPIRE` seconds: ASCII digits only, without overflow. Anything else

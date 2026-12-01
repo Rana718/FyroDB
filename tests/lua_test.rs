@@ -269,10 +269,11 @@ fn test_lua_nested_eval_rejected() {
 }
 
 #[test]
-fn test_lua_rate_limiter_and_conditional_cas() {
+#[cfg(feature = "expiration")]
+fn test_lua_rate_limiter_with_expiration() {
    let store = Arc::new(Store::new());
 
-   // 1. Rate limiter pattern: INCR + EXPIRE on first hit
+   // Rate limiter pattern: INCR + EXPIRE on first hit
    let rate_limiter = r#"
       local current = redis.call('INCR', KEYS[1])
       if current == 1 then
@@ -281,16 +282,48 @@ fn test_lua_rate_limiter_and_conditional_cas() {
       return current
    "#;
 
-   assert_eq!(
-      run_cmd(&store, &["EVAL", rate_limiter, "1", "rate:user_123", "60"]),
-      ":1\r\n"
-   );
+   let first_hit = run_cmd(&store, &["EVAL", rate_limiter, "1", "rate:user_123", "60"]);
+   assert_eq!(first_hit, ":1\r\n");
+   let ttl = run_cmd(&store, &["TTL", "rate:user_123"]);
+   let ttl_secs: i64 = ttl
+      .trim_start_matches(':')
+      .trim_end_matches("\r\n")
+      .parse()
+      .expect("TTL should return an integer");
+   assert!((1..=60).contains(&ttl_secs));
+
    assert_eq!(
       run_cmd(&store, &["EVAL", rate_limiter, "1", "rate:user_123", "60"]),
       ":2\r\n"
    );
+}
 
-   // 2. Compare-and-swap pattern (CAS)
+#[test]
+#[cfg(not(feature = "expiration"))]
+fn test_lua_rate_limiter_reports_disabled_expiration() {
+   let store = Arc::new(Store::new());
+
+   let rate_limiter = r#"
+      local current = redis.call('INCR', KEYS[1])
+      if current == 1 then
+         redis.call('EXPIRE', KEYS[1], ARGV[1])
+      end
+      return current
+   "#;
+
+   let response = run_cmd(&store, &["EVAL", rate_limiter, "1", "rate:user_123", "60"]);
+   assert!(
+      response.contains("ERR expiration is disabled"),
+      "{response}"
+   );
+   assert_eq!(run_cmd(&store, &["GET", "rate:user_123"]), "$1\r\n1\r\n");
+}
+
+#[test]
+fn test_lua_conditional_cas() {
+   let store = Arc::new(Store::new());
+
+   // Compare-and-swap pattern (CAS)
    let cas = r#"
       local old = redis.call('GET', KEYS[1])
       if old == ARGV[1] then

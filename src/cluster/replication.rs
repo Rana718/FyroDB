@@ -2,6 +2,7 @@ use super::Slot;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,11 +21,16 @@ pub struct MutationRecord {
    pub kind: MutationKind,
    pub key: Vec<u8>,
    pub value: Vec<u8>,
-   pub expire_at_ms: Option<u64>,
+   pub expire_at_ms: Option<NonZeroU64>,
 }
 
 impl MutationRecord {
-   pub fn replace(slot: Slot, key: Vec<u8>, value: Vec<u8>, expire_at_ms: Option<u64>) -> Self {
+   pub fn replace(
+      slot: Slot,
+      key: Vec<u8>,
+      value: Vec<u8>,
+      expire_at_ms: Option<NonZeroU64>,
+   ) -> Self {
       Self {
          offset: 0,
          slot,
@@ -481,7 +487,7 @@ fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord
    out.push(record.kind as u8);
    out.extend_from_slice(&(record.key.len() as u32).to_be_bytes());
    out.extend_from_slice(&(record.value.len() as u32).to_be_bytes());
-   out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
+   out.extend_from_slice(&record.expire_at_ms.map_or(0, NonZeroU64::get).to_be_bytes());
    out.extend_from_slice(&record.key);
    out.extend_from_slice(&record.value);
    journal.pending_through = record.offset;
@@ -777,7 +783,7 @@ fn record_memory_bytes(record: &MutationRecord) -> usize {
       .key
       .capacity()
       .saturating_add(record.value.capacity())
-      .saturating_add(std::mem::size_of::<MutationRecord>())
+      .saturating_add(size_of::<MutationRecord>())
 }
 
 #[inline]
@@ -794,7 +800,7 @@ pub fn encode_mutation_to_buf(
    out.push(record.kind as u8);
    out.extend_from_slice(&(record.key.len() as u32).to_be_bytes());
    out.extend_from_slice(&(record.value.len() as u32).to_be_bytes());
-   out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
+   out.extend_from_slice(&record.expire_at_ms.map_or(0, NonZeroU64::get).to_be_bytes());
    out.extend_from_slice(&record.key);
    out.extend_from_slice(&record.value);
    Ok(())
@@ -904,7 +910,7 @@ pub fn decode_mutation(mut input: &[u8]) -> Result<MutationRecord, ReplicationCo
       kind,
       key,
       value,
-      expire_at_ms: (expire != 0).then_some(expire),
+      expire_at_ms: NonZeroU64::new(expire),
    })
 }
 
@@ -999,7 +1005,7 @@ mod tests {
                } else {
                   vec![offset as u8; (offset % 7) as usize]
                },
-               expire_at_ms: (!delete && offset % 5 == 0).then_some(offset * 1000),
+               expire_at_ms: NonZeroU64::new((!delete && offset % 5 == 0) as u64 * offset * 1000),
             })
          })
          .collect();
@@ -1025,7 +1031,7 @@ mod tests {
          kind: MutationKind::Set,
          key: b"key".to_vec(),
          value: b"value".to_vec(),
-         expire_at_ms: Some(123),
+         expire_at_ms: NonZeroU64::new(123),
       };
       let bytes = encode_mutation(&record).unwrap();
       assert_eq!(decode_mutation(&bytes).unwrap(), record);
@@ -1081,7 +1087,7 @@ mod tests {
          kind: MutationKind::Replace,
          key: b"key".to_vec(),
          value: b"value".to_vec(),
-         expire_at_ms: Some(123),
+         expire_at_ms: NonZeroU64::new(123),
       };
       let expected = {
          let coordinator = ReplicationCoordinator::new(16);
@@ -1111,7 +1117,7 @@ mod tests {
       assert_eq!(replayed[0].slot, Slot(42));
       assert_eq!(replayed[0].key, b"key");
       assert_eq!(replayed[0].value, b"value");
-      assert_eq!(replayed[0].expire_at_ms, Some(123));
+      assert_eq!(replayed[0].expire_at_ms, NonZeroU64::new(123));
       let _ = std::fs::remove_file(path);
    }
 

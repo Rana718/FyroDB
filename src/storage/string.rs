@@ -6,6 +6,16 @@ use customhash::Full;
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
+#[inline(always)]
+fn validate_expiry(expiry: u64) {
+   if expiry != 0 {
+      StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::new("")),
+         expiry,
+      );
+   }
+}
+
 fn lcs_last_row(a: &[u8], b: &[u8]) -> Vec<u16> {
    let n = b.len();
    let mut prev = vec![0u16; n + 1];
@@ -55,14 +65,14 @@ fn hirschberg(a: &[u8], b: &[u8], out: &mut Vec<u8>) {
 
 impl Store {
    pub fn set(&self, key: &str, value: StoreValue) {
-      if value.expires_ms != 0 {
+      if value.expires_ms().is_some() {
          self.add_ttl();
       }
       self.data.insert_str(key, value);
    }
 
    pub fn try_set_value(&self, key: &str, value: StoreValue) -> Result<(), Full> {
-      if value.expires_ms != 0 {
+      if value.expires_ms().is_some() {
          self.add_ttl();
       }
       self.data.try_set_str(key, value)?;
@@ -80,10 +90,10 @@ impl Store {
          Some(h) => (h, self.data.shard_of(h)),
          None => self.data.locate_key(key),
       };
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+      let store_val = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::new(value)),
          expires_ms,
-      };
+      );
       if self.data.insert_slot_fast_located(h, idx, key, store_val) {
          self.data.touched(key);
          if expires_ms != 0 {
@@ -102,10 +112,10 @@ impl Store {
       value: &str,
       expires_ms: u64,
    ) {
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+      let store_val = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::new(value)),
          expires_ms,
-      };
+      );
       self.data.set_str_hinted(key, hash, store_val);
       if expires_ms != 0 {
          self.add_ttl();
@@ -122,10 +132,10 @@ impl Store {
       expires_ms: u64,
    ) {
       let idx = self.data.shard_of(hash);
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+      let store_val = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::new(value)),
          expires_ms,
-      };
+      );
       if self
          .data
          .insert_slot_fast_located(hash, idx, key, store_val)
@@ -140,10 +150,10 @@ impl Store {
    }
 
    fn set_string_fallback_bytes(&self, key: &[u8], hash: u64, value: &[u8], expires_ms: u64) {
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::from_slice(value)),
+      let store_val = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::from_slice(value)),
          expires_ms,
-      };
+      );
       self
          .data
          .set_bytes_hinted_pinned(key, Some(hash), store_val);
@@ -168,10 +178,10 @@ impl Store {
 
    #[inline]
    pub fn try_set_string(&self, key: &str, value: &str, expires_ms: u64) -> Result<(), Full> {
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
+      let store_val = StoreValue::with_expiry(
+         crate::storage::value::FyroDB::String(SmallStr::new(value)),
          expires_ms,
-      };
+      );
       self.data.try_set_str(key, store_val)?;
       if expires_ms != 0 {
          self.add_ttl();
@@ -189,7 +199,7 @@ impl Store {
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
          if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
             let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
+            if (val.expires_ms().is_none() || !val.is_expired())
                && let crate::storage::value::FyroDB::String(s) = &val.value
                && s.is_inline()
             {
@@ -201,7 +211,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_str(key)
             && let Some(read) = e.read()
          {
@@ -244,7 +254,7 @@ impl Store {
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
          if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
             let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
+            if (val.expires_ms().is_none() || !val.is_expired())
                && let crate::storage::value::FyroDB::String(s) = &val.value
                && s.is_inline()
             {
@@ -256,7 +266,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_str(key)
             && let Some(read) = e.read()
          {
@@ -301,7 +311,10 @@ impl Store {
             let first = batch[0].as_ref();
             if n > 1 && batch[1..].iter().all(|key| key.as_ref() == first) {
                let read = self.data.read_pinned_bytes(first, &pin);
-               if read.as_deref().is_none_or(|value| value.expires_ms == 0) {
+               if read
+                  .as_deref()
+                  .is_none_or(|value| value.expires_ms().is_none())
+               {
                   let start = out.len();
                   match read.as_deref().and_then(|value| value.value.as_string()) {
                      Some(value) => value.write_resp(out),
@@ -373,7 +386,7 @@ impl Store {
       let (h, idx) = (hash, self.data.shard_of(hash));
       let mut expired = false;
       let matched = self.data.with_entry_pinned(key, h, idx, |val| {
-         if val.expires_ms != 0 && val.is_expired() {
+         if val.is_expired() {
             expired = true;
             return false;
          }
@@ -406,7 +419,7 @@ impl Store {
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
          if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_bytes(key) {
             let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
+            if (val.expires_ms().is_none() || !val.is_expired())
                && let crate::storage::value::FyroDB::String(s) = &val.value
                && s.is_inline()
             {
@@ -419,7 +432,7 @@ impl Store {
                }
             }
          }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
+         if state1 & customhash::STATE_HASH_OCCUPIED_MASK == expected
             && e.key.eq_bytes(key)
             && let Some(read) = e.read()
          {
@@ -492,7 +505,7 @@ impl Store {
          return 0;
       };
       let val = &*read;
-      if val.expires_ms != 0 && val.is_expired() {
+      if val.is_expired() {
          return 0;
       }
       val.value.as_string().map_or(0, SmallStr::len)
@@ -608,6 +621,7 @@ impl Store {
       expires_ms: u64,
       _epoch: &customhash::WriteEpochGuard<'_>,
    ) {
+      validate_expiry(expires_ms);
       if !p.is_null() {
          let e = unsafe { &*p };
          if e.key.eq_bytes(key) {
@@ -637,9 +651,9 @@ impl Store {
                   Ok(_) => {
                      self.data.snap_before_write(e);
                      let val = unsafe { (*e.value.get()).assume_init_mut() };
-                     old_expires = val.expires_ms;
-                     if val.expires_ms != expires_ms {
-                        val.expires_ms = expires_ms;
+                     old_expires = val.expires_ms();
+                     if old_expires.unwrap_or(0) != expires_ms {
+                        val.set_expires_ms(expires_ms);
                      }
                      if let crate::storage::value::FyroDB::String(ref mut s) = val.value {
                         s.overwrite_bytes(value);
@@ -649,9 +663,9 @@ impl Store {
                      }
                      customhash::unlock_write(&e.state, locked, true);
                      self.data.touched_bytes(key);
-                     if old_expires == 0 && expires_ms != 0 {
+                     if old_expires.is_none() && expires_ms != 0 {
                         self.add_ttl();
-                     } else if old_expires != 0 && expires_ms == 0 {
+                     } else if old_expires.is_some() && expires_ms == 0 {
                         self.sub_ttl();
                      }
                      return;
@@ -719,6 +733,7 @@ impl Store {
       expires_ms: u64,
       pin: &customhash::Guard,
    ) {
+      validate_expiry(expires_ms);
       if !entry_hint.is_null() {
          let hash = hash_hint.unwrap_or_else(|| self.data.locate_bytes(key).0);
          unsafe {
@@ -733,9 +748,11 @@ impl Store {
       let epoch = self.data.write_epoch();
       match self
          .data
-         .probe_or_insert_pinned_bytes(hash, key, pin, &epoch, || StoreValue {
-            value: crate::storage::value::FyroDB::String(SmallStr::from_slice(value)),
-            expires_ms,
+         .probe_or_insert_pinned_bytes(hash, key, pin, &epoch, || {
+            StoreValue::with_expiry(
+               crate::storage::value::FyroDB::String(SmallStr::from_slice(value)),
+               expires_ms,
+            )
          }) {
          customhash::FastSet::Existing(entry) => unsafe {
             self.overwrite_entry(key, hash, entry, value, expires_ms, &epoch);
@@ -754,10 +771,9 @@ impl Store {
    #[inline(always)]
    pub fn set_string_fast_bytes(&self, key: &[u8], hash: u64, val_bytes: &[u8]) {
       let idx = self.data.shard_of(hash);
-      let store_val = StoreValue {
-         value: crate::storage::value::FyroDB::String(SmallStr::from_slice(val_bytes)),
-         expires_ms: 0,
-      };
+      let store_val = StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::from_slice(
+         val_bytes,
+      )));
       if self
          .data
          .insert_slot_fast_located_bytes(hash, idx, key, store_val)
@@ -860,7 +876,7 @@ impl Store {
       let idx = self.data.shard_of(hash);
       let mut expired = false;
       let matched = self.data.with_entry_pinned_bytes(key, hash, idx, |val| {
-         if val.expires_ms != 0 && val.is_expired() {
+         if val.is_expired() {
             expired = true;
             return false;
          }
@@ -907,7 +923,7 @@ impl Store {
       };
       let mut expired = false;
       let matched = self.data.with_entry_pinned(key, h, idx, |val| {
-         if val.expires_ms != 0 && val.is_expired() {
+         if val.is_expired() {
             expired = true;
             return false;
          }
@@ -942,8 +958,9 @@ impl Store {
          } else {
             val.value.as_string().cloned()
          };
-         val.value = crate::storage::value::FyroDB::String(SmallStr::new(new_value));
-         val.expires_ms = 0;
+         *val = StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(
+            new_value,
+         )));
          old
       });
       match result {
@@ -958,6 +975,7 @@ impl Store {
    }
 
    pub fn getex_ms(&self, key: &str, expires_ms: u64) -> Option<SmallStr> {
+      validate_expiry(expires_ms);
       let (result, ttl_change) = self.data.update_with(key, |val| {
          if val.is_expired() {
             return (None, 0i8);
@@ -965,12 +983,12 @@ impl Store {
          let Some(s) = val.value.as_string().cloned() else {
             return (None, 0);
          };
-         let ttl_change = match (val.expires_ms == 0, expires_ms == 0) {
+         let ttl_change = match (val.expires_ms().is_none(), expires_ms == 0) {
             (true, false) => 1,
             (false, true) => -1,
             _ => 0,
          };
-         val.expires_ms = expires_ms;
+         val.set_expires_ms(expires_ms);
          (Some(s), ttl_change)
       })?;
       match ttl_change {
@@ -984,8 +1002,7 @@ impl Store {
    pub fn setnx(&self, key: &str, value: &str) -> bool {
       let result = self.data.update_with(key, |current| {
          if current.is_expired() {
-            current.value = crate::storage::value::FyroDB::String(SmallStr::new(value));
-            current.expires_ms = 0;
+            *current = StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(value)));
             true
          } else {
             false
@@ -996,10 +1013,7 @@ impl Store {
          None => {
             self.data.insert_str(
                key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
-                  expires_ms: 0,
-               },
+               StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(value))),
             );
             true
          }
@@ -1009,8 +1023,7 @@ impl Store {
    pub fn append(&self, key: &str, suffix: &str) -> Result<usize, &'static str> {
       let result = self.data.update_with(key, |val| {
          if val.is_expired() {
-            val.value = crate::storage::value::FyroDB::String(SmallStr::new(suffix));
-            val.expires_ms = 0;
+            *val = StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(suffix)));
             return Ok(suffix.len());
          }
          match val.value.as_string_mut() {
@@ -1028,10 +1041,7 @@ impl Store {
             let len = suffix.len();
             self.data.insert_str(
                key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(suffix)),
-                  expires_ms: 0,
-               },
+               StoreValue::new(crate::storage::value::FyroDB::String(SmallStr::new(suffix))),
             );
             Ok(len)
          }
@@ -1388,7 +1398,12 @@ mod auto_set_tests {
       let store = Store::with_config(2, usize::MAX);
       let first = "a".repeat(64);
       let second = "b".repeat(64);
-      store.set_string_auto("key", None, std::ptr::null(), &first, u64::MAX);
+      let expiry = if cfg!(feature = "expiration") {
+         u64::MAX
+      } else {
+         0
+      };
+      store.set_string_auto("key", None, std::ptr::null(), &first, expiry);
       let allocation = {
          let value = store.data.get_ref("key").unwrap();
          value.value.as_string().unwrap().as_bytes().as_ptr() as usize

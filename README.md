@@ -153,6 +153,15 @@ cargo build --release
 ./target/release/fyro_db --port 6379
 ```
 
+The `expiration` Cargo feature is enabled by default. To omit per-value expiry
+storage, build with `cargo build --release --no-default-features` (or explicitly
+enable it with `--features expiration`). In a build without expiration, commands
+that set deadlines are rejected, snapshots, AOF and replication records with
+deadlines cannot be loaded, and TTL-based PostgreSQL cache entries are not stored.
+Snapshot and AOF loading are incremental; the server exits on loading errors in
+this build. Direct storage API calls that request an expiry panic rather than
+silently losing it.
+
 ---
 
 ## 💻 Connecting with Existing Redis Clients

@@ -1,3 +1,4 @@
+#[cfg(feature = "expiration")]
 use crate::parse_int;
 use crate::storage::store::Store;
 use crate::storage::value::{
@@ -51,14 +52,23 @@ fn run_expire_signed(
    calc: fn(i64) -> Option<u64>,
    err_msg: &'static str,
 ) {
-   let [_, key, val_str] = parts else {
-      return resp::write_wrong_args(out, cmd);
-   };
-   let val = parse_int!(out, val_str, i64);
-   let Some(exp) = calc(val) else {
-      return resp::write_err(out, err_msg);
-   };
-   resp::write_boolean(out, store.expire_ms(key, exp));
+   #[cfg(not(feature = "expiration"))]
+   {
+      let _ = (parts, store, cmd, calc, err_msg);
+      return resp::write_err(out, "expiration is disabled");
+   }
+
+   #[cfg(feature = "expiration")]
+   {
+      let [_, key, val_str] = parts else {
+         return resp::write_wrong_args(out, cmd);
+      };
+      let val = parse_int!(out, val_str, i64);
+      let Some(exp) = calc(val) else {
+         return resp::write_err(out, err_msg);
+      };
+      resp::write_boolean(out, store.expire_ms(key, exp));
+   }
 }
 
 #[inline]
@@ -70,14 +80,23 @@ fn run_expire_unsigned(
    calc: fn(u64) -> Option<u64>,
    err_msg: &'static str,
 ) {
-   let [_, key, val_str] = parts else {
-      return resp::write_wrong_args(out, cmd);
-   };
-   let val = parse_int!(out, val_str, u64);
-   let Some(exp) = calc(val) else {
-      return resp::write_err(out, err_msg);
-   };
-   resp::write_boolean(out, store.expire_ms(key, exp));
+   #[cfg(not(feature = "expiration"))]
+   {
+      let _ = (parts, store, cmd, calc, err_msg);
+      return resp::write_err(out, "expiration is disabled");
+   }
+
+   #[cfg(feature = "expiration")]
+   {
+      let [_, key, val_str] = parts else {
+         return resp::write_wrong_args(out, cmd);
+      };
+      let val = parse_int!(out, val_str, u64);
+      let Some(exp) = calc(val) else {
+         return resp::write_err(out, err_msg);
+      };
+      resp::write_boolean(out, store.expire_ms(key, exp));
+   }
 }
 
 pub fn expire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -182,15 +201,9 @@ fn write_key_expiretime(
    let ans = match store.data.get_ref(key) {
       None => -2,
       Some(e) if e.is_expired() => -2,
-      Some(e) => {
-         if e.expires_ms == 0 {
-            -1
-         } else if in_seconds {
-            (e.expires_ms / 1000) as i64
-         } else {
-            e.expires_ms as i64
-         }
-      }
+      Some(e) => e
+         .expires_ms()
+         .map_or(-1, |v| (if in_seconds { v / 1000 } else { v }) as i64),
    };
    resp::write_integer(out, ans);
 }
@@ -210,5 +223,31 @@ pub fn touch(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          resp::write_integer(out, count as i64);
       }
       _ => resp::write_wrong_args(out, "touch"),
+   }
+}
+
+#[cfg(all(test, not(feature = "expiration")))]
+mod disabled_expiry_tests {
+   use super::*;
+
+   #[test]
+   fn expire_family_never_changes_existing_or_missing_keys() {
+      let store = Store::with_config(2, usize::MAX);
+      store.set_string("key", "old", 0);
+      let commands = [expire, pexpire, expireat, pexpireat];
+      for command in commands {
+         for key in ["key", "missing"] {
+            for time in ["0", "1", "-1"] {
+               let mut out = Vec::new();
+               command(&["EXPIRE", key, time], &store, &mut out);
+               assert_eq!(out, b"-ERR expiration is disabled\r\n");
+               assert_eq!(store.get("key").as_deref(), Some("old"));
+               assert_eq!(store.get("missing"), None);
+            }
+         }
+      }
+      let mut out = Vec::new();
+      persist(&["PERSIST", "key"], &store, &mut out);
+      assert_eq!(out, b":0\r\n");
    }
 }

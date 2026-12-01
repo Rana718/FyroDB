@@ -17,6 +17,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ROWS: [(&str, &str); 2] = [("1", "alpha"), ("2", "beta")];
+const TEST_CACHE_TTL_MS: u64 = if cfg!(feature = "expiration") {
+   60_000
+} else {
+   0
+};
 
 #[derive(Default)]
 struct Stats {
@@ -718,7 +723,7 @@ fn start_configured(
       mode,
       upstream_addr: upstream.map(str::to_string),
       listen_addr: format!("127.0.0.1:{port}"),
-      default_ttl_ms: 60_000,
+      default_ttl_ms: TEST_CACHE_TTL_MS,
       key_prefix: "db:".to_string(),
       flush_on_start: true,
       sync_interval_ms: 0,
@@ -851,6 +856,12 @@ fn simple_query_cache_invalidation_and_shared_store() {
    let key = cached_key(&store, "users");
    let shared = store.get(&key).expect("cache key in shared store");
    assert!(shared.contains("\"username\":\"alpha\""));
+   let ttl = store.ttl_value_ms(&key);
+   if cfg!(feature = "expiration") {
+      assert!((1..=60_000).contains(&ttl));
+   } else {
+      assert_eq!(ttl, -1);
+   }
 
    // A write through the proxy invalidates the table.
    let update = client.simple("update users set username = 'renamed' where id = 42");
@@ -1354,7 +1365,7 @@ fn pipelined_simple_queries_all_receive_response() {
       &parsed.tables,
       parsed.fingerprint,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1407,7 +1418,7 @@ fn pipelined_extended_protocol_all_receive_response() {
       &parsed.tables,
       fp,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1459,7 +1470,7 @@ fn concurrent_clients_all_get_correct_cached_response() {
       &parsed.tables,
       parsed.fingerprint,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    const CLIENTS: usize = 8;
@@ -1538,7 +1549,7 @@ fn large_batch_simple_queries_all_receive_correct_response() {
       &parsed.tables,
       parsed.fingerprint,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1595,7 +1606,7 @@ fn large_batch_extended_protocol_all_receive_correct_response() {
       &parsed.tables,
       fp,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1647,7 +1658,7 @@ fn hot_sql_parse_cache_1000_repeated_queries_stay_correct() {
       &parsed.tables,
       parsed.fingerprint,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1719,14 +1730,14 @@ fn alternating_sql_queries_bypass_hot_cache_correctly() {
       &parsed_a.tables,
       parsed_a.fingerprint,
       &result_a,
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
    manager.store_cached_query(
       "db:",
       &parsed_b.tables,
       parsed_b.fingerprint,
       &result_b,
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let mut client = Client::connect(port);
@@ -1772,7 +1783,7 @@ fn cache_only_large_extended_protocol_pipeline() {
       &parsed.tables,
       fp,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    let config = fyro_dbcache::DbCacheConfig {
@@ -1780,7 +1791,7 @@ fn cache_only_large_extended_protocol_pipeline() {
       mode: fyro_dbcache::DbProxyMode::Dual,
       upstream_addr: None,
       listen_addr: format!("127.0.0.1:{}", free_port()),
-      default_ttl_ms: 60_000,
+      default_ttl_ms: TEST_CACHE_TTL_MS,
       key_prefix: "db:".to_string(),
       flush_on_start: false,
       sync_interval_ms: 0,
@@ -1919,7 +1930,7 @@ fn concurrent_extended_protocol_clients_get_correct_responses() {
       &parsed.tables,
       fp,
       &make_one_row_result_local(),
-      60_000,
+      TEST_CACHE_TTL_MS,
    );
 
    const CLIENTS: usize = 16;
@@ -2008,7 +2019,7 @@ fn invalidated_results_are_not_served_from_connection_shortcuts() {
             &parsed.tables,
             parsed.fingerprint,
             &make_one_row_result_local(),
-            60_000,
+            TEST_CACHE_TTL_MS,
          );
       }
    };

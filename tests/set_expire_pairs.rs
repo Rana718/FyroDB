@@ -6,6 +6,16 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "expiration")]
+const EXPIRE_SUCCESS_REPLY: &[u8] = b":1\r\n";
+#[cfg(not(feature = "expiration"))]
+const EXPIRE_SUCCESS_REPLY: &[u8] = b"-ERR expiration is disabled\r\n";
+
+#[cfg(feature = "expiration")]
+const EXPIRE_MISSING_REPLY: &[u8] = b":0\r\n";
+#[cfg(not(feature = "expiration"))]
+const EXPIRE_MISSING_REPLY: &[u8] = b"-ERR expiration is disabled\r\n";
+
 fn spawn_server() -> u16 {
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let port = probe.local_addr().unwrap().port();
@@ -73,18 +83,23 @@ fn pair_replies_and_ttl_are_correct() {
    wire.extend_from_slice(&cmd(&["EXPIRE", "pk", "60"]));
    s.write_all(&wire).unwrap();
    assert_eq!(read_reply(&mut r), b"+OK\r\n");
-   assert_eq!(read_reply(&mut r), b":1\r\n");
+   assert_eq!(read_reply(&mut r), EXPIRE_SUCCESS_REPLY);
 
    // The TTL must actually be attached to the entry.
    s.write_all(&cmd(&["TTL", "pk"])).unwrap();
    let ttl = read_reply(&mut r);
-   assert_eq!(ttl[0], b':');
-   let secs: i64 = std::str::from_utf8(&ttl[1..])
-      .unwrap()
-      .trim()
-      .parse()
-      .unwrap();
-   assert!((55..=60).contains(&secs), "TTL not persisted: {secs}");
+   #[cfg(feature = "expiration")]
+   {
+      assert_eq!(ttl[0], b':');
+      let secs: i64 = std::str::from_utf8(&ttl[1..])
+         .unwrap()
+         .trim()
+         .parse()
+         .unwrap();
+      assert!((55..=60).contains(&secs), "TTL not persisted: {secs}");
+   }
+   #[cfg(not(feature = "expiration"))]
+   assert_eq!(ttl, b":-1\r\n");
 
    // The value must be readable.
    s.write_all(&cmd(&["GET", "pk"])).unwrap();
@@ -107,7 +122,11 @@ fn pipelined_pairs_stream_keeps_reply_alignment() {
    s.write_all(&wire).unwrap();
    for i in 0..100 {
       assert_eq!(read_reply(&mut r), b"+OK\r\n", "pair {i} SET reply");
-      assert_eq!(read_reply(&mut r), b":1\r\n", "pair {i} EXPIRE reply");
+      assert_eq!(
+         read_reply(&mut r),
+         EXPIRE_SUCCESS_REPLY,
+         "pair {i} EXPIRE reply"
+      );
    }
 
    // Spot-check TTLs across the batch.
@@ -115,12 +134,17 @@ fn pipelined_pairs_stream_keeps_reply_alignment() {
       let key = format!("p{i}");
       s.write_all(&cmd(&["TTL", &key])).unwrap();
       let ttl = read_reply(&mut r);
-      let secs: i64 = std::str::from_utf8(&ttl[1..])
-         .unwrap()
-         .trim()
-         .parse()
-         .unwrap();
-      assert!((55..=60).contains(&secs));
+      #[cfg(feature = "expiration")]
+      {
+         let secs: i64 = std::str::from_utf8(&ttl[1..])
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+         assert!((55..=60).contains(&secs));
+      }
+      #[cfg(not(feature = "expiration"))]
+      assert_eq!(ttl, b":-1\r\n");
    }
 }
 
@@ -139,11 +163,13 @@ fn lone_set_and_mismatched_expire_fall_through() {
    wire.extend_from_slice(&cmd(&["EXPIRE", "other", "60"]));
    s.write_all(&wire).unwrap();
    assert_eq!(read_reply(&mut r), b"+OK\r\n");
-   assert_eq!(read_reply(&mut r), b":0\r\n");
+   assert_eq!(read_reply(&mut r), EXPIRE_MISSING_REPLY);
 
    // sk has no TTL.
    s.write_all(&cmd(&["TTL", "sk"])).unwrap();
    assert_eq!(read_reply(&mut r), b":-1\r\n");
+   s.write_all(&cmd(&["GET", "sk"])).unwrap();
+   assert_eq!(read_reply(&mut r), b"$2\r\nv2\r\n");
 }
 
 #[test]
@@ -156,10 +182,13 @@ fn invalid_ttl_pair_replies_match_generic_path() {
    s.write_all(&wire).unwrap();
    assert_eq!(read_reply(&mut r), b"+OK\r\n");
    let err = read_reply(&mut r);
+   #[cfg(feature = "expiration")]
    assert!(
       err.starts_with(b"-ERR invalid expire time"),
       "unexpected reply: {err:?}"
    );
+   #[cfg(not(feature = "expiration"))]
+   assert_eq!(err, b"-ERR expiration is disabled\r\n");
 
    // Connection survives; subsequent commands work.
    s.write_all(&cmd(&["PING"])).unwrap();
@@ -168,6 +197,8 @@ fn invalid_ttl_pair_replies_match_generic_path() {
    // The SET half took effect without a TTL.
    s.write_all(&cmd(&["TTL", "bk"])).unwrap();
    assert_eq!(read_reply(&mut r), b":-1\r\n");
+   s.write_all(&cmd(&["GET", "bk"])).unwrap();
+   assert_eq!(read_reply(&mut r), b"$1\r\nv\r\n");
 }
 
 #[test]
@@ -179,11 +210,14 @@ fn set_with_extra_args_not_coalesced() {
    let mut wire = cmd(&["SET", "optk", "v", "XX"]);
    wire.extend_from_slice(&cmd(&["EXPIRE", "optk", "60"]));
    s.write_all(&wire).unwrap();
-   // SET XX no-ops on a missing key, so EXPIRE reports :0 — the pair path
-   // must not force-create the key.
+   // SET XX no-ops on a missing key, so EXPIRE must not force-create it.
    let first = read_reply(&mut r);
-   assert!(!first.is_empty(), "SET reply: {first:?}");
-   assert_eq!(read_reply(&mut r), b":0\r\n");
+   assert_eq!(first, b"$-1\r\n");
+   assert_eq!(read_reply(&mut r), EXPIRE_MISSING_REPLY);
+   s.write_all(&cmd(&["TTL", "optk"])).unwrap();
+   assert_eq!(read_reply(&mut r), b":-2\r\n");
+   s.write_all(&cmd(&["GET", "optk"])).unwrap();
+   assert_eq!(read_reply(&mut r), b"$-1\r\n");
 }
 
 // Workers block in poll(); they exit with the test process (same pattern

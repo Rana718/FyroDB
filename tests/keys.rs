@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+#[cfg(feature = "expiration")]
 use std::time::Duration;
 
 // DEL
@@ -34,6 +35,7 @@ fn exists_false_for_missing_key() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn exists_false_for_expired_key() {
    let s = store();
    set_expired(&s, "k", "v");
@@ -44,6 +46,7 @@ fn exists_false_for_expired_key() {
 // EXPIRE / TTL / PERSIST
 
 #[test]
+#[cfg(feature = "expiration")]
 fn expire_sets_ttl() {
    let s = store();
    set_str(&s, "k", "v");
@@ -53,6 +56,7 @@ fn expire_sets_ttl() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn expire_returns_false_on_missing_key() {
    let s = store();
    assert!(!s.expire("nope", Duration::from_secs(10)));
@@ -66,6 +70,7 @@ fn ttl_none_for_persistent_key() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn pttl_returns_millis() {
    let s = store();
    set_str(&s, "k", "v");
@@ -75,6 +80,7 @@ fn pttl_returns_millis() {
 }
 
 #[test]
+#[cfg(feature = "expiration")]
 fn persist_removes_expiry() {
    let s = store();
    set_str(&s, "k", "v");

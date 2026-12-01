@@ -270,7 +270,7 @@ fn dispatch_get_one<const STREAM_IO: bool>(
    value.write_resp(&mut conn.parser.wbuf);
    if let Some(stamp) = learn
       && value.is_inline()
-      && read.expires_ms == 0
+      && read.expires_ms().is_none()
    {
       POINT_CACHE.with_borrow_mut(|cache| {
          let reply = &conn.parser.wbuf[start..];
@@ -427,14 +427,8 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
       let out = &mut conn.parser.wbuf;
       out.reserve(count * 11);
       const GET_REPLY_11: &[u8] = b"$5\r\nvalue\r\n";
-      let old_len = out.len();
-      unsafe {
-         out.set_len(old_len + count * 11);
-         let mut p = out.as_mut_ptr().add(old_len);
-         for _ in 0..count {
-            std::ptr::copy_nonoverlapping(GET_REPLY_11.as_ptr(), p, 11);
-            p = p.add(11);
-         }
+      for _ in 0..count {
+         out.extend_from_slice(GET_REPLY_11);
       }
       return;
    }
@@ -636,11 +630,7 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
    if is_null_store() {
       let out = &mut conn.parser.wbuf;
       out.reserve(count * 5);
-      let old_len = out.len();
-      unsafe {
-         out.set_len(old_len + count * 5);
-         std::ptr::copy_nonoverlapping(OK_BLOCK.as_ptr(), out.as_mut_ptr().add(old_len), count * 5);
-      }
+      out.extend_from_slice(&OK_BLOCK[..count * 5]);
       return;
    }
 
@@ -677,7 +667,6 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
    let write_epoch = store.data.write_epoch();
    let out = &mut conn.parser.wbuf;
    out.reserve(count * 5);
-   let old_len = out.len();
    let mut i = 0;
    while i < count {
       let mut end = i + 1;
@@ -691,8 +680,7 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
          let e = unsafe { &*p.cast::<customhash::Entry<crate::storage::value::StoreValue>>() };
          let mut current = e.state.load(std::sync::atomic::Ordering::Relaxed);
          let expected = ((hashes[i] as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
-         if (current & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED)) == expected
-            && e.key.eq_bytes(keys[i])
+         if (current & customhash::STATE_HASH_OCCUPIED_MASK) == expected && e.key.eq_bytes(keys[i])
          {
             let last_val = vals[end - 1];
             let val_bytes = unsafe { std::slice::from_raw_parts(last_val.0, last_val.1) };
@@ -720,8 +708,8 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
                   Ok(_) => {
                      conn.store.data.snap_before_write(e);
                      let val = unsafe { (*e.value.get()).assume_init_mut() };
-                     let old_expires = val.expires_ms;
-                     val.expires_ms = 0;
+                     let old_expires = val.expires_ms();
+                     val.set_expires_ms(0);
                      if let crate::storage::value::FyroDB::String(ref mut s) = val.value {
                         s.overwrite_bytes(val_bytes);
                      } else {
@@ -731,7 +719,7 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
                      }
                      customhash::unlock_write(&e.state, locked, true);
                      conn.store.data.touched_bytes(keys[i]);
-                     if old_expires != 0 {
+                     if old_expires.is_some() {
                         conn.store.sub_ttl();
                      }
                      updated = true;
@@ -789,10 +777,7 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
       }
       i = end;
    }
-   unsafe {
-      out.set_len(old_len + count * 5);
-      std::ptr::copy_nonoverlapping(OK_BLOCK.as_ptr(), out.as_mut_ptr().add(old_len), count * 5);
-   }
+   out.extend_from_slice(&OK_BLOCK[..count * 5]);
 }
 
 pub(super) fn dispatch_json_set_run(
@@ -1077,9 +1062,7 @@ pub(super) fn dispatch_json_get_run(
          let e = unsafe { &*p.cast::<customhash::Entry<crate::storage::value::StoreValue>>() };
          let state = e.state.load(std::sync::atomic::Ordering::Relaxed);
          let expected = ((hashes[i] as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
-         if (state & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED)) == expected
-            && e.key.eq_bytes(keys[i])
-         {
+         if (state & customhash::STATE_HASH_OCCUPIED_MASK) == expected && e.key.eq_bytes(keys[i]) {
             let read = if read_epoch.is_some() && state & customhash::STATE_LOCK == 0 {
                None
             } else {
@@ -1093,7 +1076,7 @@ pub(super) fn dispatch_json_get_run(
                Some(read) => &**read,
                None => unsafe { (*e.value.get()).assume_init_ref() },
             };
-            if val.expires_ms == 0 || !val.is_expired() {
+            if val.expires_ms().is_none() || !val.is_expired() {
                if let Some(raw) = val.value.as_json_str() {
                   crate::utils::resp::write_bulk(out, raw);
                   found = true;
@@ -1174,6 +1157,11 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          );
       }
       return;
+   }
+
+   #[cfg(not(feature = "expiration"))]
+   if raw.len() == 3 && cmd.eq_ignore_ascii_case(b"EXPIRE") {
+      return crate::utils::resp::write_err(&mut conn.parser.wbuf, "expiration is disabled");
    }
 
    if id == CmdId::Auth {
@@ -2424,6 +2412,62 @@ mod cmd_id_tests {
       assert_eq!(cmd_id(b"JSON\x0eGET"), CmdId::Other);
       assert_eq!(cmd_id(b"JSON\x0eSET"), CmdId::Other);
       assert_eq!(cmd_id(b"FT.SEARCH"), CmdId::Other);
+      assert_eq!(cmd_id(b"EXPIRE"), CmdId::Expire);
+   }
+}
+
+#[cfg(all(test, not(feature = "expiration")))]
+mod disabled_expiry_tests {
+   use super::*;
+
+   fn frame(parts: &[&[u8]]) -> Vec<u8> {
+      let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
+      for part in parts {
+         wire.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+         wire.extend_from_slice(part);
+         wire.extend_from_slice(b"\r\n");
+      }
+      wire
+   }
+
+   #[test]
+   fn pipelined_set_expire_pairs_reject_expiry_even_for_binary_keys() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+      let (_peer, _) = listener.accept().unwrap();
+      client.set_nonblocking(true).unwrap();
+      let poll = mio::Poll::new().unwrap();
+      let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
+      let notifier = WorkerNotifier::new(waker, 0);
+      let pubsub = PubSub::new();
+      let mut conn = Conn::new(
+         Stream::Tcp(mio::net::TcpStream::from_std(client)),
+         &store,
+         &pubsub,
+         1,
+         &notifier,
+         None,
+         0,
+      );
+      let key = b"\xffkey";
+      let mut wire = frame(&[b"SET", key, b"value"]);
+      wire.extend(frame(&[b"EXPIRE", key, b"0"]));
+      wire.extend(frame(&[b"SET", b"other", b"old"]));
+      wire.extend(frame(&[b"EXPIRE", b"other", b"60"]));
+      wire.extend(frame(&[b"EXPIRE", b"missing", b"60"]));
+      conn.parser.filled = wire.len();
+      conn.parser.rbuf = wire;
+      assert!(conn.process_buffered());
+      assert_eq!(
+         conn.parser.wbuf,
+         b"+OK\r\n-ERR expiration is disabled\r\n+OK\r\n-ERR expiration is disabled\r\n-ERR expiration is disabled\r\n"
+      );
+      let mut out = Vec::new();
+      assert!(store.get_to_buf_hinted_bytes(key, None, &mut out));
+      assert_eq!(out, b"$5\r\nvalue\r\n");
+      assert_eq!(store.get("other").as_deref(), Some("old"));
+      assert_eq!(store.get("missing"), None);
    }
 }
 

@@ -49,8 +49,7 @@ impl Store {
             }
             let mut root = JsonValue::Object(Vec::new());
             if root.set_path(path, parsed.clone()) {
-               val.value.set_json(root);
-               val.expires_ms = 0;
+               *val = StoreValue::json(root);
                Ok(true)
             } else {
                Err("ERR path does not exist")
@@ -134,20 +133,20 @@ impl Store {
                let Some(val) = e.read() else {
                   return Ok(false);
                };
-               if val.expires_ms == 0 || !val.is_expired() {
+               return Ok(if val.expires_ms().is_none() || !val.is_expired() {
                   let raw = match val.value.as_json_str() {
                      Some(s) => s,
                      None => return Err("WRONGTYPE"),
                   };
                   crate::utils::resp::write_bulk(out, raw);
-                  return Ok(true);
+                  true
                } else {
                   drop(val);
                   if !self.data.read_epoch_active() {
                      self.data.remove_if(key, |value| value.is_expired());
                   }
-                  return Ok(false);
-               }
+                  false
+               });
             }
          }
       }
@@ -225,10 +224,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Ok(0),
-      }
+      result.unwrap_or(Ok(0))
    }
 
    #[inline]
@@ -286,10 +282,7 @@ impl Store {
          Ok(Some(ret))
       });
 
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+      result.unwrap_or(Err("ERR no such key"))
    }
 
    pub fn json_type(&self, key: &str, path: &str) -> Result<Option<&'static str>, &'static str> {
@@ -395,10 +388,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Ok(None),
-      }
+      result.unwrap_or(Ok(None))
    }
 
    pub fn json_objkeys(&self, key: &str, path: &str) -> Result<Option<Vec<String>>, &'static str> {
@@ -462,10 +452,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Ok(0),
-      }
+      result.unwrap_or(Ok(0))
    }
 
    pub fn json_arrindex(
@@ -563,10 +550,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+      result.unwrap_or(Err("ERR no such key"))
    }
 
    pub fn json_arrtrim(
@@ -612,10 +596,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+      result.unwrap_or(Err("ERR no such key"))
    }
 
    pub fn json_nummultby(
@@ -644,10 +625,7 @@ impl Store {
          }
       });
 
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+      result.unwrap_or(Err("ERR no such key"))
    }
 }
 
