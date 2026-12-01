@@ -353,7 +353,7 @@ pub fn getrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let s = parse_int!(out, start);
    let e = parse_int!(out, end);
-   store.getrange_to_buf(key, s, e, out);
+   wt!(out, store.getrange_to_buf(key, s, e, out));
 }
 
 pub fn setrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

@@ -364,3 +364,50 @@ fn intset_60k_snapshot_roundtrip_spop_srandmember_sscan() {
    assert_eq!(loaded.srem("bigints", &["30000"]), Ok(1));
    assert_eq!(loaded.scard("bigints"), Ok(59_994));
 }
+
+#[test]
+fn spop_integer_and_small_text_sets_are_random() {
+   let s = store();
+   let ints: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+   let int_refs: Vec<&str> = ints.iter().map(String::as_str).collect();
+   let mut popped_ints = std::collections::HashSet::new();
+   for _ in 0..40 {
+      s.sadd("ints", &int_refs).unwrap();
+      let mut out = s.spop("ints", 1).unwrap();
+      assert_eq!(out.len(), 1);
+      popped_ints.insert(out.pop().unwrap());
+   }
+   assert!(
+      popped_ints.len() > 1,
+      "integer set SPOP returned the same member every time: {popped_ints:?}"
+   );
+
+   let texts: Vec<String> = (0..100).map(|i| format!("m{i:02}")).collect();
+   let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+   let mut popped_texts = std::collections::HashSet::new();
+   for _ in 0..40 {
+      s.sadd("texts", &text_refs).unwrap();
+      let mut out = s.spop("texts", 1).unwrap();
+      assert_eq!(out.len(), 1);
+      popped_texts.insert(out.pop().unwrap());
+   }
+   assert!(
+      popped_texts.len() > 1,
+      "small text set SPOP returned the same member every time: {popped_texts:?}"
+   );
+
+   // Popping a batch from a fresh small set also preserves sorted invariants and randomness.
+   let mut first_batches = std::collections::HashSet::new();
+   for i in 0..20 {
+      let key = format!("batch_{i}");
+      s.sadd(&key, &text_refs).unwrap();
+      let batch = s.spop(&key, 5).unwrap();
+      assert_eq!(batch.len(), 5);
+      for m in &batch {
+         assert_eq!(s.sismember(&key, m), Ok(false));
+      }
+      assert_eq!(s.scard(&key), Ok(95));
+      first_batches.insert(batch);
+   }
+   assert!(first_batches.len() > 1);
+}

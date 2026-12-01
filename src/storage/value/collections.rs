@@ -726,8 +726,24 @@ impl SetInner {
    #[inline]
    pub fn pop_small(&mut self) -> Option<SmallStr> {
       match self {
-         Self::Integers(v) => v.pop().map(SmallStr::from_int),
-         Self::Compact(v) => v.pop(),
+         Self::Integers(v) => {
+            if v.is_empty() {
+               return None;
+            }
+            let idx = random_below(v.len());
+            Some(SmallStr::from_int(v.remove(idx)))
+         }
+         Self::Compact(v) => {
+            if v.is_empty() {
+               return None;
+            }
+            let idx = random_below(v.len());
+            let item = v.remove(idx);
+            if v.capacity() > v.len().saturating_mul(2).max(8) {
+               v.shrink_to_fit();
+            }
+            Some(item)
+         }
          Self::Full(s) => {
             let (item, ()) = s.pop_random()?;
             if s.len() <= COMPACT_THRESHOLD / 2 {

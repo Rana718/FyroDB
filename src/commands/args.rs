@@ -34,9 +34,13 @@ pub struct ScanArgs<'a> {
 }
 
 impl<'a> ScanArgs<'a> {
-   pub fn parse(cursor: &str, mut rest: &[&'a str]) -> Result<Self, &'static str> {
+   pub fn parse(cursor: &str, rest: &[&'a str]) -> Result<Self, &'static str> {
+      Self::parse_options(uint(cursor)?, rest)
+   }
+
+   pub fn parse_options(cursor: u64, mut rest: &[&'a str]) -> Result<Self, &'static str> {
       let mut args = Self {
-         cursor: uint(cursor)?,
+         cursor,
          pattern: None,
          count: 10,
       };

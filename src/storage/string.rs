@@ -1104,26 +1104,29 @@ impl Store {
       }
    }
 
-   pub fn getrange_to_buf(&self, key: &str, start: i64, end: i64, out: &mut Vec<u8>) -> bool {
+   pub fn getrange_to_buf(
+      &self,
+      key: &str,
+      start: i64,
+      end: i64,
+      out: &mut Vec<u8>,
+   ) -> Result<(), &'static str> {
       let entry = match self.data.get_ref(key) {
          Some(e) if !e.is_expired() => e,
          _ => {
             crate::utils::resp::write_bulk(out, "");
-            return true;
+            return Ok(());
          }
       };
       let s = match entry.value.as_string() {
          Some(s) => s,
-         None => {
-            crate::utils::resp::write_bulk(out, "");
-            return true;
-         }
+         None => return Err("WRONGTYPE"),
       };
 
       let len = s.len() as i64;
       if len == 0 || (start < 0 && end < 0 && start > end) {
          crate::utils::resp::write_bulk(out, "");
-         return true;
+         return Ok(());
       }
 
       let start = if start < 0 {
@@ -1139,12 +1142,12 @@ impl Store {
 
       if start > end {
          crate::utils::resp::write_bulk(out, "");
-         return true;
+         return Ok(());
       }
 
       end += 1;
       crate::utils::resp::write_bulk_bytes(out, &s.as_bytes()[start..end]);
-      true
+      Ok(())
    }
 
    pub fn getrange(&self, key: &str, start: i64, end: i64) -> String {

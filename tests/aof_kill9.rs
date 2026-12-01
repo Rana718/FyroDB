@@ -299,3 +299,38 @@ fn keys_replayed_with_a_deadline_still_expire_on_their_own() {
    drop(server);
    let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spop_persists_exact_removed_members_in_aof() {
+   let dir = std::env::temp_dir().join(format!("fyro-aof-spop-{}", std::process::id()));
+   let _ = std::fs::remove_dir_all(&dir);
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = start(&dir, "everysec");
+   let mut c = Client::new(server.1);
+
+   let mut add_ints = vec!["SADD".into(), "is".into()];
+   add_ints.extend((0..40).map(|i| i.to_string()));
+   let mut add_texts = vec!["SADD".into(), "ts".into()];
+   add_texts.extend((0..40).map(|i| format!("t{i:02}")));
+   c.pipeline(&[add_ints, add_texts]);
+
+   let popped_i = c.run(&["SPOP", "is"]);
+   let popped_t = c.run(&["SPOP", "ts"]);
+   assert_eq!(c.run(&["SISMEMBER", "is", &popped_i]), "0");
+   assert_eq!(c.run(&["SISMEMBER", "ts", &popped_t]), "0");
+   let before_is = c.run(&["SCARD", "is"]);
+   let before_ts = c.run(&["SCARD", "ts"]);
+   assert_eq!(before_is, "39");
+   assert_eq!(before_ts, "39");
+
+   server.0.kill().unwrap();
+   server.0.wait().unwrap();
+   let server = start(&dir, "everysec");
+   let mut c = Client::new(server.1);
+   assert_eq!(c.run(&["SCARD", "is"]), before_is);
+   assert_eq!(c.run(&["SCARD", "ts"]), before_ts);
+   assert_eq!(c.run(&["SISMEMBER", "is", &popped_i]), "0");
+   assert_eq!(c.run(&["SISMEMBER", "ts", &popped_t]), "0");
+   drop(server);
+   let _ = std::fs::remove_dir_all(&dir);
+}
