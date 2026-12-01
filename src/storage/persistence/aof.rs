@@ -197,8 +197,8 @@ fn parse_body(mut body: Vec<u8>, has_crc: bool) -> Option<Record> {
       return None;
    }
    std::str::from_utf8(body.get(HEAD..key_end)?).ok()?;
-   // Numbering starts at 1; this is a zeroed block.
-   if seq == 0 {
+   // Numbering starts at 1 and leaves room for the next: a zeroed or filled block.
+   if seq == 0 || seq == u64::MAX {
       return None;
    }
    Some(Record {
@@ -368,6 +368,7 @@ fn read_base(dir: &Path) -> u64 {
       .and_then(|b| {
          b.get(..8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .filter(|&base| base != u64::MAX)
       })
       .unwrap_or(0)
 }
@@ -423,7 +424,7 @@ pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Resul
    fs::create_dir_all(dir)?;
    let (max_seq, applied) = replay_files(store, dir, salvage)?;
    let max_seq = max_seq.max(read_base(dir));
-   let epoch = open_all(dir)?.last().map_or(0, |(g, _)| *g) + 1;
+   let epoch = open_all(dir)?.last().map_or(0, |(g, _)| *g).saturating_add(1);
    let aof = Aof {
       dir: dir.to_path_buf(),
       fsync,

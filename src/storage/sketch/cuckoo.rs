@@ -199,7 +199,7 @@ impl CuckooFilter {
       let max_iter = self.max_iterations;
       let last = self.layers.len() - 1;
       if Self::insert_into(&mut self.layers[last], k, bs, max_iter, &mut self.rng) {
-         self.inserted += 1;
+         self.inserted = self.inserted.saturating_add(1);
          return Ok(());
       }
       if self.expansion == 0 || self.layers.len() >= MAX_LAYERS {
@@ -214,7 +214,7 @@ impl CuckooFilter {
          return Err("ERR Filter is full");
       }
       self.layers.push(layer);
-      self.inserted += 1;
+      self.inserted = self.inserted.saturating_add(1);
       Ok(())
    }
 
@@ -236,7 +236,7 @@ impl CuckooFilter {
          for idx in [i1, i2] {
             if let Some(slot) = layer.bucket(idx, bs).iter_mut().find(|s| **s == k.fp) {
                *slot = EMPTY;
-               self.deleted += 1;
+               self.deleted = self.deleted.saturating_add(1);
                return true;
             }
          }

@@ -178,8 +178,8 @@ fn answer(
             .data
             .peek_entry(name, hash, entry, pin, |e| Some(e.ttl_value_ms()))
             .map(|ms| {
-               let secs = id == CmdId::Ttl && ms >= 0;
-               resp::write_integer(out, if secs { ms / 1000 } else { ms })
+               let reply = if id == CmdId::Ttl { keys::ttl_seconds(ms) } else { ms };
+               resp::write_integer(out, reply)
             }),
          CmdId::Strlen => store
             .data

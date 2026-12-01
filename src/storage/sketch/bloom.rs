@@ -58,7 +58,7 @@ impl Layer {
          let bit = h.0.wrapping_add(i.wrapping_mul(h.1)) % self.nbits;
          self.bits[(bit / 64) as usize] |= 1 << (bit % 64);
       }
-      self.items += 1;
+      self.items = self.items.saturating_add(1);
    }
 
    fn bytes(&self) -> usize {
@@ -123,7 +123,7 @@ impl ScalableBloom {
    }
 
    pub fn items(&self) -> u64 {
-      self.layers.iter().map(|l| l.items).sum()
+      self.layers.iter().fold(0, |n, l| n.saturating_add(l.items))
    }
 
    pub fn memory_bytes(&self) -> usize {
@@ -136,7 +136,7 @@ impl ScalableBloom {
 
    pub fn info(&self) -> BloomInfo {
       BloomInfo {
-         capacity: self.layers.iter().map(|l| l.capacity).sum(),
+         capacity: self.layers.iter().fold(0, |n, l| n.saturating_add(l.capacity)),
          size: self.memory_bytes(),
          filters: self.layers.len(),
          items: self.items(),

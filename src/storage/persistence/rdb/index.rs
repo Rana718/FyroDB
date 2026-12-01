@@ -1,5 +1,8 @@
 use super::*;
 
+/// The graph's own limit on node ids.
+const MAX_NODE_ID: u32 = u32::MAX >> 1;
+
 /// Every index definition, as the snapshot stores them.
 pub fn encode_indexes(store: &Store) -> Vec<u8> {
    let mut out = Vec::new();
@@ -155,7 +158,7 @@ pub(super) fn read_vector_graph<R: Read>(r: &mut R, store: &Store) -> io::Result
       centroids.push(c);
    }
    let count = read_count_bounded(r)? as usize;
-   let mut nodes = Vec::with_capacity(count.min(1 << 20));
+   let mut nodes = Vec::with_capacity(count.min(1024));
    for _ in 0..count {
       let key = read_string_bounded(r)?;
       let id = read_u32(r)?;
@@ -176,6 +179,11 @@ pub(super) fn read_vector_graph<R: Read>(r: &mut R, store: &Store) -> io::Result
          links.push(list);
       }
       nodes.push((key, id, level, links));
+   }
+   let mut ids: Vec<u32> = nodes.iter().map(|n: &(String, u32, u8, Vec<Vec<u32>>)| n.1).collect();
+   ids.sort_unstable();
+   if ids.windows(2).any(|pair| pair[0] == pair[1]) || ids.last().is_some_and(|&id| id >= MAX_NODE_ID) {
+      return Err(bad("vector graph node id out of range"));
    }
    let entry = (entry != u32::MAX).then_some(entry);
    store
@@ -242,6 +250,12 @@ pub(super) fn read_search_index<R: Read>(r: &mut R, store: &Store, version: u8) 
       };
       if field_type == crate::search::FieldType::Vector {
          let dims = read_u32(r)? as usize;
+         if !(1..=crate::search::MAX_DIMS).contains(&dims) {
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               "bad index vector dimension",
+            ));
+         }
          let metric = match read_u8(r)? {
             0 => crate::search::DistanceMetric::L2,
             1 => crate::search::DistanceMetric::Cosine,

@@ -881,6 +881,13 @@ impl HnswGraph {
       g.len = n;
    }
 
+   /// Makes every id below `n` a slot, free until its node is restored.
+   pub fn grow_to(&self, n: usize) {
+      if n > 0 {
+         self.grow(&mut self.inner.write(), n - 1);
+      }
+   }
+
    pub fn prepare(&self, key_id: usize, vector: &[f32]) -> usize {
       self.prepare_slot(key_id, vector, None, true)
    }

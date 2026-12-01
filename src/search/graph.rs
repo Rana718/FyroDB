@@ -421,7 +421,7 @@ impl SearchState {
       store: &Store,
       index: &str,
       field: &str,
-      nodes: Vec<(String, u32, u8, Vec<Vec<u32>>)>,
+      mut nodes: Vec<(String, u32, u8, Vec<Vec<u32>>)>,
       entry_id: Option<u32>,
       centroids: Vec<Vec<f32>>,
    ) -> bool {
@@ -431,19 +431,35 @@ impl SearchState {
       let Some(attrs) = def.field(field).and_then(|f| f.vector.clone()) else {
          return false;
       };
+      let max_id = nodes.iter().map(|n| n.1 as usize + 1).max().unwrap_or(0);
+      // Ids size the arena: too sparse (or damaged), or with no document of this
+      // dimension, the graph is built anew instead.
+      let sparse = max_id > nodes.len().saturating_mul(8).saturating_add(1024);
+      let known = |(key, ..): &(String, u32, u8, Vec<Vec<u32>>)| {
+         doc_vector(store, &def, field, &attrs, key).is_some()
+      };
+      if sparse || !nodes.is_empty() && !nodes.iter().any(known) {
+         return false;
+      }
       let graph = new_graph(&attrs);
       let linked = attrs.algorithm == "HNSW";
       let e = Arc::new(GraphEntry::new(Arc::clone(&graph), linked));
-      let max_id = nodes.iter().map(|n| n.1 as usize + 1).max().unwrap_or(0);
       graph.reserve(max_id);
       graph.set_centroids(centroids);
+      graph.grow_to(max_id);
       {
          let mut km = e.keys.write();
-         for (key, id, level, links) in &nodes {
+         for (key, id, level, links) in &mut nodes {
             let Some(v) = doc_vector(store, &def, field, &attrs, key) else {
                continue;
             };
+            if km.by_key.contains_key(key.as_str()) {
+               continue;
+            }
             if linked {
+               for list in links.iter_mut() {
+                  list.retain(|&e| (e as usize) < max_id);
+               }
                graph.restore_node(*id as usize, &v, *level as usize, links);
             } else {
                graph.prepare(*id as usize, &v);
