@@ -39,10 +39,11 @@ impl Store {
       DEFER_RECORDS.set(on);
    }
 
-   #[inline]
+   #[inline(always)]
    pub fn has_unsettled_records(&self) -> bool {
-      crate::storage::persistence::aof::has_uncommitted()
-         || DEFERRED.with_borrow(|keys| !keys.is_empty())
+      self.has_replication()
+         && (crate::storage::persistence::aof::has_uncommitted()
+            || DEFERRED.with_borrow(|keys| !keys.is_empty()))
    }
 
    /// Logs and commits everything this thread still owes the AOF and replicas.

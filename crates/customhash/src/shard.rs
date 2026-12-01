@@ -126,20 +126,28 @@ pub(crate) unsafe fn drop_raw_entry<V>(ptr: *mut u8) {
 }
 
 #[inline(always)]
-pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entry<V> {
+pub(crate) fn alloc_entry_with<V>(
+   key: CompactKey,
+   state: u64,
+   make_value: impl FnOnce() -> V,
+) -> *mut Entry<V> {
    let layout = Layout::new::<Entry<V>>();
    let ptr = unsafe { rust_zmalloc::alloc_raw(layout) }.cast::<Entry<V>>();
    if ptr.is_null() {
       std::alloc::handle_alloc_error(layout);
    }
    unsafe {
-      ptr.write(Entry {
-         key,
-         state: AtomicU64::new(state),
-         value: UnsafeCell::new(std::mem::MaybeUninit::new(value)),
-      });
+      std::ptr::addr_of_mut!((*ptr).key).write(key);
+      std::ptr::addr_of_mut!((*ptr).state).write(AtomicU64::new(state));
+      std::ptr::addr_of_mut!((*ptr).value)
+         .cast::<V>()
+         .write(make_value());
    }
    ptr
+}
+
+pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entry<V> {
+   alloc_entry_with(key, state, || value)
 }
 
 impl<V> Entry<V> {
@@ -1254,17 +1262,17 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       InsertFastResult::Fallback(value)
    }
 
-   /// Bytes-key variant of `insert_or_update_slot_fast`.
+   /// Bytes-key variant of `insert_or_update_slot_fast`, building `V` lazily.
    #[inline(always)]
-   pub(crate) fn insert_or_update_slot_fast_bytes(
+   pub(crate) fn insert_or_update_slot_fast_bytes_with<F: FnOnce() -> V>(
       &self,
       hash: u64,
       key: &[u8],
-      value: V,
+      make_value: F,
       _pin: &ebr::Guard,
-   ) -> InsertFastResult<V> {
+   ) -> Option<bool> {
       if self.insert_gate.load(Ordering::Relaxed) & GROWING != 0 {
-         return InsertFastResult::Fallback(value);
+         return None;
       }
       let table_ptr = self.table.load(Ordering::Acquire);
       let table = unsafe { &*table_ptr };
@@ -1278,12 +1286,12 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if self.table.load(Ordering::Acquire) != table_ptr
                || self.len.load(Ordering::Relaxed) >= table.threshold
             {
-               return InsertFastResult::Fallback(value);
+               return None;
             }
-            let entry = alloc_entry(
+            let entry = alloc_entry_with(
                CompactKey::from_bytes(key),
                self.snap.fresh_state() | hash_bits(hash),
-               value,
+               make_value,
             );
             if slot.claim(entry, hash) {
                let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1291,14 +1299,13 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                if new_len >= table.threshold {
                   self.grow();
                }
-               return InsertFastResult::Inserted;
+               return Some(true);
             }
-            let value = unsafe { (*(*entry).value.get()).assume_init_read() };
             unsafe {
                state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
                drop_raw_entry::<V>(entry.cast());
             }
-            return InsertFastResult::Fallback(value);
+            return None;
          }
          if (word >> TAG_SHIFT) as u16 == expected_hi || (word & TAG_FLAG) == 0 {
             std::sync::atomic::fence(Ordering::Acquire);
@@ -1339,9 +1346,9 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                      std::sync::atomic::fence(Ordering::Release);
                      self.snap.before_write(entry);
                      unsafe { (*entry.value.get()).assume_init_drop() };
-                     unsafe { (*entry.value.get()).write(value) };
+                     unsafe { (*entry.value.get()).write(make_value()) };
                      unlock_write(&entry.state, locked, true);
-                     return InsertFastResult::Updated;
+                     return Some(false);
                   }
                   Err(observed) => {
                      current_state = observed;
@@ -1354,10 +1361,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   }
                }
             }
-            return InsertFastResult::Fallback(value);
+            return None;
          }
       }
-      InsertFastResult::Fallback(value)
+      None
    }
 
    /// Single-pass lookup-or-insert: returns existing entry or claims empty slot.
