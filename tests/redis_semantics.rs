@@ -76,6 +76,32 @@ const TWO: &str = ":2\r\n";
 const WRONGTYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
 #[test]
+fn watch_then_set_in_one_pipeline_aborts_exec() {
+   let port = spawn_server();
+   check(
+      port,
+      &[
+         ("SET k before", OK),
+         ("WATCH k", OK),
+         ("SET k after", OK),
+         ("MULTI", OK),
+         ("GET k", "+QUEUED\r\n"),
+         ("EXEC", "*-1\r\n"),
+      ],
+   );
+   check(
+      port,
+      &[
+         ("WATCH missing", OK),
+         ("SET missing inserted", OK),
+         ("MULTI", OK),
+         ("GET missing", "+QUEUED\r\n"),
+         ("EXEC", "*-1\r\n"),
+      ],
+   );
+}
+
+#[test]
 fn an_emptied_collection_is_deleted() {
    let port = spawn_server();
    check(
