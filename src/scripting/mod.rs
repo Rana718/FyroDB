@@ -130,12 +130,10 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    // Configure Lua 5.4 generational garbage collection for minimal memory footprint and fast sweeps
    lua.gc_set_mode(LuaGcMode::Generational(LuaGcGenParams::default()));
 
-   // Setup script cache table in registry
    let scripts_table = lua.create_table()?;
    lua.set_named_registry_value("_fyro_scripts", scripts_table.clone())?;
    SCRIPTS_TABLE.with_borrow_mut(|opt| *opt = Some(scripts_table));
 
-   // Setup reusable KEYS and ARGV tables in registry and globals
    let keys_table = lua.create_table_with_capacity(8, 0)?;
    lua.globals().raw_set("KEYS", keys_table.clone())?;
    REUSABLE_KEYS.with_borrow_mut(|opt| *opt = Some(keys_table));
@@ -144,20 +142,16 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    lua.globals().raw_set("ARGV", argv_table.clone())?;
    REUSABLE_ARGV.with_borrow_mut(|opt| *opt = Some(argv_table));
 
-   // Setup redis table
    let redis_table = lua.create_table()?;
 
-   // redis.call
    let call_fn =
       lua.create_function(|lua, args: LuaMultiValue| execute_redis_call(lua, args, false))?;
    redis_table.set("call", call_fn)?;
 
-   // redis.pcall
    let pcall_fn =
       lua.create_function(|lua, args: LuaMultiValue| execute_redis_call(lua, args, true))?;
    redis_table.set("pcall", pcall_fn)?;
 
-   // redis.error_reply
    let error_reply_fn = lua.create_function(|lua, msg: String| {
       let table = lua.create_table_with_capacity(0, 1)?;
       table.raw_set("err", msg)?;
@@ -165,7 +159,6 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    })?;
    redis_table.set("error_reply", error_reply_fn)?;
 
-   // redis.status_reply
    let status_reply_fn = lua.create_function(|lua, msg: String| {
       let table = lua.create_table_with_capacity(0, 1)?;
       table.raw_set("ok", msg)?;
@@ -173,12 +166,10 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    })?;
    redis_table.set("status_reply", status_reply_fn)?;
 
-   // redis.sha1hex
    let sha1hex_fn =
       lua.create_function(|_lua, s: LuaString| Ok(compute_sha1_hex(&s.as_bytes())))?;
    redis_table.set("sha1hex", sha1hex_fn)?;
 
-   // redis.log
    let log_fn = lua.create_function(|_lua, (_level, _msg): (i32, String)| Ok(()))?;
    redis_table.set("log", log_fn)?;
    redis_table.set("LOG_DEBUG", 0)?;
@@ -186,17 +177,14 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    redis_table.set("LOG_NOTICE", 2)?;
    redis_table.set("LOG_WARNING", 3)?;
 
-   // redis.replicate_commands
    let rep_fn = lua.create_function(|_lua, ()| Ok(true))?;
    redis_table.set("replicate_commands", rep_fn)?;
 
-   // redis.setresp
    let setresp_fn = lua.create_function(|_lua, _ver: i32| Ok(true))?;
    redis_table.set("setresp", setresp_fn)?;
 
    lua.globals().set("redis", redis_table)?;
 
-   // Setup cjson table
    let cjson = lua.create_table()?;
    cjson.set(
       "encode",
@@ -431,9 +419,7 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
                   scratch.num_strings.push(float_buf.format(*f).to_owned());
                }
                LuaValue::Boolean(b) => {
-                  scratch
-                     .num_strings
-                     .push(if *b { "1" } else { "0" }.into());
+                  scratch.num_strings.push(if *b { "1" } else { "0" }.into());
                }
                LuaValue::Nil => {
                   scratch.num_strings.push(String::new());
@@ -720,7 +706,6 @@ pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
                return;
             }
          }
-         // Array / sequence table
          resp::write_array_header(out, len);
          for i in 1..=len {
             if let Ok(elem) = t.raw_get(i) {
@@ -774,7 +759,9 @@ fn arm_time_limit(lua: &Lua, limit: std::time::Duration) -> LuaResult<()> {
 }
 
 fn time_limit_error() -> LuaError {
-   LuaError::RuntimeError("script exceeded the time limit and was stopped; earlier writes are kept".into())
+   LuaError::RuntimeError(
+      "script exceeded the time limit and was stopped; earlier writes are kept".into(),
+   )
 }
 
 struct ScopeGuard;
@@ -943,9 +930,8 @@ fn eval_internal(
          LAST_ARGV_LEN.set(argv_len);
       }
 
-      // Execute the precompiled function
-      let limit = time_limit()
-         .filter(|_| LOOPING.with_borrow(|set| !set.is_empty() && set.contains(sha1)));
+      let limit =
+         time_limit().filter(|_| LOOPING.with_borrow(|set| !set.is_empty() && set.contains(sha1)));
       let result: LuaResult<LuaValue> = match limit {
          Some(limit) => {
             let result = arm_time_limit(lua, limit).and_then(|_| func.call(()));

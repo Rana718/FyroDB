@@ -69,6 +69,14 @@ JSON.TOGGLE user:1 .active    # flip boolean
 JSON.CLEAR user:1 .tags       # empty array/object, zero number
 ```
 
+## Compatibility Notes
+
+- **`JSON.SET` validation**: Invalid JSON returns `ERR invalid JSON`.
+- **Path syntax**: Paths are simple (`$.a`, `.a`, array index `.a.[0]`). Advanced JSONPath syntax such as `$.a[0]`, `$..a`, `$.*`, and filter expressions is not supported (returns `nil`).
+- **Reply format**: Replies return the bare value (for example `[1,2]`), not wrapped in an outer array.
+- **Single path on `JSON.GET`**: `JSON.GET` accepts one path only (`JSON.GET key p1 p2` returns `wrong number of arguments` outside `MULTI`).
+- **Type & missing commands**: `TYPE` returns `ReJSON-RL`. `JSON.MERGE` is not supported.
+
 ## Use Cases
 
 ```bash

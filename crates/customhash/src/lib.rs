@@ -85,13 +85,21 @@ impl<V: Clone + Send + Sync + 'static> ReadView<'_, V> {
 
    #[inline]
    pub fn prefetch_batch(&self, keys: &[&str], hashes: &mut [u64], entries: &mut [*const ()]) {
-      let n = keys.len().min(PREFETCH_BATCH).min(hashes.len()).min(entries.len());
+      let n = keys
+         .len()
+         .min(PREFETCH_BATCH)
+         .min(hashes.len())
+         .min(entries.len());
       if n == 0 {
          return;
       }
       let mut tables: [*const (); PREFETCH_BATCH] = [std::ptr::null(); PREFETCH_BATCH];
-      self.map.prefetch_slots(&keys[..n], &mut hashes[..n], &mut tables[..n]);
-      self.map.probe_and_prefetch_entries(&tables[..n], &hashes[..n], &mut entries[..n]);
+      self
+         .map
+         .prefetch_slots(&keys[..n], &mut hashes[..n], &mut tables[..n]);
+      self
+         .map
+         .probe_and_prefetch_entries(&tables[..n], &hashes[..n], &mut entries[..n]);
    }
 
    #[inline]
@@ -1015,9 +1023,13 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    ) -> Option<EntryReadGuard<'g, V>> {
       let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
       let state = e.state.load(Ordering::Acquire);
-      let matches = state & STATE_MATCH_MASK & !STATE_LOCK
-         == (u64::from(hash as u32) << 32) | STATE_OCCUPIED;
-      if matches && e.key.eq_bytes(key) { e.read() } else { None }
+      let matches =
+         state & STATE_MATCH_MASK & !STATE_LOCK == (u64::from(hash as u32) << 32) | STATE_OCCUPIED;
+      if matches && e.key.eq_bytes(key) {
+         e.read()
+      } else {
+         None
+      }
    }
 
    #[inline]
@@ -2134,7 +2146,10 @@ mod tests {
       };
       // Unset, nothing changes: 8,192 slots, and x4 at the first growth.
       assert_eq!(grow(&CustomMap::with_shards(1)), (8_192, 32_768));
-      assert_eq!(grow(&CustomMap::with_capacity(1, usize::MAX)), (8_192, 32_768));
+      assert_eq!(
+         grow(&CustomMap::with_capacity(1, usize::MAX)),
+         (8_192, 32_768)
+      );
       let sized = |keys, slots| CustomMap::<u64>::with_initial_capacity(1, keys, Some(slots));
       assert_eq!(grow(&sized(usize::MAX, 1_024)), (1_024, 8_192));
       assert_eq!(grow(&sized(usize::MAX, 1_000)), (1_024, 8_192));
@@ -2142,7 +2157,10 @@ mod tests {
       assert_eq!(sized(usize::MAX, 16_384).shard_slot_count(0), 16_384);
       assert_eq!(sized(usize::MAX, 1).shard_slot_count(0), 8);
       // With a key limit the setting only makes the first table smaller.
-      assert_eq!(CustomMap::<u64>::with_capacity(1, 1_500).shard_slot_count(0), 4_096);
+      assert_eq!(
+         CustomMap::<u64>::with_capacity(1, 1_500).shard_slot_count(0),
+         4_096
+      );
       assert_eq!(grow(&sized(1_500, 1_024)), (1_024, 4_096));
       assert_eq!(sized(100, 1_024).shard_slot_count(0), 256);
    }

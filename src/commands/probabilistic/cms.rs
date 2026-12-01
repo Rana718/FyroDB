@@ -42,7 +42,12 @@ pub fn incrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          .as_chunks::<2>()
          .0
          .iter()
-         .map(|&[item, count]| Ok((item, args::uint(count).map_err(|_| "ERR CMS: Cannot parse number")?)))
+         .map(|&[item, count]| {
+            Ok((
+               item,
+               args::uint(count).map_err(|_| "ERR CMS: Cannot parse number")?,
+            ))
+         })
          .collect::<Result<Vec<(&str, u64)>, &'static str>>()?;
       store
          .sketch_write(key, |s| {
@@ -89,10 +94,9 @@ pub fn merge(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       let (sources, tail) = rest.split_at(n);
       let weights: Vec<i64> = match tail {
          [] => vec![1; n],
-         [kw, ws @ ..] if eq(kw, "WEIGHTS") && ws.len() == n => ws
-            .iter()
-            .map(|w| args::int(w))
-            .collect::<Result<_, _>>()?,
+         [kw, ws @ ..] if eq(kw, "WEIGHTS") && ws.len() == n => {
+            ws.iter().map(|w| args::int(w)).collect::<Result<_, _>>()?
+         }
          _ => return Err(args::ERR_SYNTAX),
       };
       let first_dims = store
@@ -138,7 +142,11 @@ pub fn info(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    reply(out, r, |out, ((w, d), total)| {
       write_info(
          out,
-         &[("width", w as i64), ("depth", d as i64), ("count", total as i64)],
+         &[
+            ("width", w as i64),
+            ("depth", d as i64),
+            ("count", total as i64),
+         ],
       )
    });
 }
@@ -156,12 +164,28 @@ mod tests {
    #[test]
    fn cms_command_flow() {
       let store = Store::new();
-      assert_eq!(run(initbydim, &["CMS.INITBYDIM", "a", "100", "5"], &store), "+OK\r\n");
-      assert_eq!(run(initbyprob, &["CMS.INITBYPROB", "b", "0.01", "0.01"], &store), "+OK\r\n");
-      assert_eq!(run(incrby, &["CMS.INCRBY", "a", "x", "3", "y", "1"], &store), "*2\r\n:3\r\n:1\r\n");
-      assert_eq!(run(query, &["CMS.QUERY", "a", "x", "nope"], &store), "*2\r\n:3\r\n:0\r\n");
       assert_eq!(
-         run(merge, &["CMS.MERGE", "m", "2", "a", "a", "WEIGHTS", "1", "2"], &store),
+         run(initbydim, &["CMS.INITBYDIM", "a", "100", "5"], &store),
+         "+OK\r\n"
+      );
+      assert_eq!(
+         run(initbyprob, &["CMS.INITBYPROB", "b", "0.01", "0.01"], &store),
+         "+OK\r\n"
+      );
+      assert_eq!(
+         run(incrby, &["CMS.INCRBY", "a", "x", "3", "y", "1"], &store),
+         "*2\r\n:3\r\n:1\r\n"
+      );
+      assert_eq!(
+         run(query, &["CMS.QUERY", "a", "x", "nope"], &store),
+         "*2\r\n:3\r\n:0\r\n"
+      );
+      assert_eq!(
+         run(
+            merge,
+            &["CMS.MERGE", "m", "2", "a", "a", "WEIGHTS", "1", "2"],
+            &store
+         ),
          "+OK\r\n"
       );
       assert_eq!(run(query, &["CMS.QUERY", "m", "x"], &store), "*1\r\n:9\r\n");

@@ -50,7 +50,9 @@ mod tests {
             let Ok(mut s) = s else { continue };
             counter.fetch_add(1, Ordering::SeqCst);
             let mut r = BufReader::new(s.try_clone().unwrap());
-            let req = read_request(&mut r, &mut Vec::new(), 1 << 20).ok().flatten();
+            let req = read_request(&mut r, &mut Vec::new(), 1 << 20)
+               .ok()
+               .flatten();
             let stream = req
                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
                .and_then(|b| b.get("stream").and_then(Value::as_bool))
@@ -129,14 +131,25 @@ mod tests {
       let (h2, b2) = post(&addr, &ask("how to reset password", false), acme);
       assert!(h2.contains("x-fyro-cache: HIT"), "{h2}");
       assert!(b2.contains("Use the reset link."));
-      let (h3, _) = post(&addr, &ask("how to reset password", false), "x-fyro-tenant: other\r\n");
+      let (h3, _) = post(
+         &addr,
+         &ask("how to reset password", false),
+         "x-fyro-tenant: other\r\n",
+      );
       assert!(h3.contains("x-fyro-cache: MISS"), "{h3}");
-      let (h4, _) = post(&addr, &ask("how to reset password", false), "x-fyro-tenant: acme\r\nx-fyro-cache: bypass\r\n");
+      let (h4, _) = post(
+         &addr,
+         &ask("how to reset password", false),
+         "x-fyro-tenant: acme\r\nx-fyro-cache: bypass\r\n",
+      );
       assert!(h4.contains("x-fyro-cache: BYPASS"), "{h4}");
       // Streaming miss is relayed as chunked SSE and cached; the streamed
       // hit is replayed as SSE.
       let (h5, b5) = post(&addr, &ask("what is the capital of france", true), acme);
-      assert!(h5.contains("x-fyro-cache: MISS") && h5.contains("transfer-encoding: chunked"), "{h5}");
+      assert!(
+         h5.contains("x-fyro-cache: MISS") && h5.contains("transfer-encoding: chunked"),
+         "{h5}"
+      );
       assert!(b5.contains("reset link"));
       let (h6, b6) = post(&addr, &ask("what is the capital of france", true), acme);
       assert!(h6.contains("x-fyro-cache: HIT"), "{h6}");

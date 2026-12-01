@@ -169,17 +169,52 @@ fn bitfield_matches_redis_semantics() {
    assert_eq!(ints("BITFIELD f GET u8 100"), "*1 :0 ");
    assert!(!s.exists("f"), "a read must not create the key");
    assert_eq!(ints("BITFIELD f INCRBY i5 100 1 GET u4 0"), "*2 :1 :0 ");
-   assert_eq!(ints("BITFIELD g SET u8 0 255 SET u8 0 -1 GET i8 0"), "*3 :0 :255 :-1 ");
+   assert_eq!(
+      ints("BITFIELD g SET u8 0 255 SET u8 0 -1 GET i8 0"),
+      "*3 :0 :255 :-1 "
+   );
    assert_eq!(ints("BITFIELD w INCRBY u2 0 3 INCRBY u2 0 1"), "*2 :3 :0 ");
-   assert_eq!(ints("BITFIELD t OVERFLOW SAT INCRBY u2 0 9 INCRBY u2 0 -9 INCRBY i8 8 500"), "*3 :3 :0 :127 ");
-   assert_eq!(ints("BITFIELD t OVERFLOW FAIL INCRBY u2 0 4 SET i8 8 300 GET i8 8"), "*3 $-1 $-1 :127 ");
+   assert_eq!(
+      ints("BITFIELD t OVERFLOW SAT INCRBY u2 0 9 INCRBY u2 0 -9 INCRBY i8 8 500"),
+      "*3 :3 :0 :127 "
+   );
+   assert_eq!(
+      ints("BITFIELD t OVERFLOW FAIL INCRBY u2 0 4 SET i8 8 300 GET i8 8"),
+      "*3 $-1 $-1 :127 "
+   );
    assert_eq!(ints("BITFIELD t OVERFLOW SAT SET u8 16 -1"), "*1 :0 ");
    assert_eq!(ints("BITFIELD t GET u8 16 GET u8 #2"), "*2 :255 :255 ");
    let (min, max) = (i64::MIN, i64::MAX);
-   assert_eq!(ints(&format!("BITFIELD m SET i64 3 {max} INCRBY i64 3 1 GET i64 3")), format!("*3 :0 :{min} :{min} "));
-   assert_eq!(ints(&format!("BITFIELD m OVERFLOW SAT INCRBY i64 3 {min} OVERFLOW FAIL INCRBY i64 3 -1")), format!("*2 :{min} $-1 "));
-   for bad in ["GET u8", "GET u65 0", "GET u0 0", "GET é8 0", "GET x8 0", "SET u8 0 x", "GET u8 -1", "GET u8 #4611686018427387904", "SET u8 4294967289 1", "NOPE u8 0 1", "OVERFLOW", "OVERFLOW X"] {
-      assert!(run(&s, &format!("BITFIELD bad {bad}")).starts_with("-ERR"), "{bad}");
+   assert_eq!(
+      ints(&format!(
+         "BITFIELD m SET i64 3 {max} INCRBY i64 3 1 GET i64 3"
+      )),
+      format!("*3 :0 :{min} :{min} ")
+   );
+   assert_eq!(
+      ints(&format!(
+         "BITFIELD m OVERFLOW SAT INCRBY i64 3 {min} OVERFLOW FAIL INCRBY i64 3 -1"
+      )),
+      format!("*2 :{min} $-1 ")
+   );
+   for bad in [
+      "GET u8",
+      "GET u65 0",
+      "GET u0 0",
+      "GET é8 0",
+      "GET x8 0",
+      "SET u8 0 x",
+      "GET u8 -1",
+      "GET u8 #4611686018427387904",
+      "SET u8 4294967289 1",
+      "NOPE u8 0 1",
+      "OVERFLOW",
+      "OVERFLOW X",
+   ] {
+      assert!(
+         run(&s, &format!("BITFIELD bad {bad}")).starts_with("-ERR"),
+         "{bad}"
+      );
    }
    s.sadd("set", &["x"]).unwrap();
    assert!(run(&s, "BITFIELD set GET u8 0").starts_with("-WRONGTYPE"));
@@ -203,8 +238,14 @@ fn bitfield_agrees_with_single_bit_commands() {
       let signed = next() % 2 == 0;
       let value = next() as i64;
       let kind = if signed { 'i' } else { 'u' };
-      let raw = model[offset..offset + bits].iter().fold(0u64, |acc, &b| acc << 1 | b as u64);
-      let old = if signed && bits < 64 && raw >> (bits - 1) == 1 { (raw | !0 << bits) as i64 } else { raw as i64 };
+      let raw = model[offset..offset + bits]
+         .iter()
+         .fold(0u64, |acc, &b| acc << 1 | b as u64);
+      let old = if signed && bits < 64 && raw >> (bits - 1) == 1 {
+         (raw | !0 << bits) as i64
+      } else {
+         raw as i64
+      };
       let reply = run(&s, &format!("BITFIELD k SET {kind}{bits} {offset} {value}"));
       assert_eq!(reply, format!("*1\r\n:{old}\r\n"));
       for (i, bit) in model[offset..offset + bits].iter_mut().enumerate() {
@@ -218,8 +259,17 @@ fn bitfield_agrees_with_single_bit_commands() {
 #[test]
 fn offsets_beyond_the_string_limit_are_errors() {
    let s = store();
-   for line in ["SETBIT k 4294967296 1", "SETBIT k 18446744073709551615 1", "BITFIELD k SET u8 4611686018427387904 1", "BITFIELD k GET u8 18446744073709551615"] {
-      assert_eq!(run(&s, line), "-ERR bit offset is not an integer or out of range\r\n", "{line}");
+   for line in [
+      "SETBIT k 4294967296 1",
+      "SETBIT k 18446744073709551615 1",
+      "BITFIELD k SET u8 4611686018427387904 1",
+      "BITFIELD k GET u8 18446744073709551615",
+   ] {
+      assert_eq!(
+         run(&s, line),
+         "-ERR bit offset is not an integer or out of range\r\n",
+         "{line}"
+      );
    }
    assert_eq!(s.getbit("k", u64::MAX), Ok(0));
 }

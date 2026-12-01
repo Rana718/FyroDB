@@ -75,7 +75,10 @@ impl FilterIndex {
       ids: Vec<u32>,
       keep: usize,
    ) -> Option<Vec<u32>> {
-      let fi = self.num_fields.iter().find(|&&fi| def.fields[fi].name == field)?;
+      let fi = self
+         .num_fields
+         .iter()
+         .find(|&&fi| def.fields[fi].name == field)?;
       if self.nan_fields.contains(fi) {
          return None;
       }
@@ -349,7 +352,11 @@ impl FilterIndex {
       match field {
          Some(name) => {
             let fi = self.field_idx(def, name, FieldType::Text)?;
-            self.text_fields.iter().find(|&&x| x == fi).map(std::slice::from_ref)
+            self
+               .text_fields
+               .iter()
+               .find(|&&x| x == fi)
+               .map(std::slice::from_ref)
          }
          None if !self.text_fields.is_empty() => Some(&self.text_fields),
          None => None,

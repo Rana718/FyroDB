@@ -1,7 +1,7 @@
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, StoreValue, now_ms};
-use customhash::Peeked;
 use crate::utils::util::glob_match;
+use customhash::Peeked;
 use std::time::Duration;
 
 impl Store {

@@ -39,8 +39,6 @@ enum Auth {
    Scram,
 }
 
-// ------------------------------------------------------------ fake upstream
-
 struct FakePg;
 
 impl FakePg {
@@ -376,8 +374,6 @@ fn data_row_body(values: &[Option<&str>]) -> Vec<u8> {
    body
 }
 
-// -------------------------------------------------------------- wire utils
-
 fn read_initial<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
    let mut len_buf = [0u8; 4];
    reader.read_exact(&mut len_buf).ok()?;
@@ -427,8 +423,6 @@ fn free_port() -> u16 {
       .unwrap()
       .port()
 }
-
-// ------------------------------------------------------------- test client
 
 #[derive(Default)]
 struct Reply {
@@ -824,8 +818,6 @@ fn expected_rows() -> Vec<Vec<Option<String>>> {
       .map(|(id, name)| vec![Some(id.to_string()), Some(name.to_string())])
       .collect()
 }
-
-// ------------------------------------------------------------------- tests
 
 #[test]
 fn simple_query_cache_invalidation_and_shared_store() {
@@ -1295,9 +1287,7 @@ fn proxy_terminates_scram_and_reuses_pooled_upstream() {
    );
 }
 
-// A reused session is reset with DISCARD ALL, so a SET made by one client
-// never leaks into the next client's cache key or answers, even though the
-// remembered startup context replaces the probe.
+// DISCARD ALL resets a reused session, so one client's SET never leaks into the next client's cache.
 #[test]
 fn pooled_reuse_after_a_session_change_starts_clean() {
    let (upstream, stats) = FakePg::start_with_auth(Auth::Cleartext);
@@ -1336,11 +1326,7 @@ fn pooled_reuse_after_a_session_change_starts_clean() {
    assert_eq!(cached_keys(&store, "users").len(), 2);
 }
 
-// ── Pipelining and concurrency deep tests ────────────────────────────────────
-
-// Sends N simple-query messages without reading any responses, then reads them
-// all in one go. Verifies the proxy lazy-flush correctly accumulates responses
-// when client input is buffered, and that all N replies are correct.
+// Send N simple queries without reading, then read all replies; checks lazy-flush accumulation and correctness.
 #[test]
 fn pipelined_simple_queries_all_receive_response() {
    let (upstream, _stats) = FakePg::start();
@@ -1412,7 +1398,6 @@ fn pipelined_extended_protocol_all_receive_response() {
 
    let mut client = Client::connect(port);
 
-   // Parse once.
    client.parse("s1", sql);
 
    let bind_frame = encode_bind("p1", "s1", &[], std::slice::from_ref(&param), &[]);
@@ -1508,7 +1493,6 @@ fn terminate_message_closes_connection_cleanly() {
    let (port, _manager, _store) = start(&upstream);
 
    let mut client = Client::connect(port);
-   // Send Terminate ('X').
    client.send(b'X', &[]);
    // The connection should now be closed from the proxy side.
    // Attempting to read should return EOF.
@@ -1524,9 +1508,7 @@ fn terminate_message_closes_connection_cleanly() {
    );
 }
 
-// 512-query simple-query batch: validates flush_out_batched coalescing at
-// production-scale PIPE sizes and that the hot_sql_fp cache stays consistent
-// when the same SQL is sent 512 times in a row.
+// 512-query simple batch: checks flush_out_batched coalescing and hot_sql_fp consistency.
 #[test]
 fn large_batch_simple_queries_all_receive_correct_response() {
    let (port, manager, _store) = start_with(DbProxyMode::Dual, None);
@@ -1573,9 +1555,7 @@ fn large_batch_simple_queries_all_receive_correct_response() {
    assert_eq!(ok, PIPE);
 }
 
-// 512-unit extended-protocol batch (Bind+Execute+Sync): validates handle_sync
-// using flush_out_batched so all 512 ReadyForQuery responses are coalesced and
-// correctly delivered.
+// 512-unit extended batch (Bind+Execute+Sync): checks handle_sync coalesces all ReadyForQuery replies.
 #[test]
 fn large_batch_extended_protocol_all_receive_correct_response() {
    use fyro_dbcache::protocol::{encode_bind, put_message};
@@ -1749,9 +1729,7 @@ fn alternating_sql_queries_bypass_hot_cache_correctly() {
    }
 }
 
-// Cache-only proxy (no upstream) with a large extended-protocol pipeline.
-// The proxy must serve all responses from cache without ever contacting an
-// upstream and without producing any errors.
+// Cache-only proxy with a large extended pipeline must answer entirely from cache and produce no errors.
 #[test]
 fn cache_only_large_extended_protocol_pipeline() {
    use fyro_db::storage::store::Store;
@@ -1830,9 +1808,7 @@ fn cache_only_large_extended_protocol_pipeline() {
    }
 }
 
-// When the first query goes to upstream (cache miss) and subsequent identical
-// queries should hit the cache, the proxy must serve all of them correctly
-// without panicking or returning stale data.
+// Cold first query then cached repeats must stay correct without panicking or returning stale data.
 #[test]
 fn cache_miss_then_hit_sequence_is_consistent() {
    let (upstream, _stats) = FakePg::start();
@@ -1858,9 +1834,7 @@ fn cache_miss_then_hit_sequence_is_consistent() {
    }
 }
 
-// Pipeline of simple queries where the first batch goes upstream (cold) and a
-// second batch is served from cache. The proxy must keep producing correct
-// responses across the cache-cold → cache-hot transition.
+// Cold batch then cached batch must keep correct replies across the cache-cold to cache-hot transition.
 #[test]
 fn pipeline_transitions_from_miss_to_hit_correctly() {
    let (upstream, _stats) = FakePg::start();
@@ -1895,9 +1869,7 @@ fn pipeline_transitions_from_miss_to_hit_correctly() {
    }
 }
 
-// 16 concurrent clients each issue 128 extended-protocol queries against the
-// same cache entry. This stresses the sharded encoded cache under concurrent
-// reads while also exercising handle_sync coalescing per session.
+// 16 clients x 128 extended queries on one cache entry stress the sharded cache and per-session sync coalescing.
 #[test]
 fn concurrent_extended_protocol_clients_get_correct_responses() {
    use fyro_dbcache::protocol::{encode_bind, put_message};
@@ -1990,9 +1962,7 @@ fn make_one_row_result_local() -> fyro_dbcache::DbResultSet {
    }
 }
 
-// Connection-local shortcuts (the mio listener's hot slots and portal copies)
-// used to check only the TTL, so they kept answering after a write
-// invalidated the table. Runs against both listeners.
+// Shortcuts used to check only TTL and served writes after invalidation; runs against both listeners.
 #[test]
 fn invalidated_results_are_not_served_from_connection_shortcuts() {
    let store = Arc::new(Store::new());

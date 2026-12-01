@@ -84,7 +84,9 @@ fn parse_recall<'a>(o: &Opts<'a>) -> Result<RecallSpec<'a>, String> {
       _ => return Err("ERR exactly one of TEXT or VECTOR is required".into()),
    };
    let filter = match o.get("FILTER") {
-      Some(f) => Some(Filter::parse(f).map_err(|e| format!("ERR syntax error in FILTER expression: {e}"))?),
+      Some(f) => {
+         Some(Filter::parse(f).map_err(|e| format!("ERR syntax error in FILTER expression: {e}"))?)
+      }
       None => None,
    };
    let halflife_ms = match o.float("HALFLIFE")? {
@@ -100,16 +102,36 @@ fn parse_recall<'a>(o: &Opts<'a>) -> Result<RecallSpec<'a>, String> {
    })
 }
 
-fn recall_with(store: &Store, session: &str, spec: RecallSpec<'_>, with_attrs: bool) -> Result<Vec<Recalled>, String> {
+fn recall_with(
+   store: &Store,
+   session: &str,
+   spec: RecallSpec<'_>,
+   with_attrs: bool,
+) -> Result<Vec<Recalled>, String> {
    let filter = spec.filter.as_ref();
-   store.memory_recall_scored(session, spec.query, spec.k, filter, spec.min_score, spec.halflife_ms, with_attrs)
+   store.memory_recall_scored(
+      session,
+      spec.query,
+      spec.k,
+      filter,
+      spec.min_score,
+      spec.halflife_ms,
+      with_attrs,
+   )
 }
 
 pub fn recall(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, session, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "ai.memory.recall");
    };
-   let o = tri!(out, Opts::parse(rest, &["TEXT", "VECTOR", "K", "FILTER", "MINSCORE", "HALFLIFE"], &["WITHATTRIBS"]));
+   let o = tri!(
+      out,
+      Opts::parse(
+         rest,
+         &["TEXT", "VECTOR", "K", "FILTER", "MINSCORE", "HALFLIFE"],
+         &["WITHATTRIBS"]
+      )
+   );
    let spec = tri!(out, parse_recall(&o));
    let with_attrs = o.flag("WITHATTRIBS");
    let hits = tri!(out, recall_with(store, session, spec, with_attrs));
@@ -131,7 +153,13 @@ pub fn context(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let o = tri!(
       out,
-      Opts::parse(rest, &["TEXT", "VECTOR", "K", "TURNS", "FILTER", "MINSCORE", "HALFLIFE", "FORMAT"], &[])
+      Opts::parse(
+         rest,
+         &[
+            "TEXT", "VECTOR", "K", "TURNS", "FILTER", "MINSCORE", "HALFLIFE", "FORMAT"
+         ],
+         &[]
+      )
    );
    let turns_n = tri!(out, o.uint("TURNS")).unwrap_or(DEFAULT_TURNS) as usize;
    let text_format = match o.get("FORMAT") {
@@ -196,14 +224,47 @@ mod tests {
    #[test]
    fn assembles_context_from_both_tiers() {
       let store = Store::new();
-      assert_eq!(run(append, &["AI.MEMORY.APPEND", "s", "user", "hi there"], &store), ":1\r\n");
       assert_eq!(
-         run(remember, &["AI.MEMORY.REMEMBER", "s", "f1", "User's name is Ada", "TAGS", r#"{"kind":"profile"}"#], &store),
+         run(
+            append,
+            &["AI.MEMORY.APPEND", "s", "user", "hi there"],
+            &store
+         ),
          ":1\r\n"
       );
-      let r = run(recall, &["AI.MEMORY.RECALL", "s", "TEXT", "what is the user's name", "K", "1"], &store);
+      assert_eq!(
+         run(
+            remember,
+            &[
+               "AI.MEMORY.REMEMBER",
+               "s",
+               "f1",
+               "User's name is Ada",
+               "TAGS",
+               r#"{"kind":"profile"}"#
+            ],
+            &store
+         ),
+         ":1\r\n"
+      );
+      let r = run(
+         recall,
+         &[
+            "AI.MEMORY.RECALL",
+            "s",
+            "TEXT",
+            "what is the user's name",
+            "K",
+            "1",
+         ],
+         &store,
+      );
       assert!(r.starts_with("*1\r\n*3\r\n$2\r\nf1\r\n"));
-      let c = run(context, &["AI.MEMORY.CONTEXT", "s", "TEXT", "name", "FORMAT", "TEXT"], &store);
+      let c = run(
+         context,
+         &["AI.MEMORY.CONTEXT", "s", "TEXT", "name", "FORMAT", "TEXT"],
+         &store,
+      );
       assert!(c.contains("Ada") && c.contains("user: hi there"));
       assert!(run(recall, &["AI.MEMORY.RECALL", "s", "K", "1"], &store).starts_with("-ERR"));
       assert_eq!(run(clear, &["AI.MEMORY.CLEAR", "s"], &store), ":2\r\n");

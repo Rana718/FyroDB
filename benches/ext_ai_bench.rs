@@ -63,13 +63,23 @@ fn bench_hash_ttl() {
    for k_idx in 0..10 {
       let key = format!("ht:{k_idx}");
       for f in &fields {
-         run(&store, &["HSETEX", &key, "EX", "3600", "FIELDS", "1", f, "val"], &mut out);
+         run(
+            &store,
+            &["HSETEX", &key, "EX", "3600", "FIELDS", "1", f, "val"],
+            &mut out,
+         );
       }
    }
    assert!(!out.starts_with(b"-"), "{}", String::from_utf8_lossy(&out));
    let a1 = zmalloc_live();
    let r1 = rss_bytes();
-   report("HSETEX 10k fields", 10_000, t0.elapsed(), a1 as isize - a0 as isize, r1 as isize - r0 as isize);
+   report(
+      "HSETEX 10k fields",
+      10_000,
+      t0.elapsed(),
+      a1 as isize - a0 as isize,
+      r1 as isize - r0 as isize,
+   );
 
    let t1 = Instant::now();
    for i in 0..500 {
@@ -84,11 +94,19 @@ fn bench_vset() {
    let vecs: Vec<String> = (0..1_500).map(|i| make_vec_str(i, 128)).collect();
    let elems: Vec<String> = (0..1_500).map(|i| format!("e:{i}")).collect();
    let attrs: Vec<String> = (0..1_500)
-      .map(|i| format!(r#"{{"cat":"{}","n":{i}}}"#, if i % 20 == 0 { "a" } else { "b" }))
+      .map(|i| {
+         format!(
+            r#"{{"cat":"{}","n":{i}}}"#,
+            if i % 20 == 0 { "a" } else { "b" }
+         )
+      })
       .collect();
    let mut out = Vec::with_capacity(512);
 
-   for (label, quant) in [("VADD 1500x128d NOQUANT", "NOQUANT"), ("VADD 1500x128d Q8", "Q8")] {
+   for (label, quant) in [
+      ("VADD 1500x128d NOQUANT", "NOQUANT"),
+      ("VADD 1500x128d Q8", "Q8"),
+   ] {
       let store = Arc::new(Store::new());
       let a0 = zmalloc_live();
       let r0 = rss_bytes();
@@ -96,19 +114,35 @@ fn bench_vset() {
       for i in 0..1_500 {
          run(
             &store,
-            &["VADD", "vs", &vecs[i], &elems[i], quant, "SETATTR", &attrs[i]],
+            &[
+               "VADD", "vs", &vecs[i], &elems[i], quant, "SETATTR", &attrs[i],
+            ],
             &mut out,
          );
-         assert!(!out.starts_with(b"-"), "vadd err: {}", String::from_utf8_lossy(&out));
+         assert!(
+            !out.starts_with(b"-"),
+            "vadd err: {}",
+            String::from_utf8_lossy(&out)
+         );
       }
       let a1 = zmalloc_live();
       let r1 = rss_bytes();
-      report(label, 1_500, t0.elapsed(), a1 as isize - a0 as isize, r1 as isize - r0 as isize);
+      report(
+         label,
+         1_500,
+         t0.elapsed(),
+         a1 as isize - a0 as isize,
+         r1 as isize - r0 as isize,
+      );
 
       if quant == "Q8" {
          let t_u = Instant::now();
          for i in 0..200 {
-            run(&store, &["VSIM", "vs", "ELE", &elems[i % 100], "COUNT", "10"], &mut out);
+            run(
+               &store,
+               &["VSIM", "vs", "ELE", &elems[i % 100], "COUNT", "10"],
+               &mut out,
+            );
          }
          assert!(!out.starts_with(b"-"));
          report("VSIM unfiltered Q8 x200", 200, t_u.elapsed(), 0, 0);
@@ -117,11 +151,24 @@ fn bench_vset() {
          for i in 0..200 {
             run(
                &store,
-               &["VSIM", "vs", "ELE", &elems[i % 100], "COUNT", "10", "FILTER", ".cat == \"a\""],
+               &[
+                  "VSIM",
+                  "vs",
+                  "ELE",
+                  &elems[i % 100],
+                  "COUNT",
+                  "10",
+                  "FILTER",
+                  ".cat == \"a\"",
+               ],
                &mut out,
             );
          }
-         assert!(!out.starts_with(b"-"), "vsim filter err: {}", String::from_utf8_lossy(&out));
+         assert!(
+            !out.starts_with(b"-"),
+            "vsim filter err: {}",
+            String::from_utf8_lossy(&out)
+         );
          report("VSIM filtered Q8 x200", 200, t_f.elapsed(), 0, 0);
       }
    }
@@ -139,7 +186,13 @@ fn bench_sketches() {
       run(&store, &["BF.ADD", "bf", k], &mut out);
    }
    let a1 = zmalloc_live();
-   report("BF.ADD 20k", 20_000, t0.elapsed(), a1 as isize - a0 as isize, 0);
+   report(
+      "BF.ADD 20k",
+      20_000,
+      t0.elapsed(),
+      a1 as isize - a0 as isize,
+      0,
+   );
 
    let t1 = Instant::now();
    for k in &keys {
@@ -161,7 +214,13 @@ fn bench_sketches() {
       }
    }
    let a_cf1 = zmalloc_live();
-   report(&format!("CF.ADD scale (fit={cf_ok})"), cf_ok.max(1), t_cf.elapsed(), a_cf1 as isize - a_cf0 as isize, 0);
+   report(
+      &format!("CF.ADD scale (fit={cf_ok})"),
+      cf_ok.max(1),
+      t_cf.elapsed(),
+      a_cf1 as isize - a_cf0 as isize,
+      0,
+   );
 
    for src in ["cm1", "cm2", "cm3", "cm4"] {
       run(&store, &["CMS.INITBYDIM", src, "32768", "5"], &mut out);
@@ -175,15 +234,33 @@ fn bench_sketches() {
    let a2 = zmalloc_live();
    let t_m = Instant::now();
    for _ in 0..30 {
-      run(&store, &["CMS.MERGE", "cm_dst", "4", "cm1", "cm2", "cm3", "cm4"], &mut out);
+      run(
+         &store,
+         &["CMS.MERGE", "cm_dst", "4", "cm1", "cm2", "cm3", "cm4"],
+         &mut out,
+      );
    }
    let a3 = zmalloc_live();
-   report("CMS.MERGE 4x(32kx5) x30", 30, t_m.elapsed(), a3 as isize - a2 as isize, 0);
+   report(
+      "CMS.MERGE 4x(32kx5) x30",
+      30,
+      t_m.elapsed(),
+      a3 as isize - a2 as isize,
+      0,
+   );
 
    // Force bucket collision against a moderately heavy count so decay loop runs.
-   run(&store, &["TOPK.RESERVE", "tk", "5", "1", "7", "0.9"], &mut out);
+   run(
+      &store,
+      &["TOPK.RESERVE", "tk", "5", "1", "7", "0.9"],
+      &mut out,
+   );
    assert_eq!(&out, b"+OK\r\n");
-   run(&store, &["TOPK.INCRBY", "tk", "heavy_holder", "80"], &mut out);
+   run(
+      &store,
+      &["TOPK.INCRBY", "tk", "heavy_holder", "80"],
+      &mut out,
+   );
    let t_tk = Instant::now();
    for i in 0..200 {
       let k = format!("chal:{i}");
@@ -214,7 +291,11 @@ fn bench_batch_stream() {
    let t_lm = Instant::now();
    for i in 0..10_000 {
       run(&store, &["LPUSH", "l:src", &vals[i % 100]], &mut out);
-      run(&store, &["LMOVEM", "l:src", "l:dst", "LEFT", "RIGHT", "1"], &mut out);
+      run(
+         &store,
+         &["LMOVEM", "l:src", "l:dst", "LEFT", "RIGHT", "1"],
+         &mut out,
+      );
    }
    report("LPUSH+LMOVEM 10k", 10_000, t_lm.elapsed(), 0, 0);
 
@@ -226,7 +307,21 @@ fn bench_batch_stream() {
       ids.push(id);
    }
    run(&store, &["XGROUP", "CREATE", "st", "grp", "0"], &mut out);
-   run(&store, &["XREADGROUP", "GROUP", "grp", "c1", "COUNT", "2000", "STREAMS", "st", ">"], &mut out);
+   run(
+      &store,
+      &[
+         "XREADGROUP",
+         "GROUP",
+         "grp",
+         "c1",
+         "COUNT",
+         "2000",
+         "STREAMS",
+         "st",
+         ">",
+      ],
+      &mut out,
+   );
    let mut nack_cmd: Vec<&str> = vec!["XNACK", "st", "grp", "c1"];
    for id in &ids {
       nack_cmd.push(id);
@@ -234,7 +329,21 @@ fn bench_batch_stream() {
    run(&store, &nack_cmd, &mut out);
    let t_xn = Instant::now();
    for _ in 0..300 {
-      run(&store, &["XREADGROUP", "GROUP", "grp", "c2", "COUNT", "1", "STREAMS", "st", ">"], &mut out);
+      run(
+         &store,
+         &[
+            "XREADGROUP",
+            "GROUP",
+            "grp",
+            "c2",
+            "COUNT",
+            "1",
+            "STREAMS",
+            "st",
+            ">",
+         ],
+         &mut out,
+      );
    }
    report("XREADGROUP nacked COUNT 1 x300", 300, t_xn.elapsed(), 0, 0);
 }
@@ -247,7 +356,16 @@ fn bench_ai_commands() {
    for _ in 0..20_000 {
       run(
          &store,
-         &["AI.THROTTLE", "tenant:1", "RPM", "100000", "TPM", "10000000", "TOKENS", "50"],
+         &[
+            "AI.THROTTLE",
+            "tenant:1",
+            "RPM",
+            "100000",
+            "TPM",
+            "10000000",
+            "TOKENS",
+            "50",
+         ],
          &mut out,
       );
    }
@@ -257,10 +375,20 @@ fn bench_ai_commands() {
    let t_dry = Instant::now();
    for i in 0..5_000 {
       let tenant = format!("dry:{i}");
-      run(&store, &["AI.THROTTLE", &tenant, "RPM", "100", "DRYRUN"], &mut out);
+      run(
+         &store,
+         &["AI.THROTTLE", &tenant, "RPM", "100", "DRYRUN"],
+         &mut out,
+      );
    }
    let a1 = zmalloc_live();
-   report("AI.THROTTLE 5k unique DRYRUN", 5_000, t_dry.elapsed(), a1 as isize - a0 as isize, 0);
+   report(
+      "AI.THROTTLE 5k unique DRYRUN",
+      5_000,
+      t_dry.elapsed(),
+      a1 as isize - a0 as isize,
+      0,
+   );
 
    let t_id = Instant::now();
    for i in 0..10_000 {
@@ -269,7 +397,13 @@ fn bench_ai_commands() {
       run(&store, &["AI.IDEMPOTENT.COMPLETE", &key, "ok"], &mut out);
       run(&store, &["AI.IDEMPOTENT.RELEASE", &key], &mut out);
    }
-   report("AI.IDEMPOTENT acq+comp+rel 10k", 10_000, t_id.elapsed(), 0, 0);
+   report(
+      "AI.IDEMPOTENT acq+comp+rel 10k",
+      10_000,
+      t_id.elapsed(),
+      0,
+      0,
+   );
 
    for i in 0..20_000 {
       let k = format!("bg:{i}");
@@ -290,38 +424,98 @@ fn bench_ai_commands() {
    for _ in 0..200 {
       run(&store, &["AI.SCHEMA.LIST"], &mut out);
    }
-   report("AI.SCHEMA.LIST (20k bg keys) x200", 200, t_list.elapsed(), 0, 0);
+   report(
+      "AI.SCHEMA.LIST (20k bg keys) x200",
+      200,
+      t_list.elapsed(),
+      0,
+      0,
+   );
 
    for i in 0..20 {
-      run(&store, &["AI.MEMORY.APPEND", "s1", "user", &format!("turn {i}"), "WINDOW", "20"], &mut out);
+      run(
+         &store,
+         &[
+            "AI.MEMORY.APPEND",
+            "s1",
+            "user",
+            &format!("turn {i}"),
+            "WINDOW",
+            "20",
+         ],
+         &mut out,
+      );
    }
    for i in 0..200 {
-      run(&store, &["AI.MEMORY.REMEMBER", "s1", &format!("f:{i}"), &format!("fact number {i} password reset")], &mut out);
+      run(
+         &store,
+         &[
+            "AI.MEMORY.REMEMBER",
+            "s1",
+            &format!("f:{i}"),
+            &format!("fact number {i} password reset"),
+         ],
+         &mut out,
+      );
    }
    let t_mem = Instant::now();
    for _ in 0..500 {
-      run(&store, &["AI.MEMORY.CONTEXT", "s1", "TEXT", "password", "K", "5", "TURNS", "20", "FORMAT", "JSON"], &mut out);
+      run(
+         &store,
+         &[
+            "AI.MEMORY.CONTEXT",
+            "s1",
+            "TEXT",
+            "password",
+            "K",
+            "5",
+            "TURNS",
+            "20",
+            "FORMAT",
+            "JSON",
+         ],
+         &mut out,
+      );
    }
    report("AI.MEMORY.CONTEXT JSON x500", 500, t_mem.elapsed(), 0, 0);
 
    let t_task = Instant::now();
    for i in 0..2_000 {
       let id = format!("t:{i}");
-      run(&store, &["AI.TASK.PUSH", "b1", "payload", "PRIORITY", "5", "ID", &id], &mut out);
-      run(&store, &["AI.TASK.CLAIM", "b1", "w1", "LEASE", "10000"], &mut out);
-      run(&store, &["AI.TASK.ACK", "b1", &id, "CONSUMER", "w1"], &mut out);
+      run(
+         &store,
+         &["AI.TASK.PUSH", "b1", "payload", "PRIORITY", "5", "ID", &id],
+         &mut out,
+      );
+      run(
+         &store,
+         &["AI.TASK.CLAIM", "b1", "w1", "LEASE", "10000"],
+         &mut out,
+      );
+      run(
+         &store,
+         &["AI.TASK.ACK", "b1", &id, "CONSUMER", "w1"],
+         &mut out,
+      );
    }
    report("AI.TASK push+claim+ack 2k", 2_000, t_task.elapsed(), 0, 0);
 }
 
 fn bench_semcache() {
    let emb = HashEmbedder::new(384);
-   let prompt = "How do I reset my production Kubernetes ingress TLS certificate before expiration?";
+   let prompt =
+      "How do I reset my production Kubernetes ingress TLS certificate before expiration?";
    let t_emb = Instant::now();
    for _ in 0..10_000 {
       black_box(emb.embed_text(prompt));
    }
-   report("HashEmbedder::embed_text 10k", 10_000, t_emb.elapsed(), 0, 0);
+   report(
+      "HashEmbedder::embed_text 10k",
+      10_000,
+      t_emb.elapsed(),
+      0,
+      0,
+   );
 
    let cfg = SemCacheConfig {
       ttl: Duration::from_millis(1),
@@ -362,7 +556,13 @@ fn bench_semcache() {
    }
    fifo.sweep();
    let a3 = zmalloc_live();
-   report("SemCache 2k FIFO churn (max=50)", 2_000, t_fifo.elapsed(), a3 as isize - a2 as isize, 0);
+   report(
+      "SemCache 2k FIFO churn (max=50)",
+      2_000,
+      t_fifo.elapsed(),
+      a3 as isize - a2 as isize,
+      0,
+   );
 
    let mut sse_blob = Vec::new();
    for i in 0..400 {
@@ -383,7 +583,11 @@ fn bench_semcache() {
 }
 
 fn main() {
-   println!("Baseline live zmalloc: {:.2} MB, RSS: {:.2} MB", mb(zmalloc_live()), mb(rss_bytes()));
+   println!(
+      "Baseline live zmalloc: {:.2} MB, RSS: {:.2} MB",
+      mb(zmalloc_live()),
+      mb(rss_bytes())
+   );
    println!("\n[1] Hash Field TTL");
    bench_hash_ttl();
    println!("\n[2] Vector Sets");

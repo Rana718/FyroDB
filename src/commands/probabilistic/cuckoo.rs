@@ -55,7 +55,9 @@ pub fn add(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, item] = parts else {
       return resp::write_wrong_args(out, "cf.add");
    };
-   let r = store.sketch_upsert(key, default_filter, |s| s.cuckoo_mut()?.add(item.as_bytes()));
+   let r = store.sketch_upsert(key, default_filter, |s| {
+      s.cuckoo_mut()?.add(item.as_bytes())
+   });
    reply(out, r, |out, ()| resp::write_integer(out, 1));
 }
 
@@ -63,7 +65,9 @@ pub fn addnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, item] = parts else {
       return resp::write_wrong_args(out, "cf.addnx");
    };
-   let r = store.sketch_upsert(key, default_filter, |s| s.cuckoo_mut()?.add_nx(item.as_bytes()));
+   let r = store.sketch_upsert(key, default_filter, |s| {
+      s.cuckoo_mut()?.add_nx(item.as_bytes())
+   });
    reply(out, r, |out, b| resp::write_integer(out, b as i64));
 }
 
@@ -159,7 +163,9 @@ pub fn mexists(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if items.is_empty() {
       return resp::write_wrong_args(out, "cf.mexists");
    }
-   reply(out, exists_many(store, key, items), |out, v| write_bools(out, &v));
+   reply(out, exists_many(store, key, items), |out, v| {
+      write_bools(out, &v)
+   });
 }
 
 pub fn del(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -177,7 +183,9 @@ pub fn count(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "cf.count");
    };
    let r = store.sketch_read(key, |s| Ok(s.cuckoo()?.count(item.as_bytes())));
-   reply(out, r, |out, n| resp::write_integer(out, n.unwrap_or(0) as i64));
+   reply(out, r, |out, n| {
+      resp::write_integer(out, n.unwrap_or(0) as i64)
+   });
 }
 
 pub fn info(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -217,11 +225,21 @@ mod tests {
    #[test]
    fn cuckoo_command_flow() {
       let store = Store::new();
-      assert_eq!(run(reserve, &["CF.RESERVE", "c", "64", "BUCKETSIZE", "4"], &store), "+OK\r\n");
+      assert_eq!(
+         run(
+            reserve,
+            &["CF.RESERVE", "c", "64", "BUCKETSIZE", "4"],
+            &store
+         ),
+         "+OK\r\n"
+      );
       assert_eq!(run(add, &["CF.ADD", "c", "x"], &store), ":1\r\n");
       assert_eq!(run(addnx, &["CF.ADDNX", "c", "x"], &store), ":0\r\n");
       assert_eq!(run(count, &["CF.COUNT", "c", "x"], &store), ":1\r\n");
-      assert_eq!(run(insertnx, &["CF.INSERTNX", "c", "ITEMS", "x", "y"], &store), "*2\r\n:0\r\n:1\r\n");
+      assert_eq!(
+         run(insertnx, &["CF.INSERTNX", "c", "ITEMS", "x", "y"], &store),
+         "*2\r\n:0\r\n:1\r\n"
+      );
       assert_eq!(run(del, &["CF.DEL", "c", "x"], &store), ":1\r\n");
       assert_eq!(run(exists, &["CF.EXISTS", "c", "x"], &store), ":0\r\n");
       assert!(run(del, &["CF.DEL", "missing", "x"], &store).starts_with("-ERR not found"));

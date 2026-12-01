@@ -92,7 +92,8 @@ impl SemCacheConfig {
    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
       let var = |name: &str| get(name).filter(|v| !v.is_empty());
       let flag = |name: &str| {
-         var(name).map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+         var(name)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
       };
       let num = |name: &str| var(name).and_then(|v| v.parse::<f64>().ok());
       let mut c = Self::default();

@@ -364,8 +364,6 @@ fn take_cstr<'a>(body: &'a [u8], pos: &mut usize) -> io::Result<&'a str> {
    Ok(value)
 }
 
-// ---------------------------------------------------------------- encoding
-
 // Requests backend to flush buffered extended-protocol replies.
 pub const FLUSH_REQUEST: [u8; 5] = [b'H', 0, 0, 0, 4];
 
@@ -629,8 +627,6 @@ pub fn encode_error(severity: &str, code: &str, message: &str) -> Vec<u8> {
    put_message(&mut out, b'E', &body);
    out
 }
-
-// ------------------------------------------------------------- compatibility
 
 pub fn write_ssl_refusal<W: Write>(writer: &mut W) -> io::Result<()> {
    writer.write_all(b"N")?;

@@ -160,7 +160,9 @@ pub(crate) struct Inner {
 impl Inner {
    #[inline(always)]
    fn chunk_cap_for(stride: usize) -> usize {
-      (16384 / (stride / 16).max(1)).clamp(32, 512).next_power_of_two()
+      (16384 / (stride / 16).max(1))
+         .clamp(32, 512)
+         .next_power_of_two()
    }
 
    fn set_stride(&mut self, stride: usize) {
@@ -233,11 +235,7 @@ impl Inner {
       debug_assert!(self.sketch_words != 0 && (id as usize) < self.len);
       let (chunk, slot) = self.locate(id as usize);
       // SAFETY: as `base`; sketch chunks are allocated alongside blocks.
-      unsafe {
-         self.sketch[chunk]
-            .as_ptr()
-            .add(slot * self.sketch_words) as *mut u32
-      }
+      unsafe { self.sketch[chunk].as_ptr().add(slot * self.sketch_words) as *mut u32 }
    }
 
    #[inline(always)]
@@ -892,7 +890,13 @@ impl HnswGraph {
       self.prepare_slot(key_id, vector, None, true)
    }
 
-   fn prepare_slot(&self, key_id: usize, vector: &[f32], level: Option<usize>, store_raw: bool) -> usize {
+   fn prepare_slot(
+      &self,
+      key_id: usize,
+      vector: &[f32],
+      level: Option<usize>,
+      store_raw: bool,
+   ) -> usize {
       assert!(
          key_id < (u32::MAX >> 1) as usize,
          "vector id space exhausted"
@@ -929,8 +933,10 @@ impl HnswGraph {
       cnt.store(0, Ordering::Relaxed);
       g.levels[key_id] = lvl as u8;
       if lvl > 0 && self.m0 != 0 {
-         g.upper
-            .insert(id, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+         g.upper.insert(
+            id,
+            (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect(),
+         );
       } else {
          g.upper.remove(&id);
       }
@@ -989,8 +995,10 @@ impl HnswGraph {
             cnt.store(0, Ordering::Relaxed);
             g.levels[key_id] = lvl as u8;
             if lvl > 0 && self.m0 != 0 {
-               g.upper
-                  .insert(id, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+               g.upper.insert(
+                  id,
+                  (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect(),
+               );
             } else {
                g.upper.remove(&id);
             }
@@ -1231,8 +1239,10 @@ impl HnswGraph {
             }
             o.levels[new] = lvl as u8;
             if lvl > 0 && self.m0 != 0 {
-               o.upper
-                  .insert(new32, (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect());
+               o.upper.insert(
+                  new32,
+                  (0..lvl * (self.m + 1)).map(|_| AtomicU32::new(0)).collect(),
+               );
             }
             o.flags[new].store(g.flag(old) & !F_PENDING, Ordering::Relaxed);
             for level in 0..=lvl {
@@ -1425,13 +1435,27 @@ impl HnswGraph {
    isa_dispatch!(fn link_one_direct => link_one_direct_gen(g: &Inner, sc: &mut Scratch, id: u32, raw: &[f32]) -> ());
 
    #[inline(always)]
-   fn link_one_direct_gen<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, id: u32, raw: &[f32]) {
+   fn link_one_direct_gen<K: Kernel>(
+      &self,
+      k: K,
+      g: &Inner,
+      sc: &mut Scratch,
+      id: u32,
+      raw: &[f32],
+   ) {
       self.link_node(k, g, sc, id, Some(raw));
    }
 
    /// hnswlib `addPoint`: greedy descent, beam search, heuristic selection, and reciprocal links.
    #[inline(always)]
-   fn link_node<K: Kernel>(&self, k: K, g: &Inner, sc: &mut Scratch, id: u32, direct_raw: Option<&[f32]>) {
+   fn link_node<K: Kernel>(
+      &self,
+      k: K,
+      g: &Inner,
+      sc: &mut Scratch,
+      id: u32,
+      direct_raw: Option<&[f32]>,
+   ) {
       if id as usize >= g.len || g.flag(id) != F_PENDING {
          return;
       }

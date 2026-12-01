@@ -134,7 +134,13 @@ impl Store {
       let v = vector.unwrap_or_else(|| embed_text(text));
       let key = facts_key(session);
       let added = self
-         .vadd(&key, id, &v, Some(Some(Value::Object(attrs))), VsetParams::default())
+         .vadd(
+            &key,
+            id,
+            &v,
+            Some(Some(Value::Object(attrs))),
+            VsetParams::default(),
+         )
          .map_err(String::from)?;
       self.record_current_value(&key);
       Ok(added)
@@ -179,7 +185,11 @@ impl Store {
          MemoryQuery::Vector(v) => v,
       };
       let k = k.max(1);
-      let fetch_k = if halflife_ms.is_some() { k.saturating_mul(4) } else { k };
+      let fetch_k = if halflife_ms.is_some() {
+         k.saturating_mul(4)
+      } else {
+         k
+      };
       let now = now_ms();
       let mut out: Vec<Recalled> = self
          .vquery(
@@ -199,7 +209,10 @@ impl Store {
                (score >= min_score).then(|| Recalled {
                   id: name.to_string(),
                   score,
-                  text: field("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+                  text: field("text")
+                     .and_then(Value::as_str)
+                     .unwrap_or_default()
+                     .to_string(),
                   attrs: attrs.filter(|_| with_attrs).map(Value::to_string),
                })
             },
@@ -258,19 +271,39 @@ mod tests {
    fn working_window_and_episodic_recall() {
       let store = Store::new();
       for i in 0..5 {
-         store.memory_append("s1", "user", &format!("msg {i}"), 3).unwrap();
+         store
+            .memory_append("s1", "user", &format!("msg {i}"), 3)
+            .unwrap();
       }
       let turns = store.memory_turns("s1", 10).unwrap();
       assert_eq!(turns.len(), 3);
       assert!(turns[0].contains("msg 2"));
       store
-         .memory_remember("s1", "f1", "The user prefers dark mode in the editor", None, None)
+         .memory_remember(
+            "s1",
+            "f1",
+            "The user prefers dark mode in the editor",
+            None,
+            None,
+         )
          .unwrap();
       store
-         .memory_remember("s1", "f2", "Flight to Tokyo on March 3rd", None, Some(json!({"kind": "travel"})))
+         .memory_remember(
+            "s1",
+            "f2",
+            "Flight to Tokyo on March 3rd",
+            None,
+            Some(json!({"kind": "travel"})),
+         )
          .unwrap();
       let hits = store
-         .memory_recall("s1", MemoryQuery::Text("what editor theme does the user prefer"), 1, None, 0.0)
+         .memory_recall(
+            "s1",
+            MemoryQuery::Text("what editor theme does the user prefer"),
+            1,
+            None,
+            0.0,
+         )
          .unwrap();
       assert_eq!(hits[0].id, "f1");
       let f = Filter::parse(".kind == 'travel'").unwrap();

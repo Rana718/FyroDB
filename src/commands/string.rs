@@ -206,7 +206,13 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 fn set_pairs(pairs: &[[&str; 2]], store: &Store) {
    for &[key, value] in pairs {
-      store.set_string_auto_bytes(key.as_bytes(), None, std::ptr::null(), args::bytes(value), 0);
+      store.set_string_auto_bytes(
+         key.as_bytes(),
+         None,
+         std::ptr::null(),
+         args::bytes(value),
+         0,
+      );
    }
 }
 
@@ -327,7 +333,9 @@ pub fn incrbyfloat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn append(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => resp::write_integer(out, wt!(out, store.append(key, args::bytes(value))) as i64),
+      [_, key, value] => {
+         resp::write_integer(out, wt!(out, store.append(key, args::bytes(value))) as i64)
+      }
       _ => resp::write_wrong_args(out, "append"),
    }
 }

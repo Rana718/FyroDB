@@ -69,7 +69,11 @@ pub(crate) fn unescape(raw: &str) -> Option<String> {
             i += 4;
             let low = (0xD800..0xDC00)
                .contains(&hi)
-               .then(|| raw.get(i..i + 2).filter(|s| *s == "\\u").and_then(|_| hex4(i + 2)))
+               .then(|| {
+                  raw.get(i..i + 2)
+                     .filter(|s| *s == "\\u")
+                     .and_then(|_| hex4(i + 2))
+               })
                .flatten()
                .filter(|lo| (0xDC00..0xE000).contains(lo));
             let cp = match low {

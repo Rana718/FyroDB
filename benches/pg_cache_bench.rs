@@ -148,9 +148,7 @@ fn bench_in_memory_direct(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Microbenchmarks the proxy hot path: pre-encoded wire response fetched from the
-// sharded cache. SQL analysis is done once per thread (simulating the parse cache
-// that the real session uses), so each iteration measures only the encoded lookup.
+// Benchmarks the proxy hot path: pre-encoded wire response lookup, with SQL analysis done once per thread.
 fn bench_encoded_multithread(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -416,10 +414,7 @@ fn bench_tcp_wire_proxy(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Opens a connection, performs the PG startup handshake, and returns the raw
-// TcpStream plus a buffered reader over a cloned socket. Used by the pipelining
-// benchmarks so they can batch writes on the write socket while reading from
-// the buffered reader without per-message heap allocations.
+// Open a connection, do the PG startup handshake, and return a buffered reader over a cloned socket.
 fn connect_startup_streams(port: u16) -> (TcpStream, BufReader<TcpStream>) {
    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to proxy");
    stream.set_nodelay(true).unwrap();

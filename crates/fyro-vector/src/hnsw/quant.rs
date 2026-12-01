@@ -89,12 +89,9 @@ pub(crate) fn rq_dim(dims: usize) -> usize {
 /// u32 words of per-node payload (vector encoding + scalars) before links.
 pub(crate) fn payload_words(q: Quant, dims: usize) -> usize {
    match q {
-      // vector, norm
       Quant::None => dims + 1,
-      // scale, norm, codes
       Quant::Int8 => INT8_HEADER + dims.div_ceil(4),
       // ‖r‖, factor, popcount, centroid, ‖x‖, pad, sign bits (u64-aligned
-      // at +24 bytes)
       Quant::RaBitQ => 6 + 2 * (rq_dim(dims) / 64),
    }
 }

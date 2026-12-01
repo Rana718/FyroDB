@@ -36,15 +36,24 @@ impl Bucket {
    }
 
    fn refill(&mut self, now: Instant) {
-      let dt_ns = now.saturating_duration_since(self.refilled).as_nanos().min(i128::MAX as u128) as i128;
+      let dt_ns = now
+         .saturating_duration_since(self.refilled)
+         .as_nanos()
+         .min(i128::MAX as u128) as i128;
       self.refilled = now;
       if let Some(rpm) = self.rpm {
          let cap = (rpm as i128).saturating_mul(NS_PER_MINUTE);
-         self.req_units = self.req_units.saturating_add(dt_ns.saturating_mul(rpm as i128)).min(cap);
+         self.req_units = self
+            .req_units
+            .saturating_add(dt_ns.saturating_mul(rpm as i128))
+            .min(cap);
       }
       if let Some(tpm) = self.tpm {
          let cap = (tpm as i128).saturating_mul(NS_PER_MINUTE);
-         self.tok_units = self.tok_units.saturating_add(dt_ns.saturating_mul(tpm as i128)).min(cap);
+         self.tok_units = self
+            .tok_units
+            .saturating_add(dt_ns.saturating_mul(tpm as i128))
+            .min(cap);
       }
    }
 
@@ -54,7 +63,9 @@ impl Bucket {
          self.req_units = match (self.rpm, rpm) {
             (_, None) => 0,
             (None, Some(n)) => (n as i128).saturating_mul(NS_PER_MINUTE),
-            (Some(_), Some(n)) => self.req_units.min((n as i128).saturating_mul(NS_PER_MINUTE)),
+            (Some(_), Some(n)) => self
+               .req_units
+               .min((n as i128).saturating_mul(NS_PER_MINUTE)),
          };
          self.rpm = rpm;
       }
@@ -62,7 +73,9 @@ impl Bucket {
          self.tok_units = match (self.tpm, tpm) {
             (_, None) => 0,
             (None, Some(n)) => (n as i128).saturating_mul(NS_PER_MINUTE),
-            (Some(_), Some(n)) => self.tok_units.min((n as i128).saturating_mul(NS_PER_MINUTE)),
+            (Some(_), Some(n)) => self
+               .tok_units
+               .min((n as i128).saturating_mul(NS_PER_MINUTE)),
          };
          self.tpm = tpm;
       }
@@ -78,18 +91,27 @@ impl Bucket {
          return -1;
       }
       let deficit = (need_units - have_units) as u128;
-      deficit.div_ceil((per_minute as u128) * NS_PER_MS).min(i64::MAX as u128) as i64
+      deficit
+         .div_ceil((per_minute as u128) * NS_PER_MS)
+         .min(i64::MAX as u128) as i64
    }
 
    fn is_full_at(&self, now: Instant) -> bool {
       let mut probe = *self;
       probe.refill(now);
-      probe.rpm.is_none_or(|n| probe.req_units >= (n as i128).saturating_mul(NS_PER_MINUTE))
-         && probe.tpm.is_none_or(|n| probe.tok_units >= (n as i128).saturating_mul(NS_PER_MINUTE))
+      probe
+         .rpm
+         .is_none_or(|n| probe.req_units >= (n as i128).saturating_mul(NS_PER_MINUTE))
+         && probe
+            .tpm
+            .is_none_or(|n| probe.tok_units >= (n as i128).saturating_mul(NS_PER_MINUTE))
    }
 
    fn decision(&self, allowed: bool, retry_after_ms: i64) -> Decision {
-      let to_i64 = |u: i128| u.div_euclid(NS_PER_MINUTE).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+      let to_i64 = |u: i128| {
+         u.div_euclid(NS_PER_MINUTE)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+      };
       Decision {
          allowed,
          remaining_requests: self.rpm.map_or(-1, |_| to_i64(self.req_units)),
@@ -151,12 +173,23 @@ impl Default for ThrottleRegistry {
    }
 }
 
-fn evaluate_bucket(b: &mut Bucket, rpm: Option<u64>, tpm: Option<u64>, tokens: u64, now: Instant, consume: bool) -> Decision {
+fn evaluate_bucket(
+   b: &mut Bucket,
+   rpm: Option<u64>,
+   tpm: Option<u64>,
+   tokens: u64,
+   now: Instant,
+   consume: bool,
+) -> Decision {
    b.retune(rpm, tpm);
    b.refill(now);
    let req_wait = rpm.map_or(0, |n| Bucket::wait_ms(b.req_units, 1, n));
    let tok_wait = tpm.map_or(0, |n| Bucket::wait_ms(b.tok_units, tokens, n));
-   let retry = if req_wait < 0 || tok_wait < 0 { -1 } else { req_wait.max(tok_wait) };
+   let retry = if req_wait < 0 || tok_wait < 0 {
+      -1
+   } else {
+      req_wait.max(tok_wait)
+   };
    if retry != 0 {
       return b.decision(false, retry);
    }
@@ -165,7 +198,9 @@ fn evaluate_bucket(b: &mut Bucket, rpm: Option<u64>, tpm: Option<u64>, tokens: u
          b.req_units = b.req_units.saturating_sub(NS_PER_MINUTE);
       }
       if tpm.is_some() {
-         b.tok_units = b.tok_units.saturating_sub((tokens as i128).saturating_mul(NS_PER_MINUTE));
+         b.tok_units = b
+            .tok_units
+            .saturating_sub((tokens as i128).saturating_mul(NS_PER_MINUTE));
       }
    }
    b.decision(true, 0)
@@ -243,7 +278,9 @@ impl ThrottleRegistry {
       for shard in self.shards.iter() {
          let map = &mut shard.lock().map;
          let before = map.len();
-         map.retain(|_, b| !(b.is_full_at(now) && now.saturating_duration_since(b.refilled) >= idle));
+         map.retain(|_, b| {
+            !(b.is_full_at(now) && now.saturating_duration_since(b.refilled) >= idle)
+         });
          removed += before - map.len();
       }
       removed
@@ -266,7 +303,11 @@ mod tests {
       let d = t.check("a", Some(2), Some(1000), 400, false).unwrap();
       assert!(d.allowed);
       assert_eq!((d.remaining_requests, d.remaining_tokens), (1, 600));
-      assert!(t.check("a", Some(2), Some(1000), 400, false).unwrap().allowed);
+      assert!(
+         t.check("a", Some(2), Some(1000), 400, false)
+            .unwrap()
+            .allowed
+      );
       let blocked = t.check("a", Some(2), Some(1000), 400, false).unwrap();
       assert!(!blocked.allowed);
       assert!(blocked.retry_after_ms > 0);

@@ -28,7 +28,13 @@ fn runaway_scripts_are_stopped_and_the_vm_stays_usable() {
       assert!(reply.contains("time limit"), "{script} -> {reply}");
       assert!(started.elapsed() < Duration::from_secs(5), "{script}");
       assert_eq!(eval(&store, "return 7"), ":7\r\n");
-      assert_eq!(eval(&store, "local s = 0 for i = 1, 100000 do s = s + i end return s"), ":5000050000\r\n");
+      assert_eq!(
+         eval(
+            &store,
+            "local s = 0 for i = 1, 100000 do s = s + i end return s"
+         ),
+         ":5000050000\r\n"
+      );
    }
    assert_eq!(store.get("before").as_deref(), Some("1"));
 }

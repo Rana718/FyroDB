@@ -97,7 +97,8 @@ impl StreamData {
    /// `(group name, released ids)` for every group with a queue; used by
    /// persistence.
    pub fn nacked_queues(&self) -> impl Iterator<Item = (&SmallStr, &BTreeMap<StreamId, u64>)> {
-      self.groups
+      self
+         .groups
          .iter()
          .filter(|(_, g)| !g.nacked.is_empty())
          .map(|(name, g)| (name, &g.nacked))
@@ -168,7 +169,8 @@ mod tests {
    #[test]
    fn ack_clears_a_pending_redelivery() {
       let mut s = StreamData::new();
-      s.add(IdSpec::Exact(StreamId::new(1, 0)), &[("k", "v")]).unwrap();
+      s.add(IdSpec::Exact(StreamId::new(1, 0)), &[("k", "v")])
+         .unwrap();
       s.group_create("g", Some(StreamId::MIN)).unwrap();
       s.read_group_new("g", "a", 1, false).unwrap();
       let id = StreamId::new(1, 0);

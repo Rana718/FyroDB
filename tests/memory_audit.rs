@@ -9,6 +9,7 @@ fn mb(bytes: usize) -> f64 {
    bytes as f64 / (1024.0 * 1024.0)
 }
 
+// Memory audit: prints RSS/allocator deltas per data shape and checks struct sizes.
 #[test]
 fn audit_empty_store_baseline() {
    customhash::force_collect_quiescent();

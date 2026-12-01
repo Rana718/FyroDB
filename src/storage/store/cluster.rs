@@ -60,7 +60,10 @@ impl Store {
    fn defer_record(&self, key: &[u8]) -> bool {
       DEFERRED.with_borrow_mut(|keys| {
          keys.contains(key)
-            || (self.data.get_ref_bytes(key).is_some_and(|v| v.value.is_bulky())
+            || (self
+               .data
+               .get_ref_bytes(key)
+               .is_some_and(|v| v.value.is_bulky())
                && keys.insert(key.into()))
       })
    }

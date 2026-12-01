@@ -23,7 +23,11 @@ pub enum QuerySource<'a> {
 }
 
 impl Store {
-   fn vset_read<R>(&self, key: &str, f: impl FnOnce(&VectorSet) -> R) -> Result<Option<R>, &'static str> {
+   fn vset_read<R>(
+      &self,
+      key: &str,
+      f: impl FnOnce(&VectorSet) -> R,
+   ) -> Result<Option<R>, &'static str> {
       match self.data.get_ref(key) {
          None => Ok(None),
          Some(e) if e.is_expired() => Ok(None),
@@ -56,9 +60,10 @@ impl Store {
       match r.transpose()?.flatten() {
          Some((out, empty)) => {
             if empty {
-               self.data.remove_if(key, |v| {
-                  matches!(&v.value, FyroDB::VectorSet(s) if s.is_empty())
-               });
+               self.data.remove_if(
+                  key,
+                  |v| matches!(&v.value, FyroDB::VectorSet(s) if s.is_empty()),
+               );
             }
             Ok(Some(out))
          }
@@ -93,8 +98,7 @@ impl Store {
             }
             match &mut val.value {
                FyroDB::VectorSet(set) => {
-                  set
-                     .core_mut()
+                  set.core_mut()
                      .add(name, vector, attrs_once.take().unwrap_or(None))
                }
                _ => Err("WRONGTYPE"),
@@ -141,7 +145,9 @@ impl Store {
          let q: &[f32] = match source {
             QuerySource::Vector(v) => v,
             QuerySource::Element(name) => {
-               owned = core.vector(name).ok_or("ERR element not found in vector set")?;
+               owned = core
+                  .vector(name)
+                  .ok_or("ERR element not found in vector set")?;
                &owned
             }
          };
@@ -175,7 +181,9 @@ impl Store {
    }
 
    pub fn vismember(&self, key: &str, name: &str) -> Result<bool, &'static str> {
-      Ok(self.vset_read(key, |s| s.core().contains(name))?.unwrap_or(false))
+      Ok(self
+         .vset_read(key, |s| s.core().contains(name))?
+         .unwrap_or(false))
    }
 
    pub fn vgetattr(&self, key: &str, name: &str) -> Result<Option<String>, &'static str> {
@@ -184,7 +192,12 @@ impl Store {
          .flatten())
    }
 
-   pub fn vsetattr(&self, key: &str, name: &str, attrs: Option<Value>) -> Result<bool, &'static str> {
+   pub fn vsetattr(
+      &self,
+      key: &str,
+      name: &str,
+      attrs: Option<Value>,
+   ) -> Result<bool, &'static str> {
       Ok(self
          .vset_write(key, |s| s.core_mut().set_attrs(name, attrs))?
          .unwrap_or(false))

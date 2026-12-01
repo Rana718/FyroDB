@@ -422,20 +422,17 @@ fn main() {
    }
 }
 
-// --- KV BENCHMARK ---
 fn run_kv(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    let clients = 100usize;
    let ops_client = 100_000usize;
    let total_ops = (clients * ops_client) as i64;
    const BATCH: usize = 64;
 
-   // Warmup
    for i in 0..10_000 {
       store.set_string(&format!("warmup:{}", i), "val", 0);
    }
    store.flush();
 
-   // 1. Pipeline-64 SET: Fresh inserts growing table to full size.
    let start = Instant::now();
    const BATCH_SET: usize = 64;
    std::thread::scope(|scope| {
@@ -488,7 +485,6 @@ fn run_kv(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 2. Pipelined SET: In-place overwrites on pre-grown table.
    let start = Instant::now();
    std::thread::scope(|scope| {
       for w in 0..workers {
@@ -613,7 +609,6 @@ fn run_kv(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 3. Pipelined GET: Parallel key lookups with prefetching.
    let start = Instant::now();
    std::thread::scope(|scope| {
       for w in 0..workers {
@@ -642,7 +637,6 @@ fn run_kv(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    });
 }
 
-// --- PUBSUB BENCHMARK ---
 fn run_pubsub(pubsub: &Arc<PubSub>, workers: usize, results: &mut Vec<BenchResult>) {
    let subscribers = 50usize;
    let publishers = 10usize;
@@ -671,7 +665,6 @@ fn run_pubsub(pubsub: &Arc<PubSub>, workers: usize, results: &mut Vec<BenchResul
 
    let batch_msgs: Vec<&str> = vec![message_payload; pipe_size];
 
-   // 1. Publish throughput
    let start_pub = Instant::now();
    std::thread::scope(|scope| {
       for _p in 0..publishers {
@@ -693,7 +686,6 @@ fn run_pubsub(pubsub: &Arc<PubSub>, workers: usize, results: &mut Vec<BenchResul
       elapsed: pub_elapsed,
    });
 
-   // 2. Delivery drain across workers
    let start_e2e = start_pub;
    let delivered_count = std::sync::atomic::AtomicU64::new(0);
    std::thread::scope(|scope| {
@@ -728,7 +720,6 @@ fn run_pubsub(pubsub: &Arc<PubSub>, workers: usize, results: &mut Vec<BenchResul
    }
 }
 
-// --- MIXED WORKLOAD BENCHMARK ---
 fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    let clients = 100usize;
    let mix_ops_client = 20_000usize;
@@ -738,7 +729,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
 
    const BATCH: usize = customhash::PREFETCH_BATCH;
 
-   // 1. Mixed SET/GET (50/50)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -801,7 +791,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 2. INCR (atomic counters)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -826,7 +815,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 3. HSET/HGET (sessions)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -858,7 +846,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 4. LPUSH/RPOP (queue)
    store.flush();
    let payload_batch: Vec<&str> = vec!["payload"; pipe_size];
    let start = Instant::now();
@@ -890,7 +877,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 5. SADD (per-client sets)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -923,7 +909,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 6. ZADD (per-client zsets)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -956,7 +941,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 7. JSON.SET (documents)
    store.flush();
    let json_val = r#"{"name":"test","score":100}"#;
    let start = Instant::now();
@@ -983,7 +967,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 8. JSON.GET (documents)
    let start = Instant::now();
    std::thread::scope(|scope| {
       for w in 0..workers {
@@ -1010,7 +993,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 9. SET+EXPIRE (cache TTL)
    store.flush();
    let exp = expiry_from_secs(60).unwrap_or(0);
    let start = Instant::now();
@@ -1037,7 +1019,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 10. Hot Key (1 key, contention): Concurrent multi-core contention on 1 key.
    store.flush();
    let hotkey_ops_client = 100_000usize;
    let total_hotkey_ops = (clients * hotkey_ops_client) as i64;
@@ -1068,7 +1049,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 11. Producer/Consumer (50+50): Half producers, half consumers in parallel.
    store.flush();
    let half = (clients / 2).max(1);
    let queue_ops = 20_000usize;
@@ -1110,7 +1090,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 12. XADD (streams)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -1138,7 +1117,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 13. SETBIT/BITCOUNT (bitmap)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -1167,7 +1145,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 14. PFADD/PFCOUNT (HyperLogLog)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -1201,7 +1178,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
       elapsed: start.elapsed(),
    });
 
-   // 15. GEOADD/GEODIST (geospatial)
    store.flush();
    let start = Instant::now();
    std::thread::scope(|scope| {
@@ -1239,7 +1215,6 @@ fn run_mix(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    });
 }
 
-// --- VECTOR SEARCH BENCHMARK ---
 fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    store.flush();
    let vec_docs = 50_000usize;
@@ -1247,7 +1222,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
    let index_name = "vecbench";
 
    let mut out = Vec::new();
-   // 1. Create index
    execute_ft(
       &[
          "FT.CREATE",
@@ -1279,7 +1253,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       &mut out,
    );
 
-   // Vector load
    let mut rng_seed = 42u64;
    let mut rand_f32 = || -> f32 {
       rng_seed = rng_seed
@@ -1600,7 +1573,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       }
    }
 
-   // HNSW index
    out.clear();
    execute_ft(
       &[
@@ -1634,7 +1606,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
    );
    wait_indexed(store, "hnsw_bench");
 
-   // HNSW KNN-10
    let start = Instant::now();
    let parts_hnsw = [
       "FT.SEARCH",

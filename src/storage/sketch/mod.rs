@@ -128,7 +128,10 @@ impl Sketch {
          TAG_CMS => Self::Cms(CountMinSketch::decode(&mut r)?),
          TAG_TOPK => Self::TopK(TopK::decode(&mut r)?),
          _ => {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown sketch tag"));
+            return Err(io::Error::new(
+               io::ErrorKind::InvalidData,
+               "unknown sketch tag",
+            ));
          }
       };
       r.finish()?;

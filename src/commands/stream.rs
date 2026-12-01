@@ -141,7 +141,10 @@ fn stream_range(parts: &[&str], store: &Store, out: &mut Vec<u8>, cmd: &str, rev
       return resp::write_array_header(out, 0);
    }
    let (start, end) = if reverse { (b, a) } else { (a, b) };
-   st!(out, store.xrange_to_buf(key, start, end, count, reverse, out));
+   st!(
+      out,
+      store.xrange_to_buf(key, start, end, count, reverse, out)
+   );
 }
 
 pub fn xrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

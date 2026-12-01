@@ -73,7 +73,10 @@ impl FyroDB {
    /// Whether an empty one counts as a missing key.
    #[inline(always)]
    pub fn can_drain(&self) -> bool {
-      matches!(self, Self::List(_) | Self::Set(_) | Self::ZSet(_) | Self::Hash(_))
+      matches!(
+         self,
+         Self::List(_) | Self::Set(_) | Self::ZSet(_) | Self::Hash(_)
+      )
    }
 
    pub fn type_name(&self) -> &'static str {
@@ -304,7 +307,13 @@ impl StoreValue {
    #[inline(always)]
    pub fn peek_type(&self) -> Option<&'static str> {
       let by_variant = !self.value.can_drain() && !matches!(self.value, FyroDB::Sketch(_));
-      by_variant.then(|| if self.is_expired_precise() { "none" } else { self.value.type_name() })
+      by_variant.then(|| {
+         if self.is_expired_precise() {
+            "none"
+         } else {
+            self.value.type_name()
+         }
+      })
    }
 
    /// -2 when expired, -1 without a deadline.
@@ -313,7 +322,9 @@ impl StoreValue {
       if self.is_expired() {
          return -2;
       }
-      self.ttl_ms().map_or(-1, |ms| ms.min(i64::MAX as u64) as i64)
+      self
+         .ttl_ms()
+         .map_or(-1, |ms| ms.min(i64::MAX as u64) as i64)
    }
 
    #[inline(always)]

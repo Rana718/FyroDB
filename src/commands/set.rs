@@ -188,9 +188,7 @@ pub fn sscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       let next = set.scan(args.cursor, args.count, |member| {
          let name = match member {
             SetMemberRef::String(s) => s.as_str(),
-            SetMemberRef::Integer(n) => {
-               crate::utils::int_format::write_i64_to(&mut digits, n)
-            }
+            SetMemberRef::Integer(n) => crate::utils::int_format::write_i64_to(&mut digits, n),
          };
          if args.matches(name) {
             member.write_bulk_to(out);

@@ -339,11 +339,7 @@ fn concurrent_heap_overwrites_and_reply_encoding_do_not_tear_values() {
                         conn.parser.wbuf.clear();
                         conn.write_offset = 0;
                         assert!(conn.process_buffered());
-                        // A large batch may flush part of its replies to the
-                        // socket mid-run. Drain everything through the socket
-                        // and read until all 32 replies arrived: a WouldBlock
-                        // on the peer does not mean the stream is drained
-                        // (macOS loopback hands queued send bytes over later).
+                        // A batch may flush mid-run; drain and read until all 32 replies arrive (WouldBlock doesn't mean drained).
                         let deadline =
                            std::time::Instant::now() + std::time::Duration::from_secs(10);
                         let mut chunk = [0u8; 64 * 1024];

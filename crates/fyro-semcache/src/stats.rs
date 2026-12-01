@@ -122,7 +122,11 @@ impl Stats {
          invalidated: self.invalidated.load(Relaxed),
          upstream_errors: self.upstream_errors.load(Relaxed),
          embed_errors: self.embed_errors.load(Relaxed),
-         avg_upstream_ms: self.upstream_ms_total.load(Relaxed).checked_div(calls).unwrap_or(0),
+         avg_upstream_ms: self
+            .upstream_ms_total
+            .load(Relaxed)
+            .checked_div(calls)
+            .unwrap_or(0),
          entries,
          partitions,
       }

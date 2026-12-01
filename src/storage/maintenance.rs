@@ -18,7 +18,10 @@ impl Store {
          self.ai().sweep_semcache();
       }
       if tick.is_multiple_of(AI_EVERY_TICKS) {
-         self.ai().throttle.sweep_idle(std::time::Duration::from_secs(600));
+         self
+            .ai()
+            .throttle
+            .sweep_idle(std::time::Duration::from_secs(600));
       }
    }
 }

@@ -25,7 +25,11 @@ impl Store {
 
    pub fn sunioncard(&self, keys: &[&str], limit: usize) -> Result<usize, &'static str> {
       let refs = self.set_refs(keys)?;
-      let mut sets: Vec<&SetInner> = refs.iter().flatten().filter_map(|r| r.value.as_set()).collect();
+      let mut sets: Vec<&SetInner> = refs
+         .iter()
+         .flatten()
+         .filter_map(|r| r.value.as_set())
+         .collect();
       // Largest set runs first with zero earlier-set probes.
       sets.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
       let cap = if limit == 0 { usize::MAX } else { limit };

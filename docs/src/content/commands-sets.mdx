@@ -54,6 +54,8 @@ SINTERSTORE dst set1 set2
 SDIFFSTORE  dst set1 set2
 SINTERCARD 2 set1 set2          # count only
 SINTERCARD 2 set1 set2 LIMIT 10
+SUNIONCARD 2 set1 set2 LIMIT 10
+SDIFFCARD  2 set1 set2 LIMIT 10
 ```
 
 ## SSCAN
@@ -62,6 +64,14 @@ SINTERCARD 2 set1 set2 LIMIT 10
 SSCAN key 0
 SSCAN key 0 MATCH "prefix:*" COUNT 100
 ```
+
+## Compatibility Notes
+
+> **Warning (`SPOP`):** `SPOP` pops a random member only for larger text sets (over 128 members). For integer sets and text sets up to 128 members, `SPOP` deterministically pops the last member. Use `SRANDMEMBER` when you need random selection on small or integer sets.
+
+- `SMOVE` on a wrong type returns `WRONGTYPE`.
+- Set members must be valid UTF-8 (`ERR invalid UTF-8 in request`).
+- `SSCAN` patterns support `*` and `?` only (`[abc]`, `[^a]`, `\` match nothing).
 
 ## Use Cases
 

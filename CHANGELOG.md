@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Hash Field Expiration**: Added per-field TTL commands `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX`, and `HGETDEL`.
+- **Vector Sets & Search**: Added native Vector Set commands (`VADD`, `VREM`, `VSIM`, `VQUERY`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VSETATTR`, `VISMEMBER`, `VRANDMEMBER`, `VINFO`) and extended `FT.*` search with `FT.AGGREGATE`, `FT.ALIASADD`, `FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`, and `|` OR queries.
+- **Probabilistic Data Structures**: Added Bloom filter (`BF.*`), Cuckoo filter (`CF.*`), Count-Min Sketch (`CMS.*`), and Top-K (`TOPK.*`) commands.
+- **AI Commands & Semantic Cache Proxy**: Added `AI.THROTTLE*`, `AI.IDEMPOTENT*`, `AI.SCHEMA*`, `AI.TOOLRESULT.SET`, `AI.MEMORY.*`, `AI.TASK.*`, `AI.CACHE.*`, and the OpenAI-compatible HTTP semantic cache proxy (`FYRODB_SEMCACHE*` with a 1 GiB default `FYRODB_SEMCACHE_MAX_BYTES` budget).
+- **New KV Commands**: Added `INCREX` (atomic bounded counter), `LMOVEM`, `BLMOVEM`, `SUNIONCARD`, `SDIFFCARD`, and `XNACK`.
+- **Configuration & Durability**: Added `FYRODB_SHARD_CAPACITY` (initial shard table size, default `8192`), `FYRODB_RECOVER` (copy damaged RDB/AOF and load readable data), `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000`), and RDB v5 snapshots with trailing CRC-32 checksum.
+- **Dependencies**: Added `crc32fast`, `hashbrown` (without default features), and workspace crate `fyro-semcache`.
+
+### Changed
+- **TTL Rounding**: `TTL` and `HTTL` now round to the nearest second (`(ms + 500) / 1000`), matching Valkey.
+- **Snapshot & AOF Startup Validation**: The server now refuses to start on damaged RDB v5 or AOF files unless `FYRODB_RECOVER=1` is set.
+- **Lua Script Execution & Replication**: Scripts stop after `FYRODB_SCRIPT_TIME_LIMIT_MS` (default 10 s; earlier writes are kept). `EVAL` and `EVALSHA` are classified as write commands: replicas return `READONLY` and writes are recorded in AOF and replication logs.
+- **Key & Type Semantics**: Emptied hashes, sets, sorted sets, and lists disappear automatically (streams remain). `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `SETRANGE`, and `SMOVE` preserve existing data and return `WRONGTYPE` on wrong types. `JSON.SET` validates JSON syntax. `PFADD`/`PFCOUNT`/`PFMERGE` check key type. `EXPIRE` with zero or past time deletes the key and returns `1`.
+- **SCAN Cursors**: Replaced cursor encoding with opaque 53-bit cursors guaranteeing full-scan coverage of keys existing from start to finish.
+
+### Fixed
+- **Client-Triggered Server Crashes**: Fixed crashes caused by binary (non-UTF-8) values in indexed `TEXT`/`TAG`/`NUMERIC` fields during `FT.SEARCH`/`FT.AGGREGATE`, `OBJECT ENCODING` on binary values, malformed frames, and extreme command arguments.
+- **SCAN Coverage**: Fixed `SCAN` missing keys during concurrent growth, deletions, and background compaction.
+- **Loader & Persistence Safety**: Fixed damaged snapshots aborting the server or allocating excessive memory; fixed acknowledged writes lost on `kill -9`; fixed failed AOF writes corrupting the AOF file.
+- **Cluster Stability**: Fixed a deadlock that could freeze a primary when a replica needed a snapshot, and writes being skipped during snapshot bootstrap.
+
+### Optimized
+- **Pipelined Read Paths**: Improved server CPU per operation at pipeline 16 across `EXISTS`, `TTL`, `TYPE`, `STRLEN`, `HGET`, `HEXISTS`, `SISMEMBER`, `ZSCORE`, `BITCOUNT`, `PFCOUNT`, and `GEODIST`.
+
 ## [0.6.0] - 2026-11-22
 
 ### Added

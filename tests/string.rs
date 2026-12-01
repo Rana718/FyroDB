@@ -3,8 +3,6 @@ use common::*;
 use foldhash::{HashMap, HashMapExt};
 use fyro_db::storage::value::StoreValue;
 
-// SET / GET
-
 #[test]
 fn set_and_get() {
    let s = store();
@@ -35,8 +33,6 @@ fn set_overwrites_existing_key() {
    assert_eq!(s.get("k"), Some("new".into()));
 }
 
-// GETDEL
-
 #[test]
 fn getdel_returns_value_and_removes() {
    let s = store();
@@ -50,8 +46,6 @@ fn getdel_missing_returns_none() {
    let s = store();
    assert_eq!(s.getdel("nope"), None);
 }
-
-// GETSET
 
 #[test]
 fn getset_returns_old_sets_new() {
@@ -67,8 +61,6 @@ fn getset_on_missing_returns_none() {
    assert_eq!(s.getset("k", "v"), None);
    assert_eq!(s.get("k"), Some("v".into()));
 }
-
-// SETNX
 
 #[test]
 fn setnx_sets_when_absent() {
@@ -116,8 +108,6 @@ fn integer_overflow_returns_an_error() {
    assert_eq!(s.get("counter"), Some(i64::MAX.to_string()));
 }
 
-// APPEND
-
 #[test]
 fn append_to_existing() {
    let s = store();
@@ -140,8 +130,6 @@ fn append_wrong_type_errors() {
    assert!(s.append("k", "x").is_err());
 }
 
-// STRLEN
-
 #[test]
 fn strlen_existing() {
    let s = store();
@@ -154,8 +142,6 @@ fn strlen_missing_returns_zero() {
    let s = store();
    assert_eq!(s.strlen("nope"), Ok(0));
 }
-
-// GETRANGE
 
 #[test]
 fn getrange_positive_indices() {
@@ -185,8 +171,6 @@ fn getrange_missing_key_empty() {
    assert_eq!(s.getrange("nope", 0, 5), "");
 }
 
-// SETRANGE
-
 #[test]
 fn setrange_overwrites_in_place() {
    let s = store();
@@ -203,8 +187,6 @@ fn setrange_pads_with_nulls_on_new_key() {
    let v = s.get("k").unwrap();
    assert_eq!(&v[3..], "hi");
 }
-
-// INCR / DECR / INCRBY / DECRBY
 
 #[test]
 fn incr_creates_key_at_one() {
@@ -255,8 +237,6 @@ fn incr_errors_on_wrong_type() {
    assert!(s.incr("k").is_err());
 }
 
-// INCRBYFLOAT
-
 #[test]
 fn incrbyfloat_basic() {
    let s = store();
@@ -301,10 +281,18 @@ fn incrbyfloat_rejects_nan_infinity_and_overflow() {
 
    let mut out = Vec::new();
    fyro_db::commands::string::incrbyfloat(&["INCRBYFLOAT", "k2", "nan"], &s, &mut out);
-   assert!(out.starts_with(b"-ERR"), "unexpected: {:?}", String::from_utf8_lossy(&out));
+   assert!(
+      out.starts_with(b"-ERR"),
+      "unexpected: {:?}",
+      String::from_utf8_lossy(&out)
+   );
    out.clear();
    fyro_db::commands::string::incrbyfloat(&["INCRBYFLOAT", "k2", "inf"], &s, &mut out);
-   assert!(out.starts_with(b"-ERR"), "unexpected: {:?}", String::from_utf8_lossy(&out));
+   assert!(
+      out.starts_with(b"-ERR"),
+      "unexpected: {:?}",
+      String::from_utf8_lossy(&out)
+   );
 }
 
 // Atomicity of writes to a key that does not exist yet
@@ -363,7 +351,10 @@ fn set_options_keep_their_replies_and_count_ttls() {
    };
    assert_eq!(run(&["SET", "k", "1", "XX"]), "$-1\r\n");
    assert_eq!(run(&["SET", "k", "1", "NX", "EX", "100"]), "+OK\r\n");
-   assert!(s.has_ttl_keys(), "a conditional SET with a TTL must be expirable");
+   assert!(
+      s.has_ttl_keys(),
+      "a conditional SET with a TTL must be expirable"
+   );
    assert_eq!(run(&["SET", "k", "2", "NX"]), "$-1\r\n");
    assert_eq!(run(&["SET", "k", "2", "NX", "GET"]), "$1\r\n1\r\n");
    assert_eq!(run(&["SET", "k", "3", "GET"]), "$1\r\n1\r\n");

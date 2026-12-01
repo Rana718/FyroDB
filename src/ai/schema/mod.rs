@@ -137,14 +137,19 @@ impl Store {
          validate::compile(&value).map_err(|e| format!("ERR schema '{name}' is corrupt: {e}"))?,
       );
       let raw_arc: Arc<str> = Arc::from(raw_str);
-      self.ai.schemas.insert_parsed(name, Arc::clone(&raw_arc), Arc::clone(&compiled));
+      self
+         .ai
+         .schemas
+         .insert_parsed(name, Arc::clone(&raw_arc), Arc::clone(&compiled));
       Ok((raw_arc, compiled))
    }
 
    /// Compiles and stores a schema; replaces any previous one.
    pub fn schema_set(&self, name: &str, raw: &str) -> Result<(), String> {
-      let schema: Value = serde_json::from_str(raw).map_err(|e| format!("ERR schema is not valid JSON: {e}"))?;
-      let compiled = Arc::new(validate::compile(&schema).map_err(|e| format!("ERR invalid schema: {e}"))?);
+      let schema: Value =
+         serde_json::from_str(raw).map_err(|e| format!("ERR schema is not valid JSON: {e}"))?;
+      let compiled =
+         Arc::new(validate::compile(&schema).map_err(|e| format!("ERR invalid schema: {e}"))?);
       let canonical: Arc<str> = Arc::from(schema.to_string());
       let key = schema_key(name);
       self.put_json_value(&key, StoreValue::json_raw(canonical.as_ref().to_owned()));
@@ -154,7 +159,10 @@ impl Store {
    }
 
    pub fn schema_get(&self, name: &str) -> Option<String> {
-      self.load_schema(name).ok().map(|(raw, _)| raw.as_ref().to_owned())
+      self
+         .load_schema(name)
+         .ok()
+         .map(|(raw, _)| raw.as_ref().to_owned())
    }
 
    pub fn schema_del(&self, name: &str) -> bool {
@@ -198,7 +206,13 @@ impl Store {
    }
 
    /// Stores `doc` at `key` iff it conforms to `schema`; `expires_ms == 0` disables TTL.
-   pub fn toolresult_set(&self, key: &str, schema: &str, doc: &str, expires_ms: u64) -> Result<Verdict, String> {
+   pub fn toolresult_set(
+      &self,
+      key: &str,
+      schema: &str,
+      doc: &str,
+      expires_ms: u64,
+   ) -> Result<Verdict, String> {
       let (_, compiled) = self.load_schema(schema)?;
       let value: Value = match serde_json::from_str(doc) {
          Ok(v) => v,
@@ -230,13 +244,28 @@ mod tests {
    fn guarded_store_rejects_nonconforming_outputs() {
       let store = Store::new();
       store
-         .schema_set("weather", r#"{"type":"object","required":["temp"],"properties":{"temp":{"type":"number"}}}"#)
+         .schema_set(
+            "weather",
+            r#"{"type":"object","required":["temp"],"properties":{"temp":{"type":"number"}}}"#,
+         )
          .unwrap();
-      assert!(store.schema_set("bad", r#"{"type":"string","pattern":"x"}"#).is_err());
+      assert!(
+         store
+            .schema_set("bad", r#"{"type":"string","pattern":"x"}"#)
+            .is_err()
+      );
       assert_eq!(store.schema_names(), vec!["weather".to_string()]);
-      assert!(matches!(store.toolresult_set("out:1", "weather", r#"{"temp":3}"#, 0).unwrap(), Verdict::Valid));
+      assert!(matches!(
+         store
+            .toolresult_set("out:1", "weather", r#"{"temp":3}"#, 0)
+            .unwrap(),
+         Verdict::Valid
+      ));
       assert!(store.exists("out:1"));
-      match store.toolresult_set("out:2", "weather", r#"{"temp":"hot"}"#, 0).unwrap() {
+      match store
+         .toolresult_set("out:2", "weather", r#"{"temp":"hot"}"#, 0)
+         .unwrap()
+      {
          Verdict::Invalid(e) => assert!(e[0].contains("/temp")),
          Verdict::Valid => panic!("accepted invalid output"),
       }

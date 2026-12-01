@@ -224,7 +224,10 @@ impl TopK {
       let decay = r.f64()?;
       let rng = r.u64()?;
       if (width as u64 * depth as u64).saturating_mul(12) > r.remaining() as u64 {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt TopK header"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt TopK header",
+         ));
       }
       let mut t = Self::new(k, width, depth, decay)
          .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt TopK header"))?;
@@ -235,7 +238,10 @@ impl TopK {
       }
       let n = r.len()?;
       if n > k as usize {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt TopK heap"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt TopK heap",
+         ));
       }
       for _ in 0..n {
          let name = r.string()?;

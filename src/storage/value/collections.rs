@@ -765,9 +765,7 @@ impl SetInner {
          Self::Integers(v) if !v.is_empty() => {
             Some(SetMemberRef::Integer(v[random_below(v.len())]))
          }
-         Self::Compact(v) if !v.is_empty() => {
-            Some(SetMemberRef::String(&v[random_below(v.len())]))
-         }
+         Self::Compact(v) if !v.is_empty() => Some(SetMemberRef::String(&v[random_below(v.len())])),
          _ => None,
       }
    }
@@ -777,7 +775,10 @@ impl SetInner {
       if let Self::Full(s) = self
          && let Some(picked) = s.sample(count)
       {
-         return picked.into_iter().map(|(m, ())| SetMemberRef::String(m)).collect();
+         return picked
+            .into_iter()
+            .map(|(m, ())| SetMemberRef::String(m))
+            .collect();
       }
       let mut all: Vec<_> = self.iter().collect();
       shuffle_front(&mut all, count);

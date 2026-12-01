@@ -3,6 +3,7 @@ use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use std::time::Instant;
 
+// Throughput benchmark comparing raw and optimized lock paths.
 #[test]
 fn bench_lock_optimizations_before_and_after() {
    println!(
@@ -19,9 +20,7 @@ fn bench_lock_optimizations_before_and_after() {
    const OPS_PER_THREAD: usize = 500_000;
    const TOTAL_OPS: usize = THREADS * OPS_PER_THREAD;
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 1: Pub/Sub Subscriber Lookups (8 Readers Contending)
-   // -------------------------------------------------------------------------
    {
       struct DummySubs {
          _channel: String,
@@ -89,9 +88,7 @@ fn bench_lock_optimizations_before_and_after() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 2: Snapshot Write Capture Sink (8 Concurrent Writers)
-   // -------------------------------------------------------------------------
    {
       type SinkFn = Arc<dyn Fn(usize) + Send + Sync>;
 
@@ -153,9 +150,7 @@ fn bench_lock_optimizations_before_and_after() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 3: Upstream Pool Checkout & Return (8 Workers Check-out/Return)
-   // -------------------------------------------------------------------------
    {
       const POOL_OPS: usize = 200_000;
       const POOL_TOTAL: usize = THREADS * POOL_OPS;

@@ -32,7 +32,14 @@ impl Conn {
    fn is_alive(&self) -> bool {
       let mut byte = [0u8; 1];
       let fd = self.as_tcp().as_raw_fd();
-      let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+      let n = unsafe {
+         libc::recv(
+            fd,
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+         )
+      };
       n == -1
          && io::Error::last_os_error()
             .raw_os_error()
@@ -84,12 +91,14 @@ fn tls_connector() -> io::Result<Arc<native_tls::TlsConnector>> {
 }
 
 fn idle_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledConn>>> {
-   static POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<PooledConn>>>> = std::sync::OnceLock::new();
+   static POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<PooledConn>>>> =
+      std::sync::OnceLock::new();
    POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn resolve_addr(authority: &str) -> io::Result<SocketAddr> {
-   static DNS: std::sync::OnceLock<Mutex<HashMap<String, (SocketAddr, Instant)>>> = std::sync::OnceLock::new();
+   static DNS: std::sync::OnceLock<Mutex<HashMap<String, (SocketAddr, Instant)>>> =
+      std::sync::OnceLock::new();
    let cache = DNS.get_or_init(|| Mutex::new(HashMap::new()));
    {
       let guard = cache.lock();
@@ -177,10 +186,11 @@ pub struct UpstreamResponse {
 
 impl UpstreamResponse {
    pub fn is_event_stream(&self) -> bool {
-      self
-         .headers
-         .get("content-type")
-         .is_some_and(|ct| ct.as_bytes().get(..17).is_some_and(|p| p.eq_ignore_ascii_case(b"text/event-stream")))
+      self.headers.get("content-type").is_some_and(|ct| {
+         ct.as_bytes()
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"text/event-stream"))
+      })
    }
 
    fn try_recycle(&mut self) {
@@ -276,7 +286,8 @@ pub fn send(
       },
       None => send_once(connect_fresh(url, timeout)?, head.as_bytes(), body)?,
    };
-   let resp_body = BodyReader::for_response(status, &resp_headers, method.eq_ignore_ascii_case("HEAD"))?;
+   let resp_body =
+      BodyReader::for_response(status, &resp_headers, method.eq_ignore_ascii_case("HEAD"))?;
    let close_requested = resp_headers.has_token("connection", "close");
    let pool_key = (!close_requested && !matches!(resp_body, BodyReader::UntilClose))
       .then(|| (url.authority().to_string(), url.tls));
@@ -289,7 +300,11 @@ pub fn send(
    })
 }
 
-fn send_once(mut conn: Conn, head: &[u8], body: &[u8]) -> io::Result<(BufReader<Conn>, u16, Headers)> {
+fn send_once(
+   mut conn: Conn,
+   head: &[u8],
+   body: &[u8],
+) -> io::Result<(BufReader<Conn>, u16, Headers)> {
    conn.write_all(head)?;
    conn.write_all(body)?;
    conn.flush()?;
@@ -298,11 +313,17 @@ fn send_once(mut conn: Conn, head: &[u8], body: &[u8]) -> io::Result<(BufReader<
    let status = loop {
       let mut line = String::new();
       if reader.read_line(&mut line)? == 0 {
-         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "upstream closed before responding"));
+         return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "upstream closed before responding",
+         ));
       }
       let mut parts = line.split_whitespace();
       let (Some(_version), Some(code)) = (parts.next(), parts.next()) else {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed upstream status line"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed upstream status line",
+         ));
       };
       let code: u16 = code
          .parse()

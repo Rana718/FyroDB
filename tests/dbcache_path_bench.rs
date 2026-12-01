@@ -31,6 +31,7 @@ fn make_sample_result() -> DbResultSet {
    }
 }
 
+// Throughput benchmark for cache-hit and proxy hot paths.
 #[test]
 #[allow(clippy::const_is_empty)]
 fn bench_dbcache_proxy_path_optimizations() {
@@ -38,9 +39,7 @@ fn bench_dbcache_proxy_path_optimizations() {
    println!("       ⚡ FYRODB DB-CACHE PROXY PATH BENCHMARK: BEFORE VS AFTER ⚡");
    println!("==========================================================================\n");
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 1: Alternating Queries (1-Slot Cache vs 8-Slot Cache)
-   // -------------------------------------------------------------------------
    {
       const ITERATIONS: usize = 200_000;
       let sql_a = "SELECT id, username FROM users WHERE id = 42";
@@ -154,9 +153,7 @@ fn bench_dbcache_proxy_path_optimizations() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 2: Unnamed Statement & Portal Management (Extended Protocol)
-   // -------------------------------------------------------------------------
    {
       const ITERATIONS: usize = 1_000_000;
       use std::collections::HashMap;
@@ -177,7 +174,6 @@ fn bench_dbcache_proxy_path_optimizations() {
       for i in 0..ITERATIONS {
          let name = "";
          let portal_name = "";
-         // Parse:
          stmts_map.insert(
             name.to_string(),
             Stmt {
@@ -185,7 +181,6 @@ fn bench_dbcache_proxy_path_optimizations() {
                fp: i as u64,
             },
          );
-         // Bind:
          let s = stmts_map.get(name).unwrap();
          portals_map.insert(
             portal_name.to_string(),
@@ -194,7 +189,6 @@ fn bench_dbcache_proxy_path_optimizations() {
                fp: s.fp,
             },
          );
-         // Execute:
          let p = portals_map.get_mut(portal_name).unwrap();
          std::hint::black_box(p.fp);
       }
@@ -207,7 +201,6 @@ fn bench_dbcache_proxy_path_optimizations() {
       for i in 0..ITERATIONS {
          let name = "";
          let portal_name = "";
-         // Parse:
          if name.is_empty() {
             unnamed_stmt = Some(Stmt {
                _sql: "SELECT 1".to_string(),
@@ -222,7 +215,6 @@ fn bench_dbcache_proxy_path_optimizations() {
                },
             );
          }
-         // Bind:
          let s = if name.is_empty() {
             unnamed_stmt.as_ref().unwrap()
          } else {
@@ -242,7 +234,6 @@ fn bench_dbcache_proxy_path_optimizations() {
                },
             );
          }
-         // Execute:
          let p = if portal_name.is_empty() {
             unnamed_portal.as_mut().unwrap()
          } else {
@@ -272,9 +263,7 @@ fn bench_dbcache_proxy_path_optimizations() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 3: Execute Response Wire Serialization (write_execute_response)
-   // -------------------------------------------------------------------------
    {
       const ITERATIONS: usize = 5_000_000;
       let res = make_sample_result();
@@ -323,9 +312,7 @@ fn bench_dbcache_proxy_path_optimizations() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 4: Command Complete Protocol Frame Generation
-   // -------------------------------------------------------------------------
    {
       const ITERATIONS: usize = 5_000_000;
       let tag = "BEGIN";
@@ -375,9 +362,7 @@ fn bench_dbcache_proxy_path_optimizations() {
       );
    }
 
-   // -------------------------------------------------------------------------
    // BENCHMARK 5: Cache Key Generation (make_cache_key_inline)
-   // -------------------------------------------------------------------------
    {
       const ITERATIONS: usize = 5_000_000;
       let mut buf = [0u8; 512];

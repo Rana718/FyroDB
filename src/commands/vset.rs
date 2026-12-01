@@ -2,9 +2,7 @@
 
 use super::args::{self, eq, tri};
 use crate::storage::store::Store;
-use crate::storage::vset::{
-   DEFAULT_EF_SEARCH, Filter, QueryShape, QuerySource, VsetParams,
-};
+use crate::storage::vset::{DEFAULT_EF_SEARCH, Filter, QueryShape, QuerySource, VsetParams};
 use crate::utils::resp;
 use fyro_vector::DistanceMetric;
 use fyro_vector::hnsw::Quant;
@@ -21,8 +19,12 @@ fn parse_attrs(raw: &str) -> Result<Option<serde_json::Value>, String> {
 }
 
 /// Tenant isolation: ANDs `.tenant == t` into query filters when configured.
-fn scoped_filter(user: Option<&str>, tenant: Option<&str>) -> Result<Option<std::sync::Arc<Filter>>, String> {
-   Filter::cached_scoped(user, tenant).map_err(|e| format!("ERR syntax error in FILTER expression: {e}"))
+fn scoped_filter(
+   user: Option<&str>,
+   tenant: Option<&str>,
+) -> Result<Option<std::sync::Arc<Filter>>, String> {
+   Filter::cached_scoped(user, tenant)
+      .map_err(|e| format!("ERR syntax error in FILTER expression: {e}"))
 }
 
 pub fn vadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -52,10 +54,16 @@ pub fn vadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       } else if eq(o, "BIN") {
          params.quant = Quant::RaBitQ;
       } else if eq(o, "EF") {
-         params.ef_construction = tri!(out, args::usize_arg(next.unwrap_or("")).map_err(String::from));
+         params.ef_construction = tri!(
+            out,
+            args::usize_arg(next.unwrap_or("")).map_err(String::from)
+         );
          i += 1;
       } else if eq(o, "M") {
-         params.m = tri!(out, args::usize_arg(next.unwrap_or("")).map_err(String::from));
+         params.m = tri!(
+            out,
+            args::usize_arg(next.unwrap_or("")).map_err(String::from)
+         );
          i += 1;
       } else if eq(o, "METRIC") {
          params.metric = match next {
@@ -201,7 +209,10 @@ pub fn vsim(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          attrs: attrs.filter(|_| shape.attrs).map(|a| a.to_string()),
       })
    };
-   let hits = tri!(out, store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit));
+   let hits = tri!(
+      out,
+      store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit)
+   );
    write_hits(out, &hits, &shape);
 }
 
@@ -269,7 +280,10 @@ pub fn vquery(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       })
    };
    let source = QuerySource::Vector(&vector);
-   let hits = tri!(out, store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit));
+   let hits = tri!(
+      out,
+      store.vquery(key, source, &query_shape, ef, filter.as_deref(), hit)
+   );
    write_hits(out, &hits, &shape);
 }
 
@@ -382,21 +396,46 @@ mod tests {
    fn add_query_and_filter() {
       let store = Store::new();
       assert_eq!(
-         run(vadd, &["VADD", "v", "VALUES", "2", "1", "0", "a", "SETATTR", r#"{"t":"x"}"#], &store),
+         run(
+            vadd,
+            &[
+               "VADD",
+               "v",
+               "VALUES",
+               "2",
+               "1",
+               "0",
+               "a",
+               "SETATTR",
+               r#"{"t":"x"}"#
+            ],
+            &store
+         ),
          ":1\r\n"
       );
       assert_eq!(run(vadd, &["VADD", "v", "0,1", "b"], &store), ":1\r\n");
       assert_eq!(run(vcard, &["VCARD", "v"], &store), ":2\r\n");
       let r = run(vquery, &["VQUERY", "v", "KNN", "1", "[1, 0]"], &store);
       assert!(r.starts_with("*2\r\n$1\r\na\r\n"));
-      let r = run(vsim, &["VSIM", "v", "ELE", "b", "FILTER", ".t == 'x'"], &store);
+      let r = run(
+         vsim,
+         &["VSIM", "v", "ELE", "b", "FILTER", ".t == 'x'"],
+         &store,
+      );
       assert_eq!(r, "*1\r\n$1\r\na\r\n");
       let r = run(vquery, &["VQUERY", "v", "RANGE", "0.01", "1,0"], &store);
       assert!(r.starts_with("*2\r\n"));
-      assert_eq!(run(vgetattr, &["VGETATTR", "v", "a"], &store), "$9\r\n{\"t\":\"x\"}\r\n");
+      assert_eq!(
+         run(vgetattr, &["VGETATTR", "v", "a"], &store),
+         "$9\r\n{\"t\":\"x\"}\r\n"
+      );
       assert!(run(vsim, &["VSIM", "v", "1,0", "FILTER", ".t =="], &store).starts_with('-'));
       run(vadd, &["VADD", "v", "1,0.1", "c", "TENANT", "acme"], &store);
-      let r = run(vquery, &["VQUERY", "v", "KNN", "5", "1,0", "TENANT", "acme"], &store);
+      let r = run(
+         vquery,
+         &["VQUERY", "v", "KNN", "5", "1,0", "TENANT", "acme"],
+         &store,
+      );
       assert!(r.starts_with("*2\r\n$1\r\nc\r\n"), "{r}");
    }
 }

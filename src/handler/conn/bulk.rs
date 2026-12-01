@@ -1,7 +1,7 @@
-use std::sync::atomic::Ordering;
 use super::*;
 use crate::storage::value::{FyroDB, StoreValue};
 use std::io::IoSlice;
+use std::sync::atomic::Ordering;
 
 pub(super) const MIN_STREAM_BYTES: usize = 1024;
 pub(super) const DIRECT_SEND_MIN: usize = 32 * 1024;

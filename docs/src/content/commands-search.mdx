@@ -1,0 +1,48 @@
+---
+title: Search Commands
+description: FT.CREATE, FT.SEARCH, FT.AGGREGATE, FT.HYBRID and full-text/vector indexing.
+order: 20.7
+---
+
+FyroDB supports full-text, tag, numeric, and vector (`FLAT` and `HNSW`) secondary indexes.
+
+## FT.CREATE / FT.DROPINDEX / FT.ALIASADD
+
+```bash
+FT.CREATE idx ON HASH PREFIX 1 doc: SCHEMA title TEXT price NUMERIC tag TAG vec VECTOR HNSW 6 TYPE FLOAT32 DIM 128 DISTANCE_METRIC COSINE
+FT.ALIASADD docs_alias idx
+FT.INFO idx
+FT.DROPINDEX idx
+```
+
+Supported field types: `TEXT`, `NUMERIC`, `TAG`, `VECTOR` (`FLAT`, `HNSW`).
+
+## FT.SEARCH
+
+`FT.SEARCH` supports field queries and `|` (`OR`) clauses:
+
+```bash
+FT.SEARCH idx "@title:rust|database @price:[10 100]"
+FT.SEARCH idx "*"
+```
+
+## FT.AGGREGATE
+
+```bash
+FT.AGGREGATE idx "*" GROUPBY 1 @tag REDUCE COUNT 0 AS cnt
+```
+
+## Other `FT.*` Commands
+
+Present in the command table (`FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`).
+
+## Persistence & Fixed Issues
+
+- **HNSW persistence**: HNSW graphs are stored in RDB snapshots and restored on startup; a damaged or sparse graph is rebuilt automatically.
+- **Fixed binary-field crash**: Storing a binary (non-UTF-8) value in an indexed `TEXT`, `TAG`, or `NUMERIC` field previously crashed the server during `FT.SEARCH` / `FT.AGGREGATE`. That field now matches nothing while the document remains searchable by its other fields and `*`.
+
+## Compatibility Notes
+
+- `FT.SEARCH ... HIGHLIGHT` is accepted by the parser but returns plain unhighlighted text.
+- `FT.ALIASADD` aliases are not persisted across restarts.
+- Missing commands: `FT._LIST`, `FT.TAGVALS`, `FT.EXPLAIN`, `FT.PROFILE`, dictionary (`FT.DICT*`), suggestion (`FT.SUG*`), and synonym (`FT.SYN*`) commands.

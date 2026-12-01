@@ -17,7 +17,6 @@ fn test_hot_key_contention() {
 
    let start = Instant::now();
 
-   // Spawn readers
    let mut reader_handles = Vec::new();
    for _ in 0..readers_count {
       let map = map.clone();
@@ -35,7 +34,6 @@ fn test_hot_key_contention() {
       }));
    }
 
-   // Spawn writers
    let mut writer_handles = Vec::new();
    for tid in 0..writers_count {
       let map = map.clone();

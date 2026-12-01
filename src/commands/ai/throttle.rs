@@ -21,12 +21,24 @@ pub fn throttle(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let o = tri!(
       out,
-      Opts::parse(rest, &["RPM", "TPM", "TOKENS_REQUESTED", "TOKENS"], &["DRYRUN"])
+      Opts::parse(
+         rest,
+         &["RPM", "TPM", "TOKENS_REQUESTED", "TOKENS"],
+         &["DRYRUN"]
+      )
    );
    let rpm = tri!(out, o.uint("RPM"));
    let tpm = tri!(out, o.uint("TPM"));
-   let tokens = tri!(out, o.uint("TOKENS_REQUESTED")).or(tri!(out, o.uint("TOKENS"))).unwrap_or(0);
-   let d = tri!(out, store.ai().throttle.check(tenant, rpm, tpm, tokens, o.flag("DRYRUN")));
+   let tokens = tri!(out, o.uint("TOKENS_REQUESTED"))
+      .or(tri!(out, o.uint("TOKENS")))
+      .unwrap_or(0);
+   let d = tri!(
+      out,
+      store
+         .ai()
+         .throttle
+         .check(tenant, rpm, tpm, tokens, o.flag("DRYRUN"))
+   );
    write_decision(out, &d);
 }
 
@@ -74,7 +86,20 @@ mod tests {
    fn reply_shape() {
       let store = Store::new();
       let mut out = Vec::new();
-      throttle(&["AI.THROTTLE", "t", "RPM", "500", "TPM", "200000", "TOKENS_REQUESTED", "1450"], &store, &mut out);
+      throttle(
+         &[
+            "AI.THROTTLE",
+            "t",
+            "RPM",
+            "500",
+            "TPM",
+            "200000",
+            "TOKENS_REQUESTED",
+            "1450",
+         ],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"*4\r\n:1\r\n:499\r\n:198550\r\n:0\r\n");
       out.clear();
       throttle(&["AI.THROTTLE", "t"], &store, &mut out);

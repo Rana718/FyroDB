@@ -31,9 +31,7 @@ pub(crate) fn stored_hash(state: u64) -> u64 {
 
 pub(crate) const LOAD_NUM: usize = 2;
 pub(crate) const LOAD_DEN: usize = 3;
-// Tables grow as keys arrive. Starting at 1,024 slots was measured (2026-11-21,
-// 10 M-key insert phase): ~10% slower inserts from extra growth pauses and
-// ~150 MiB higher peak RSS from retired tables, so shards start at 8,192.
+// Start shards at 8,192 slots: 1,024 was measured ~10% slower inserts and ~150 MiB higher peak RSS.
 pub(crate) const INITIAL_SHARD_CAPACITY: usize = 8_192;
 pub(crate) const MAX_INITIAL_SHARD_CAPACITY: usize = 1 << 24;
 pub(crate) const GROWING: usize = 1usize << (usize::BITS - 1);

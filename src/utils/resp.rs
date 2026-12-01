@@ -592,7 +592,11 @@ mod tests {
       for raw in cases {
          let expected: f64 = raw.parse().unwrap();
          let got = super::fast_parse_f64(raw).unwrap();
-         assert_eq!(got.to_bits(), expected.to_bits(), "raw={raw} got={got} expected={expected}");
+         assert_eq!(
+            got.to_bits(),
+            expected.to_bits(),
+            "raw={raw} got={got} expected={expected}"
+         );
       }
       assert!(super::fast_parse_f64("nan").is_some_and(f64::is_nan));
       assert!(super::fast_parse_f64("NaN").is_some_and(f64::is_nan));

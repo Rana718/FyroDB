@@ -94,7 +94,9 @@ impl<V> Table<V> {
    #[inline]
    pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
       let h = hash(&self.hasher, key.as_bytes());
-      let hit = self.raw.find_mut(h, |(k, _)| k.as_bytes() == key.as_bytes());
+      let hit = self
+         .raw
+         .find_mut(h, |(k, _)| k.as_bytes() == key.as_bytes());
       hit.map(|(_, v)| v)
    }
 
@@ -315,7 +317,10 @@ mod tests {
             }
          }
          for i in 0..2000 {
-            assert!(seen.contains(&format!("key-{i}")), "count {count} lost key-{i}");
+            assert!(
+               seen.contains(&format!("key-{i}")),
+               "count {count} lost key-{i}"
+            );
          }
       }
       let t = table(5000);

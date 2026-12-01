@@ -1,0 +1,61 @@
+---
+title: Probabilistic Commands
+description: Bloom filter, Cuckoo filter, Count-Min Sketch, and Top-K commands.
+order: 20.6
+---
+
+## Bloom Filter (`BF.*`)
+
+```bash
+BF.RESERVE bf 0.01 10000            # optional: [EXPANSION n] [NONSCALING]
+BF.ADD bf item1
+BF.MADD bf item2 item3
+BF.INSERT bf CAPACITY 10000 ERROR 0.01 ITEMS item4 item5
+BF.EXISTS bf item1
+BF.MEXISTS bf item1 item99
+BF.CARD bf
+BF.INFO bf
+```
+
+## Cuckoo Filter (`CF.*`)
+
+```bash
+CF.RESERVE cf 10000                 # optional: [BUCKETSIZE n] [MAXITERATIONS n] [EXPANSION n]
+CF.ADD cf item1
+CF.ADDNX cf item1
+CF.INSERT cf CAPACITY 10000 ITEMS item2 item3
+CF.INSERTNX cf ITEMS item2 item4
+CF.EXISTS cf item1
+CF.MEXISTS cf item1 item99
+CF.DEL cf item1
+CF.COUNT cf item1
+CF.INFO cf
+```
+
+## Count-Min Sketch (`CMS.*`)
+
+```bash
+CMS.INITBYDIM cms 2000 5
+CMS.INITBYPROB cms2 0.001 0.01
+CMS.INCRBY cms apple 3 banana 1
+CMS.QUERY cms apple banana
+CMS.MERGE dst 2 cms cms2
+CMS.INFO cms
+```
+
+## Top-K (`TOPK.*`)
+
+```bash
+TOPK.RESERVE top 10                 # optional: [width depth decay]
+TOPK.ADD top a b a c
+TOPK.INCRBY top a 5 b 2
+TOPK.QUERY top a b z
+TOPK.COUNT top a b
+TOPK.LIST top
+TOPK.LIST top WITHCOUNT
+TOPK.INFO top
+```
+
+## Compatibility Notes
+
+- Missing commands: `BF.SCANDUMP`, `BF.LOADCHUNK`, t-digest, and time series commands.

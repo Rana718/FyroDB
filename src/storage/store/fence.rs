@@ -165,7 +165,9 @@ mod tests {
          });
       }
       for _ in 0..6 {
-         finished.recv_timeout(std::time::Duration::from_secs(60)).expect("deadlock");
+         finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("deadlock");
       }
    }
 }

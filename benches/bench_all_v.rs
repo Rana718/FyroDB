@@ -20,8 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-// ── Result collection ─────────────────────────────────────────────────────────
-
 struct Row {
    section: &'static str,
    label: &'static str,
@@ -83,8 +81,6 @@ fn print_summary(rows: &[Row]) {
    }
    println!("══════════════════════════════════════════════════════════════════════════");
 }
-
-// ── RESP (FyroDB) TCP helpers ─────────────────────────────────────────────────
 
 fn resp_connect(port: u16) -> TcpStream {
    let s = TcpStream::connect(("127.0.0.1", port)).expect("resp connect");
@@ -162,8 +158,6 @@ fn bench_resp(
    });
    start.elapsed()
 }
-
-// ── PostgreSQL wire (dbcache) TCP helpers ─────────────────────────────────────
 
 fn pg_connect(port: u16) -> TcpStream {
    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("pg connect");
@@ -281,8 +275,6 @@ fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Durati
    start.elapsed()
 }
 
-// ── Shared result set ─────────────────────────────────────────────────────────
-
 fn sample_rs() -> DbResultSet {
    DbResultSet {
       columns: vec![
@@ -309,8 +301,6 @@ fn sample_rs() -> DbResultSet {
       rows_affected: 1,
    }
 }
-
-// ── Main ──────────────────────────────────────────────────────────────────────
 
 fn main() {
    let smoke = std::env::args().any(|a| a == "--smoke" || a == "-s");
@@ -340,7 +330,6 @@ fn main() {
 
    let mut rows: Vec<Row> = Vec::new();
 
-   // ── FyroDB RESP server ────────────────────────────────────────────────────
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let resp_port = probe.local_addr().unwrap().port();
    drop(probe);
@@ -360,7 +349,6 @@ fn main() {
    }
    std::thread::sleep(Duration::from_millis(100));
 
-   // RESP warmup ping
    {
       let mut w = resp_connect(resp_port);
       w.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
@@ -368,7 +356,6 @@ fn main() {
       w.read_exact(&mut pong).unwrap();
    }
 
-   // ── Section 1: FyroDB RESP ────────────────────────────────────────────────
    let total_resp = (resp_c * resp_ops) as u64;
    println!(
       "── FyroDB RESP  ({resp_c} clients × {resp_ops} ops, batch {batch}) ─────────────────────────────"
@@ -401,7 +388,6 @@ fn main() {
       elapsed: el,
    });
 
-   // ── dbcache proxy servers ─────────────────────────────────────────────────
    let pg_store = Arc::new(Store::new());
    let pg_mgr = Arc::new(DbCacheManager::new(pg_store.clone()));
 
@@ -460,7 +446,6 @@ fn main() {
 
    std::thread::sleep(Duration::from_millis(50));
 
-   // ── Section 2: dbcache ────────────────────────────────────────────────────
    let total_pg = (pg_c * pg_ops) as u64;
    println!(
       "── dbcache proxy  ({pg_c} clients × {pg_ops} queries, cache-hit only) ─────────────────────"

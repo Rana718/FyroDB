@@ -42,7 +42,12 @@ pub fn reserve(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    reply(out, r, |out, ()| resp::write_ok(out));
 }
 
-fn add_many(store: &Store, key: &str, items: &[&str], create: impl Fn() -> Result<Sketch, &'static str>) -> Result<Vec<Result<bool, &'static str>>, &'static str> {
+fn add_many(
+   store: &Store,
+   key: &str,
+   items: &[&str],
+   create: impl Fn() -> Result<Sketch, &'static str>,
+) -> Result<Vec<Result<bool, &'static str>>, &'static str> {
    store.sketch_upsert(key, create, |s| {
       let b = s.bloom_mut()?;
       Ok(items.iter().map(|i| b.add(i.as_bytes())).collect())
@@ -74,7 +79,11 @@ pub fn madd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if items.is_empty() {
       return resp::write_wrong_args(out, "bf.madd");
    }
-   reply(out, add_many(store, key, items, default_filter), write_add_results);
+   reply(
+      out,
+      add_many(store, key, items, default_filter),
+      write_add_results,
+   );
 }
 
 /// `BF.INSERT key [CAPACITY c] [ERROR e] [EXPANSION n] [NOCREATE]
@@ -151,7 +160,9 @@ pub fn mexists(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if items.is_empty() {
       return resp::write_wrong_args(out, "bf.mexists");
    }
-   reply(out, exists_many(store, key, items), |out, v| write_bools(out, &v));
+   reply(out, exists_many(store, key, items), |out, v| {
+      write_bools(out, &v)
+   });
 }
 
 pub fn card(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -159,7 +170,9 @@ pub fn card(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "bf.card");
    };
    let r = store.sketch_read(key, |s| Ok(s.bloom()?.items()));
-   reply(out, r, |out, n| resp::write_integer(out, n.unwrap_or(0) as i64));
+   reply(out, r, |out, n| {
+      resp::write_integer(out, n.unwrap_or(0) as i64)
+   });
 }
 
 /// `BF.INFO key [CAPACITY | SIZE | FILTERS | ITEMS | EXPANSION]`
@@ -208,15 +221,40 @@ mod tests {
    #[test]
    fn bloom_command_flow() {
       let store = Store::new();
-      assert_eq!(run(reserve, &["BF.RESERVE", "b", "0.01", "100"], &store), "+OK\r\n");
-      assert!(run(reserve, &["BF.RESERVE", "b", "0.01", "100"], &store).starts_with("-ERR item exists"));
+      assert_eq!(
+         run(reserve, &["BF.RESERVE", "b", "0.01", "100"], &store),
+         "+OK\r\n"
+      );
+      assert!(
+         run(reserve, &["BF.RESERVE", "b", "0.01", "100"], &store).starts_with("-ERR item exists")
+      );
       assert_eq!(run(add, &["BF.ADD", "b", "x"], &store), ":1\r\n");
       assert_eq!(run(add, &["BF.ADD", "b", "x"], &store), ":0\r\n");
-      assert_eq!(run(madd, &["BF.MADD", "b", "x", "y"], &store), "*2\r\n:0\r\n:1\r\n");
-      assert_eq!(run(mexists, &["BF.MEXISTS", "b", "x", "zz"], &store), "*2\r\n:1\r\n:0\r\n");
+      assert_eq!(
+         run(madd, &["BF.MADD", "b", "x", "y"], &store),
+         "*2\r\n:0\r\n:1\r\n"
+      );
+      assert_eq!(
+         run(mexists, &["BF.MEXISTS", "b", "x", "zz"], &store),
+         "*2\r\n:1\r\n:0\r\n"
+      );
       assert_eq!(run(card, &["BF.CARD", "b"], &store), ":2\r\n");
-      assert!(run(insert, &["BF.INSERT", "nb", "NOCREATE", "ITEMS", "a"], &store).starts_with("-ERR not found"));
-      assert_eq!(run(insert, &["BF.INSERT", "nb", "CAPACITY", "10", "ITEMS", "a"], &store), "*1\r\n:1\r\n");
+      assert!(
+         run(
+            insert,
+            &["BF.INSERT", "nb", "NOCREATE", "ITEMS", "a"],
+            &store
+         )
+         .starts_with("-ERR not found")
+      );
+      assert_eq!(
+         run(
+            insert,
+            &["BF.INSERT", "nb", "CAPACITY", "10", "ITEMS", "a"],
+            &store
+         ),
+         "*1\r\n:1\r\n"
+      );
       assert!(run(info, &["BF.INFO", "b"], &store).starts_with("*10\r\n"));
    }
 }

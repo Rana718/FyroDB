@@ -71,7 +71,6 @@ fn run_pipeline(
    let done_reader = Arc::clone(&done);
 
    std::thread::scope(|s| {
-      // Reader thread
       s.spawn(move || {
          let mut buf = vec![0u8; 256 * 1024];
          let mut received = 0usize;
@@ -88,7 +87,6 @@ fn run_pipeline(
          done_reader.store(true, Ordering::Release);
       });
 
-      // Writer thread
       let mut send_buf = Vec::with_capacity(batch_size * 64);
       let mut sent = 0usize;
       while sent < total_ops {
@@ -106,7 +104,6 @@ fn run_pipeline(
    });
 }
 
-// ── LAYER 1: Raw Linux Kernel TCP Benchmark ───────────────────────────
 fn run_raw_kernel_tcp(workers: usize, clients: usize, ops_per_client: usize, batch_size: usize) {
    let probe = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
    probe.set_reuse_address(true).unwrap();
@@ -175,7 +172,6 @@ fn run_raw_kernel_tcp(workers: usize, clients: usize, ops_per_client: usize, bat
 
    std::thread::sleep(std::time::Duration::from_millis(50));
 
-   // Connect clients
    let mut client_streams = Vec::with_capacity(clients);
    for _ in 0..clients {
       client_streams.push(dial(port));
@@ -221,7 +217,6 @@ fn run_raw_kernel_tcp(workers: usize, clients: usize, ops_per_client: usize, bat
    );
 }
 
-// ── LAYER 2: FyroDB TCP Ingestion (Arrival at Parser, Zero Parsing) ────
 fn run_fyrodb_arrival(port: u16, clients: usize, ops_per_client: usize, batch_size: usize) {
    fyro_db::handler::conn::set_raw_arrival_only(true);
    fyro_db::handler::conn::set_null_store(false);
@@ -326,7 +321,6 @@ fn main() {
    );
    println!("==========================================================================\n");
 
-   // SECTION 1: Pure Raw Kernel TCP
    println!("── BENCHMARK 1: Pure Raw Linux Kernel Loopback TCP (Zero Application) ───");
    run_raw_kernel_tcp(workers, clients, ops_per_client, pipe_size);
 
@@ -354,23 +348,19 @@ fn main() {
       _server_guard = Some(store);
    }
 
-   // SECTION 2: FyroDB Ingress (Arrive at Parser, Zero Parsing)
    println!("── BENCHMARK 2: FyroDB Ingress (Arrived at Parser Buffer, No Parsing) ───");
    run_fyrodb_arrival(port, clients, ops_per_client, pipe_size);
 
-   // SECTION 3: FyroDB Protocol Stack (Full RESP Parser + Replies, Null Store)
    println!("── BENCHMARK 3: FyroDB TCP + Full RESP Parser + Frame Replies ───────────");
    fyro_db::handler::conn::set_null_store(true);
    fyro_db::handler::conn::set_raw_arrival_only(false);
 
-   // Warmup
    let mut warmup = dial(port);
    warmup.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
    let mut ping_resp = [0u8; 7];
    warmup.read_exact(&mut ping_resp).unwrap();
    drop(warmup);
 
-   // Pipeline-64 SET
    let mut conns = Vec::with_capacity(clients);
    for _ in 0..clients {
       conns.push(dial(port));
@@ -390,7 +380,6 @@ fn main() {
       seq_el, seq_rate
    );
 
-   // Pipelined SET
    let mut conns = Vec::with_capacity(clients);
    for _ in 0..clients {
       conns.push(dial(port));
@@ -417,7 +406,6 @@ fn main() {
       set_el, set_rate
    );
 
-   // Pipelined GET
    let mut conns = Vec::with_capacity(clients);
    for _ in 0..clients {
       conns.push(dial(port));

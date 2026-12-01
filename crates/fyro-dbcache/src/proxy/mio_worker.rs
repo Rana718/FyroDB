@@ -28,8 +28,6 @@ const FLUSH_THRESH: usize = 32 * 1024;
 const MAX_NAMED: usize = 512;
 const PORTAL_SUSPENDED: [u8; 5] = [b's', 0, 0, 0, 4];
 
-// ────────────────────────────────────── read buffer
-
 struct ReadBuf {
    buf: Vec<u8>,
    consumed: usize,
@@ -103,8 +101,6 @@ impl ReadBuf {
    }
 }
 
-// ────────────────────────────────────── write buffer
-
 struct WriteBuf {
    buf: Vec<u8>,
    pos: usize,
@@ -147,8 +143,6 @@ impl WriteBuf {
       Ok(true)
    }
 }
-
-// ────────────────────────────────────── session state (post-auth)
 
 struct StmtEntry {
    sql: String,
@@ -783,11 +777,7 @@ impl ActiveState {
       let mut pos = 1usize;
       let name = take_cstr(body, &mut pos).unwrap_or("");
 
-      // Describe used to answer NoData for every SELECT and then send rows on
-      // Execute, which clients reject as a protocol violation. Columns come
-      // from the cached result now; with no cached copy there is nothing
-      // truthful to say without an upstream, so it is an error, as in the
-      // blocking session.
+      // Describe must not answer NoData then send rows on Execute; use cached columns, error when no cache exists.
       match kind {
          b'S' => {
             let Some(stmt) = self.get_statement(name) else {
@@ -989,8 +979,6 @@ fn rd_i16(buf: &[u8], pos: usize) -> i16 {
    }
 }
 
-// ────────────────────────────────────── connection state
-
 enum ConnState {
    Startup,
    Active(Box<ActiveState>),
@@ -1035,8 +1023,6 @@ pub(super) struct WorkerShared {
    pub(super) bus: Option<Arc<InvalidationBus>>,
    pub(super) active: Arc<AtomicUsize>,
 }
-
-// ────────────────────────────────────── worker entry point
 
 pub(super) fn run_proxy_worker(mut listener: TcpListener, shared: WorkerShared) {
    let mut poll = Poll::new().unwrap();

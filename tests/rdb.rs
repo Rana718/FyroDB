@@ -157,8 +157,6 @@ fn rdb_expired_keys_not_loaded() {
    cleanup(&path);
 }
 
-// Edge cases
-
 #[test]
 fn rdb_empty_store_roundtrip() {
    let path = tmp_path("empty");

@@ -40,7 +40,11 @@ mod tests {
       store.xgroup_create("s", "g", "0", false).unwrap();
       store.xreadgroup("s", "g", "c", None, 10, false).unwrap();
       let mut out = Vec::new();
-      xnack(&["XNACK", "s", "g", "c", "1-0", "RETRYCOUNT", "0"], &store, &mut out);
+      xnack(
+         &["XNACK", "s", "g", "c", "1-0", "RETRYCOUNT", "0"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b":1\r\n");
       let again = store.xreadgroup("s", "g", "d", None, 10, false).unwrap();
       assert_eq!(again.len(), 1);

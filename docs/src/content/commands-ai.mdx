@@ -1,0 +1,107 @@
+---
+title: AI & Semantic Cache Commands
+description: AI.THROTTLE, AI.IDEMPOTENT, AI.SCHEMA, AI.MEMORY, AI.TASK, AI.CACHE and the HTTP semantic cache proxy.
+order: 20.8
+---
+
+## Rate Limiting (`AI.THROTTLE*`)
+
+Node-local (not replicated) token and request rate limiter (`-1` means unlimited):
+
+```bash
+AI.THROTTLE t RPM 60 TPM 1000 TOKENS 100          # optional: DRYRUN -> [1, 59, 900, 0]
+AI.THROTTLE.ADJUST t -50
+AI.THROTTLE.INFO t
+AI.THROTTLE.RESET t
+```
+
+## Idempotency (`AI.IDEMPOTENT*`)
+
+Default TTL is `86400` seconds:
+
+```bash
+AI.IDEMPOTENT req:123 TTL 3600 SET_IF_NONE "PENDING"  # first: [1, nil], second: [0, "PENDING"]
+AI.IDEMPOTENT.COMPLETE req:123 "done" TTL 3600        # 1
+AI.IDEMPOTENT.RELEASE req:123 IFEQ "PENDING"          # 1
+```
+
+## Schema Validation (`AI.SCHEMA*`, `AI.TOOLRESULT.SET`)
+
+```bash
+AI.SCHEMA.SET user_schema '{"type":"object","required":["a"]}'   # OK
+AI.SCHEMA.VALIDATE user_schema '{"a":1}'                          # [1]
+AI.SCHEMA.VALIDATE user_schema '{}'                               # [0, "/: missing required property 'a'"]
+AI.SCHEMA.GET user_schema
+AI.SCHEMA.LIST
+AI.SCHEMA.DEL user_schema
+
+AI.TOOLRESULT.SET tool:1 user_schema '{"a":1}' EX 60              # OK or SCHEMAVIOLATION ...
+```
+
+## Agent Memory (`AI.MEMORY.*`)
+
+Bounded conversation turns (default window `20`) plus vector/tag fact recall:
+
+```bash
+AI.MEMORY.APPEND sess1 user "hello" WINDOW 20
+AI.MEMORY.TURNS sess1 COUNT 10
+AI.MEMORY.REMEMBER sess1 fact1 "Likes Rust" TAGS '{"topic":"lang"}'
+AI.MEMORY.RECALL sess1 TEXT "Rust" K 5              # options: VECTOR v, FILTER e, MINSCORE x, HALFLIFE ms, WITHATTRIBS
+AI.MEMORY.CONTEXT sess1 TEXT "Rust" TURNS 10 FORMAT JSON
+AI.MEMORY.FORGET sess1 fact1
+AI.MEMORY.CLEAR sess1
+```
+
+## Task Boards (`AI.TASK.*`)
+
+Default lease is `30000` ms:
+
+```bash
+AI.TASK.PUSH jobs '{"step":1}' PRIORITY 10           # optional: ID id -> returns id
+AI.TASK.CLAIM jobs worker-1 LEASE 30000 COUNT 1     # -> [[id, payload, attempts, priority]]
+AI.TASK.EXTEND jobs <id> 10000 CONSUMER worker-1    # 1
+AI.TASK.ACK jobs <id> CONSUMER worker-1             # 1
+AI.TASK.NACK jobs <id> CONSUMER worker-1            # 1
+AI.TASK.STATS jobs
+```
+
+> **Always pass `CONSUMER`:** A claimed task is not released or extended without specifying `CONSUMER <name>` (`ACK` without `CONSUMER` returns `0` and leaves the task leased).
+
+## Semantic Cache (`AI.CACHE.*`)
+
+```bash
+AI.CACHE.STORE acme chat "What is Rust?" "A systems language." TTL 3600
+AI.CACHE.LOOKUP acme chat "What is Rust?" THRESHOLD 0.92   # -> [id, similarity, exact, response] or nil
+AI.CACHE.BLOCK acme chat "blocked prompt"
+AI.CACHE.INVALIDATE <id>
+AI.CACHE.FLUSH acme
+AI.CACHE.STATS
+```
+
+## HTTP Semantic Cache Proxy
+
+FyroDB includes an OpenAI-compatible HTTP proxy (`/v1/chat/completions`, `/v1/completions`), enabled when `FYRODB_SEMCACHE=1` or `FYRODB_SEMCACHE_UPSTREAM` is set.
+
+> **Local embedder note:** The built-in `local` embedder uses hashed n-grams (word-shape based), not a neural language model. Configure an `upstream` embedder when true semantic similarity is required.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FYRODB_SEMCACHE` | `0` | Enable HTTP proxy (`1`) |
+| `FYRODB_SEMCACHE_UPSTREAM` | (none) | Upstream OpenAI-compatible base URL |
+| `FYRODB_SEMCACHE_LISTEN` | `127.0.0.1:8080` | Proxy listen address |
+| `FYRODB_SEMCACHE_THRESHOLD` | `0.92` | Cosine similarity threshold for cache hits |
+| `FYRODB_SEMCACHE_TTL_SECS` | `3600` | Default cache entry TTL in seconds |
+| `FYRODB_SEMCACHE_MAX_ENTRIES` | `100000` | Max entries per tenant/scope |
+| `FYRODB_SEMCACHE_MAX_BYTES` | `1073741824` (1 GiB) | Total memory budget across all cache entries (`0` = unlimited) |
+| `FYRODB_SEMCACHE_EMBEDDER` | `local` | `local` (hashed n-grams) or `upstream` |
+| `FYRODB_SEMCACHE_EMBED_MODEL` | `text-embedding-3-small` | Upstream embedding model name |
+| `FYRODB_SEMCACHE_EMBED_DIMS` | `384` | Embedding vector dimensions |
+| `FYRODB_SEMCACHE_TENANT_HEADER` | `x-fyro-tenant` | Header identifying the tenant |
+| `FYRODB_SEMCACHE_MAX_TEMPERATURE` | `1.0` | Maximum request temperature eligible for caching |
+| `FYRODB_SEMCACHE_CACHE_STREAMING` | `true` | Cache streamed responses |
+| `FYRODB_SEMCACHE_MAX_BODY` | `8388608` (8 MiB) | Max HTTP request body size |
+| `FYRODB_SEMCACHE_TIMEOUT_MS` | `120000` | Upstream request timeout in milliseconds |
+| `FYRODB_SEMCACHE_IO` | `mio` | Proxy I/O backend: `mio`, `uring`, or `threads` |
+| `FYRODB_SEMCACHE_LOOPS` | `1` | Number of proxy I/O loops |
+| `FYRODB_SEMCACHE_UPSTREAM_WORKERS` | `64` | Worker threads for upstream HTTP requests |
+| `FYRODB_SEMCACHE_UPSTREAM_KEY` | (none) | Optional upstream API bearer key |

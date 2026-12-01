@@ -53,7 +53,14 @@ pub struct ChannelSink {
 }
 
 impl ChannelSink {
-   pub fn new(tx: Sender<Outbound>, waker: Arc<Waker>, slot: usize, generation: u64, keep_alive: bool, cancel: Cancel) -> Self {
+   pub fn new(
+      tx: Sender<Outbound>,
+      waker: Arc<Waker>,
+      slot: usize,
+      generation: u64,
+      keep_alive: bool,
+      cancel: Cancel,
+   ) -> Self {
       Self {
          tx,
          waker,
@@ -68,7 +75,10 @@ impl ChannelSink {
 
    fn send(&self, out: Out) -> io::Result<()> {
       if self.cancel.is_cancelled() {
-         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client went away"));
+         return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "client went away",
+         ));
       }
       self
          .tx

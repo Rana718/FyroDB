@@ -68,7 +68,12 @@ fn pttl_of(expires_ms: u64, now: u64) -> i64 {
 }
 
 impl Store {
-   pub fn increx(&self, key: &str, delta: i64, opts: IncrExOpts) -> Result<IncrExResult, &'static str> {
+   pub fn increx(
+      &self,
+      key: &str,
+      delta: i64,
+      opts: IncrExOpts,
+   ) -> Result<IncrExResult, &'static str> {
       if let (Some(lo), Some(hi)) = (opts.min, opts.max)
          && lo > hi
       {
@@ -80,7 +85,11 @@ impl Store {
             let expired = val.is_expired();
             let current = if expired { 0 } else { parse_counter(val)? };
             let Some(next) = decide(current, delta, &opts)? else {
-               let pttl = if expired { -2 } else { pttl_of(val.expires_ms, now) };
+               let pttl = if expired {
+                  -2
+               } else {
+                  pttl_of(val.expires_ms, now)
+               };
                return Ok((
                   IncrExResult {
                      value: current,

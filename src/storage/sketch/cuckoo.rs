@@ -186,7 +186,11 @@ impl CuckooFilter {
             return true;
          }
       }
-      let trail: &[(u64, usize, u16)] = if heap.is_empty() { &stack[..len] } else { &heap };
+      let trail: &[(u64, usize, u16)] = if heap.is_empty() {
+         &stack[..len]
+      } else {
+         &heap
+      };
       for &(idx, slot, old) in trail.iter().rev() {
          layer.bucket(idx, bs)[slot] = old;
       }
@@ -206,7 +210,9 @@ impl CuckooFilter {
          return Err("ERR Filter is full");
       }
       let growth = (self.expansion as u64).max(1);
-      let buckets = self.layers[last].buckets.saturating_mul(growth.next_power_of_two());
+      let buckets = self.layers[last]
+         .buckets
+         .saturating_mul(growth.next_power_of_two());
       let Some(mut layer) = Layer::new(buckets, self.bucket_size) else {
          return Err("ERR Filter is full");
       };

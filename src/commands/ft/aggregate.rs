@@ -4,8 +4,8 @@ use crate::search::{IndexDef, Resolved};
 use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use crate::utils::resp;
-use std::cmp::Ordering;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::cmp::Ordering;
 
 type Row = Vec<(String, Option<Vec<u8>>)>;
 type ListMap = HashMap<usize, Vec<(String, Vec<Vec<u8>>)>>;

@@ -21,7 +21,10 @@ pub fn apply_indexes(store: &Store, encoded: &[u8]) -> io::Result<()> {
    let mut r = io::Cursor::new(encoded);
    while r.position() < encoded.len() as u64 {
       if read_u8(&mut r)? != TYPE_INDEX {
-         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad index record"));
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad index record",
+         ));
       }
       read_search_index(&mut r, store, VERSION)?;
    }
@@ -180,9 +183,14 @@ pub(super) fn read_vector_graph<R: Read>(r: &mut R, store: &Store) -> io::Result
       }
       nodes.push((key, id, level, links));
    }
-   let mut ids: Vec<u32> = nodes.iter().map(|n: &(String, u32, u8, Vec<Vec<u32>>)| n.1).collect();
+   let mut ids: Vec<u32> = nodes
+      .iter()
+      .map(|n: &(String, u32, u8, Vec<Vec<u32>>)| n.1)
+      .collect();
    ids.sort_unstable();
-   if ids.windows(2).any(|pair| pair[0] == pair[1]) || ids.last().is_some_and(|&id| id >= MAX_NODE_ID) {
+   if ids.windows(2).any(|pair| pair[0] == pair[1])
+      || ids.last().is_some_and(|&id| id >= MAX_NODE_ID)
+   {
       return Err(bad("vector graph node id out of range"));
    }
    let entry = (entry != u32::MAX).then_some(entry);

@@ -268,8 +268,6 @@ pub fn isa() -> Isa {
    *ISA
 }
 
-// ── scalar fallback ─────────────────────────────────────────────────────
-
 fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
    let (mut s0, mut s1) = (0f32, 0f32);
    let chunks = a.len() / 2 * 2;
@@ -326,8 +324,6 @@ fn dot_self_scalar(a: &[f32], b: &[f32]) -> DotSelf {
       b_norm_sq: t0 + t1,
    }
 }
-
-// ── AVX2 + FMA ──────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {

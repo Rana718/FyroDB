@@ -7,6 +7,7 @@ use fyro_db::pubsub::PubSub;
 use fyro_db::storage::store::Store;
 use fyro_db::worker::run_worker;
 
+// Throughput benchmark with two workers and varying pipeline sizes; heavy.
 #[test]
 fn bench_2_workers_max_qps() {
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -30,7 +31,6 @@ fn bench_2_workers_max_qps() {
 
    std::thread::sleep(std::time::Duration::from_millis(500));
 
-   // Warm-up & Pre-populate keys
    let mut warmup = TcpStream::connect(("127.0.0.1", port)).expect("connect warmup");
    warmup.set_nodelay(true).unwrap();
    let mut warmup_r = BufReader::new(warmup.try_clone().unwrap());
@@ -50,7 +50,6 @@ fn bench_2_workers_max_qps() {
       let total_ops = 1_536_000;
       let req_per_client = total_ops / clients;
 
-      // 1. GET Benchmark with pre-baked batch and read_exact
       let start = Instant::now();
       let mut handles = Vec::with_capacity(clients);
 
@@ -59,7 +58,6 @@ fn bench_2_workers_max_qps() {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
             stream.set_nodelay(true).unwrap();
 
-            // Pre-bake request batch once
             let mut batch_buf = Vec::with_capacity(pipeline * 27);
             for i in 0..pipeline {
                let k = (client_id * 50 + i) % 1000;
@@ -93,7 +91,6 @@ fn bench_2_workers_max_qps() {
          qps
       );
 
-      // 2. SET Benchmark with pre-baked batch and read_exact
       let start_set = Instant::now();
       let mut handles_set = Vec::with_capacity(clients);
       for client_id in 0..clients {
@@ -101,7 +98,6 @@ fn bench_2_workers_max_qps() {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
             stream.set_nodelay(true).unwrap();
 
-            // Pre-bake request batch once
             let mut batch_buf = Vec::with_capacity(pipeline * 49);
             for i in 0..pipeline {
                let k = (client_id * 50 + i) % 1000;

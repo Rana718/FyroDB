@@ -271,12 +271,7 @@ pub(crate) fn parse_timeout(s: &str) -> Result<Option<Duration>, &'static str> {
 }
 
 /// Pops one element from the first non-empty list.
-fn pop_any<K: AsRef<str>>(
-   store: &Store,
-   keys: &[K],
-   right: bool,
-   out: &mut Vec<u8>,
-) -> Attempt {
+fn pop_any<K: AsRef<str>>(store: &Store, keys: &[K], right: bool, out: &mut Vec<u8>) -> Attempt {
    let at = out.len();
    for key in keys {
       let key = key.as_ref();
@@ -384,12 +379,7 @@ impl BlockingOp for MoveMany {
 }
 
 /// Pops the lowest or highest member of the first non-empty sorted set.
-fn zpop_any<K: AsRef<str>>(
-   store: &Store,
-   keys: &[K],
-   max: bool,
-   out: &mut Vec<u8>,
-) -> Attempt {
+fn zpop_any<K: AsRef<str>>(store: &Store, keys: &[K], max: bool, out: &mut Vec<u8>) -> Attempt {
    for key in keys {
       let key = key.as_ref();
       let popped = if max {

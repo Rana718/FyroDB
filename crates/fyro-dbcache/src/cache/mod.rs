@@ -168,8 +168,6 @@ impl DbCacheManager {
       self.parsed.len()
    }
 
-   // ------------------------------------------------------------- catalog
-
    pub fn catalog_generation(&self) -> u64 {
       self.catalog.generation.load(Ordering::Acquire)
    }
@@ -271,8 +269,6 @@ impl DbCacheManager {
          None => parsed.tables.clone(),
       }
    }
-
-   // -------------------------------------------------------------- cache
 
    #[inline(always)]
    fn encoded_shard_from_fp(&self, fingerprint: u64) -> &EncodedShard {
@@ -507,7 +503,11 @@ impl DbCacheManager {
             self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
             return None;
          }
-         let replaced = self.encoded_shard(&key).write().insert(key, encoded).is_some();
+         let replaced = self
+            .encoded_shard(&key)
+            .write()
+            .insert(key, encoded)
+            .is_some();
          drop(tracker);
          if replaced {
             self.generation.fetch_add(1, Ordering::Release);
@@ -536,9 +536,7 @@ impl DbCacheManager {
       {
          let mut tracker = self.tracker.write();
          tracker.bump(tables);
-         // Retire connection-local copies (hot slots, portal entries) before
-         // the deletes below: they validate only against `generation`, so a
-         // bump at the end left them serving invalidated rows meanwhile.
+         // Retire connection-local copies (hot slots, portals) before the deletes, or they serve invalidated rows.
          self.generation.fetch_add(1, Ordering::Release);
          let mut matched: HashSet<String, FixedState> =
             HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
@@ -617,8 +615,6 @@ impl DbCacheManager {
    pub fn storage(&self) -> &Arc<dyn DbCacheStorage> {
       &self.storage
    }
-
-   // ---------------------------------------------------- capacity / pruning
 
    fn enforce_capacity(&self, prefix: &str) -> usize {
       let max = self.limits.max_keys;
@@ -712,8 +708,6 @@ impl DbCacheManager {
       removed.len()
    }
 
-   // -------------------------------------------------------- external sync
-
    pub fn external_sync_due(&self) -> bool {
       let interval = self.limits.sync_interval_ms;
       if interval == 0 || self.tracked_key_count() == 0 {
@@ -767,8 +761,6 @@ impl DbCacheManager {
       changed
    }
 
-   // ----------------------------------------------------------- coalescing
-
    pub fn begin_fill(&self, key: &str) -> Option<FillGuard> {
       let idx = inflight_shard_idx(key);
       let mut shard = self.inflight[idx].lock();
@@ -806,8 +798,6 @@ impl DbCacheManager {
       }
       slot.done.load(Ordering::Acquire)
    }
-
-   // --------------------------------------------------------------- stats
 
    pub fn stats(&self) -> Vec<(&'static str, u64)> {
       flush_hit_batches(&self.metrics);

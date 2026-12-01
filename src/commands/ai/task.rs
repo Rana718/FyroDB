@@ -45,7 +45,10 @@ fn lease_op(
       return resp::write_wrong_args(out, name);
    };
    let o = tri!(out, Opts::parse(rest, &["CONSUMER"], &[]));
-   resp::write_integer(out, tri!(out, f(store, board, id, o.get("CONSUMER"))) as i64);
+   resp::write_integer(
+      out,
+      tri!(out, f(store, board, id, o.get("CONSUMER"))) as i64,
+   );
 }
 
 pub fn ack(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -62,7 +65,10 @@ pub fn extend(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let ms = tri!(out, args::uint(ms));
    let o = tri!(out, Opts::parse(rest, &["CONSUMER"], &[]));
-   resp::write_integer(out, tri!(out, store.task_extend(board, id, o.get("CONSUMER"), ms)) as i64);
+   resp::write_integer(
+      out,
+      tri!(out, store.task_extend(board, id, o.get("CONSUMER"), ms)) as i64,
+   );
 }
 
 pub fn stats(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -88,13 +94,25 @@ mod tests {
    fn push_claim_ack_over_resp() {
       let store = Store::new();
       let mut out = Vec::new();
-      push(&["AI.TASK.PUSH", "b", "job-1", "PRIORITY", "5", "ID", "j1"], &store, &mut out);
+      push(
+         &["AI.TASK.PUSH", "b", "job-1", "PRIORITY", "5", "ID", "j1"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"$2\r\nj1\r\n");
       out.clear();
-      claim(&["AI.TASK.CLAIM", "b", "w1", "LEASE", "5000"], &store, &mut out);
+      claim(
+         &["AI.TASK.CLAIM", "b", "w1", "LEASE", "5000"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"*1\r\n*4\r\n$2\r\nj1\r\n$5\r\njob-1\r\n:1\r\n:5\r\n");
       out.clear();
-      ack(&["AI.TASK.ACK", "b", "j1", "CONSUMER", "w1"], &store, &mut out);
+      ack(
+         &["AI.TASK.ACK", "b", "j1", "CONSUMER", "w1"],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b":1\r\n");
    }
 }

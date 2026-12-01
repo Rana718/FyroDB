@@ -22,7 +22,12 @@ fn metric_from(code: u8) -> io::Result<DistanceMetric> {
       0 => DistanceMetric::L2,
       1 => DistanceMetric::Cosine,
       2 => DistanceMetric::Ip,
-      _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad vset metric")),
+      _ => {
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad vset metric",
+         ));
+      }
    })
 }
 
@@ -39,7 +44,12 @@ fn quant_from(code: u8) -> io::Result<Quant> {
       0 => Quant::None,
       1 => Quant::Int8,
       2 => Quant::RaBitQ,
-      _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad vset quantization")),
+      _ => {
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad vset quantization",
+         ));
+      }
    })
 }
 
@@ -69,11 +79,17 @@ pub(super) fn encode(core: &VsetCore) -> Vec<u8> {
 pub(super) fn decode(bytes: &[u8]) -> io::Result<VsetCore> {
    let mut r = ByteReader::new(bytes);
    if r.u8()? != FORMAT {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown vset format"));
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         "unknown vset format",
+      ));
    }
    let dims = r.len()?;
    if dims == 0 {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "vset with zero dims"));
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         "vset with zero dims",
+      ));
    }
    let params = VsetParams {
       metric: metric_from(r.u8()?)?,
@@ -84,7 +100,10 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<VsetCore> {
    let count = r.len()?;
    // Each element stores its whole vector; an emptied set keeps its dims.
    if count.min(1) * dims > r.remaining() / 4 || dims > 1 << 20 {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "vset dims too large"));
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         "vset dims too large",
+      ));
    }
    let mut core = VsetCore::new(dims, params);
    let mut vector = vec![0f32; dims];

@@ -43,7 +43,10 @@ pub fn complete(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Some(s) => tri!(out, TimeUnit::Seconds.positive_deadline(s)),
       None => 0,
    };
-   resp::write_integer(out, tri!(out, store.idempotent_complete(key, result, at)) as i64);
+   resp::write_integer(
+      out,
+      tri!(out, store.idempotent_complete(key, result, at)) as i64,
+   );
 }
 
 pub fn release(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -62,7 +65,18 @@ mod tests {
    fn acquire_then_exists() {
       let store = Store::new();
       let mut out = Vec::new();
-      acquire(&["AI.IDEMPOTENT", "tool:42", "TTL", "3600", "SET_IF_NONE", "running"], &store, &mut out);
+      acquire(
+         &[
+            "AI.IDEMPOTENT",
+            "tool:42",
+            "TTL",
+            "3600",
+            "SET_IF_NONE",
+            "running",
+         ],
+         &store,
+         &mut out,
+      );
       assert_eq!(out, b"*2\r\n:1\r\n$-1\r\n");
       out.clear();
       acquire(&["AI.IDEMPOTENT", "tool:42"], &store, &mut out);

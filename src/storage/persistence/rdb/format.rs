@@ -148,5 +148,9 @@ pub(super) fn check_crc(path: &str, file_len: u64) -> io::Result<()> {
       crc.update(&chunk[..want]);
       left -= want as u64;
    }
-   if read_u32(&mut file)? == crc.finalize() { Ok(()) } else { Err(bad()) }
+   if read_u32(&mut file)? == crc.finalize() {
+      Ok(())
+   } else {
+      Err(bad())
+   }
 }

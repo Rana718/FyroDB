@@ -24,7 +24,6 @@ fn test_generational_slot_reuse_and_stale_event_safety() {
 
    std::thread::sleep(Duration::from_millis(400));
 
-   // 1. Client 1 connects (gets Slot 1, Gen 0)
    let mut client1 = TcpStream::connect(("127.0.0.1", port)).expect("Client 1 must connect");
    client1.set_nodelay(true).unwrap();
    client1
@@ -39,11 +38,9 @@ fn test_generational_slot_reuse_and_stale_event_safety() {
    r1.read_line(&mut reply).unwrap();
    assert_eq!(reply.trim_end(), "+OK");
 
-   // 2. Client 1 disconnects (Slot 1 freed, Generation bumps to 1)
    drop(client1);
    std::thread::sleep(Duration::from_millis(50));
 
-   // 3. Client 2 connects immediately (re-uses Slot 1, but now has Gen 1)
    let mut client2 =
       TcpStream::connect(("127.0.0.1", port)).expect("Client 2 must connect and reuse slot");
    client2.set_nodelay(true).unwrap();
@@ -62,7 +59,6 @@ fn test_generational_slot_reuse_and_stale_event_safety() {
    assert_eq!(line1.trim_end(), "$3");
    assert_eq!(line2.trim_end(), "v_1");
 
-   // 4. Rapid connect / disconnect cycles (Slot reuse stress test)
    for i in 0..20 {
       let mut client = TcpStream::connect(("127.0.0.1", port)).expect("Rapid client connect");
       client.set_nodelay(true).unwrap();

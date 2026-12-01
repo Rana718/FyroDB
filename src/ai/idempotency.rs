@@ -14,7 +14,12 @@ pub enum Acquire {
 
 impl Store {
    /// Sets `key = value` with an absolute deadline only if absent.
-   pub fn idempotent_acquire(&self, key: &str, value: &str, expires_ms: u64) -> Result<Acquire, &'static str> {
+   pub fn idempotent_acquire(
+      &self,
+      key: &str,
+      value: &str,
+      expires_ms: u64,
+   ) -> Result<Acquire, &'static str> {
       loop {
          // Retries are the common case, and must not look like writes to watchers.
          if let Some(entry) = self.data.get_ref(key)
@@ -64,7 +69,12 @@ impl Store {
 
    /// Replaces the marker with the final result (only if the key is still
    /// held); `expires_ms` of 0 keeps the current deadline.
-   pub fn idempotent_complete(&self, key: &str, result: &str, expires_ms: u64) -> Result<bool, &'static str> {
+   pub fn idempotent_complete(
+      &self,
+      key: &str,
+      result: &str,
+      expires_ms: u64,
+   ) -> Result<bool, &'static str> {
       let r = self.data.update_with(key, |val| {
          if val.is_expired() {
             return Ok((false, false));
@@ -128,7 +138,10 @@ mod tests {
    fn first_caller_wins_and_can_complete_or_release() {
       let store = Store::new();
       let ttl = now_ms() + 60_000;
-      assert_eq!(store.idempotent_acquire("k", "PENDING", ttl).unwrap(), Acquire::Acquired);
+      assert_eq!(
+         store.idempotent_acquire("k", "PENDING", ttl).unwrap(),
+         Acquire::Acquired
+      );
       assert_eq!(
          store.idempotent_acquire("k", "PENDING", ttl).unwrap(),
          Acquire::Exists(SmallStr::new("PENDING"))
@@ -140,6 +153,9 @@ mod tests {
       );
       assert!(!store.idempotent_release("k", Some("PENDING")));
       assert!(store.idempotent_release("k", None));
-      assert_eq!(store.idempotent_acquire("k", "again", ttl).unwrap(), Acquire::Acquired);
+      assert_eq!(
+         store.idempotent_acquire("k", "again", ttl).unwrap(),
+         Acquire::Acquired
+      );
    }
 }

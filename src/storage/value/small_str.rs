@@ -592,7 +592,8 @@ impl SmallStr {
             if min_len <= cap {
                let current = self.len();
                if zero_fill {
-                  let ptr = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
+                  let ptr =
+                     unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
                   unsafe {
                      std::ptr::write_bytes(ptr.add(current), 0, min_len - current);
                   }

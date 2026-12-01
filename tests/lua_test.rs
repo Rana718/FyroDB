@@ -66,7 +66,6 @@ fn test_lua_redis_call_set_get_incr() {
       "$5\r\nalice\r\n"
    );
 
-   // INCR
    let script_incr = r#"
       redis.call('SET', KEYS[1], ARGV[1])
       redis.call('INCR', KEYS[1])
@@ -224,12 +223,10 @@ fn test_script_load_exists_flush_evalsha() {
 
    let script = "return tonumber(ARGV[1]) * 2";
 
-   // 1. SCRIPT LOAD
    let load_res = run_cmd(&store, &["SCRIPT", "LOAD", script]);
    assert!(load_res.starts_with("$40\r\n"));
    let sha1 = load_res.trim().lines().nth(1).unwrap().trim();
 
-   // 2. SCRIPT EXISTS
    let exists_res = run_cmd(
       &store,
       &[
@@ -241,15 +238,12 @@ fn test_script_load_exists_flush_evalsha() {
    );
    assert_eq!(exists_res, "*2\r\n:1\r\n:0\r\n");
 
-   // 3. EVALSHA
    let evalsha_res = run_cmd(&store, &["EVALSHA", sha1, "0", "21"]);
    assert_eq!(evalsha_res, ":42\r\n");
 
-   // 4. SCRIPT FLUSH
    let flush_res = run_cmd(&store, &["SCRIPT", "FLUSH"]);
    assert_eq!(flush_res, "+OK\r\n");
 
-   // 5. EVALSHA after flush returns NOSCRIPT
    let no_script_res = run_cmd(&store, &["EVALSHA", sha1, "0", "21"]);
    assert_eq!(
       no_script_res,
@@ -272,7 +266,6 @@ fn test_lua_nested_eval_rejected() {
 fn test_lua_rate_limiter_and_conditional_cas() {
    let store = Arc::new(Store::new());
 
-   // 1. Rate limiter pattern: INCR + EXPIRE on first hit
    let rate_limiter = r#"
       local current = redis.call('INCR', KEYS[1])
       if current == 1 then
@@ -290,7 +283,6 @@ fn test_lua_rate_limiter_and_conditional_cas() {
       ":2\r\n"
    );
 
-   // 2. Compare-and-swap pattern (CAS)
    let cas = r#"
       local old = redis.call('GET', KEYS[1])
       if old == ARGV[1] then
@@ -384,7 +376,6 @@ fn test_lua_script_flush_epoch_invalidation() {
       "$10\r\nepoch_test\r\n"
    );
 
-   // SCRIPT FLUSH
    assert_eq!(run_cmd(&store, &["SCRIPT", "FLUSH"]), "+OK\r\n");
 
    // EVALSHA must now fail with NOSCRIPT

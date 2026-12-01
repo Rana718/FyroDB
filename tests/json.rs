@@ -334,7 +334,10 @@ fn run(s: &std::sync::Arc<Store>, parts: &[&str]) -> String {
 fn root_set_rejects_invalid_json_and_keeps_the_old_value() {
    let s = std::sync::Arc::new(store());
    for bad in ["garbage", "", "{\"a\":}", "[1,]", "\"\\q\"", "1e999"] {
-      assert!(run(&s, &["JSON.SET", "k", "$", bad]).starts_with("-ERR"), "{bad}");
+      assert!(
+         run(&s, &["JSON.SET", "k", "$", bad]).starts_with("-ERR"),
+         "{bad}"
+      );
       assert!(!s.exists("k"), "{bad}");
    }
    assert_eq!(run(&s, &["JSON.SET", "k", "$", "{\"a\":1}"]), "+OK\r\n");
@@ -349,29 +352,72 @@ fn escapes_unicode_and_control_characters_round_trip() {
    assert_eq!(run(&s, &["JSON.SET", "k", "$", doc]), "+OK\r\n");
    let expected: serde_json::Value = serde_json::from_str(doc).unwrap();
    let text = s.json_get("k", &["$.t"]).unwrap().unwrap();
-   assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), expected["t"]);
+   assert_eq!(
+      serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+      expected["t"]
+   );
 
    // A path write must leave the rest of the document intact and valid.
    assert_eq!(run(&s, &["JSON.SET", "k", "$.n.x", "\"é\\n\""]), "+OK\r\n");
-   assert_eq!(run(&s, &["JSON.STRAPPEND", "k", "$.t", "ü\n"]).as_bytes()[0], b':');
+   assert_eq!(
+      run(&s, &["JSON.STRAPPEND", "k", "$.t", "ü\n"]).as_bytes()[0],
+      b':'
+   );
    let whole = s.json_get("k", &["$"]).unwrap().unwrap();
    let parsed: serde_json::Value = serde_json::from_str(&whole).unwrap();
    assert_eq!(parsed["n"]["x"], "é\n");
-   assert_eq!(parsed["t"], format!("{}ü\n", expected["t"].as_str().unwrap()));
+   assert_eq!(
+      parsed["t"],
+      format!("{}ü\n", expected["t"].as_str().unwrap())
+   );
 }
 
 #[test]
 fn array_indexes_out_of_order_or_range_are_safe() {
    let s = std::sync::Arc::new(store());
    run(&s, &["JSON.SET", "k", "$", "{\"a\":[1,2,3],\"e\":[]}"]);
-   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "1", "5", "2"]), ":-1\r\n");
-   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "3", "-1", "0"]), ":2\r\n");
-   assert_eq!(run(&s, &["JSON.ARRINDEX", "k", "$.a", "1", "9223372036854775807", "-9223372036854775808"]), ":-1\r\n");
+   assert_eq!(
+      run(&s, &["JSON.ARRINDEX", "k", "$.a", "1", "5", "2"]),
+      ":-1\r\n"
+   );
+   assert_eq!(
+      run(&s, &["JSON.ARRINDEX", "k", "$.a", "3", "-1", "0"]),
+      ":2\r\n"
+   );
+   assert_eq!(
+      run(
+         &s,
+         &[
+            "JSON.ARRINDEX",
+            "k",
+            "$.a",
+            "1",
+            "9223372036854775807",
+            "-9223372036854775808"
+         ]
+      ),
+      ":-1\r\n"
+   );
    assert_eq!(run(&s, &["JSON.ARRTRIM", "k", "$.e", "0", "-1"]), ":0\r\n");
-   assert_eq!(run(&s, &["JSON.ARRTRIM", "k", "$.a", "1", "9223372036854775807"]), ":2\r\n");
+   assert_eq!(
+      run(
+         &s,
+         &["JSON.ARRTRIM", "k", "$.a", "1", "9223372036854775807"]
+      ),
+      ":2\r\n"
+   );
    assert_eq!(s.json_get("k", &["$.a"]).unwrap().as_deref(), Some("[2,3]"));
-   assert_eq!(run(&s, &["JSON.ARRINSERT", "k", "$.a", "-9223372036854775808", "0"]), ":3\r\n");
-   assert_eq!(s.json_get("k", &["$.a"]).unwrap().as_deref(), Some("[0,2,3]"));
+   assert_eq!(
+      run(
+         &s,
+         &["JSON.ARRINSERT", "k", "$.a", "-9223372036854775808", "0"]
+      ),
+      ":3\r\n"
+   );
+   assert_eq!(
+      s.json_get("k", &["$.a"]).unwrap().as_deref(),
+      Some("[0,2,3]")
+   );
 }
 
 #[test]
@@ -415,5 +461,8 @@ fn json_mget_reports_nil_for_keys_of_other_types() {
    let s = std::sync::Arc::new(store());
    run(&s, &["JSON.SET", "a", "$", "{\"x\":1}"]);
    run(&s, &["SET", "b", "text"]);
-   assert_eq!(run(&s, &["JSON.MGET", "a", "b", "c", "$.x"]), "*3\r\n$1\r\n1\r\n$-1\r\n$-1\r\n");
+   assert_eq!(
+      run(&s, &["JSON.MGET", "a", "b", "c", "$.x"]),
+      "*3\r\n$1\r\n1\r\n$-1\r\n$-1\r\n"
+   );
 }

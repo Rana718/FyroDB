@@ -66,10 +66,12 @@ impl EmbedScratch {
          self.word_len += bytes.len();
       } else {
          if self.word_ext.is_empty() {
-            let existing = unsafe { std::str::from_utf8_unchecked(&self.word_buf[..self.word_len]) };
+            let existing =
+               unsafe { std::str::from_utf8_unchecked(&self.word_buf[..self.word_len]) };
             self.word_ext.push_str(existing);
          }
-         self.word_ext
+         self
+            .word_ext
             .push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
       }
    }
@@ -147,7 +149,12 @@ impl HashEmbedder {
          return;
       };
       let stop = w.len() <= 6 && STOPWORDS.binary_search(&w).is_ok();
-      self.add(v, w.as_bytes(), 1, if stop { STOPWORD_WEIGHT } else { WORD_WEIGHT });
+      self.add(
+         v,
+         w.as_bytes(),
+         1,
+         if stop { STOPWORD_WEIGHT } else { WORD_WEIGHT },
+      );
       if !stop {
          self.emit_trigrams(v, w, &mut st.tri_chars);
          if st.has_prev {
@@ -247,8 +254,8 @@ impl Embedder for HashEmbedder {
 
 #[cfg(test)]
 mod tests {
-   use fyro_vector::kernels::dot_f32 as cosine;
    use super::*;
+   use fyro_vector::kernels::dot_f32 as cosine;
 
    #[test]
    fn similar_prompts_score_higher_than_unrelated() {

@@ -8,8 +8,6 @@ fn hset(s: &fyro_db::storage::store::Store, key: &str, pairs: &[(&str, &str)]) {
    s.hset(key, pairs).unwrap();
 }
 
-// HSET / HGET
-
 #[test]
 fn hset_returns_new_field_count() {
    let s = store();
@@ -82,8 +80,6 @@ fn hget_missing_key_returns_none() {
    assert_eq!(s.hget("nope", "f"), Ok(None));
 }
 
-// HSETNX
-
 #[test]
 fn hsetnx_sets_new_field() {
    let s = store();
@@ -98,8 +94,6 @@ fn hsetnx_does_not_overwrite() {
    assert_eq!(s.hsetnx("k", "f", "new"), Ok(false));
    assert_eq!(s.hget("k", "f"), Ok(Some("original".into())));
 }
-
-// HMGET
 
 #[test]
 fn hmget_mixed_present_and_missing() {
@@ -145,8 +139,6 @@ fn hmget_to_buf_wrongtype_errors_without_leaking_bytes() {
    assert!(out.is_empty());
 }
 
-// HGETALL
-
 #[test]
 fn hgetall_returns_all_pairs() {
    let s = store();
@@ -165,8 +157,6 @@ fn hgetall_missing_key_empty() {
    assert_eq!(s.hgetall("nope"), Ok(vec![]));
 }
 
-// HDEL
-
 #[test]
 fn hdel_removes_and_counts() {
    let s = store();
@@ -177,8 +167,6 @@ fn hdel_removes_and_counts() {
    assert_eq!(s.hget("k", "b"), Ok(Some("2".into())));
 }
 
-// HEXISTS
-
 #[test]
 fn hexists_true_and_false() {
    let s = store();
@@ -188,8 +176,6 @@ fn hexists_true_and_false() {
    assert_eq!(s.hexists("nokey", "f"), Ok(false));
 }
 
-// HLEN
-
 #[test]
 fn hlen_counts_fields() {
    let s = store();
@@ -197,8 +183,6 @@ fn hlen_counts_fields() {
    assert_eq!(s.hlen("k"), Ok(2));
    assert_eq!(s.hlen("nope"), Ok(0));
 }
-
-// HKEYS / HVALS
 
 #[test]
 fn hkeys_and_hvals() {
@@ -211,8 +195,6 @@ fn hkeys_and_hvals() {
    vals.sort();
    assert_eq!(vals, vec!["1", "2"]);
 }
-
-// HINCRBY
 
 #[test]
 fn hincrby_creates_and_increments() {
@@ -271,7 +253,11 @@ fn hincrbyfloat_rejects_nan_and_infinity() {
 
    let mut out = Vec::new();
    fyro_db::commands::hash::hincrbyfloat(&["HINCRBYFLOAT", "k", "f", "nan"], &s, &mut out);
-   assert!(out.starts_with(b"-ERR"), "unexpected: {:?}", String::from_utf8_lossy(&out));
+   assert!(
+      out.starts_with(b"-ERR"),
+      "unexpected: {:?}",
+      String::from_utf8_lossy(&out)
+   );
 }
 
 // WRONGTYPE on all ops

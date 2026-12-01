@@ -90,7 +90,10 @@ impl AiState {
    }
 
    pub fn snapshot_semcache(&self) -> Vec<fyro_semcache::CachedEntrySnapshot> {
-      self.semcache.get().map_or_else(Vec::new, |c| c.export_entries())
+      self
+         .semcache
+         .get()
+         .map_or_else(Vec::new, |c| c.export_entries())
    }
 
    pub fn restore_semcache(&self, entries: Vec<fyro_semcache::CachedEntrySnapshot>) {

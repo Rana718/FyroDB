@@ -162,10 +162,7 @@ static INIT_ALLOC: extern "C" fn() = {
 #[cfg(not(any(feature = "jemalloc", feature = "system")))]
 pub fn configure_allocator() {
    static INIT: std::sync::Once = std::sync::Once::new();
-   // `mi_option_e` positions. The enum is renumbered between major versions
-   // and libmimalloc-sys builds v3 unless its `v2` feature is on, so the
-   // positions are chosen from the version the linked library reports.
-   // Options the major version deprecated are skipped (None).
+   // mi_option_e is renumbered across major versions; pick positions from the linked library's version and skip deprecated options.
    struct Positions {
       eager_commit: Option<i32>,
       arena_eager_commit: i32,
@@ -214,21 +211,13 @@ pub fn configure_allocator() {
          .and_then(|v| v.parse::<i64>().ok())
          .filter(|&v| v >= 0)
          .unwrap_or(3_000);
-      // 0 (default) maps each 64 KiB heap page separately: lowest peak RSS
-      // (measured ~35 MiB below any arena size at 10 M keys), but one mapping
-      // per page. `maybe_reserve_arenas` switches to arenas once the heap
-      // passes 1 GiB, long before the kernel's default vm.max_map_count
-      // (65,530 mappings, ~4 GiB of pages) is reached; a non-zero value here
-      // reserves arenas from the start instead.
+      // 0 maps each 64 KiB page (lowest RSS); maybe_reserve_arenas switches to arenas past 1 GiB.
       let arena_reserve_kib = std::env::var("FYRODB_MALLOC_ARENA_RESERVE_MB")
          .ok()
          .and_then(|v| v.parse::<i64>().ok())
          .filter(|&mb| mb >= 0)
          .map_or(0, |mb| mb.saturating_mul(1024));
-      // These replace any MIMALLOC_* environment values for the same options.
-      // Letting the environment win was tried (2026-11-21) and measured worse:
-      // it left mimalloc in a layout with ~40 MiB higher peak RSS at 10 M keys
-      // even though the resulting option values were identical.
+      // These override MIMALLOC_* env values: letting the env win measured ~40 MiB higher peak RSS.
       unsafe {
          if let Some(option) = options.eager_commit {
             mi_option_set(option, 0);

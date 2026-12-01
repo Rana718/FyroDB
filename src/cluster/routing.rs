@@ -243,7 +243,10 @@ impl KeyPattern {
          }
          Self::DestNumKeys => {
             let n = count_arg(args.get(1));
-            ((len > 0).then_some(0), range(2, n.saturating_add(2).min(len), 1))
+            (
+               (len > 0).then_some(0),
+               range(2, n.saturating_add(2).min(len), 1),
+            )
          }
       };
       KeyIndices { lead, rest }
@@ -386,7 +389,9 @@ fn is_builtin_write(command: &[u8]) -> bool {
       (6, b'R') => command.eq_ignore_ascii_case(b"RENAME"),
       (6, b'S') => command.eq_ignore_ascii_case(b"SETBIT"),
       (6, b'U') => command.eq_ignore_ascii_case(b"UNLINK"),
-      (6, b'X') => command.eq_ignore_ascii_case(b"XGROUP") || command.eq_ignore_ascii_case(b"XCLAIM"),
+      (6, b'X') => {
+         command.eq_ignore_ascii_case(b"XGROUP") || command.eq_ignore_ascii_case(b"XCLAIM")
+      }
       (7, b'E') => command.eq_ignore_ascii_case(b"EVALSHA"),
       (7, b'F') => command.eq_ignore_ascii_case(b"FLUSHDB"),
       (7, b'H') => command.eq_ignore_ascii_case(b"HINCRBY"),
@@ -407,7 +412,9 @@ fn is_builtin_write(command: &[u8]) -> bool {
             || command.eq_ignore_ascii_case(b"BZPOPMAX")
       }
       (8, b'E') => command.eq_ignore_ascii_case(b"EXPIREAT"),
-      (8, b'F') => command.eq_ignore_ascii_case(b"FLUSHALL") || command.eq_ignore_ascii_case(b"FT.ALTER"),
+      (8, b'F') => {
+         command.eq_ignore_ascii_case(b"FLUSHALL") || command.eq_ignore_ascii_case(b"FT.ALTER")
+      }
       (8, b'J') => {
          command.eq_ignore_ascii_case(b"JSON.SET") || command.eq_ignore_ascii_case(b"JSON.DEL")
       }
@@ -424,7 +431,8 @@ fn is_builtin_write(command: &[u8]) -> bool {
       }
       (10, b'Z') => command.eq_ignore_ascii_case(b"ZDIFFSTORE"),
       (11, b'F') => {
-         command.eq_ignore_ascii_case(b"FT.ALIASADD") || command.eq_ignore_ascii_case(b"FT.ALIASDEL")
+         command.eq_ignore_ascii_case(b"FT.ALIASADD")
+            || command.eq_ignore_ascii_case(b"FT.ALIASDEL")
       }
       (11, b'I') => command.eq_ignore_ascii_case(b"INCRBYFLOAT"),
       (11, b'J') => {
@@ -533,20 +541,26 @@ fn is_single_key(command: &[u8]) -> bool {
       }
       (6, b'H') => command.eq_ignore_ascii_case(b"HSETNX"),
       (6, b'I') => command.eq_ignore_ascii_case(b"INCRBY"),
-      (6, b'L') => command.eq_ignore_ascii_case(b"LINDEX") || command.eq_ignore_ascii_case(b"LRANGE"),
+      (6, b'L') => {
+         command.eq_ignore_ascii_case(b"LINDEX") || command.eq_ignore_ascii_case(b"LRANGE")
+      }
       (6, b'P') => command.eq_ignore_ascii_case(b"PSETEX"),
       (6, b'S') => {
          command.eq_ignore_ascii_case(b"STRLEN")
             || command.eq_ignore_ascii_case(b"SUBSTR")
             || command.eq_ignore_ascii_case(b"SETBIT")
       }
-      (6, b'X') => command.eq_ignore_ascii_case(b"XRANGE") || command.eq_ignore_ascii_case(b"XCLAIM"),
+      (6, b'X') => {
+         command.eq_ignore_ascii_case(b"XRANGE") || command.eq_ignore_ascii_case(b"XCLAIM")
+      }
       (6, b'Z') => {
          command.eq_ignore_ascii_case(b"ZSCORE")
             || command.eq_ignore_ascii_case(b"ZCOUNT")
             || command.eq_ignore_ascii_case(b"ZRANGE")
       }
-      (7, b'G') => command.eq_ignore_ascii_case(b"GEODIST") || command.eq_ignore_ascii_case(b"GEOHASH"),
+      (7, b'G') => {
+         command.eq_ignore_ascii_case(b"GEODIST") || command.eq_ignore_ascii_case(b"GEOHASH")
+      }
       (7, b'H') => {
          command.eq_ignore_ascii_case(b"HGETALL")
             || command.eq_ignore_ascii_case(b"HEXISTS")
@@ -564,7 +578,9 @@ fn is_single_key(command: &[u8]) -> bool {
             || command.eq_ignore_ascii_case(b"ZPOPMIN")
             || command.eq_ignore_ascii_case(b"ZPOPMAX")
       }
-      (8, b'B') => command.eq_ignore_ascii_case(b"BITCOUNT") || command.eq_ignore_ascii_case(b"BITFIELD"),
+      (8, b'B') => {
+         command.eq_ignore_ascii_case(b"BITCOUNT") || command.eq_ignore_ascii_case(b"BITFIELD")
+      }
       (8, b'E') => command.eq_ignore_ascii_case(b"EXPIREAT"),
       (8, b'G') => command.eq_ignore_ascii_case(b"GETRANGE"),
       (8, b'J') => {
@@ -572,15 +588,21 @@ fn is_single_key(command: &[u8]) -> bool {
             || command.eq_ignore_ascii_case(b"JSON.GET")
             || command.eq_ignore_ascii_case(b"JSON.DEL")
       }
-      (8, b'S') => command.eq_ignore_ascii_case(b"SETRANGE") || command.eq_ignore_ascii_case(b"SMEMBERS"),
+      (8, b'S') => {
+         command.eq_ignore_ascii_case(b"SETRANGE") || command.eq_ignore_ascii_case(b"SMEMBERS")
+      }
       (8, b'X') => command.eq_ignore_ascii_case(b"XPENDING"),
       (8, b'Z') => command.eq_ignore_ascii_case(b"ZREVRANK"),
       (9, b'G') => command.eq_ignore_ascii_case(b"GEOSEARCH"),
-      (9, b'J') => command.eq_ignore_ascii_case(b"JSON.TYPE") || command.eq_ignore_ascii_case(b"JSON.RESP"),
+      (9, b'J') => {
+         command.eq_ignore_ascii_case(b"JSON.TYPE") || command.eq_ignore_ascii_case(b"JSON.RESP")
+      }
       (9, b'P') => command.eq_ignore_ascii_case(b"PEXPIREAT"),
       (9, b'S') => command.eq_ignore_ascii_case(b"SISMEMBER"),
       (9, b'X') => command.eq_ignore_ascii_case(b"XREVRANGE"),
-      (9, b'Z') => command.eq_ignore_ascii_case(b"ZLEXCOUNT") || command.eq_ignore_ascii_case(b"ZREVRANGE"),
+      (9, b'Z') => {
+         command.eq_ignore_ascii_case(b"ZLEXCOUNT") || command.eq_ignore_ascii_case(b"ZREVRANGE")
+      }
       (10, b'E') => command.eq_ignore_ascii_case(b"EXPIRETIME"),
       (10, b'H') => command.eq_ignore_ascii_case(b"HRANDFIELD"),
       (10, b'J') => command.eq_ignore_ascii_case(b"JSON.CLEAR"),
@@ -597,9 +619,15 @@ fn is_single_key(command: &[u8]) -> bool {
       }
       (11, b'P') => command.eq_ignore_ascii_case(b"PEXPIRETIME"),
       (11, b'S') => command.eq_ignore_ascii_case(b"SRANDMEMBER"),
-      (11, b'Z') => command.eq_ignore_ascii_case(b"ZRANGEBYLEX") || command.eq_ignore_ascii_case(b"ZRANDMEMBER"),
+      (11, b'Z') => {
+         command.eq_ignore_ascii_case(b"ZRANGEBYLEX")
+            || command.eq_ignore_ascii_case(b"ZRANDMEMBER")
+      }
       (12, b'H') => command.eq_ignore_ascii_case(b"HINCRBYFLOAT"),
-      (12, b'J') => command.eq_ignore_ascii_case(b"JSON.ARRTRIM") || command.eq_ignore_ascii_case(b"JSON.OBJKEYS"),
+      (12, b'J') => {
+         command.eq_ignore_ascii_case(b"JSON.ARRTRIM")
+            || command.eq_ignore_ascii_case(b"JSON.OBJKEYS")
+      }
       (13, b'J') => command.eq_ignore_ascii_case(b"JSON.ARRINDEX"),
       (13, b'Z') => command.eq_ignore_ascii_case(b"ZRANGEBYSCORE"),
       (14, b'J') => {
@@ -693,47 +721,213 @@ mod tests {
    #[test]
    fn classifies_replica_write_commands_without_marking_reads() {
       let writes = [
-         "SET", "SETNX", "SETEX", "PSETEX", "GETDEL", "GETSET", "GETEX", "MSET", "MSETNX",
-         "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "APPEND", "SETRANGE",
-         "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "PEXPIREAT", "EXPIREAT", "PERSIST", "RENAME", "RENAMENX", "COPY",
-         "HSET", "HSETNX", "HMSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
-         "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LTRIM", "LREM", "LINSERT", "LMOVE", "RPOPLPUSH",
-         "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMOVEM",
-         "SADD", "SREM", "SPOP", "SMOVE", "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE",
-         "ZADD", "ZREM", "ZINCRBY", "ZRANGESTORE", "ZPOPMIN", "ZPOPMAX", "BZPOPMIN", "BZPOPMAX",
-         "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE",
-         "SETBIT", "BITOP", "BITFIELD", "PFADD", "PFMERGE",
-         "JSON.SET", "JSON.DEL", "JSON.FORGET", "JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.STRAPPEND",
-         "JSON.ARRAPPEND", "JSON.ARRINSERT", "JSON.ARRPOP", "JSON.ARRTRIM", "JSON.TOGGLE", "JSON.CLEAR",
-         "GEOADD", "GEOSEARCHSTORE",
-         "XADD", "XTRIM", "XDEL", "XGROUP", "XACK", "XREADGROUP", "XCLAIM", "XAUTOCLAIM",
-         "FLUSH", "FLUSHDB", "FLUSHALL", "SORT",
-         "FT.CREATE", "FT.DROPINDEX", "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL",
-         "EVAL", "EVALSHA",
+         "SET",
+         "SETNX",
+         "SETEX",
+         "PSETEX",
+         "GETDEL",
+         "GETSET",
+         "GETEX",
+         "MSET",
+         "MSETNX",
+         "INCR",
+         "DECR",
+         "INCRBY",
+         "DECRBY",
+         "INCRBYFLOAT",
+         "APPEND",
+         "SETRANGE",
+         "DEL",
+         "UNLINK",
+         "EXPIRE",
+         "PEXPIRE",
+         "PEXPIREAT",
+         "EXPIREAT",
+         "PERSIST",
+         "RENAME",
+         "RENAMENX",
+         "COPY",
+         "HSET",
+         "HSETNX",
+         "HMSET",
+         "HDEL",
+         "HINCRBY",
+         "HINCRBYFLOAT",
+         "LPUSH",
+         "RPUSH",
+         "LPOP",
+         "RPOP",
+         "LSET",
+         "LTRIM",
+         "LREM",
+         "LINSERT",
+         "LMOVE",
+         "RPOPLPUSH",
+         "BLPOP",
+         "BRPOP",
+         "BLMOVE",
+         "BRPOPLPUSH",
+         "BLMOVEM",
+         "SADD",
+         "SREM",
+         "SPOP",
+         "SMOVE",
+         "SUNIONSTORE",
+         "SINTERSTORE",
+         "SDIFFSTORE",
+         "ZADD",
+         "ZREM",
+         "ZINCRBY",
+         "ZRANGESTORE",
+         "ZPOPMIN",
+         "ZPOPMAX",
+         "BZPOPMIN",
+         "BZPOPMAX",
+         "ZUNIONSTORE",
+         "ZINTERSTORE",
+         "ZDIFFSTORE",
+         "SETBIT",
+         "BITOP",
+         "BITFIELD",
+         "PFADD",
+         "PFMERGE",
+         "JSON.SET",
+         "JSON.DEL",
+         "JSON.FORGET",
+         "JSON.NUMINCRBY",
+         "JSON.NUMMULTBY",
+         "JSON.STRAPPEND",
+         "JSON.ARRAPPEND",
+         "JSON.ARRINSERT",
+         "JSON.ARRPOP",
+         "JSON.ARRTRIM",
+         "JSON.TOGGLE",
+         "JSON.CLEAR",
+         "GEOADD",
+         "GEOSEARCHSTORE",
+         "XADD",
+         "XTRIM",
+         "XDEL",
+         "XGROUP",
+         "XACK",
+         "XREADGROUP",
+         "XCLAIM",
+         "XAUTOCLAIM",
+         "FLUSH",
+         "FLUSHDB",
+         "FLUSHALL",
+         "SORT",
+         "FT.CREATE",
+         "FT.DROPINDEX",
+         "FT.ALTER",
+         "FT.ALIASADD",
+         "FT.ALIASUPDATE",
+         "FT.ALIASDEL",
+         "EVAL",
+         "EVALSHA",
       ];
       for cmd in writes {
-         assert!(is_write_command(cmd.as_bytes()), "{cmd} must be classified as write");
-         assert!(is_write_command(cmd.to_ascii_lowercase().as_bytes()), "lowercase {cmd}");
+         assert!(
+            is_write_command(cmd.as_bytes()),
+            "{cmd} must be classified as write"
+         );
+         assert!(
+            is_write_command(cmd.to_ascii_lowercase().as_bytes()),
+            "lowercase {cmd}"
+         );
       }
       let reads = [
-         "GET", "MGET", "STRLEN", "GETRANGE", "SUBSTR", "LCS", "EXISTS", "TTL", "PTTL",
-         "EXPIRETIME", "PEXPIRETIME", "KEYS", "SCAN", "TOUCH", "RANDOMKEY",
-         "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS", "HRANDFIELD", "HSCAN",
-         "LLEN", "LINDEX", "LRANGE", "LPOS",
-         "SISMEMBER", "SMISMEMBER", "SMEMBERS", "SCARD", "SRANDMEMBER", "SUNION", "SINTER", "SDIFF",
-         "SINTERCARD", "SSCAN",
-         "ZSCORE", "ZMSCORE", "ZRANK", "ZREVRANK", "ZCARD", "ZCOUNT", "ZLEXCOUNT",
-         "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX",
-         "ZUNION", "ZINTER", "ZDIFF", "ZRANDMEMBER", "ZSCAN",
-         "GETBIT", "BITCOUNT", "BITPOS", "PFCOUNT",
-         "JSON.GET", "JSON.TYPE", "JSON.STRLEN", "JSON.ARRINDEX", "JSON.ARRLEN",
-         "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.MGET", "JSON.RESP",
-         "GEOPOS", "GEODIST", "GEOHASH", "GEOSEARCH",
-         "XLEN", "XRANGE", "XREVRANGE", "XREAD", "XINFO", "XPENDING",
-         "INFO", "PING", "PUBLISH", "FT.SEARCH", "FT.INFO", "FT.AGGREGATE", "FT.CURSOR",
+         "GET",
+         "MGET",
+         "STRLEN",
+         "GETRANGE",
+         "SUBSTR",
+         "LCS",
+         "EXISTS",
+         "TTL",
+         "PTTL",
+         "EXPIRETIME",
+         "PEXPIRETIME",
+         "KEYS",
+         "SCAN",
+         "TOUCH",
+         "RANDOMKEY",
+         "HGET",
+         "HMGET",
+         "HGETALL",
+         "HEXISTS",
+         "HLEN",
+         "HKEYS",
+         "HVALS",
+         "HRANDFIELD",
+         "HSCAN",
+         "LLEN",
+         "LINDEX",
+         "LRANGE",
+         "LPOS",
+         "SISMEMBER",
+         "SMISMEMBER",
+         "SMEMBERS",
+         "SCARD",
+         "SRANDMEMBER",
+         "SUNION",
+         "SINTER",
+         "SDIFF",
+         "SINTERCARD",
+         "SSCAN",
+         "ZSCORE",
+         "ZMSCORE",
+         "ZRANK",
+         "ZREVRANK",
+         "ZCARD",
+         "ZCOUNT",
+         "ZLEXCOUNT",
+         "ZRANGE",
+         "ZREVRANGE",
+         "ZRANGEBYSCORE",
+         "ZREVRANGEBYSCORE",
+         "ZRANGEBYLEX",
+         "ZUNION",
+         "ZINTER",
+         "ZDIFF",
+         "ZRANDMEMBER",
+         "ZSCAN",
+         "GETBIT",
+         "BITCOUNT",
+         "BITPOS",
+         "PFCOUNT",
+         "JSON.GET",
+         "JSON.TYPE",
+         "JSON.STRLEN",
+         "JSON.ARRINDEX",
+         "JSON.ARRLEN",
+         "JSON.OBJKEYS",
+         "JSON.OBJLEN",
+         "JSON.MGET",
+         "JSON.RESP",
+         "GEOPOS",
+         "GEODIST",
+         "GEOHASH",
+         "GEOSEARCH",
+         "XLEN",
+         "XRANGE",
+         "XREVRANGE",
+         "XREAD",
+         "XINFO",
+         "XPENDING",
+         "INFO",
+         "PING",
+         "PUBLISH",
+         "FT.SEARCH",
+         "FT.INFO",
+         "FT.AGGREGATE",
+         "FT.CURSOR",
       ];
       for cmd in reads {
-         assert!(!is_write_command(cmd.as_bytes()), "{cmd} must NOT be marked write");
+         assert!(
+            !is_write_command(cmd.as_bytes()),
+            "{cmd} must NOT be marked write"
+         );
       }
    }
 }

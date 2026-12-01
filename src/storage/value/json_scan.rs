@@ -366,7 +366,8 @@ fn skip_value(b: &[u8], i: usize) -> Option<usize> {
       b'{' | b'[' => skip_container(b, i),
       _ => {
          let mut end = i;
-         while end < b.len() && !matches!(b[end], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+         while end < b.len() && !matches!(b[end], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
+         {
             end += 1;
          }
          (end > i).then_some(end)
@@ -521,25 +522,67 @@ mod tests {
    use super::*;
 
    const VALID: &[&str] = &[
-      "null", " true ", "0", "-0", "12.5e-3", "\"\"", "\"a\\u00e9\\n\\\"b\"", "[]", "{}", "[1,[2,{}],\"x\"]",
+      "null",
+      " true ",
+      "0",
+      "-0",
+      "12.5e-3",
+      "\"\"",
+      "\"a\\u00e9\\n\\\"b\"",
+      "[]",
+      "{}",
+      "[1,[2,{}],\"x\"]",
       "{\"a\":{\"b\":[1,2,{\"c\":null}]},\"d\":\"caf\u{e9} \u{1f600} long enough to use the word loop\"}",
-      "1e308", "123456789012345678901234567890",
+      "1e308",
+      "123456789012345678901234567890",
    ];
    const INVALID: &[&str] = &[
-      "", "  ", "garbage", "nul", "truex", "01", "1.", ".5", "-", "+1", "1e", "1e400", "\"", "\"\\x\"",
-      "\"\\u12g4\"", "\"line\nbreak\"", "[1,]", "[1 2]", "[,1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}",
-      "{\"a\":1]", "[1}", "[1] x", "]", "{\"a\" 1}", "\u{feff}1",
+      "",
+      "  ",
+      "garbage",
+      "nul",
+      "truex",
+      "01",
+      "1.",
+      ".5",
+      "-",
+      "+1",
+      "1e",
+      "1e400",
+      "\"",
+      "\"\\x\"",
+      "\"\\u12g4\"",
+      "\"line\nbreak\"",
+      "[1,]",
+      "[1 2]",
+      "[,1]",
+      "{\"a\"}",
+      "{\"a\":}",
+      "{\"a\":1,}",
+      "{a:1}",
+      "{\"a\":1]",
+      "[1}",
+      "[1] x",
+      "]",
+      "{\"a\" 1}",
+      "\u{feff}1",
    ];
 
    #[test]
    fn agrees_with_serde_json_on_known_cases() {
       for doc in VALID {
          assert!(is_valid(doc), "should accept {doc}");
-         assert!(serde_json::from_str::<serde_json::Value>(doc).is_ok(), "serde rejects {doc}");
+         assert!(
+            serde_json::from_str::<serde_json::Value>(doc).is_ok(),
+            "serde rejects {doc}"
+         );
       }
       for doc in INVALID {
          assert!(!is_valid(doc), "should reject {doc:?}");
-         assert!(serde_json::from_str::<serde_json::Value>(doc).is_err(), "serde accepts {doc:?}");
+         assert!(
+            serde_json::from_str::<serde_json::Value>(doc).is_err(),
+            "serde accepts {doc:?}"
+         );
       }
    }
 
@@ -566,7 +609,9 @@ mod tests {
                _ => doc.insert(at, byte),
             }
          }
-         let Ok(text) = std::str::from_utf8(&doc) else { continue };
+         let Ok(text) = std::str::from_utf8(&doc) else {
+            continue;
+         };
          let expected = serde_json::from_str::<serde_json::Value>(text).is_ok();
          assert_eq!(is_valid(text), expected, "{text:?}");
          let _ = locate(text, "$.a.b.[1]");
@@ -606,7 +651,16 @@ mod tests {
          seed ^= seed << 17;
          seed % n
       };
-      const TEXTS: &[&str] = &["", "a]b,", "\\\\", "q\"x", "\\\\\\", "{[", "caf\u{e9}", "long text, with , commas and [ brackets ] over sixty four bytes \\"];
+      const TEXTS: &[&str] = &[
+         "",
+         "a]b,",
+         "\\\\",
+         "q\"x",
+         "\\\\\\",
+         "{[",
+         "caf\u{e9}",
+         "long text, with , commas and [ brackets ] over sixty four bytes \\",
+      ];
       for round in 0..4000 {
          let mut doc = String::from("[");
          let n = next(9);
@@ -627,21 +681,39 @@ mod tests {
          let pad = " ".repeat(next(70) as usize);
          let padded = format!("{pad}{doc}{}", "x".repeat(next(70) as usize));
          let at = pad.len();
-         assert_eq!(skip_container(padded.as_bytes(), at), plain_skip(padded.as_bytes(), at), "{doc}");
+         assert_eq!(
+            skip_container(padded.as_bytes(), at),
+            plain_skip(padded.as_bytes(), at),
+            "{doc}"
+         );
          let parsed: Vec<serde_json::Value> = serde_json::from_str(&doc).unwrap();
          assert_eq!(array_len(&doc), Some(parsed.len()), "{doc}");
          for (i, want) in parsed.iter().enumerate() {
             let (element, cut) = array_element(&doc, i).unwrap();
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&doc[element]).unwrap(), *want);
+            assert_eq!(
+               serde_json::from_str::<serde_json::Value>(&doc[element]).unwrap(),
+               *want
+            );
             let mut rest = doc.clone();
             rest.replace_range(cut, "");
             let mut expected = parsed.clone();
             expected.remove(i);
-            assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&rest).unwrap(), expected, "{doc}");
+            assert_eq!(
+               serde_json::from_str::<Vec<serde_json::Value>>(&rest).unwrap(),
+               expected,
+               "{doc}"
+            );
             let found = locate(&doc, &format!("$.[{i}]")).unwrap();
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&doc[found]).unwrap(), *want);
+            assert_eq!(
+               serde_json::from_str::<serde_json::Value>(&doc[found]).unwrap(),
+               *want
+            );
          }
-         assert_eq!(array_element(&doc, parsed.len()), None, "round {round} {doc}");
+         assert_eq!(
+            array_element(&doc, parsed.len()),
+            None,
+            "round {round} {doc}"
+         );
          assert_eq!(locate(&doc, &format!("$.[{}]", parsed.len())), None);
       }
    }
