@@ -544,3 +544,132 @@ fn cluster_meet_wildcard_bind_rejects_local_interface_self() {
    );
    assert!(has_node(&nodes, "wild-self"));
 }
+
+#[test]
+fn cluster_meet_wildcard_bind_rejects_loopback_alias_127_0_0_2() {
+   let dir = TempDir::new("fyro-cluster-wildcard-alias");
+   let client_port = free_port();
+   let bus_port = free_port();
+   let node = start_node_with_bind(dir, "0.0.0.0", client_port, bus_port, Some("wild-alias"));
+   let mut client = Client::connect(node.client_port);
+   let cport = node.client_port.to_string();
+   let bport = node.bus_port.to_string();
+
+   assert_eq!(
+      client.call(&["CLUSTER", "MEET", "127.0.0.2", &cport, &bport]),
+      RespValue::Simple("OK".into())
+   );
+   let nodes = client.cluster_nodes();
+   assert_eq!(
+      nodes.lines().count(),
+      1,
+      "0.0.0.0 listener must reject 127.0.0.2 synchronously without creating a phantom peer:\n{nodes}"
+   );
+   assert!(has_node(&nodes, "wild-alias"));
+}
+
+fn cluster_current_epoch(info: &str) -> u64 {
+   info
+      .lines()
+      .find_map(|line| line.strip_prefix("cluster_current_epoch:"))
+      .and_then(|v| v.trim().parse().ok())
+      .unwrap_or(0)
+}
+
+#[test]
+fn cluster_forget_persists_tombstone_across_restart_and_blocks_gossip() {
+   let node1 = start_node(Some("node-1"));
+   let node_a = start_node(Some("node-a"));
+   let node_b = start_node(Some("node-b"));
+
+   let mut c1 = Client::connect(node1.client_port);
+   let mut cb = Client::connect(node_b.client_port);
+   assert_eq!(
+      c1.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &node_a.client_port.to_string(),
+         &node_a.bus_port.to_string(),
+      ]),
+      RespValue::Simple("OK".into())
+   );
+   assert_eq!(
+      c1.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &node_b.client_port.to_string(),
+         &node_b.bus_port.to_string(),
+      ]),
+      RespValue::Simple("OK".into())
+   );
+
+   let deadline = Instant::now() + Duration::from_secs(10);
+   while Instant::now() < deadline {
+      let n1 = c1.cluster_nodes();
+      let nb = cb.cluster_nodes();
+      if has_peer_with_state(&n1, "node-a", "connected")
+         && has_peer_with_state(&n1, "node-b", "connected")
+         && has_peer_with_state(&nb, "node-1", "connected")
+         && has_peer_with_state(&nb, "node-a", "connected")
+      {
+         break;
+      }
+      std::thread::sleep(Duration::from_millis(50));
+   }
+   assert!(has_peer_with_state(&cb.cluster_nodes(), "node-a", "connected"));
+
+   // Pause node-b and node-a so node-b retains node-a in its topology.
+   drop(cb);
+   let (dir_b, port_b, bus_b) = node_b.stop();
+   let _ = node_a.stop();
+
+   // Forget node-a on node-1, then restart node-1.
+   assert_eq!(
+      c1.call(&["CLUSTER", "FORGET", "node-a"]),
+      RespValue::Simple("OK".into())
+   );
+   assert!(!has_node(&c1.cluster_nodes(), "node-a"));
+   drop(c1);
+   let (dir1, port1, bus1) = node1.stop();
+
+   // Restart node-b alone and bump its epoch so its gossip dominates node-1.
+   let node_b = start_node_in(dir_b, port_b, bus_b, Some("node-b"));
+   let mut cb = Client::connect(node_b.client_port);
+   for _ in 0..10 {
+      assert_eq!(cb.call(&["CLUSTER", "FLUSHSLOTS"]), RespValue::Simple("OK".into()));
+   }
+   let b_epoch = match cb.call(&["CLUSTER", "INFO"]) {
+      RespValue::Bulk(info) => cluster_current_epoch(&info),
+      other => panic!("unexpected CLUSTER INFO from node-b: {other:?}"),
+   };
+
+   // Restart node-1 and wait until node-b pushes its higher-epoch gossip.
+   let node1 = start_node_in(dir1, port1, bus1, Some("node-1"));
+   let mut c1 = Client::connect(node1.client_port);
+   let deadline = Instant::now() + Duration::from_secs(10);
+   let mut synced_epoch = 0;
+   while Instant::now() < deadline {
+      let n1 = c1.cluster_nodes();
+      if has_peer_with_state(&n1, "node-b", "connected")
+         && let RespValue::Bulk(info) = c1.call(&["CLUSTER", "INFO"])
+      {
+         synced_epoch = cluster_current_epoch(&info);
+         if synced_epoch >= b_epoch {
+            break;
+         }
+      }
+      std::thread::sleep(Duration::from_millis(50));
+   }
+   assert!(
+      synced_epoch >= b_epoch,
+      "node-1 did not receive node-b's higher-epoch gossip (got {synced_epoch}, expected >= {b_epoch})"
+   );
+
+   let final_nodes = c1.cluster_nodes();
+   assert!(
+      !has_node(&final_nodes, "node-a"),
+      "forgotten node-a was resurrected by gossip after restart:\n{final_nodes}"
+   );
+}
