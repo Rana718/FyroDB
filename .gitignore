@@ -4,6 +4,8 @@ temp/
 **/target/
 .claude/
 fyrodb_*
+.qoder/
+.zcode/
 bench/fyrodb-test
 
 **/__pycache__/

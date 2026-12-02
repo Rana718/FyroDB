@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 528b1e3007254698bcf8bfb2ddfc21c9b684d6c2a5b50a983fd1127bd3a89b2c # shrinks to channel = "a", messages = [""], subscriber_count = 1
+cc 799a6c07b94b712ddc1de3317a89c3a0a62663ccd27c42b552a16579c6ed985a # shrinks to ops = [(Subscribe, "news.sports", 0), (Publish, "news.sports", 0)], message = ""
+cc db9e5b4b827b02d78a0e715f62843c505df51c39910b666e2ada69315e34312a # shrinks to ops = [(Subscribe, "news", 6103677251256526381), (Subscribe, "news", 333272773963234033)], message = ""

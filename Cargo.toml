@@ -52,6 +52,9 @@ crossbeam-utils = "0.8"
 foldhash = "0.2"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 parking_lot = { version = "0.13", features = ["arc_lock"] }
+shuttle = { version = "0.9", optional = true }
+turmoil = { version = "0.7", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "net", "time", "io-util"], optional = true }
 
 bytemuck = "1"
 memchr = "2.8"
@@ -67,6 +70,9 @@ crc32fast = "1"
 
 [dev-dependencies]
 loom = "0.7.3"
+ryu = "1.0.23"
+dhat = "0.3"
+proptest = "1.12"
 
 [[test]]
 name = "verus_safety_invariants"
@@ -83,7 +89,11 @@ bench-tools = []
 unix-sockets = []
 unix = ["unix-sockets"]
 unix-socket = ["unix-sockets"]
-
+# Test-harness features (loom dep is a non-optional dev-dependency; the
+# feature only drives the cfg gate in tests/loom_protocols.rs).
+loom = []
+shuttle = ["dep:shuttle"]
+turmoil = ["dep:turmoil", "dep:tokio"]
 
 [[bench]]
 name = "core"
