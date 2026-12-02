@@ -112,7 +112,8 @@ impl Store {
          failure_quorum,
          std::time::Duration::from_secs(30),
          initial_topology,
-      );
+      )
+      .with_meet_timeout(cluster.pending_meet_timeout);
       if cluster.enabled
          && !cluster.nodes_config_file.is_empty()
          && let Some(loaded) = crate::cluster::load_nodes_conf_state(

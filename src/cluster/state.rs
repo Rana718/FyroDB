@@ -3,7 +3,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{FailureReport, FailureTracker};
 
@@ -82,12 +82,18 @@ impl TombstoneSet {
    }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingMeet {
+   generation: u64,
+   deadline: Instant,
+}
+
 struct PublishedTopology {
    topology: Arc<super::Topology>,
    routing: Arc<super::RoutingTable>,
    /// Provisional `CLUSTER MEET` nodes awaiting handshake, mapped to a monotonic
-   /// generation so a stale worker cannot resurrect or clear a newer MEET.
-   pending_meets: HashMap<String, u64>,
+   /// generation and deadline so a stale worker cannot resurrect or pin tombstones.
+   pending_meets: HashMap<String, PendingMeet>,
    /// Forgotten node IDs mapped to the generation at which they were forgotten,
    /// preventing concurrent handshakes or gossip from reinstalling them unless
    /// explicitly re-added afterwards.
@@ -105,6 +111,7 @@ pub struct ClusterState {
    /// Epoch of the installed topology, readable without the lock: every
    /// outbound bus frame is stamped with it.
    epoch: Arc<AtomicU64>,
+   meet_timeout: Duration,
    migrations: Arc<ArcSwap<std::collections::HashMap<u16, String>>>,
    imports: Arc<ArcSwap<std::collections::HashMap<u16, String>>>,
    has_imports: Arc<AtomicBool>,
@@ -118,6 +125,11 @@ impl ClusterState {
 
    pub fn with_topology(quorum: usize, retention: Duration, topology: super::Topology) -> Self {
       Self::build(quorum, retention, topology)
+   }
+
+   pub fn with_meet_timeout(mut self, meet_timeout: Duration) -> Self {
+      self.meet_timeout = meet_timeout;
+      self
    }
 
    fn build(quorum: usize, retention: Duration, topology: super::Topology) -> Self {
@@ -136,6 +148,7 @@ impl ClusterState {
          persist_seq: Arc::new(AtomicU64::new(1)),
          version: Arc::new(AtomicU64::new(1)),
          epoch: Arc::new(AtomicU64::new(epoch)),
+         meet_timeout: super::DEFAULT_PENDING_MEET_TIMEOUT,
          migrations: Arc::new(ArcSwap::default()),
          imports: Arc::new(ArcSwap::default()),
          has_imports: Arc::new(AtomicBool::new(false)),
@@ -190,6 +203,7 @@ impl ClusterState {
          .filter(|n| pending.contains_key(&n.id))
          .map(|n| n.id.clone())
          .collect();
+      let deadline = meet_deadline(Instant::now(), self.meet_timeout);
       for id in ids {
          let saved_gen = pending.get(&id).copied().unwrap_or(0);
          let generation = if saved_gen > 0 {
@@ -200,14 +214,20 @@ impl ClusterState {
          if saved_gen == 0 {
             snapshot.forgotten_tombstones.remove(&id);
          }
-         snapshot.pending_meets.insert(id, generation);
+         snapshot
+            .pending_meets
+            .insert(id, PendingMeet { generation, deadline });
       }
       prune_tombstones(&mut snapshot);
       self.persist_seq.fetch_add(1, Ordering::Release);
    }
 
    pub fn pending_meet_generation(&self, node_id: &str) -> Option<u64> {
-      self.published.read().pending_meets.get(node_id).copied()
+      self.published
+         .read()
+         .pending_meets
+         .get(node_id)
+         .map(|p| p.generation)
    }
 
    pub fn pending_meet_count(&self) -> usize {
@@ -234,7 +254,11 @@ impl ClusterState {
       (
          self.persist_seq.load(Ordering::Acquire),
          Arc::clone(&snapshot.topology),
-         snapshot.pending_meets.clone(),
+         snapshot
+            .pending_meets
+            .iter()
+            .map(|(id, p)| (id.clone(), p.generation))
+            .collect(),
          snapshot.forgotten_tombstones.by_id.clone(),
       )
    }
@@ -346,7 +370,25 @@ impl ClusterState {
       let snapshot = self.published.read();
       (
          Arc::clone(&snapshot.topology),
-         snapshot.pending_meets.clone(),
+         snapshot
+            .pending_meets
+            .iter()
+            .map(|(id, p)| (id.clone(), p.generation))
+            .collect(),
+      )
+   }
+
+   pub(crate) fn topology_and_pending_deadlines(
+      &self,
+   ) -> (Arc<super::Topology>, HashMap<String, (u64, Instant)>) {
+      let snapshot = self.published.read();
+      (
+         Arc::clone(&snapshot.topology),
+         snapshot
+            .pending_meets
+            .iter()
+            .map(|(id, p)| (id.clone(), (p.generation, p.deadline)))
+            .collect(),
       )
    }
 
@@ -505,6 +547,7 @@ impl ClusterState {
          return false;
       }
       let mut snapshot = self.published.write();
+      self.expire_pending_meets_locked(&mut snapshot, Instant::now());
       if !snapshot.forgotten_tombstones.is_empty() {
          topology
             .nodes
@@ -617,6 +660,8 @@ impl ClusterState {
    /// Returns the updated topology on success, None if node already exists.
    pub fn meet_node(&self, node: super::NodeInfo) -> Option<super::Topology> {
       let mut snapshot = self.published.write();
+      let now = Instant::now();
+      self.expire_pending_meets_locked(&mut snapshot, now);
       let mut topology = snapshot.topology.as_ref().clone();
       if topology
          .nodes
@@ -633,7 +678,13 @@ impl ClusterState {
       topology.nodes.push(node);
       let generation = alloc_gen(&mut snapshot);
       snapshot.forgotten_tombstones.remove(&node_id);
-      snapshot.pending_meets.insert(node_id, generation);
+      snapshot.pending_meets.insert(
+         node_id,
+         PendingMeet {
+            generation,
+            deadline: meet_deadline(now, self.meet_timeout),
+         },
+      );
       let new_topo = Arc::new(topology.clone());
       self.install_topology(&mut snapshot, new_topo);
       Some(topology)
@@ -658,7 +709,8 @@ impl ClusterState {
          return MeetHandshakeOutcome::Aborted;
       }
       let mut snapshot = self.published.write();
-      if snapshot.pending_meets.get(provisional_id).copied() != Some(expected_gen) {
+      self.expire_pending_meets_locked(&mut snapshot, Instant::now());
+      if snapshot.pending_meets.get(provisional_id).map(|p| p.generation) != Some(expected_gen) {
          return MeetHandshakeOutcome::Aborted;
       }
       if !snapshot.topology.nodes.iter().any(|n| n.id == provisional_id) {
@@ -793,6 +845,7 @@ impl ClusterState {
    /// Remove a node from the topology (CLUSTER FORGET).
    pub fn forget_node(&self, node_id: &str) -> Option<super::Topology> {
       let mut snapshot = self.published.write();
+      self.expire_pending_meets_locked(&mut snapshot, Instant::now());
       let mut topology = snapshot.topology.as_ref().clone();
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       topology.nodes.remove(idx);
@@ -806,18 +859,61 @@ impl ClusterState {
    /// Remove a pending MEET node only if it is still at `expected_gen`.
    pub fn forget_pending_meet(&self, node_id: &str, expected_gen: u64) -> bool {
       let mut snapshot = self.published.write();
-      if snapshot.pending_meets.get(node_id).copied() != Some(expected_gen) {
+      if snapshot.pending_meets.get(node_id).map(|p| p.generation) != Some(expected_gen) {
          return false;
       }
       snapshot.pending_meets.remove(node_id);
+      self.expire_pending_meets_locked(&mut snapshot, Instant::now());
       prune_tombstones(&mut snapshot);
       let mut topology = snapshot.topology.as_ref().clone();
       let Some(idx) = topology.nodes.iter().position(|n| n.id == node_id) else {
+         self.persist_seq.fetch_add(1, Ordering::Release);
          return false;
       };
       topology.nodes.remove(idx);
       topology.epoch = topology.epoch.saturating_add(1);
       self.install_topology(&mut snapshot, Arc::new(topology));
+      true
+   }
+
+   pub fn expire_pending_meets(&self) -> bool {
+      let now = Instant::now();
+      {
+         let snapshot = self.published.read();
+         if !snapshot.pending_meets.values().any(|p| p.deadline <= now) {
+            return false;
+         }
+      }
+      let mut snapshot = self.published.write();
+      self.expire_pending_meets_locked(&mut snapshot, now)
+   }
+
+   fn expire_pending_meets_locked(&self, snapshot: &mut PublishedTopology, now: Instant) -> bool {
+      let expired_ids: Vec<String> = snapshot
+         .pending_meets
+         .iter()
+         .filter(|(_, p)| p.deadline <= now)
+         .map(|(id, _)| id.clone())
+         .collect();
+      if expired_ids.is_empty() {
+         return false;
+      }
+      for id in &expired_ids {
+         snapshot.pending_meets.remove(id);
+      }
+      let mut topology = snapshot.topology.as_ref().clone();
+      let prev_len = topology.nodes.len();
+      topology
+         .nodes
+         .retain(|n| !expired_ids.iter().any(|id| id == &n.id));
+      if topology.nodes.len() != prev_len {
+         topology.epoch = topology.epoch.saturating_add(1);
+         prune_tombstones(snapshot);
+         self.install_topology(snapshot, Arc::new(topology));
+      } else {
+         prune_tombstones(snapshot);
+         self.persist_seq.fetch_add(1, Ordering::Release);
+      }
       true
    }
 
@@ -838,6 +934,11 @@ impl ClusterState {
    }
 }
 
+fn meet_deadline(now: Instant, timeout: Duration) -> Instant {
+   now.checked_add(timeout)
+      .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400))
+}
+
 fn alloc_gen(snapshot: &mut PublishedTopology) -> u64 {
    let generation = snapshot.next_meet_gen;
    snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
@@ -853,7 +954,11 @@ fn record_tombstone(snapshot: &mut PublishedTopology, node_id: &str) {
 }
 
 fn prune_tombstones(snapshot: &mut PublishedTopology) {
-   let min_pending_gen = snapshot.pending_meets.values().copied().min();
+   let min_pending_gen = snapshot
+      .pending_meets
+      .values()
+      .map(|p| p.generation)
+      .min();
    snapshot
       .forgotten_tombstones
       .prune(MAX_FORGOTTEN_TOMBSTONES, min_pending_gen);
@@ -1869,5 +1974,138 @@ mod tests {
       assert!(!loaded.topology.nodes.iter().any(|n| n.id == "peer-a"));
       assert!(loaded.forgotten_tombstones.contains_key("peer-a"));
       let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
+   fn ten_thousand_forgets_with_unreachable_pending_meet_stays_bounded() {
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-bounded-tombstones-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let _ = std::fs::remove_file(&path);
+
+      let joiner = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8000".into(),
+         cluster_address: "127.0.0.1:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![joiner]),
+      )
+      .with_meet_timeout(Duration::from_millis(50));
+
+      assert!(
+         state
+            .meet_node(NodeInfo {
+               id: "198.51.100.77:23456".into(),
+               address: "198.51.100.77:23456".into(),
+               cluster_address: "198.51.100.77:33456".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .is_some()
+      );
+
+      for i in 0..10_000usize {
+         if i == 5_000 {
+            std::thread::sleep(Duration::from_millis(70));
+         }
+         let id = format!("198.51.100.{}:{}", (i % 254) + 1, 25_000 + (i / 254));
+         assert!(
+            state
+               .meet_node(NodeInfo {
+                  id: id.clone(),
+                  address: id.clone(),
+                  cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
+                  role: NodeRole::Primary,
+                  replica_of: None,
+                  epoch: 1,
+                  slots: vec![],
+               })
+               .is_some()
+         );
+         assert!(state.forget_node(&id).is_some());
+      }
+
+      std::thread::sleep(Duration::from_millis(70));
+      let _ = state.expire_pending_meets();
+      state.persist_nodes_conf(&path_str, "joiner").unwrap();
+
+      let loaded = crate::cluster::load_nodes_conf_state(&path_str, "joiner").unwrap();
+      let file_bytes = std::fs::metadata(&path).unwrap().len();
+      assert_eq!(state.pending_meet_count(), 0);
+      assert!(loaded.pending_meets.is_empty());
+      assert!(
+         loaded.forgotten_tombstones.len() <= MAX_FORGOTTEN_TOMBSTONES,
+         "tombstones exceeded cap: {}",
+         loaded.forgotten_tombstones.len()
+      );
+      assert!(
+         file_bytes <= 256 * 1024,
+         "nodes.conf grew too large: {file_bytes} bytes"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn expired_pending_meet_does_not_reinstall_forgotten_node() {
+      let node = |id: &str, port: u16| NodeInfo {
+         id: id.into(),
+         address: format!("127.0.0.1:{port}"),
+         cluster_address: format!("127.0.0.1:{}", port + 10000),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 2,
+         slots: vec![],
+      };
+      let joiner = node("joiner", 8000);
+      let node_a = node("node-a", 8001);
+      let node_b = node("node-b", 8002);
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(2, vec![joiner, node_a.clone()]),
+      )
+      .with_meet_timeout(Duration::from_millis(50));
+
+      let prov_b = NodeInfo {
+         id: "127.0.0.1:8002".into(),
+         address: "127.0.0.1:8002".into(),
+         cluster_address: "127.0.0.1:18002".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(prov_b).is_some());
+      let gen_b = state.pending_meet_generation("127.0.0.1:8002").unwrap();
+      assert!(state.forget_node("node-a").is_some());
+
+      std::thread::sleep(Duration::from_millis(75));
+      assert!(state.expire_pending_meets());
+      assert_eq!(state.pending_meet_count(), 0);
+
+      let seed_b_topo = Topology::new(10, vec![node_b, node_a]);
+      assert_eq!(
+         state.apply_meet_handshake("joiner", "127.0.0.1:8002", gen_b, "node-b", seed_b_topo),
+         MeetHandshakeOutcome::Aborted
+      );
+      let topo = state.topology();
+      assert!(!topo.nodes.iter().any(|n| n.id == "node-a"));
+      assert!(!topo.nodes.iter().any(|n| n.id == "node-b"));
+      assert!(!topo.nodes.iter().any(|n| n.id == "127.0.0.1:8002"));
    }
 }
