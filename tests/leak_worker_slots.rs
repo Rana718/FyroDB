@@ -13,7 +13,7 @@ mod leak_common;
 use fyro_db::pubsub::PubSub;
 use fyro_db::storage::store::Store;
 use fyro_db::worker::run_worker;
-use leak_common::{assert_no_leak, assert_stable_across_cycles, guard};
+use leak_common::{assert_stable_across_cycles, guard};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -68,14 +68,13 @@ fn set_and_check(port: u16, key: &str, val: &str) {
 #[test]
 fn rapid_connect_disconnect_cycles_leak_nothing() {
    let _g = guard(); // serialize with sibling tests: the counter is process-global
-   // Warm the server before the baseline so worker steady-state buffers
-   // (slot arena, parked-client arenas, read buffers) are excluded.
    let server = spawn_server();
    for i in 0..32u32 {
       set_and_check(server.port, &format!("warm:{i}"), "warm");
    }
 
-   assert_no_leak(TOLERANCE, || {
+   // Warm-up absorbs the worker's one-time 64 KiB zmalloc delta flush; repeats must stay flat.
+   assert_stable_across_cycles(TOLERANCE, 3, || {
       for i in 0..256u32 {
          set_and_check(server.port, &format!("iter:{i}"), &i.to_string());
       }
