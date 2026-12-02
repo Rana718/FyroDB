@@ -1,5 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(not(any(feature = "jemalloc", feature = "system")))]
 const BACKEND: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -28,51 +28,147 @@ fn backend_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
    unsafe { BACKEND.realloc(ptr, layout, new_size) }
 }
 
-const STRIPES: usize = 64;
-
 #[repr(align(128))]
-struct Stripe(std::sync::atomic::AtomicI64);
+struct ThreadSlot {
+   total: AtomicI64,
+   in_use: AtomicBool,
+   next: AtomicPtr<ThreadSlot>,
+}
 
-static ALLOCATED: [Stripe; STRIPES] =
-   [const { Stripe(std::sync::atomic::AtomicI64::new(0)) }; STRIPES];
+static SLOTS_HEAD: AtomicPtr<ThreadSlot> = AtomicPtr::new(std::ptr::null_mut());
+static EXITED_TOTAL: AtomicI64 = AtomicI64::new(0);
+
+const SENTINEL_SLOT: *const ThreadSlot = std::ptr::without_provenance(1);
 
 #[derive(Clone, Copy)]
 struct ThreadTracking {
-   delta: i64,
-   stripe: u32,
+   total: i64,
+   slot: *const ThreadSlot,
 }
 
 thread_local! {
    static TRACK: std::cell::Cell<ThreadTracking> = const {
-      std::cell::Cell::new(ThreadTracking { delta: 0, stripe: u32::MAX })
+      std::cell::Cell::new(ThreadTracking { total: 0, slot: std::ptr::null() })
    };
+}
+
+#[cfg(unix)]
+unsafe extern "C" fn on_thread_exit(ptr: *mut libc::c_void) {
+   if ptr.is_null() {
+      return;
+   }
+   let _ = TRACK.try_with(|cell| {
+      cell.set(ThreadTracking {
+         total: 0,
+         slot: SENTINEL_SLOT,
+      });
+   });
+   let slot = unsafe { &*(ptr as *const ThreadSlot) };
+   let val = slot.total.load(Ordering::Acquire);
+   if val != 0 {
+      EXITED_TOTAL.fetch_add(val, Ordering::SeqCst);
+      slot.total.store(0, Ordering::SeqCst);
+   }
+   slot.in_use.store(false, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn tls_key() -> Option<libc::pthread_key_t> {
+   static KEY: std::sync::OnceLock<Option<libc::pthread_key_t>> = std::sync::OnceLock::new();
+   *KEY.get_or_init(|| {
+      let mut key: libc::pthread_key_t = 0;
+      let rc = unsafe { libc::pthread_key_create(&mut key, Some(on_thread_exit)) };
+      if rc == 0 { Some(key) } else { None }
+   })
 }
 
 #[cold]
 #[inline(never)]
-fn record_slow(t: &mut ThreadTracking, d: i64) {
-   if t.stripe == u32::MAX {
-      static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
-      t.stripe = (NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES) as u32;
+fn acquire_slot() -> *const ThreadSlot {
+   let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
+   while !cur.is_null() {
+      let slot = unsafe { &*cur };
+      if !slot.in_use.load(Ordering::Relaxed)
+         && slot
+            .in_use
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+      {
+         return cur;
+      }
+      cur = slot.next.load(Ordering::Relaxed);
    }
-   ALLOCATED[t.stripe as usize]
-      .0
-      .fetch_add(d, Ordering::Relaxed);
-   t.delta = 0;
+
+   let layout = Layout::new::<ThreadSlot>();
+   let raw = backend_alloc_zeroed(layout).cast::<ThreadSlot>();
+   if raw.is_null() {
+      return std::ptr::null();
+   }
+   unsafe {
+      raw.write(ThreadSlot {
+         total: AtomicI64::new(0),
+         in_use: AtomicBool::new(true),
+         next: AtomicPtr::new(std::ptr::null_mut()),
+      });
+   }
+   let mut head = SLOTS_HEAD.load(Ordering::Relaxed);
+   loop {
+      unsafe { (*raw).next.store(head, Ordering::Relaxed) };
+      match SLOTS_HEAD.compare_exchange_weak(head, raw, Ordering::Release, Ordering::Relaxed) {
+         Ok(_) => break,
+         Err(actual) => head = actual,
+      }
+   }
+   raw
+}
+
+#[cold]
+#[inline(never)]
+fn record_init_or_fallback(cell: &std::cell::Cell<ThreadTracking>, delta: i64) {
+   if cell.get().slot == SENTINEL_SLOT {
+      EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+      return;
+   }
+   // Guard against re-entrancy if pthread_setspecific allocates via GlobalAlloc.
+   cell.set(ThreadTracking {
+      total: 0,
+      slot: SENTINEL_SLOT,
+   });
+   let slot = acquire_slot();
+   if slot.is_null() {
+      cell.set(ThreadTracking {
+         total: 0,
+         slot: std::ptr::null(),
+      });
+      EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+      return;
+   }
+   #[cfg(unix)]
+   if let Some(key) = tls_key() {
+      unsafe {
+         libc::pthread_setspecific(key, slot as *mut libc::c_void);
+      }
+   }
+   unsafe { (*slot).total.store(delta, Ordering::Relaxed) };
+   cell.set(ThreadTracking { total: delta, slot });
 }
 
 #[inline(always)]
 fn record(delta: i64) {
-   TRACK.with(|cell| {
+   let res = TRACK.try_with(|cell| {
       let mut t = cell.get();
-      let d = t.delta + delta;
-      if d.unsigned_abs() >= 65_536 {
-         record_slow(&mut t, d);
+      if (t.slot as usize) > 1 {
+         let new_total = t.total.wrapping_add(delta);
+         t.total = new_total;
+         cell.set(t);
+         unsafe { (*t.slot).total.store(new_total, Ordering::Relaxed) };
       } else {
-         t.delta = d;
+         record_init_or_fallback(cell, delta);
       }
-      cell.set(t);
    });
+   if res.is_err() {
+      EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+   }
 }
 
 pub struct Zmalloc;
@@ -110,21 +206,15 @@ unsafe impl GlobalAlloc for Zmalloc {
 }
 
 /// Live bytes requested from the allocator, the analogue of Redis's
-/// `zmalloc_used_memory`. Exact to the granularity of the striped counters.
+/// `zmalloc_used_memory`. Aggregates every thread's live counter plus exited threads.
 #[inline]
 pub fn used_memory() -> usize {
-   // Flush the calling thread's buffered delta so single-threaded checks see exact live bytes.
-   let _ = TRACK.try_with(|cell| {
-      let mut t = cell.get();
-      if t.delta != 0 {
-         let d = t.delta;
-         record_slow(&mut t, d);
-         cell.set(t);
-      }
-   });
-   let mut total: i64 = 0;
-   for stripe in ALLOCATED.iter() {
-      total = total.saturating_add(stripe.0.load(Ordering::Relaxed));
+   let mut total = EXITED_TOTAL.load(Ordering::SeqCst);
+   let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
+   while !cur.is_null() {
+      let slot = unsafe { &*cur };
+      total = total.saturating_add(slot.total.load(Ordering::Relaxed));
+      cur = slot.next.load(Ordering::Relaxed);
    }
    total.max(0) as usize
 }
