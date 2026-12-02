@@ -69,9 +69,10 @@ fn feed_all(
 }
 
 fn parts_strategy(max_parts: usize, max_len: usize) -> impl Strategy<Value = Vec<Vec<u8>>> {
+   // Empty *0 frames are intentionally skipped like bare CRLF (see tests/malformed_frames.rs).
    proptest::collection::vec(
       proptest::collection::vec(proptest::num::u8::ANY, 0..=max_len),
-      0..=max_parts,
+      1..=max_parts,
    )
 }
 
@@ -224,25 +225,13 @@ fn malformed_inputs_are_rejected() {
    }
 }
 
-/// Empty multibulk is a complete zero-part command.
+/// Empty multibulk (*0\r\n) is consumed and skipped so following commands parse cleanly.
 #[test]
-fn empty_multibulk_is_complete_with_zero_parts() {
+fn empty_multibulk_is_skipped() {
    let mut parser = RespParser::new();
-   let wire = b"*0\r\n".to_vec();
-   let mut fed = 0;
-   let mut parts = None;
-   while fed < wire.len() {
-      let buf = parser.read_buf();
-      let n = buf.len().min(2).min(wire.len() - fed);
-      buf[..n].copy_from_slice(&wire[fed..fed + n]);
-      parser.did_fill(n);
-      fed += n;
-      if let ParseResult::Complete = parser.parse_one() {
-         parts = Some(parser.parts_raw.len());
-         break;
-      }
-   }
-   assert_eq!(parts, Some(0), "*0\\r\\n must parse as a complete zero-element command");
+   let wire = b"*0\r\n*1\r\n$4\r\nPING\r\n".to_vec();
+   let decoded = feed_all(&mut parser, &wire, 2).unwrap();
+   assert_eq!(decoded, vec![vec![b"PING".to_vec()]]);
 }
 
 

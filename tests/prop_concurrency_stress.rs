@@ -35,10 +35,10 @@ fn stress_get_vs_set_large_values() {
         let corruptions = Arc::clone(&corruptions);
         handles.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                if let Some(got) = store.get("hot") {
-                    if !values.iter().any(|v| v == &got) {
-                        corruptions.fetch_add(1, Ordering::Relaxed);
-                    }
+                if let Some(got) = store.get("hot")
+                    && !values.iter().any(|v| v == &got)
+                {
+                    corruptions.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }));
@@ -85,10 +85,10 @@ fn stress_get_vs_set_inline_values() {
         let corruptions = Arc::clone(&corruptions);
         handles.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                if let Some(got) = store.get("hot") {
-                    if !values.iter().any(|v| v == &got) {
-                        corruptions.fetch_add(1, Ordering::Relaxed);
-                    }
+                if let Some(got) = store.get("hot")
+                    && !values.iter().any(|v| v == &got)
+                {
+                    corruptions.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }));

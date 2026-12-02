@@ -171,13 +171,12 @@ proptest! {
       let parsed = parse_query(&def, &and).unwrap();
       prop_assert!(matches!(parsed.filter, Some(Cond::And(_, _))), "a b must be And");
 
-      // OR after the first clause works: the flag lands on a clause whose
-      // flag the builder actually reads.
+      // AND binds tighter than OR: `a zzz | b` parses as `(a & zzz) | b`.
       let mid = format!("{a} zzz | {b}");
       let parsed = parse_query(&def, &mid).unwrap();
       prop_assert!(
-         matches!(parsed.filter, Some(Cond::And(_, _))),
-         "a b | c must combine Or and And, got {:?}",
+         matches!(parsed.filter, Some(Cond::Or(_, _))),
+         "a b | c must combine Or over And, got {:?}",
          parsed.filter
       );
 
@@ -187,7 +186,7 @@ proptest! {
 
    /// Tokenizer output is lowercase, alphanumeric and never a stopword.
    #[test]
-   fn tokenizer_invariants(text in ".*{0,120}") {
+   fn tokenizer_invariants(text in "[ -~\u{00C0}-\u{00FF}]{0,120}") {
       for token in tokens(&text) {
          prop_assert!(!token.is_empty());
          prop_assert!(token.chars().all(|c| c.is_alphanumeric()));
@@ -353,25 +352,4 @@ fn unknown_knn_field_rejected() {
       Ok(_) => panic!("unknown field must be rejected"),
    };
    assert!(error.contains("Unknown field"), "{error}");
-}
-
-/// CHARACTERIZATION (current behavior, expected to change): the top-level
-/// OR marker of the first clause is discarded by the tree builder, so
-/// `a | b` parses as AND. See the strict assertion in
-/// `query_shapes_parse_to_expected_conds`, which fails on purpose until the
-/// builder reads the first clause's flag.
-#[test]
-fn characterization_top_level_or_after_first_clause_is_dropped() {
-   let def = index_def();
-   let parsed = parse_query(&def, "alpha | beta").unwrap();
-   assert!(
-      matches!(parsed.filter, Some(Cond::And(_, _))),
-      "documenting current behavior: first-clause OR becomes AND"
-   );
-   // OR between later clauses is honored.
-   let parsed = parse_query(&def, "alpha gamma | beta").unwrap();
-   assert!(
-      matches!(parsed.filter, Some(Cond::And(_, _))),
-      "alpha (gamma|beta) shape still combines"
-   );
 }

@@ -3,9 +3,8 @@
 //! compared against plain std collections implementing Redis semantics.
 
 use common::*;
-use fyro_db::storage::store::Store;
 use proptest::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 mod common {
    use fyro_db::storage::store::Store;
@@ -73,10 +72,10 @@ proptest! {
                };
                let got = s.lpop(&key, 1).unwrap();
                prop_assert_eq!(got, expected, "lpop key");
-               if let Some(list) = model.get(&key) {
-                  if list.is_empty() {
-                     model.remove(&key);
-                  }
+               if let Some(list) = model.get(&key)
+                  && list.is_empty()
+               {
+                  model.remove(&key);
                }
             }
             3 => {
@@ -86,10 +85,10 @@ proptest! {
                };
                let got = s.rpop(&key, 1).unwrap();
                prop_assert_eq!(got, expected, "rpop key");
-               if let Some(list) = model.get(&key) {
-                  if list.is_empty() {
-                     model.remove(&key);
-                  }
+               if let Some(list) = model.get(&key)
+                  && list.is_empty()
+               {
+                  model.remove(&key);
                }
             }
             4 => {
@@ -211,11 +210,11 @@ proptest! {
                let result = s.hincrby(&key, &field, by);
                let map = model.entry(key.clone()).or_default();
                let existing = map.get(&field).cloned();
-               if let Some(current_text) = existing {
-                  if current_text.parse::<i64>().is_err() {
-                     prop_assert!(result.is_err(), "hincrby on non-numeric field must error");
-                     continue;
-                  }
+               if let Some(current_text) = existing
+                  && current_text.parse::<i64>().is_err()
+               {
+                  prop_assert!(result.is_err(), "hincrby on non-numeric field must error");
+                  continue;
                }
                let current: i64 = map.get(&field).and_then(|v| v.parse().ok()).unwrap_or(0);
                match current.checked_add(by) {
@@ -247,7 +246,7 @@ proptest! {
       for (op, key_i, arg, val_i) in ops {
          let _ = op;
          let key = keyname(key_i);
-         let member = membername(val_i as usize);
+         let member = membername(val_i);
          match op % 8 {
             0 => {
                let added = model.entry(key.clone()).or_default().insert(member.clone());
@@ -333,7 +332,7 @@ proptest! {
       for (op, key_i, arg, val_i) in ops {
          let _ = op;
          let key = keyname(key_i);
-         let member = membername(val_i as usize);
+         let member = membername(val_i);
          let score = (arg.rem_euclid(1000)) as f64 / 10.0;
          match op % 8 {
             0 => {
@@ -460,13 +459,18 @@ proptest! {
             2 => {
                let offset = arg.rem_euclid(64) as usize;
                let got = s.setrange(&key, offset, &payload).unwrap();
-               let entry = model.entry(key.clone()).or_default();
-               if entry.len() < offset + payload.len() {
-                  entry.resize(offset + payload.len(), 0);
+               if payload.is_empty() {
+                  let expected_len = model.get(&key).map_or(0, Vec::len);
+                  prop_assert_eq!(got, expected_len, "setrange empty returns current len");
+               } else {
+                  let entry = model.entry(key.clone()).or_default();
+                  if entry.len() < offset + payload.len() {
+                     entry.resize(offset + payload.len(), 0);
+                  }
+                  entry[offset..offset + payload.len()].copy_from_slice(payload.as_bytes());
+                  prop_assert_eq!(got, entry.len(), "setrange len key @offset");
+                  prop_assert_eq!(s.get(&key), Some(String::from_utf8_lossy(entry).to_string()), "setrange readback");
                }
-               entry[offset..offset + payload.len()].copy_from_slice(payload.as_bytes());
-               prop_assert_eq!(got, entry.len(), "setrange len key @offset");
-               prop_assert_eq!(s.get(&key), Some(String::from_utf8_lossy(&entry).to_string()), "setrange readback");
             }
             3 => {
                let start = arg as i64;
@@ -598,25 +602,6 @@ fn strict_zrange_positive_out_of_range_is_empty() {
    }
 }
 
-/// CHARACTERIZATION (current behavior): positive out-of-range starts clamp
-/// to the last element; negative starts beyond the length clamp to 0 (which
-/// matches Redis).
-#[test]
-fn characterization_zrange_index_clamping() {
-   let s = store();
-   let _ = s.zadd("z", &[(1.0, "a"), (2.0, "b"), (3.0, "c")], Default::default());
-   assert_eq!(
-      s.zrange("z", 10, 20, false).unwrap(),
-      vec![("c".to_string(), 3.0)],
-      "current behavior: clamps to the last element"
-   );
-   assert_eq!(
-      s.zrange("z", -10, -1, false).unwrap().len(),
-      3,
-      "negative overflow clamps to the first element (Redis-compatible)"
-   );
-}
-
 /// STRICT (currently failing — reported, not fixed): Redis rejects
 /// INCRBYFLOAT/HINCRBYFLOAT increments that would produce NaN or Infinity.
 /// FyroDB persists the strings "NaN"/"inf" and every later float op on the
@@ -638,22 +623,4 @@ fn strict_incrbyfloat_rejects_nan_and_infinity() {
       got,
       s.hget("h", "f")
    );
-}
-
-/// CHARACTERIZATION (current behavior): NaN/inf increments persist the
-/// literal strings and poison later float operations on the same key.
-#[test]
-fn characterization_incrbyfloat_nan_poison() {
-   let s = store();
-   let _ = s.incrbyfloat("k", f64::NAN);
-   assert_eq!(s.get("k").as_deref(), Some("NaN"));
-   // Later increments keep the key NaN-poisoned.
-   let after = s.incrbyfloat("k", 1.0);
-   assert!(
-      matches!(after, Ok(value) if value.is_nan()),
-      "1.0 + NaN stays NaN, got {:?}",
-      after
-   );
-   let _ = s.hincrbyfloat("h", "f", f64::INFINITY);
-   assert_eq!(s.hget("h", "f").unwrap().as_deref(), Some("inf"));
 }

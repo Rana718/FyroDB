@@ -11,7 +11,7 @@
 mod leak_common;
 
 use fyro_db::pubsub::{PubSub, SubSlot, WorkerNotifier};
-use leak_common::{assert_no_leak, assert_stable_across_cycles};
+use leak_common::assert_no_leak;
 use mio::{Poll, Token, Waker};
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ fn subscribe_unsubscribe_cycles_leak_nothing() {
    assert_no_leak(TOLERANCE, || {
       let pubsub = PubSub::new();
       for round in 0..64 {
-         let (notifier, slot) = make_sub(round % 4, round as usize);
+         let (notifier, slot) = make_sub(round % 4, round);
          let _ = &notifier; // notifier must outlive the slot; keep it until drop
          pubsub.subscribe(&format!("chan:{round}"), Arc::clone(&slot));
          assert_eq!(pubsub.publish(&format!("chan:{round}"), "hello"), 1);
@@ -84,7 +84,7 @@ fn pattern_subscriptions_leak_nothing() {
    assert_no_leak(TOLERANCE, || {
       let pubsub = PubSub::new();
       for round in 0..128 {
-         let (_n, slot) = make_sub(round % 4, round as usize);
+         let (_n, slot) = make_sub(round % 4, round);
          pubsub.psubscribe(&format!("pat:{}.*", round % 8), Arc::clone(&slot));
          pubsub.publish(&format!("pat:{}.news", round % 8), "msg");
          pubsub.punsubscribe(&format!("pat:{}.*", round % 8), &slot);
