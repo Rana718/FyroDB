@@ -230,7 +230,7 @@ impl<'a> Conn<'a> {
    }
 
    fn retained_write_capacity(&self) -> usize {
-      if self.parser.rbuf.capacity() <= RETAINED_WRITE_BUFFER {
+      if self.parser.rbuf.capacity() <= 32 * 1024 {
          RETAINED_WRITE_BUFFER * 2
       } else {
          RETAINED_WRITE_BUFFER

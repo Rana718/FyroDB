@@ -166,6 +166,7 @@ impl Default for RespParser {
 impl RespParser {
    /// Idle size of the read buffer, and the size it is reclaimed to.
    const IDLE_READ_BUFFER: usize = 32 * 1024;
+   const READ_SPARE_MIN: usize = 16 * 1024;
    const LARGE_READ: usize = 256 * 1024;
    const MAX_REUSED_READ_BUFFER: usize = 1280 * 1024;
 
@@ -186,7 +187,7 @@ impl RespParser {
 
    pub fn read_buf(&mut self) -> &mut [u8] {
       self.make_room();
-      if self.rbuf.len() - self.filled < 16 * 1024 {
+      if self.rbuf.len() - self.filled < Self::READ_SPARE_MIN {
          let grown = (self.rbuf.len() * 2).max(Self::IDLE_READ_BUFFER);
          self.rbuf.resize(grown, 0);
       }
@@ -201,14 +202,14 @@ impl RespParser {
          self.pos = 0;
          self.filled = 0;
          self.min_needed = 0;
-      } else if self.rbuf.capacity() - self.filled < 16 * 1024 && self.pos > 0 {
+      } else if self.rbuf.capacity() - self.filled < Self::READ_SPARE_MIN && self.pos > 0 {
          self.rbuf.copy_within(self.pos..self.filled, 0);
          self.min_needed = self.min_needed.saturating_sub(self.pos);
          self.filled -= self.pos;
          self.pos = 0;
       }
       let frame_fits = self.min_needed > self.filled && self.min_needed <= self.rbuf.capacity();
-      if self.rbuf.capacity() - self.filled < 16 * 1024 && !frame_fits {
+      if self.rbuf.capacity() - self.filled < Self::READ_SPARE_MIN && !frame_fits {
          self.rbuf.truncate(self.filled);
          let target = self.min_needed.min(Self::MAX_REUSED_READ_BUFFER);
          let grow = if self.filled >= Self::IDLE_READ_BUFFER {
@@ -1732,6 +1733,9 @@ impl RespParser {
    pub fn release_read_buffer(&mut self) {
       if self.pos == self.filled && self.partial.is_none() {
          self.parts_raw.clear();
+         if self.parts_raw.capacity() > 256 {
+            self.parts_raw.shrink_to(64);
+         }
          if self.filled != 0 {
             let large = self.filled > Self::LARGE_READ;
             let retained = if large && self.last_read_was_large {
@@ -1740,18 +1744,61 @@ impl RespParser {
                Self::IDLE_READ_BUFFER
             };
             self.last_read_was_large = large;
-            self.rbuf.truncate(Self::IDLE_READ_BUFFER);
-            if self.rbuf.capacity() > Self::LARGE_READ {
-               self.rbuf.shrink_to(retained);
+            let target = if self.rbuf.capacity() <= 128 * 1024 && retained < 64 * 1024 {
+               64 * 1024
+            } else {
+               retained
+            };
+            if self.rbuf.capacity() > target {
+               self.rbuf.clear();
+               self.rbuf.shrink_to(target);
+               self.rbuf.resize(Self::IDLE_READ_BUFFER.min(target), 0);
+            } else {
+               self.rbuf.truncate(Self::IDLE_READ_BUFFER);
             }
          }
          self.filled = 0;
          self.pos = 0;
          self.min_needed = 0;
       }
-      if self.wbuf.is_empty() && self.wbuf.capacity() > 1280 * 1024 {
-         self.wbuf.shrink_to(64 * 1024);
+      if self.wbuf.is_empty() && self.wbuf.capacity() > 48 * 1024 {
+         self.wbuf.shrink_to(18 * 1024);
       }
+   }
+
+   /// Reclaim idle buffer capacity when a connection sits quiet.
+   pub fn shrink_idle(&mut self) {
+      if self.pos == self.filled && self.partial.is_none() {
+         self.filled = 0;
+         self.pos = 0;
+         self.min_needed = 0;
+         self.parts_raw.clear();
+         if self.parts_raw.capacity() > 64 {
+            self.parts_raw.shrink_to(64);
+         }
+         if self.rbuf.capacity() > 8 * 1024 {
+            self.rbuf.clear();
+            self.rbuf.shrink_to(8 * 1024);
+         }
+      }
+      if self.wbuf.is_empty() && self.wbuf.capacity() > 8 * 1024 {
+         self.wbuf.shrink_to(8 * 1024);
+      }
+   }
+
+   /// Prepare parser buffers for reuse on a new connection.
+   pub fn take_reusable_buffers(&mut self) -> (Vec<u8>, Vec<u8>) {
+      let mut rbuf = std::mem::take(&mut self.rbuf);
+      rbuf.clear();
+      if rbuf.capacity() > Self::IDLE_READ_BUFFER {
+         rbuf.shrink_to(Self::IDLE_READ_BUFFER);
+      }
+      let mut wbuf = std::mem::take(&mut self.wbuf);
+      wbuf.clear();
+      if wbuf.capacity() > 18 * 1024 {
+         wbuf.shrink_to(18 * 1024);
+      }
+      (rbuf, wbuf)
    }
 
    #[inline(always)]
