@@ -26,7 +26,7 @@ pub enum Parked {
 
 pub struct Blocked {
    pub op: Box<dyn BlockingOp>,
-   pub keys: Vec<String>,
+   pub keys: Box<[String]>,
    pub deadline: Option<Instant>,
 }
 
@@ -67,6 +67,9 @@ pub fn take_expired(now: Instant, out: &mut Vec<(usize, u64)>) {
          t.pop();
          out.push((token, uid));
       }
+      if t.is_empty() && t.capacity() > 128 {
+         t.shrink_to(64);
+      }
    });
 }
 
@@ -76,6 +79,9 @@ pub fn take_expired_into(out: &mut Vec<(usize, u64)>) {
    TIMERS.with(|t| {
       let mut t = t.borrow_mut();
       let Some(Reverse((d, ..))) = t.peek() else {
+         if t.capacity() > 128 {
+            t.shrink_to(64);
+         }
          return;
       };
       let now = Instant::now();
@@ -88,6 +94,9 @@ pub fn take_expired_into(out: &mut Vec<(usize, u64)>) {
          }
          t.pop();
          out.push((token, uid));
+      }
+      if t.is_empty() && t.capacity() > 128 {
+         t.shrink_to(64);
       }
    });
 }
@@ -187,7 +196,11 @@ impl<'a> Conn<'a> {
       if let Some(d) = deadline {
          TIMERS.with(|t| t.borrow_mut().push(Reverse((d, self.token, self.uid))));
       }
-      self.park = Some(Parked::Blocking(Box::new(Blocked { op, keys, deadline })));
+      self.park = Some(Parked::Blocking(Box::new(Blocked {
+         op,
+         keys: keys.into_boxed_slice(),
+         deadline,
+      })));
    }
 
    /// Apply a completion delivered to this worker. Returns false when the

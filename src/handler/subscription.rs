@@ -27,17 +27,12 @@ pub fn handle_subscribe(conn: &mut Conn<'_>, parts: &[&str]) {
 
 pub fn handle_unsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
    let pubsub = conn.pubsub;
-   let ConnMode::Subscribed {
-      slot,
-      channels,
-      patterns,
-   } = &mut conn.mode
-   else {
+   let ConnMode::Subscribed { slot, channels } = &mut conn.mode else {
       encode_sub_reply("unsubscribe", "", 0, &mut conn.parser.wbuf);
       return;
    };
 
-   let mut remaining = channels.len() + patterns.len();
+   let mut remaining = channels.keys.len() + channels.patterns.len();
    let mut unsubscribe_one = |ch: &str, removed: bool| {
       if removed {
          pubsub.unsubscribe(ch, &*slot);
@@ -58,11 +53,11 @@ pub fn handle_unsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
       }
    } else {
       for &ch in &parts[1..] {
-         unsubscribe_one(ch, channels.remove(ch));
+         unsubscribe_one(ch, channels.keys.remove(ch));
       }
    }
 
-   if channels.is_empty() && patterns.is_empty() {
+   if channels.keys.is_empty() && channels.patterns.is_empty() {
       conn.mode = channels
          .transaction
          .take()
@@ -93,17 +88,12 @@ pub fn handle_psubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
 
 pub fn handle_punsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
    let pubsub = conn.pubsub;
-   let ConnMode::Subscribed {
-      slot,
-      channels,
-      patterns,
-   } = &mut conn.mode
-   else {
+   let ConnMode::Subscribed { slot, channels } = &mut conn.mode else {
       encode_sub_reply("punsubscribe", "", 0, &mut conn.parser.wbuf);
       return;
    };
 
-   let mut remaining = channels.len() + patterns.len();
+   let mut remaining = channels.keys.len() + channels.patterns.len();
    let mut punsubscribe_one = |pat: &str, removed: bool| {
       if removed {
          pubsub.punsubscribe(pat, &*slot);
@@ -113,7 +103,7 @@ pub fn handle_punsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
    };
 
    if parts.len() <= 1 {
-      let targets = std::mem::take(patterns);
+      let targets = std::mem::take(&mut channels.patterns);
 
       if targets.is_empty() {
          punsubscribe_one("", false);
@@ -124,11 +114,11 @@ pub fn handle_punsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
       }
    } else {
       for &pat in &parts[1..] {
-         punsubscribe_one(pat, patterns.remove(pat));
+         punsubscribe_one(pat, channels.patterns.remove(pat));
       }
    }
 
-   if channels.is_empty() && patterns.is_empty() {
+   if channels.keys.is_empty() && channels.patterns.is_empty() {
       conn.mode = channels
          .transaction
          .take()
@@ -139,14 +129,10 @@ pub fn handle_punsubscribe(conn: &mut Conn<'_>, parts: &[&str]) {
 pub fn do_full_unsubscribe(conn: &mut Conn<'_>) {
    let pubsub = conn.pubsub;
    let (slot, channels, patterns) = match &mut conn.mode {
-      ConnMode::Subscribed {
-         slot,
-         channels,
-         patterns,
-      } => (
+      ConnMode::Subscribed { slot, channels } => (
          Arc::clone(&*slot),
          std::mem::take(&mut channels.keys),
-         std::mem::take(patterns),
+         std::mem::take(&mut channels.patterns),
       ),
       ConnMode::Normal | ConnMode::Transaction(_) => return,
    };
@@ -172,9 +158,9 @@ pub fn ensure_slot(conn: &mut Conn<'_>) -> Arc<SubSlot> {
          slot,
          channels: Box::new(super::conn::Channels {
             keys: HashSet::new(),
+            patterns: HashSet::new(),
             transaction,
          }),
-         patterns: HashSet::new(),
       };
    }
    match &conn.mode {
@@ -186,11 +172,8 @@ pub fn ensure_slot(conn: &mut Conn<'_>) -> Arc<SubSlot> {
 fn sub_sets_mut<'c>(
    conn: &'c mut Conn<'_>,
 ) -> (&'c mut HashSet<Arc<str>>, &'c mut HashSet<Arc<str>>) {
-   let ConnMode::Subscribed {
-      channels, patterns, ..
-   } = &mut conn.mode
-   else {
+   let ConnMode::Subscribed { channels, .. } = &mut conn.mode else {
       unreachable!()
    };
-   (channels, patterns)
+   (&mut channels.keys, &mut channels.patterns)
 }

@@ -8,7 +8,7 @@ pub struct RespParser {
    pub parts_raw: Vec<RawSlice>,
    /// Progress through multi-read commands with offsets relative to command start,
    /// surviving buffer compaction.
-   partial: Option<Partial>,
+   partial: Option<Box<Partial>>,
    /// Set when the last parse consumed an empty inline line (Redis skips
    /// bare CRLF lines instead of erroring).
    inline_skipped: bool,
@@ -1688,7 +1688,7 @@ impl RespParser {
       }
       parts.push((resume_at - start, usize::MAX));
       self.parts_raw.clear();
-      self.partial = Some(Partial { count, next, parts });
+      self.partial = Some(Box::new(Partial { count, next, parts }));
    }
 
    /// Continue a large command from its saved element index. `self.pos`
