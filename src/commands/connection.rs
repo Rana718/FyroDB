@@ -169,6 +169,35 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
+fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
+   if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
+      return vec![parsed];
+   }
+   use std::net::ToSocketAddrs;
+   address
+      .to_socket_addrs()
+      .map(|iter| iter.collect())
+      .unwrap_or_default()
+}
+
+fn socket_addrs_match(
+   target: std::net::SocketAddr,
+   existing: std::net::SocketAddr,
+   existing_is_listener: bool,
+) -> bool {
+   if target == existing {
+      return true;
+   }
+   if existing_is_listener && target.port() == existing.port() {
+      match existing.ip() {
+         std::net::IpAddr::V4(ip) if ip.is_unspecified() => return target.is_ipv4(),
+         std::net::IpAddr::V6(ip) if ip.is_unspecified() => return true,
+         _ => {}
+      }
+   }
+   false
+}
+
 pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let cluster = &store.cluster;
    if !cluster.enabled {
@@ -309,12 +338,36 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       let cluster_address = format_addr(cluster_port);
       let new_id = address.clone();
 
-      let topology = store.cluster_topology_arc();
-      if let Some(existing) = topology
-         .nodes
-         .iter()
-         .find(|n| n.id == new_id || n.cluster_address == cluster_address)
+      if new_id == cluster.local_id {
+         return resp::write_ok(out);
+      }
+
+      let target_cluster_addrs = resolve_socket_addrs(&cluster_address);
+      if !target_cluster_addrs.is_empty()
+         && resolve_socket_addrs(&cluster.listen_address)
+            .into_iter()
+            .any(|listen_addr| {
+               target_cluster_addrs
+                  .iter()
+                  .any(|&target_addr| socket_addrs_match(target_addr, listen_addr, true))
+            })
       {
+         return resp::write_ok(out);
+      }
+
+      let topology = store.cluster_topology_arc();
+      if let Some(existing) = topology.nodes.iter().find(|n| {
+         n.id == new_id
+            || n.cluster_address == cluster_address
+            || (!target_cluster_addrs.is_empty()
+               && resolve_socket_addrs(&n.cluster_address)
+                  .into_iter()
+                  .any(|existing_addr| {
+                     target_cluster_addrs
+                        .iter()
+                        .any(|&target_addr| socket_addrs_match(target_addr, existing_addr, false))
+                  }))
+      }) {
          if existing.id != cluster.local_id {
             store.wake_cluster_peer(&existing.id);
          }
@@ -332,7 +385,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       };
       if store.cluster_state_ref().meet_node(new_node).is_some() {
          store.persist_cluster_topology();
-         store.meet_cluster_peer(&new_id);
+         store.sync_cluster_peers();
       }
       return resp::write_ok(out);
    }
@@ -591,11 +644,12 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("SAVECONFIG") {
-      let topology = store.cluster_topology();
-      match crate::cluster::save_nodes_conf(
+      let (topology, pending_meets) = store.cluster_state_ref().topology_and_pending_meets();
+      match crate::cluster::save_nodes_conf_with_pending(
          &cluster.nodes_config_file,
          &topology,
          &cluster.local_id,
+         &pending_meets,
       ) {
          Ok(()) => return resp::write_ok(out),
          Err(e) => return resp::write_err(out, &format!("save failed: {e}")),

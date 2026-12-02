@@ -94,12 +94,6 @@ impl Store {
       }
    }
 
-   pub fn meet_cluster_peer(&self, node_id: &str) {
-      if let Some(manager) = self.peer_manager.get() {
-         manager.mark_meet_peer(node_id);
-      }
-   }
-
    pub fn wake_cluster_peer(&self, node_id: &str) {
       if let Some(manager) = self.peer_manager.get() {
          manager.wake_peer(node_id);
@@ -277,12 +271,13 @@ impl Store {
    /// `install_cluster_topology` would reject them as "not newer" and they
    /// were never written to nodes.conf or the epoch metadata.
    pub fn persist_cluster_topology(&self) {
-      let topology = self.cluster_state.topology_arc();
+      let (topology, pending_meets) = self.cluster_state.topology_and_pending_meets();
       let _ = self.persist_cluster_metadata();
-      let _ = crate::cluster::save_nodes_conf(
+      let _ = crate::cluster::save_nodes_conf_with_pending(
          &self.cluster.nodes_config_file,
          &topology,
          &self.cluster.local_id,
+         &pending_meets,
       );
    }
 

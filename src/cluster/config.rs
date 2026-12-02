@@ -188,8 +188,18 @@ fn default_node_id() -> String {
 /// Redis-style lines: `<id> <addr>@<caddr> <flags> <master> <epoch>
 /// connected <slots...>`; None if missing or unparseable.
 pub fn load_nodes_conf(path: &str, local_id: &str) -> Option<Topology> {
+   load_nodes_conf_with_pending(path, local_id).map(|(topology, _)| topology)
+}
+
+/// Loads `nodes.conf` along with the set of provisional `handshake` peers
+/// awaiting their initial `CLUSTER MEET` ID discovery.
+pub fn load_nodes_conf_with_pending(
+   path: &str,
+   local_id: &str,
+) -> Option<(Topology, std::collections::HashSet<String>)> {
    let content = std::fs::read_to_string(path).ok()?;
    let mut nodes = Vec::new();
+   let mut pending_meets = std::collections::HashSet::new();
    let mut epoch = 1u64;
    for line in content.lines() {
       let line = line.trim();
@@ -211,6 +221,9 @@ pub fn load_nodes_conf(path: &str, local_id: &str) -> Option<Topology> {
          .map(|(a, b)| (a.to_owned(), b.to_owned()))
          .unwrap_or_else(|| (addrs.to_owned(), addrs.to_owned()));
       let is_replica = flags.contains("slave") || flags.contains("replica");
+      if id != local_id && flags.split(',').any(|flag| flag == "handshake") {
+         pending_meets.insert(id.to_owned());
+      }
       let replica_of = if is_replica && master_field != "-" {
          Some(master_field.to_owned())
       } else {
@@ -252,25 +265,39 @@ pub fn load_nodes_conf(path: &str, local_id: &str) -> Option<Topology> {
    if nodes.is_empty() || !nodes.iter().any(|n| n.id == local_id) {
       return None;
    }
-   Some(Topology::new(epoch, nodes))
+   Some((Topology::new(epoch, nodes), pending_meets))
 }
 
 /// Save topology to nodes.conf in Redis-compatible format.
 pub fn save_nodes_conf(path: &str, topology: &Topology, local_id: &str) -> std::io::Result<()> {
+   save_nodes_conf_with_pending(path, topology, local_id, &std::collections::HashSet::new())
+}
+
+/// Save topology to nodes.conf, preserving the `handshake` flag on provisional
+/// `CLUSTER MEET` peers so custom-ID discovery survives restarts.
+pub fn save_nodes_conf_with_pending(
+   path: &str,
+   topology: &Topology,
+   local_id: &str,
+   pending_meets: &std::collections::HashSet<String>,
+) -> std::io::Result<()> {
    use std::fmt::Write as FmtWrite;
    let mut content = String::new();
    for node in &topology.nodes {
-      let flags = if node.id == local_id {
+      let mut flags = if node.id == local_id {
          if node.role == NodeRole::Replica {
-            "myself,slave"
+            "myself,slave".to_owned()
          } else {
-            "myself,master"
+            "myself,master".to_owned()
          }
       } else if node.role == NodeRole::Replica {
-         "slave"
+         "slave".to_owned()
       } else {
-         "master"
+         "master".to_owned()
       };
+      if node.id != local_id && pending_meets.contains(&node.id) {
+         flags.push_str(",handshake");
+      }
       let master = node.replica_of.as_deref().unwrap_or("-");
       let slots: Vec<String> = node
          .slots
@@ -336,6 +363,43 @@ mod tests {
       let loaded = load_nodes_conf(path, "node-a").unwrap();
       assert_eq!(loaded.nodes.len(), 2);
       assert!(loaded.is_complete());
+      let _ = std::fs::remove_file(path);
+   }
+
+   #[test]
+   fn nodes_conf_round_trips_pending_handshake_flag() {
+      let topology = Topology::new(
+         2,
+         vec![
+            NodeInfo {
+               id: "joiner".into(),
+               address: "127.0.0.1:8000".into(),
+               cluster_address: "127.0.0.1:18000".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            },
+            NodeInfo {
+               id: "127.0.0.1:8001".into(),
+               address: "127.0.0.1:8001".into(),
+               cluster_address: "127.0.0.1:18001".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 2,
+               slots: vec![],
+            },
+         ],
+      );
+      let mut pending = std::collections::HashSet::new();
+      pending.insert("127.0.0.1:8001".to_owned());
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-test-handshake-{}.conf", std::process::id()));
+      let path_str = path.to_str().unwrap();
+      save_nodes_conf_with_pending(path_str, &topology, "joiner", &pending).unwrap();
+      let (loaded, loaded_pending) = load_nodes_conf_with_pending(path_str, "joiner").unwrap();
+      assert_eq!(loaded.nodes.len(), 2);
+      assert_eq!(loaded_pending, pending);
       let _ = std::fs::remove_file(path);
    }
 

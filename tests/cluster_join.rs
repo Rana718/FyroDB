@@ -31,7 +31,19 @@ struct ClusterNode {
    child: Child,
    client_port: u16,
    bus_port: u16,
-   _dir: TempDir,
+   dir: TempDir,
+}
+
+impl ClusterNode {
+   fn stop(mut self) -> (TempDir, u16, u16) {
+      let _ = self.child.kill();
+      let _ = self.child.wait();
+      let dir = std::mem::replace(&mut self.dir, TempDir(PathBuf::new()));
+      let client_port = self.client_port;
+      let bus_port = self.bus_port;
+      std::mem::forget(self);
+      (dir, client_port, bus_port)
+   }
 }
 
 impl Drop for ClusterNode {
@@ -53,6 +65,10 @@ fn start_node(node_id: Option<&str>) -> ClusterNode {
    let dir = TempDir::new("fyro-cluster-join");
    let client_port = free_port();
    let bus_port = free_port();
+   start_node_in(dir, client_port, bus_port, node_id)
+}
+
+fn start_node_in(dir: TempDir, client_port: u16, bus_port: u16, node_id: Option<&str>) -> ClusterNode {
    let id = node_id
       .map(str::to_owned)
       .unwrap_or_else(|| format!("127.0.0.1:{client_port}"));
@@ -100,7 +116,7 @@ fn start_node(node_id: Option<&str>) -> ClusterNode {
       child,
       client_port,
       bus_port,
-      _dir: dir,
+      dir,
    }
 }
 
@@ -368,4 +384,124 @@ fn three_nodes_gossip_mesh_via_cluster_meet() {
       client_b.cluster_nodes(),
       client_c.cluster_nodes()
    );
+}
+
+#[test]
+fn cluster_meet_down_custom_id_seed_survives_joiner_restart() {
+   let joiner = start_node(Some("joiner-node"));
+   let seed_client_port = free_port();
+   let seed_bus_port = free_port();
+   let provisional_id = format!("127.0.0.1:{seed_client_port}");
+
+   {
+      let mut join_client = Client::connect(joiner.client_port);
+      let sp = seed_client_port.to_string();
+      let sb = seed_bus_port.to_string();
+      assert_eq!(
+         join_client.call(&["CLUSTER", "MEET", "127.0.0.1", &sp, &sb]),
+         RespValue::Simple("OK".into())
+      );
+      let nodes = join_client.cluster_nodes();
+      assert!(has_node(&nodes, &provisional_id), "expected pending node:\n{nodes}");
+   }
+
+   let nodes_conf = std::fs::read_to_string(joiner.dir.0.join("nodes.conf")).unwrap();
+   assert!(
+      nodes_conf.contains("handshake"),
+      "pending MEET must persist handshake flag in nodes.conf:\n{nodes_conf}"
+   );
+
+   let (dir, join_cport, join_bport) = joiner.stop();
+   let _joiner = start_node_in(dir, join_cport, join_bport, Some("joiner-node"));
+   let mut join_client = Client::connect(join_cport);
+
+   let seed_dir = TempDir::new("fyro-cluster-seed");
+   let _seed = start_node_in(seed_dir, seed_client_port, seed_bus_port, Some("seed-primary"));
+   let mut seed_client = Client::connect(seed_client_port);
+   assert_eq!(
+      seed_client.call(&["CLUSTER", "ADDSLOTSRANGE", "0", "8191"]),
+      RespValue::Simple("OK".into())
+   );
+
+   let deadline = Instant::now() + Duration::from_secs(6);
+   let mut converged = false;
+   while Instant::now() < deadline {
+      let seed_nodes = seed_client.cluster_nodes();
+      let join_nodes = join_client.cluster_nodes();
+      if has_peer_with_state(&seed_nodes, "joiner-node", "connected")
+         && has_peer_with_state(&join_nodes, "seed-primary", "connected")
+      {
+         converged = true;
+         break;
+      }
+      std::thread::sleep(Duration::from_millis(50));
+   }
+   assert!(
+      converged,
+      "restarted joiner did not discover custom-ID seed:\nseed:\n{}\njoiner:\n{}",
+      seed_client.cluster_nodes(),
+      join_client.cluster_nodes()
+   );
+   assert_eq!(
+      seed_client.call(&["CLUSTER", "SLOTS"]),
+      join_client.call(&["CLUSTER", "SLOTS"])
+   );
+}
+
+#[test]
+fn cluster_meet_to_self_via_localhost_alias_does_not_add_phantom_peer() {
+   let node = start_node(Some("self-node"));
+   let mut client = Client::connect(node.client_port);
+   let cport = node.client_port.to_string();
+   let bport = node.bus_port.to_string();
+
+   assert_eq!(
+      client.call(&["CLUSTER", "MEET", "localhost", &cport, &bport]),
+      RespValue::Simple("OK".into())
+   );
+   std::thread::sleep(Duration::from_millis(200));
+
+   let nodes = client.cluster_nodes();
+   assert_eq!(
+      nodes.lines().count(),
+      1,
+      "aliased self-MEET must not create a phantom peer:\n{nodes}"
+   );
+   assert!(has_node(&nodes, "self-node"));
+   if let RespValue::Bulk(info) = client.call(&["CLUSTER", "INFO"]) {
+      assert!(
+         info.contains("cluster_known_nodes:1\r\n"),
+         "expected cluster_known_nodes:1, got:\n{info}"
+      );
+   } else {
+      panic!("unexpected CLUSTER INFO reply");
+   }
+}
+
+#[test]
+fn cluster_meet_then_forget_does_not_leave_or_resurrect_peer() {
+   let node = start_node(Some("solo-forget"));
+   let mut client = Client::connect(node.client_port);
+
+   for _ in 0..10 {
+      let dead_c = free_port();
+      let dead_b = free_port();
+      let dead_id = format!("127.0.0.1:{dead_c}");
+      let cs = dead_c.to_string();
+      let bs = dead_b.to_string();
+      assert_eq!(
+         client.call(&["CLUSTER", "MEET", "127.0.0.1", &cs, &bs]),
+         RespValue::Simple("OK".into())
+      );
+      assert_eq!(
+         client.call(&["CLUSTER", "FORGET", &dead_id]),
+         RespValue::Simple("OK".into())
+      );
+      let nodes = client.cluster_nodes();
+      assert!(
+         !has_node(&nodes, &dead_id),
+         "forgotten peer remained in CLUSTER NODES:\n{nodes}"
+      );
+   }
+   assert_eq!(client.cluster_nodes().lines().count(), 1);
 }

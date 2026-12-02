@@ -108,6 +108,20 @@ impl Store {
       let replication_log_capacity = cluster.replication_log_capacity;
       let initial_topology = cluster.topology.clone();
       let failure_quorum = cluster.failure_quorum;
+      let cluster_state = crate::cluster::ClusterState::with_topology(
+         failure_quorum,
+         std::time::Duration::from_secs(30),
+         initial_topology,
+      );
+      if cluster.enabled
+         && !cluster.nodes_config_file.is_empty()
+         && let Some((_, pending_meets)) = crate::cluster::load_nodes_conf_with_pending(
+            &cluster.nodes_config_file,
+            &cluster.local_id,
+         )
+      {
+         cluster_state.seed_pending_meets(&pending_meets);
+      }
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.
@@ -133,11 +147,7 @@ impl Store {
          replica_meta_path: ArcSwapOption::const_empty(),
          replica_identity: ArcSwapOption::const_empty(),
          cluster_meta_path: ArcSwapOption::const_empty(),
-         cluster_state: crate::cluster::ClusterState::with_topology(
-            failure_quorum,
-            std::time::Duration::from_secs(30),
-            initial_topology,
-         ),
+         cluster_state,
          replica_installing: std::sync::atomic::AtomicBool::new(false),
          search,
          cluster_write_fence: WriteFence::new(workers),

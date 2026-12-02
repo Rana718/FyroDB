@@ -139,9 +139,6 @@ fn handle_peer(
    if !auth_matches(ctx.auth_token, received_token) {
       return;
    }
-   if remote_id == ctx.local_id {
-      return;
-   }
    let response = Frame {
       message_type: MessageType::Hello,
       flags: 0,
@@ -151,7 +148,7 @@ fn handle_peer(
       epoch: state.epoch(),
       payload: ctx.local_id.as_bytes().to_vec(),
    };
-   if peer.send(&response).is_err() {
+   if peer.send(&response).is_err() || remote_id == ctx.local_id {
       return;
    }
    let Ok(payload) = encode_topology(topology) else {
