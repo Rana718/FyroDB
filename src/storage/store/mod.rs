@@ -115,12 +115,15 @@ impl Store {
       );
       if cluster.enabled
          && !cluster.nodes_config_file.is_empty()
-         && let Some((_, pending_meets)) = crate::cluster::load_nodes_conf_with_pending(
+         && let Some(loaded) = crate::cluster::load_nodes_conf_state(
             &cluster.nodes_config_file,
             &cluster.local_id,
          )
       {
-         cluster_state.seed_pending_meets(&pending_meets);
+         cluster_state.restore_persisted_state(
+            &loaded.pending_meets,
+            &loaded.forgotten_tombstones,
+         );
       }
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();

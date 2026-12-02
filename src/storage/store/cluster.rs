@@ -272,36 +272,37 @@ impl Store {
    /// were never written to nodes.conf or the epoch metadata.
    pub fn persist_cluster_topology(&self) {
       let meta_path = self.cluster_meta_path.load_full();
-      self.cluster_state.with_persist_snapshot(|topology, pending_meets| {
-         if let Some(path) = meta_path.as_deref() {
-            let _ = crate::storage::rdb::save_cluster_metadata(
-               path,
-               &self.cluster.local_id,
-               topology.epoch,
-            );
-         }
-         if !self.cluster.nodes_config_file.is_empty() {
-            let _ = crate::cluster::save_nodes_conf_with_pending(
-               &self.cluster.nodes_config_file,
-               topology,
-               &self.cluster.local_id,
-               pending_meets,
-            );
-         }
-      });
+      let _ = self.cluster_state.persist_with_extra(
+         &self.cluster.nodes_config_file,
+         &self.cluster.local_id,
+         |topology| {
+            if let Some(path) = meta_path.as_deref() {
+               let _ = crate::storage::rdb::save_cluster_metadata(
+                  path,
+                  &self.cluster.local_id,
+                  topology.epoch,
+               );
+            }
+            Ok(())
+         },
+      );
    }
 
    fn persist_cluster_metadata(&self) -> std::io::Result<()> {
       let Some(path) = self.cluster_meta_path.load_full() else {
          return Ok(());
       };
-      self.cluster_state.with_persist_snapshot(|topology, _| {
-         crate::storage::rdb::save_cluster_metadata(
-            &path,
-            &self.cluster.local_id,
-            topology.epoch,
-         )
-      })
+      self.cluster_state.persist_with_extra(
+         "",
+         &self.cluster.local_id,
+         |topology| {
+            crate::storage::rdb::save_cluster_metadata(
+               &path,
+               &self.cluster.local_id,
+               topology.epoch,
+            )
+         },
+      )
    }
 
    /// Apply an already-ordered primary mutation without appending it to the
