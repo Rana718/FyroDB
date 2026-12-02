@@ -1801,4 +1801,118 @@ mod tests {
       assert_eq!(manager.peer_count(), 0);
       assert_eq!(manager.pending_meet_count(), 0);
    }
+
+   #[test]
+   fn inflight_meet_of_seed_b_does_not_reinstall_forgotten_node_a() {
+      use crate::cluster::server::stable_id;
+      use std::net::TcpListener;
+      use std::sync::mpsc;
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let seed_b_bus = listener.local_addr().unwrap();
+      let (hello_seen_tx, hello_seen_rx) = mpsc::channel();
+      let (release_tx, release_rx) = mpsc::channel();
+
+      let node_a = NodeInfo {
+         id: "node-a".into(),
+         address: "127.0.0.1:8001".into(),
+         cluster_address: "127.0.0.1:18001".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 2,
+         slots: vec![SlotRange::new(Slot(0), Slot(4095)).unwrap()],
+      };
+      let node_a_for_server = node_a.clone();
+
+      let server = thread::spawn(move || {
+         let (stream, _) = listener.accept().unwrap();
+         let mut peer = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
+         let hello = peer.receive().unwrap();
+         hello_seen_tx.send(()).unwrap();
+         release_rx.recv().unwrap();
+
+         peer
+            .send(&Frame {
+               message_type: MessageType::Hello,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 4,
+               payload: b"seed-b".to_vec(),
+            })
+            .unwrap();
+         let seed_b_topo = Topology::new(
+            4,
+            vec![
+               NodeInfo {
+                  id: "seed-b".into(),
+                  address: format!("127.0.0.1:{}", seed_b_bus.port().saturating_sub(10000)),
+                  cluster_address: seed_b_bus.to_string(),
+                  role: NodeRole::Primary,
+                  replica_of: None,
+                  epoch: 4,
+                  slots: vec![SlotRange::new(Slot(4096), Slot(8191)).unwrap()],
+               },
+               node_a_for_server,
+            ],
+         );
+         let payload = super::super::encode_topology(&seed_b_topo).unwrap();
+         let _ = peer.send(&Frame {
+            message_type: MessageType::Topology,
+            flags: 0,
+            request_id: hello.request_id,
+            source_id: stable_id("seed-b"),
+            target_id: hello.source_id,
+            epoch: 4,
+            payload,
+         });
+         thread::sleep(Duration::from_millis(150));
+      });
+
+      let mut cfg = config();
+      cfg.topology = Topology::new(2, vec![cfg.topology.nodes[0].clone(), node_a]);
+      cfg.heartbeat_interval = Duration::from_millis(50);
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), cfg.topology.clone());
+      let manager = start_peer_manager(&cfg, state.clone());
+
+      let prov_b = "127.0.0.1:9002";
+      assert!(
+         state
+            .meet_node(NodeInfo {
+               id: prov_b.into(),
+               address: prov_b.into(),
+               cluster_address: seed_b_bus.to_string(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .is_some()
+      );
+      manager.sync_peers();
+
+      hello_seen_rx
+         .recv_timeout(Duration::from_secs(3))
+         .expect("worker must reach seed B handshake");
+
+      assert!(state.forget_node("node-a").is_some());
+      manager.sync_peers();
+      release_tx.send(()).unwrap();
+      server.join().unwrap();
+
+      let deadline = Instant::now() + Duration::from_secs(3);
+      while Instant::now() < deadline && !state.topology().nodes.iter().any(|n| n.id == "seed-b") {
+         thread::sleep(Duration::from_millis(20));
+      }
+      let topo = state.topology();
+      assert!(
+         topo.nodes.iter().any(|n| n.id == "seed-b"),
+         "seed-b must complete handshake: {topo:?}"
+      );
+      assert!(
+         !topo.nodes.iter().any(|n| n.id == "node-a"),
+         "forgotten node-a was reinstalled by seed B handshake: {topo:?}"
+      );
+   }
 }
