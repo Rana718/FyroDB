@@ -97,5 +97,5 @@ LCS key1 key2 LEN          # length only
 ## Compatibility Notes
 
 - **Unsupported `SET` options**: `KEEPTTL`, `EXAT`, and `PXAT` are not supported on `SET` (syntax error).
-- **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, `GETRANGE` / `SUBSTR` return an empty string `""`, and `INCR` returns `ERR WRONGTYPE`.
+- **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `GETRANGE`, `SUBSTR`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, and `INCR` returns `ERR WRONGTYPE`.
 - **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Binary keys work for `SET`, and binary values work for strings.
