@@ -3,7 +3,7 @@
 //!
 //! Shard table rebuilds and removed entries are *retired*, not freed
 //! immediately — `force_collect_quiescent()` must reclaim every retired box.
-//! These tests grow maps, delete everything, compact, and verify the exact
+//! These tests grow maps, delete everything, compact, and verify the tracked
 //! allocation counter returns to baseline. Also includes a positive control
 //! proving the harness would flag a genuine leak.
 
@@ -21,7 +21,7 @@ fn harness_flags_intentional_leaks() {
    // delta exceeds any sane tolerance. If this fails, the harness is broken
    // (counter not tracking) and every other leak test here is meaningless.
    let leaked = measure(|| intentional_leak(1024 * 1024));
-   // Other threads may hold small buffered allocator deltas; 512 KiB proves the 1 MiB leak is detected.
+   // Concurrent threads may cause minor allocator churn; 512 KiB proves the 1 MiB leak is detected.
    assert!(
       leaked >= 512 * 1024,
       "harness failed to detect a deliberate 1 MiB leak (measured {leaked})"

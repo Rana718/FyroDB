@@ -1,6 +1,6 @@
 //! Integration leak test: mixed Store workloads across every value type —
 //! string/hash/list/zset/set/stream/json, TTL expiry churn, compaction —
-//! must return the exact allocation counter to baseline after drain.
+//! must return the tracked allocation counter to baseline after drain.
 
 #[path = "leak_common.rs"]
 mod leak_common;

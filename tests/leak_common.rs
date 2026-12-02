@@ -4,8 +4,10 @@
 //! Leak-check idiom used across the suite:
 //!
 //! 1. Drain once so pre-existing EBR garbage / allocator churn is flushed.
-//! 2. Snapshot `rust_zmalloc::used_memory()` — an exact striped counter of
-//!    live *requested* bytes (not RSS), so assertions are deterministic.
+//! 2. Snapshot `rust_zmalloc::used_memory()` — a per-thread-slot counter of
+//!    tracked live bytes (requested heap bytes plus page-rounded `mmap`
+//!    allocations, not RSS); exact when synchronized/quiescent, approximate
+//!    under concurrent churn.
 //! 3. Run the stress ops.
 //! 4. Drain again: `customhash::force_collect_quiescent()` retires all EBR
 //!    garbage (shard tables, entry boxes) and `rust_zmalloc::purge()` asks
@@ -14,10 +16,11 @@
 //!    `src/main.rs` runs every 100 ticks.
 //! 5. Assert the delta is within tolerance.
 //!
-//! Note on thread-local delta buffering: `used_memory()` stripes include
-//! thread-local buffers flushed every 256 KiB. On a single test thread the
-//! deltas are flushed by the drain rounds, so small (<= tolerance) slack is
-//! expected but multi-KiB growth is not.
+//! Note on per-thread slot accounting: `used_memory()` sums `EXITED_TOTAL` and
+//! every `ThreadSlot` without a global snapshot lock. Each tracked alloc/dealloc
+//! updates its thread-local slot immediately (there is no deferred thread-local
+//! delta buffering); small (<= tolerance) slack absorbs async EBR/pool teardown
+//! and minor concurrent churn, while multi-KiB growth indicates a leak.
 
 /// Install the tracked allocator in every leak test binary. The library
 /// itself only wires `Zmalloc` as the global allocator in `src/main.rs`;
@@ -65,7 +68,8 @@ pub fn drain() {
    rust_zmalloc::purge();
 }
 
-/// Exact live allocated bytes (requested, like Redis `zmalloc_used_memory`).
+/// Tracked live bytes (requested heap bytes plus page-rounded `mmap` allocations;
+/// exact when synchronized/quiescent, approximate under concurrent activity).
 pub fn used() -> usize {
    rust_zmalloc::used_memory()
 }
