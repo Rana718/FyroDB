@@ -84,13 +84,13 @@ pub enum ConnMode {
    Subscribed {
       slot: Arc<SubSlot>,
       channels: Box<Channels>,
-      patterns: HashSet<Arc<str>>,
    },
 }
 
 #[derive(Default)]
 pub struct Channels {
    pub(crate) keys: HashSet<Arc<str>>,
+   pub(crate) patterns: HashSet<Arc<str>>,
    pub(crate) transaction: Option<Box<transaction::Transaction>>,
 }
 

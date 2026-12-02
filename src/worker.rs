@@ -73,7 +73,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    let mut listener = make_listener(port, bind, worker_index);
 
    let mut poll = Poll::new().unwrap();
-   let mut events = Events::with_capacity(1024);
+   let mut events = Events::with_capacity(256);
 
    poll
       .registry()
@@ -170,6 +170,17 @@ fn worker_loop<const BATCH_SEND: bool>(
          for conn in conns.iter_mut().flatten() {
             conn.parser.shrink_idle();
          }
+         shrink_worker_arenas(
+            &mut conns,
+            &mut free,
+            &mut next_token,
+            &mut dirty,
+            &mut sub_dirty,
+            &mut fanout_scratch,
+            &mut fanout_seen,
+            &mut completions,
+            &mut expired,
+         );
          rust_zmalloc::purge();
       }
       if busy_window.is_some() && !events.is_empty() {
@@ -465,14 +476,8 @@ fn worker_loop<const BATCH_SEND: bool>(
          }
       }
 
-      if free.len() > conns.len() / 2 && conns.len() > 1024 {
-         while conns.last().is_some_and(|s| s.is_none()) {
-            conns.pop();
-         }
-         free.retain(|&id| id < conns.len());
-         // Token 0 is the listener's.
-         next_token = conns.len().max(1);
-         conns.shrink_to_fit();
+      if free.len() > conns.len() / 2 && conns.len() > 64 {
+         trim_conn_arena(&mut conns, &mut free, &mut next_token);
       }
    }
 }
@@ -556,16 +561,11 @@ fn deliver_fanout(
             let Some(Some(conn)) = conns.get_mut(token) else {
                continue;
             };
-            let ConnMode::Subscribed {
-               slot,
-               channels,
-               patterns,
-            } = &conn.mode
-            else {
+            let ConnMode::Subscribed { slot, channels } = &conn.mode else {
                continue;
             };
             if !(if first.is_pattern() {
-               patterns.contains(first.channel.as_ref())
+               channels.patterns.contains(first.channel.as_ref())
             } else {
                channels.contains(first.channel.as_ref())
             }) {
@@ -618,16 +618,11 @@ fn deliver_fanout(
                let Some(Some(conn)) = conns.get_mut(token) else {
                   continue;
                };
-               let ConnMode::Subscribed {
-                  slot,
-                  channels,
-                  patterns,
-               } = &conn.mode
-               else {
+               let ConnMode::Subscribed { slot, channels } = &conn.mode else {
                   continue;
                };
                if !(if entry.is_pattern() {
-                  patterns.contains(entry.channel.as_ref())
+                  channels.patterns.contains(entry.channel.as_ref())
                } else {
                   channels.contains(entry.channel.as_ref())
                }) {
@@ -782,6 +777,58 @@ fn alloc_slot(
    id
 }
 
+fn trim_conn_arena(
+   conns: &mut Vec<Option<Conn>>,
+   free: &mut Vec<usize>,
+   next_token: &mut usize,
+) {
+   while conns.last().is_some_and(|s| s.is_none()) {
+      conns.pop();
+   }
+   free.retain(|&id| id < conns.len());
+   if free.capacity() > 128 && free.len() <= 32 {
+      free.shrink_to(64);
+   }
+   // Token 0 is the listener's.
+   *next_token = conns.len().max(1);
+   conns.shrink_to_fit();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_worker_arenas(
+   conns: &mut Vec<Option<Conn>>,
+   free: &mut Vec<usize>,
+   next_token: &mut usize,
+   dirty: &mut Vec<usize>,
+   sub_dirty: &mut Vec<usize>,
+   fanout_scratch: &mut Vec<crate::pubsub::FanEntry>,
+   fanout_seen: &mut Vec<u32>,
+   completions: &mut Vec<crate::pubsub::Completion>,
+   expired: &mut Vec<(usize, u64)>,
+) {
+   if free.len() > conns.len() / 2 && conns.len() > 64 {
+      trim_conn_arena(conns, free, next_token);
+   }
+   if fanout_seen.len() > conns.len() && conns.len() <= 64 {
+      fanout_seen.truncate(conns.len());
+      fanout_seen.shrink_to_fit();
+   }
+   for v in [dirty, sub_dirty] {
+      if v.is_empty() && v.capacity() > 128 {
+         v.shrink_to(32);
+      }
+   }
+   if fanout_scratch.is_empty() && fanout_scratch.capacity() > 64 {
+      fanout_scratch.shrink_to(0);
+   }
+   if completions.is_empty() && completions.capacity() > 64 {
+      completions.shrink_to(0);
+   }
+   if expired.is_empty() && expired.capacity() > 64 {
+      expired.shrink_to(0);
+   }
+}
+
 const MAX_POOLED_CONN_BUFFERS: usize = 2;
 
 fn close_conn(
@@ -853,9 +900,9 @@ mod pubsub_regressions {
             keys: [Arc::<str>::from("a"), Arc::<str>::from("b")]
                .into_iter()
                .collect(),
+            patterns: Default::default(),
             transaction: None,
          }),
-         patterns: Default::default(),
       };
       for channel in ["a", "b"] {
          pubsub.subscribe(channel, Arc::clone(&slot));
@@ -912,9 +959,9 @@ mod pubsub_regressions {
             slot: Arc::clone(&slot),
             channels: Box::new(crate::handler::conn::Channels {
                keys: [Arc::<str>::from("a")].into_iter().collect(),
+               patterns: Default::default(),
                transaction: None,
             }),
-            patterns: Default::default(),
          };
          let mut conns = [Some(conn)];
          deliver(notifier, &mut conns);
@@ -957,10 +1004,10 @@ mod pubsub_regressions {
       for pattern in ["a", "a*"] {
          with_subscriber(|mut conn, pubsub, notifier, slot| {
             let name = pubsub.psubscribe_shared(pattern, Arc::clone(slot));
-            let ConnMode::Subscribed { patterns, .. } = &mut conn.mode else {
+            let ConnMode::Subscribed { channels, .. } = &mut conn.mode else {
                unreachable!()
             };
-            patterns.insert(name);
+            channels.patterns.insert(name);
             assert_eq!(pubsub.publish_batch("a", &["one", "two"]), 2);
             let mut conns = [Some(conn)];
             deliver(notifier, &mut conns);
