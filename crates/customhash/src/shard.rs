@@ -438,6 +438,29 @@ impl<V> TaggedSlot<V> {
          .is_ok()
    }
 
+   #[cold]
+   pub(crate) unsafe fn probe_from_base_wrapped(
+      slots: *const TaggedSlot<V>,
+      mask: usize,
+      base_idx: usize,
+      hash: u64,
+      max_probes: usize,
+   ) -> *mut Entry<V> {
+      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
+      let limit = max_probes.min(mask + 1);
+      for j in 0..limit {
+         let word = unsafe { (*slots.add((base_idx + j) & mask)).0.load(Ordering::Relaxed) } as usize;
+         if (word >> TAG_SHIFT) as u16 == expected_hi {
+            std::sync::atomic::fence(Ordering::Acquire);
+            return (word & PTR_MASK) as *mut Entry<V>;
+         }
+         if word == 0 {
+            return ptr::null_mut();
+         }
+      }
+      ptr::null_mut()
+   }
+
    // Probing loads with Relaxed ordering; issues Acquire fence only upon discovering match.
    #[inline(always)]
    pub(crate) unsafe fn probe_from_base(
@@ -572,7 +595,7 @@ impl<V> Drop for SlotTable<V> {
       if self.slots.is_null() {
          return;
       }
-      let layout = Layout::array::<TaggedSlot<V>>(self.capacity + 16)
+      let layout = Layout::array::<TaggedSlot<V>>(self.capacity)
          .and_then(|layout| layout.align_to(64))
          .expect("slot array layout overflow");
       unsafe {
@@ -657,7 +680,7 @@ pub(crate) fn alloc_table<V>(table: SlotTable<V>) -> *mut SlotTable<V> {
 impl<V> SlotTable<V> {
    pub(crate) fn new(cap: usize) -> Self {
       let cap = cap.next_power_of_two().max(8);
-      let layout = Layout::array::<TaggedSlot<V>>(cap + 16)
+      let layout = Layout::array::<TaggedSlot<V>>(cap)
          .and_then(|layout| layout.align_to(64))
          .expect("slot array layout overflow");
       let (slots, paged) = unsafe { rust_zmalloc::alloc_pages_zeroed(layout) };

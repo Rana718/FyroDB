@@ -166,6 +166,16 @@ pub struct CustomMap<V> {
    approx: CachePadded<AtomicUsize>,
 }
 
+#[inline(always)]
+fn safe_probe_slot<V>(slots: *mut TaggedSlot<V>, mask: usize, hash: u64) -> *mut TaggedSlot<V> {
+   let idx = (hash as usize) & mask;
+   if idx + 16 <= mask + 1 {
+      unsafe { slots.add(idx) }
+   } else {
+      std::ptr::null_mut()
+   }
+}
+
 impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    #[inline]
    pub fn write_epoch(&self) -> WriteEpochGuard<'_> {
@@ -384,8 +394,12 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn probe_slot_entry(&self, hash: u64, idx: usize) -> *mut Entry<V> {
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      let base = unsafe { slots.add((hash as usize) & mask) };
-      unsafe { TaggedSlot::probe_from_base(base, hash, 16) }
+      let base_idx = (hash as usize) & mask;
+      if base_idx + 16 <= mask + 1 {
+         unsafe { TaggedSlot::probe_from_base(slots.add(base_idx), hash, 16) }
+      } else {
+         unsafe { TaggedSlot::probe_from_base_wrapped(slots, mask, base_idx, hash, 16) }
+      }
    }
 
    #[inline(always)]
@@ -445,21 +459,21 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let sf7 = &*sf_base.add(idx7);
 
             let (slots0, mask0) = sf0.layout();
-            let s0 = slots0.add((h0 as usize) & mask0);
+            let s0 = safe_probe_slot(slots0, mask0, h0);
             let (slots1, mask1) = sf1.layout();
-            let s1 = slots1.add((h1 as usize) & mask1);
+            let s1 = safe_probe_slot(slots1, mask1, h1);
             let (slots2, mask2) = sf2.layout();
-            let s2 = slots2.add((h2 as usize) & mask2);
+            let s2 = safe_probe_slot(slots2, mask2, h2);
             let (slots3, mask3) = sf3.layout();
-            let s3 = slots3.add((h3 as usize) & mask3);
+            let s3 = safe_probe_slot(slots3, mask3, h3);
             let (slots4, mask4) = sf4.layout();
-            let s4 = slots4.add((h4 as usize) & mask4);
+            let s4 = safe_probe_slot(slots4, mask4, h4);
             let (slots5, mask5) = sf5.layout();
-            let s5 = slots5.add((h5 as usize) & mask5);
+            let s5 = safe_probe_slot(slots5, mask5, h5);
             let (slots6, mask6) = sf6.layout();
-            let s6 = slots6.add((h6 as usize) & mask6);
+            let s6 = safe_probe_slot(slots6, mask6, h6);
             let (slots7, mask7) = sf7.layout();
-            let s7 = slots7.add((h7 as usize) & mask7);
+            let s7 = safe_probe_slot(slots7, mask7, h7);
 
             prefetch_line(s0);
             prefetch_line(s1);
@@ -487,7 +501,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             *h_ptr.add(i) = h;
             let sf = &*sf_base.add(idx);
             let (slots, mask) = sf.layout();
-            let s = slots.add((h as usize) & mask);
+            let s = safe_probe_slot(slots, mask, h);
             prefetch_line(s);
             *t_ptr.add(i) = s.cast();
          }
@@ -538,21 +552,21 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let sf7 = &*sf_base.add(idx7);
 
             let (slots0, mask0) = sf0.layout();
-            let s0 = slots0.add((h0 as usize) & mask0);
+            let s0 = safe_probe_slot(slots0, mask0, h0);
             let (slots1, mask1) = sf1.layout();
-            let s1 = slots1.add((h1 as usize) & mask1);
+            let s1 = safe_probe_slot(slots1, mask1, h1);
             let (slots2, mask2) = sf2.layout();
-            let s2 = slots2.add((h2 as usize) & mask2);
+            let s2 = safe_probe_slot(slots2, mask2, h2);
             let (slots3, mask3) = sf3.layout();
-            let s3 = slots3.add((h3 as usize) & mask3);
+            let s3 = safe_probe_slot(slots3, mask3, h3);
             let (slots4, mask4) = sf4.layout();
-            let s4 = slots4.add((h4 as usize) & mask4);
+            let s4 = safe_probe_slot(slots4, mask4, h4);
             let (slots5, mask5) = sf5.layout();
-            let s5 = slots5.add((h5 as usize) & mask5);
+            let s5 = safe_probe_slot(slots5, mask5, h5);
             let (slots6, mask6) = sf6.layout();
-            let s6 = slots6.add((h6 as usize) & mask6);
+            let s6 = safe_probe_slot(slots6, mask6, h6);
             let (slots7, mask7) = sf7.layout();
-            let s7 = slots7.add((h7 as usize) & mask7);
+            let s7 = safe_probe_slot(slots7, mask7, h7);
 
             prefetch_line_write(s0);
             prefetch_line_write(s1);
@@ -580,7 +594,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             *h_ptr.add(i) = h;
             let sf = &*sf_base.add(idx);
             let (slots, mask) = sf.layout();
-            let s = slots.add((h as usize) & mask);
+            let s = safe_probe_slot(slots, mask, h);
             prefetch_line_write(s);
             *t_ptr.add(i) = s.cast();
          }
@@ -610,6 +624,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
             let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
             let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
+
+            if b0.is_null()
+               || b1.is_null()
+               || b2.is_null()
+               || b3.is_null()
+               || b4.is_null()
+               || b5.is_null()
+               || b6.is_null()
+               || b7.is_null()
+            {
+               break;
+            }
 
             let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
             let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
@@ -643,14 +669,15 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       while i < n {
          unsafe {
             let s_ptr = *t_ptr.add(i);
-            if s_ptr.is_null() {
-               *e_ptr.add(i) = std::ptr::null();
+            let h = *h_ptr.add(i);
+            let p = if s_ptr.is_null() {
+               self.probe_slot_entry(h, self.shard_of(h))
             } else {
                let base = s_ptr.cast::<TaggedSlot<V>>();
-               let p = TaggedSlot::probe_from_base(base, *h_ptr.add(i), 16);
-               *e_ptr.add(i) = p.cast();
-               prefetch_entry(p);
-            }
+               TaggedSlot::probe_from_base(base, h, 16)
+            };
+            *e_ptr.add(i) = p.cast();
+            prefetch_entry(p);
          }
          i += 1;
       }
@@ -678,6 +705,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
             let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
             let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
+
+            if b0.is_null()
+               || b1.is_null()
+               || b2.is_null()
+               || b3.is_null()
+               || b4.is_null()
+               || b5.is_null()
+               || b6.is_null()
+               || b7.is_null()
+            {
+               break;
+            }
 
             let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
             let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
@@ -711,14 +750,15 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       while i < n {
          unsafe {
             let s_ptr = *t_ptr.add(i);
-            if s_ptr.is_null() {
-               *e_ptr.add(i) = std::ptr::null();
+            let h = *h_ptr.add(i);
+            let p = if s_ptr.is_null() {
+               self.probe_slot_entry(h, self.shard_of(h))
             } else {
                let base = s_ptr.cast::<TaggedSlot<V>>();
-               let p = TaggedSlot::probe_from_base(base, *h_ptr.add(i), 16);
-               *e_ptr.add(i) = p.cast();
-               prefetch_entry_write(p);
-            }
+               TaggedSlot::probe_from_base(base, h, 16)
+            };
+            *e_ptr.add(i) = p.cast();
+            prefetch_entry_write(p);
          }
          i += 1;
       }
