@@ -59,9 +59,12 @@ RANDOMKEY
 
 `SCAN` guarantees that any key existing from the first call through the final call is returned, even during concurrent table growth, deletions, or background compaction. Each page contains at most `COUNT` keys (default `10`), with no duplicates on an unchanged keyspace. Cursors are opaque 53-bit integers; a page may be empty with a non-zero cursor — continue until the cursor is `0`.
 
+`KEYS` and `MATCH` patterns (in `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN`) support Valkey/Redis glob syntax: `*`, `?`, `[abc]`, `[^a]`, character ranges (`[a-z]`), and `\` escapes (both outside and inside `[...]`).
+
 ```bash
 KEYS *
 KEYS user:*
+KEYS user:[a-z]*
 SCAN 0 MATCH user:* COUNT 100
 ```
 
@@ -88,6 +91,6 @@ OBJECT FREQ key
 ## Compatibility Notes
 
 - **Unsupported `EXPIRE` options**: `NX`, `XX`, `GT`, `LT` are not supported (wrong number of arguments).
-- **Unsupported `SCAN` / `KEYS` features**: `SCAN ... TYPE` returns a syntax error; glob character classes `[abc]`, `[^a]`, and `\` match nothing across `KEYS`, `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN` (only `*` and `?` work).
+- **Unsupported `SCAN` / `KEYS` features**: `SCAN ... TYPE` returns a syntax error.
 - **Single database**: Only database `0` exists (`SELECT 1` returns an error).
 - **Missing commands**: `DUMP`, `RESTORE`, `MOVE`, `SWAPDB`, `SORT_RO`, `WAIT`.

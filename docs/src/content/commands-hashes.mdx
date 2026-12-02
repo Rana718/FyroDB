@@ -85,5 +85,5 @@ HSCAN key 0 MATCH "prefix:*" COUNT 100
 ## Compatibility Notes
 
 - `HSCAN ... NOVALUES` is not supported.
-- Glob patterns in `HSCAN` only support `*` and `?` (`[abc]`, `[^a]`, and `\` match nothing).
+- `HSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 - Binary values work in hash values; a binary hash *field* returns a `WRONGTYPE` error.
