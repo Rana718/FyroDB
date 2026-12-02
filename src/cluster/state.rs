@@ -1,14 +1,29 @@
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{FailureReport, FailureTracker};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetHandshakeOutcome {
+   /// The pending MEET was cancelled, superseded, or the peer topology was invalid.
+   Aborted,
+   /// Handshake succeeded and cleared pending status; local topology did not change.
+   Unchanged,
+   /// Handshake succeeded and updated local topology (`id_replaced` indicates provisional ID was replaced).
+   Applied { id_replaced: bool },
+}
+
 struct PublishedTopology {
    topology: Arc<super::Topology>,
    routing: Arc<super::RoutingTable>,
+   /// Provisional `CLUSTER MEET` nodes awaiting handshake, mapped to a monotonic
+   /// generation so a stale worker cannot resurrect or clear a newer MEET.
+   pending_meets: HashMap<String, u64>,
+   next_meet_gen: u64,
 }
 
 #[derive(Clone)]
@@ -42,6 +57,8 @@ impl ClusterState {
          published: Arc::new(RwLock::new(PublishedTopology {
             topology: Arc::new(topology),
             routing: Arc::new(routing),
+            pending_meets: HashMap::new(),
+            next_meet_gen: 1,
          })),
          version: Arc::new(AtomicU64::new(1)),
          epoch: Arc::new(AtomicU64::new(epoch)),
@@ -58,6 +75,49 @@ impl ClusterState {
 
    pub fn topology_arc(&self) -> Arc<super::Topology> {
       Arc::clone(&self.published.read().topology)
+   }
+
+   pub fn seed_pending_meets(&self, pending: &HashSet<String>) {
+      if pending.is_empty() {
+         return;
+      }
+      let mut snapshot = self.published.write();
+      let ids: Vec<String> = snapshot
+         .topology
+         .nodes
+         .iter()
+         .filter(|n| pending.contains(&n.id))
+         .map(|n| n.id.clone())
+         .collect();
+      for id in ids {
+         let generation = snapshot.next_meet_gen;
+         snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
+         snapshot.pending_meets.insert(id, generation);
+      }
+   }
+
+   pub fn pending_meet_generation(&self, node_id: &str) -> Option<u64> {
+      self.published.read().pending_meets.get(node_id).copied()
+   }
+
+   pub fn pending_meet_count(&self) -> usize {
+      self.published.read().pending_meets.len()
+   }
+
+   pub fn topology_and_pending_meets(&self) -> (Arc<super::Topology>, HashSet<String>) {
+      let snapshot = self.published.read();
+      (
+         Arc::clone(&snapshot.topology),
+         snapshot.pending_meets.keys().cloned().collect(),
+      )
+   }
+
+   pub fn topology_and_pending_map(&self) -> (Arc<super::Topology>, HashMap<String, u64>) {
+      let snapshot = self.published.read();
+      (
+         Arc::clone(&snapshot.topology),
+         snapshot.pending_meets.clone(),
+      )
    }
 
    pub fn topology_and_routing_arc(&self) -> (Arc<super::Topology>, Arc<super::RoutingTable>) {
@@ -226,6 +286,9 @@ impl ClusterState {
       } else {
          return false;
       };
+      snapshot
+         .pending_meets
+         .retain(|id, _| next.nodes.iter().any(|n| &n.id == id));
       self.install_topology(&mut snapshot, Arc::new(next));
       true
    }
@@ -318,54 +381,79 @@ impl ClusterState {
    pub fn meet_node(&self, node: super::NodeInfo) -> Option<super::Topology> {
       let mut snapshot = self.published.write();
       let mut topology = snapshot.topology.as_ref().clone();
-      if topology.nodes.iter().any(|n| n.id == node.id) {
+      if topology
+         .nodes
+         .iter()
+         .any(|n| n.id == node.id || n.cluster_address == node.cluster_address)
+      {
          return None;
       }
       topology.epoch = topology.epoch.saturating_add(1);
       let mut node = node;
       // Stamped with the change's epoch, so a concurrent merge keeps it.
       node.epoch = topology.epoch;
+      let node_id = node.id.clone();
       topology.nodes.push(node);
+      let generation = snapshot.next_meet_gen;
+      snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
+      snapshot.pending_meets.insert(node_id, generation);
       let new_topo = Arc::new(topology.clone());
       self.install_topology(&mut snapshot, new_topo);
       Some(topology)
    }
 
    /// Reconcile local topology with a seed peer's topology learned during a
-   /// `CLUSTER MEET` handshake. Adopts the peer's real node ID (replacing any
+   /// `CLUSTER MEET` handshake. Verifies under the write lock that the pending
+   /// peer still exists at `expected_gen` so a concurrent `CLUSTER FORGET`
+   /// cannot be undone. Adopts the peer's real node ID (replacing any
    /// provisional `ip:port` placeholder), preserves the peer's existing cluster
    /// view and slot ownership, keeps local/other nodes not yet known to the
    /// peer, and bumps the epoch so the subsequent topology push updates the seed.
-   /// Returns `(changed, id_replaced)`.
    pub fn apply_meet_handshake(
       &self,
       local_id: &str,
       provisional_id: &str,
+      expected_gen: u64,
       remote_id: &str,
       peer_topology: super::Topology,
-   ) -> (bool, bool) {
+   ) -> MeetHandshakeOutcome {
       if !peer_topology.is_valid() || remote_id.is_empty() || remote_id == local_id {
-         return (false, false);
+         return MeetHandshakeOutcome::Aborted;
       }
       let mut snapshot = self.published.write();
+      if snapshot.pending_meets.get(provisional_id).copied() != Some(expected_gen) {
+         return MeetHandshakeOutcome::Aborted;
+      }
+      if !snapshot.topology.nodes.iter().any(|n| n.id == provisional_id) {
+         snapshot.pending_meets.remove(provisional_id);
+         return MeetHandshakeOutcome::Aborted;
+      }
       let current = snapshot.topology.as_ref();
       let id_replaced = provisional_id != remote_id;
       let peer_knows_us = peer_topology.nodes.iter().any(|n| n.id == local_id);
       let peer_has_remote = peer_topology.nodes.iter().any(|n| n.id == remote_id);
+      if id_replaced && !peer_has_remote {
+         return MeetHandshakeOutcome::Aborted;
+      }
       if !id_replaced && peer_knows_us {
          let next = if peer_topology.epoch > current.epoch {
             peer_topology
          } else if peer_topology.epoch == current.epoch && peer_topology.nodes != current.nodes {
             let merged = super::Topology::merge_concurrent(current, &peer_topology);
             if !merged.is_valid() {
-               return (false, false);
+               return MeetHandshakeOutcome::Aborted;
             }
             merged
          } else {
-            return (false, false);
+            snapshot.pending_meets.remove(provisional_id);
+            return MeetHandshakeOutcome::Unchanged;
          };
+         snapshot.pending_meets.remove(provisional_id);
+         snapshot
+            .pending_meets
+            .retain(|id, _| next.nodes.iter().any(|n| &n.id == id));
          self.install_topology(&mut snapshot, Arc::new(next));
-         return (true, false);
+         return MeetHandshakeOutcome::Applied { id_replaced: false };
       }
 
       let new_epoch = current.epoch.max(peer_topology.epoch).saturating_add(1);
@@ -383,10 +471,16 @@ impl ClusterState {
       merged_nodes.sort_by(|a, b| a.id.cmp(&b.id));
       let next = super::Topology::new(new_epoch, merged_nodes);
       if !next.is_valid() {
-         return (false, false);
+         return MeetHandshakeOutcome::Aborted;
       }
+      snapshot.pending_meets.remove(provisional_id);
+      snapshot
+         .pending_meets
+         .retain(|id, _| next.nodes.iter().any(|n| &n.id == id));
       self.install_topology(&mut snapshot, Arc::new(next));
-      (true, id_replaced && peer_has_remote)
+      MeetHandshakeOutcome::Applied {
+         id_replaced: id_replaced && peer_has_remote,
+      }
    }
 
    /// Assign slots to a node (CLUSTER ADDSLOTS).
@@ -435,9 +529,27 @@ impl ClusterState {
       let mut topology = snapshot.topology.as_ref().clone();
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       topology.nodes.remove(idx);
+      snapshot.pending_meets.remove(node_id);
       topology.epoch = topology.epoch.saturating_add(1);
       self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
+   }
+
+   /// Remove a pending MEET node only if it is still at `expected_gen`.
+   pub fn forget_pending_meet(&self, node_id: &str, expected_gen: u64) -> bool {
+      let mut snapshot = self.published.write();
+      if snapshot.pending_meets.get(node_id).copied() != Some(expected_gen) {
+         return false;
+      }
+      snapshot.pending_meets.remove(node_id);
+      let mut topology = snapshot.topology.as_ref().clone();
+      let Some(idx) = topology.nodes.iter().position(|n| n.id == node_id) else {
+         return false;
+      };
+      topology.nodes.remove(idx);
+      topology.epoch = topology.epoch.saturating_add(1);
+      self.install_topology(&mut snapshot, Arc::new(topology));
+      true
    }
 
    /// Reset this node's slot assignments (CLUSTER RESET HARD/SOFT).
@@ -917,6 +1029,7 @@ mod tests {
          slots: vec![],
       };
       assert!(state.meet_node(provisional).is_some());
+      let expected_gen = state.pending_meet_generation("127.0.0.1:8001").unwrap();
 
       let seed_topo = Topology::new(
          4,
@@ -930,15 +1043,139 @@ mod tests {
             slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
          }],
       );
-      let (changed, replaced) =
-         state.apply_meet_handshake("joiner", "127.0.0.1:8001", "seed", seed_topo);
-      assert!(changed);
-      assert!(replaced);
+      let outcome = state.apply_meet_handshake(
+         "joiner",
+         "127.0.0.1:8001",
+         expected_gen,
+         "seed",
+         seed_topo,
+      );
+      assert_eq!(outcome, MeetHandshakeOutcome::Applied { id_replaced: true });
+      assert_eq!(state.pending_meet_count(), 0);
       let merged = state.topology();
       assert_eq!(merged.epoch, 5);
       assert_eq!(merged.nodes.len(), 2);
       assert!(merged.nodes.iter().any(|n| n.id == "joiner" && n.epoch == 5));
       assert!(merged.nodes.iter().all(|n| n.id != "127.0.0.1:8001"));
       assert_eq!(merged.owner(Slot(100)).unwrap().id, "seed");
+   }
+
+   #[test]
+   fn meet_handshake_aborts_if_peer_was_forgotten_or_superseded() {
+      let joiner = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8002".into(),
+         cluster_address: "127.0.0.1:18002".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![joiner]),
+      );
+      let provisional = NodeInfo {
+         id: "127.0.0.1:8001".into(),
+         address: "127.0.0.1:8001".into(),
+         cluster_address: "127.0.0.1:18001".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(provisional.clone()).is_some());
+      let gen1 = state.pending_meet_generation("127.0.0.1:8001").unwrap();
+      assert!(state.forget_node("127.0.0.1:8001").is_some());
+      assert_eq!(state.pending_meet_count(), 0);
+
+      let seed_topo = Topology::new(
+         4,
+         vec![NodeInfo {
+            id: "seed".into(),
+            address: "127.0.0.1:8001".into(),
+            cluster_address: "127.0.0.1:18001".into(),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 4,
+            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         }],
+      );
+
+      // Forgotten peer must not be resurrected by an in-flight handshake.
+      assert_eq!(
+         state.apply_meet_handshake(
+            "joiner",
+            "127.0.0.1:8001",
+            gen1,
+            "seed",
+            seed_topo.clone()
+         ),
+         MeetHandshakeOutcome::Aborted
+      );
+      let after_forget = state.topology();
+      assert_eq!(after_forget.nodes.len(), 1);
+      assert_eq!(after_forget.nodes[0].id, "joiner");
+
+      // Re-MEET creates gen2; stale gen1 must abort without clearing gen2.
+      assert!(state.meet_node(provisional).is_some());
+      let gen2 = state.pending_meet_generation("127.0.0.1:8001").unwrap();
+      assert_ne!(gen1, gen2);
+      assert_eq!(
+         state.apply_meet_handshake(
+            "joiner",
+            "127.0.0.1:8001",
+            gen1,
+            "seed",
+            seed_topo.clone()
+         ),
+         MeetHandshakeOutcome::Aborted
+      );
+      assert_eq!(state.pending_meet_generation("127.0.0.1:8001"), Some(gen2));
+
+      assert_eq!(
+         state.apply_meet_handshake("joiner", "127.0.0.1:8001", gen2, "seed", seed_topo),
+         MeetHandshakeOutcome::Applied { id_replaced: true }
+      );
+      assert_eq!(state.pending_meet_count(), 0);
+      assert!(state.topology().nodes.iter().any(|n| n.id == "seed"));
+   }
+
+   #[test]
+   fn repeated_meet_and_forget_does_not_grow_pending_meets() {
+      let joiner = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8000".into(),
+         cluster_address: "127.0.0.1:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![joiner]),
+      );
+      for port in 9000u16..9050 {
+         let id = format!("127.0.0.1:{port}");
+         assert!(
+            state
+               .meet_node(NodeInfo {
+                  id: id.clone(),
+                  address: id.clone(),
+                  cluster_address: format!("127.0.0.1:{}", port + 10000),
+                  role: NodeRole::Primary,
+                  replica_of: None,
+                  epoch: 1,
+                  slots: vec![],
+               })
+               .is_some()
+         );
+         assert_eq!(state.pending_meet_count(), 1);
+         assert!(state.forget_node(&id).is_some());
+         assert_eq!(state.pending_meet_count(), 0);
+      }
    }
 }

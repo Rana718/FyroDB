@@ -8,7 +8,10 @@ mod state;
 mod topology;
 mod transport;
 
-pub use config::{ClusterConfig, ClusterConfigError, load_nodes_conf, save_nodes_conf};
+pub use config::{
+   ClusterConfig, ClusterConfigError, load_nodes_conf, load_nodes_conf_with_pending,
+   save_nodes_conf, save_nodes_conf_with_pending,
+};
 pub use failure::{FailureReport, FailureTracker, decode_failure_report, encode_failure_report};
 pub use hash::{HASH_SLOTS, Slot, SlotRange, hash_slot};
 pub use replication::{
@@ -24,7 +27,7 @@ pub use routing::{
    route_single_key, routing_scope,
 };
 pub use server::start_listener;
-pub use state::ClusterState;
+pub use state::{ClusterState, MeetHandshakeOutcome};
 pub use topology::{NodeInfo, NodeRole, RoutingTable, Topology};
 pub use transport::{
    Frame, FrameCodec, MessageType, PeerConnection, PeerHealthSnapshot, PeerManager,
