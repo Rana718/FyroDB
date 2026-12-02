@@ -2,7 +2,7 @@
 //!
 //! `SmallStr` keeps <= 23 bytes inline and spills to a manual heap box above
 //! that, freeing via `unsafe { Box::from_raw }` in its `Drop`. These tests
-//! cycle inline→heap→shrink→drop and verify the exact allocation counter
+//! cycle inline→heap→shrink→drop and verify the tracked allocation counter
 //! returns to baseline — any missed `Drop` free path shows up immediately.
 
 #[path = "leak_common.rs"]

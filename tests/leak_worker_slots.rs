@@ -3,7 +3,7 @@
 //!
 //! Spawns a real worker on an ephemeral port, hammers connect/disconnect
 //! cycles (slot reuse, generational bumps, parked-client arenas) and then
-//! verifies the exact allocation counter returned to baseline. The worker
+//! verifies the tracked allocation counter returned to baseline. The worker
 //! thread itself retains steady-state buffers; those are part of the
 //! baseline, not the delta.
 
