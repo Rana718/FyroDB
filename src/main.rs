@@ -128,6 +128,7 @@ fn main() {
                &store.cluster,
                cluster_state.clone(),
             ));
+            store.install_peer_manager(Arc::clone(&manager));
             fyro_db::cluster::start_health_monitor(
                (*store.cluster).clone(),
                Arc::clone(&manager),

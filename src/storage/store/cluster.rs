@@ -73,6 +73,39 @@ impl Store {
       self.cluster_state.clone()
    }
 
+   pub fn install_peer_manager(&self, manager: Arc<crate::cluster::PeerManager>) {
+      let _ = self.peer_manager.set(manager);
+   }
+
+   pub fn has_peer_manager(&self) -> bool {
+      self.peer_manager.get().is_some()
+   }
+
+   pub fn peer_health(&self, peer_id: &str) -> Option<crate::cluster::PeerHealthSnapshot> {
+      self
+         .peer_manager
+         .get()
+         .and_then(|manager| manager.health(peer_id))
+   }
+
+   pub fn sync_cluster_peers(&self) {
+      if let Some(manager) = self.peer_manager.get() {
+         manager.sync_peers();
+      }
+   }
+
+   pub fn meet_cluster_peer(&self, node_id: &str) {
+      if let Some(manager) = self.peer_manager.get() {
+         manager.mark_meet_peer(node_id);
+      }
+   }
+
+   pub fn wake_cluster_peer(&self, node_id: &str) {
+      if let Some(manager) = self.peer_manager.get() {
+         manager.wake_peer(node_id);
+      }
+   }
+
    #[inline(always)]
    pub fn cluster_state_ref(&self) -> &crate::cluster::ClusterState {
       &self.cluster_state
@@ -235,6 +268,7 @@ impl Store {
          return false;
       }
       self.persist_cluster_topology();
+      self.sync_cluster_peers();
       true
    }
 

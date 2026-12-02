@@ -1,10 +1,13 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 
 use super::health::PeerHealth;
 use super::{
@@ -27,22 +30,49 @@ const SNAPSHOT_CHUNK: usize = 1024 * 1024;
 /// Owns exactly one bounded outbound queue and connection worker per peer.
 /// Dropping the manager closes the queues and lets the workers exit.
 pub struct PeerManager {
-   /// Keyed by `stable_id` so a per-mutation send hashes a short numeric key
-   /// instead of the peer's string id.
-   peers: HashMap<u64, PeerHandle>,
+   inner: Arc<PeerManagerInner>,
+}
+
+struct PeerManagerInner {
+   /// Lock-free snapshot keyed by `stable_id` so readers never take a lock on
+   /// the command or replication send path.
+   peers: ArcSwap<HashMap<u64, PeerHandle>>,
    next_request_id: AtomicU64,
-   _workers: Vec<thread::JoinHandle<()>>,
+   workers: Mutex<HashMap<u64, PeerWorkerSlot>>,
+   sync_lock: Mutex<()>,
+   meet_peers: Mutex<HashSet<u64>>,
+   local_id: String,
+   nodes_config_file: String,
+   peer_queue_capacity: usize,
+   heartbeat_interval: Duration,
+   auth_token: Option<String>,
    state: ClusterState,
    queue_full_count: AtomicU64,
    reconnect_count: Arc<AtomicU64>,
 }
 
+struct PeerWorkerSlot {
+   cluster_address: String,
+   shutdown: Arc<AtomicBool>,
+   handle: thread::JoinHandle<()>,
+}
+
+#[derive(Clone)]
 struct PeerHandle {
    id: String,
    sender: SyncSender<Frame>,
    requests: RequestRegistry,
    health: PeerHealth,
    replication_lag: Arc<AtomicU64>,
+}
+
+impl Drop for PeerManager {
+   fn drop(&mut self) {
+      for slot in self.inner.workers.lock().values() {
+         slot.shutdown.store(true, Ordering::Release);
+      }
+      self.inner.peers.store(Arc::new(HashMap::new()));
+   }
 }
 
 const SNAPSHOT_WINDOW: usize = 8;
@@ -76,13 +106,21 @@ pub enum PeerRequestError {
    Registry(RequestError),
 }
 
-impl PeerManager {
-   fn peer(&self, peer_id: &str) -> Option<&PeerHandle> {
-      self.peers.get(&stable_id(peer_id))
+impl PeerManagerInner {
+   fn is_meet_peer(&self, key: u64) -> bool {
+      self.meet_peers.lock().contains(&key)
    }
 
-   pub fn try_send(&self, peer_id: &str, frame: Frame) -> Result<(), PeerSendError> {
-      let sender = &self.peer(peer_id).ok_or(PeerSendError::UnknownPeer)?.sender;
+   fn clear_meet_peer(&self, key: u64) {
+      self.meet_peers.lock().remove(&key);
+   }
+
+   fn try_send(&self, peer_id: &str, frame: Frame) -> Result<(), PeerSendError> {
+      let peers = self.peers.load();
+      let sender = &peers
+         .get(&stable_id(peer_id))
+         .ok_or(PeerSendError::UnknownPeer)?
+         .sender;
       sender.try_send(frame).map_err(|error| match error {
          TrySendError::Full(_) => {
             self.queue_full_count.fetch_add(1, Ordering::Relaxed);
@@ -90,6 +128,164 @@ impl PeerManager {
          }
          TrySendError::Disconnected(_) => PeerSendError::Disconnected,
       })
+   }
+
+   fn wake_peer(&self, peer_id: &str) {
+      let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed).max(1);
+      let _ = self.try_send(
+         peer_id,
+         Frame {
+            message_type: MessageType::Ping,
+            flags: 0,
+            request_id,
+            source_id: stable_id(&self.local_id),
+            target_id: stable_id(peer_id),
+            epoch: self.state.epoch(),
+            payload: Vec::new(),
+         },
+      );
+   }
+
+   fn spawn_worker(
+      self: &Arc<Self>,
+      node: &NodeInfo,
+   ) -> Option<(PeerHandle, PeerWorkerSlot)> {
+      let (sender, receiver) = mpsc::sync_channel(self.peer_queue_capacity);
+      let requests = RequestRegistry::new(self.peer_queue_capacity);
+      let health = PeerHealth::new();
+      let replication_lag = Arc::new(AtomicU64::new(0));
+      let shutdown = Arc::new(AtomicBool::new(false));
+      let handle_data = PeerHandle {
+         id: node.id.clone(),
+         sender,
+         requests: requests.clone(),
+         health: health.clone(),
+         replication_lag,
+      };
+      let local_id = self.local_id.clone();
+      let nodes_config_file = self.nodes_config_file.clone();
+      let worker_state = self.state.clone();
+      let heartbeat_interval = self.heartbeat_interval;
+      let auth_token = self.auth_token.clone();
+      let worker_reconnect_count = Arc::clone(&self.reconnect_count);
+      let worker_shutdown = Arc::clone(&shutdown);
+      let weak_inner = Arc::downgrade(self);
+      let cluster_address = node.cluster_address.clone();
+      let worker_node = node.clone();
+      let thread_handle = thread::Builder::new()
+         .name(format!("fyrodb-cluster-out-{}", node.id))
+         .stack_size(64 * 1024)
+         .spawn(move || {
+            let ctx = PeerWorkerContext {
+               local_id: &local_id,
+               nodes_config_file: &nodes_config_file,
+               state: worker_state,
+               heartbeat_interval,
+               auth_token: auth_token.as_deref(),
+            };
+            run_peer_worker(
+               receiver,
+               requests,
+               health,
+               &ctx,
+               &worker_node,
+               worker_reconnect_count,
+               worker_shutdown,
+               weak_inner,
+            )
+         })
+         .ok()?;
+      Some((
+         handle_data,
+         PeerWorkerSlot {
+            cluster_address,
+            shutdown,
+            handle: thread_handle,
+         },
+      ))
+   }
+
+   fn sync_peers(self: &Arc<Self>) {
+      let _sync = self.sync_lock.lock();
+      let topology = self.state.topology_arc();
+      let desired: HashMap<u64, &NodeInfo> = topology
+         .nodes
+         .iter()
+         .filter(|node| node.id != self.local_id)
+         .map(|node| (stable_id(&node.id), node))
+         .collect();
+
+      let old_peers = self.peers.load();
+      let mut workers = self.workers.lock();
+      let needs_update = old_peers.len() != desired.len()
+         || desired.iter().any(|(key, node)| {
+            !old_peers.contains_key(key)
+               || workers
+                  .get(key)
+                  .is_some_and(|w| w.cluster_address != node.cluster_address || w.handle.is_finished())
+         });
+      if !needs_update {
+         return;
+      }
+
+      let mut new_peers = HashMap::with_capacity(desired.len());
+      let mut added_ids = Vec::new();
+      let mut existing_ids = Vec::new();
+
+      for (key, handle) in old_peers.iter() {
+         let keep = desired.get(key).is_some_and(|node| {
+            workers
+               .get(key)
+               .is_some_and(|w| w.cluster_address == node.cluster_address && !w.handle.is_finished())
+         });
+         if keep {
+            new_peers.insert(*key, handle.clone());
+            existing_ids.push(handle.id.clone());
+         } else if let Some(slot) = workers.remove(key) {
+            slot.shutdown.store(true, Ordering::Release);
+         }
+      }
+
+      for (key, node) in &desired {
+         if new_peers.contains_key(key) {
+            continue;
+         }
+         if let Some((handle, slot)) = self.spawn_worker(node) {
+            new_peers.insert(*key, handle);
+            workers.insert(*key, slot);
+            added_ids.push(node.id.clone());
+         }
+      }
+
+      self.peers.store(Arc::new(new_peers));
+      drop(workers);
+      drop(_sync);
+
+      for peer_id in added_ids {
+         self.wake_peer(&peer_id);
+      }
+      for peer_id in existing_ids {
+         self.wake_peer(&peer_id);
+      }
+   }
+}
+
+impl PeerManager {
+   pub fn sync_peers(&self) {
+      self.inner.sync_peers();
+   }
+
+   pub fn mark_meet_peer(&self, node_id: &str) {
+      self.inner.meet_peers.lock().insert(stable_id(node_id));
+      self.inner.sync_peers();
+   }
+
+   pub fn wake_peer(&self, peer_id: &str) {
+      self.inner.wake_peer(peer_id);
+   }
+
+   pub fn try_send(&self, peer_id: &str, frame: Frame) -> Result<(), PeerSendError> {
+      self.inner.try_send(peer_id, frame)
    }
 
    pub fn try_send_replication(
@@ -107,8 +303,11 @@ impl PeerManager {
    /// Register and queue a request without waiting for its reply. Pipelined
    /// callers pair this with [`PeerManager::wait_request`].
    pub fn send_request(&self, peer_id: &str, mut frame: Frame) -> Result<u64, PeerRequestError> {
-      let peer = self.peer(peer_id).ok_or(PeerRequestError::UnknownPeer)?;
-      let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+      let peers = self.inner.peers.load();
+      let peer = peers
+         .get(&stable_id(peer_id))
+         .ok_or(PeerRequestError::UnknownPeer)?;
+      let request_id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
       frame.request_id = request_id;
       peer
          .requests
@@ -118,7 +317,7 @@ impl PeerManager {
          let _ = peer.requests.cancel(request_id);
          return Err(match error {
             TrySendError::Full(_) => {
-               self.queue_full_count.fetch_add(1, Ordering::Relaxed);
+               self.inner.queue_full_count.fetch_add(1, Ordering::Relaxed);
                PeerRequestError::QueueFull
             }
             TrySendError::Disconnected(_) => PeerRequestError::Disconnected,
@@ -133,15 +332,22 @@ impl PeerManager {
       request_id: u64,
       timeout: Duration,
    ) -> Result<Frame, PeerRequestError> {
-      let peer = self.peer(peer_id).ok_or(PeerRequestError::UnknownPeer)?;
-      peer
-         .requests
+      let requests = {
+         let peers = self.inner.peers.load();
+         peers
+            .get(&stable_id(peer_id))
+            .ok_or(PeerRequestError::UnknownPeer)?
+            .requests
+            .clone()
+      };
+      requests
          .wait(request_id, timeout)
          .map_err(PeerRequestError::Registry)
    }
 
    pub fn cancel_request(&self, peer_id: &str, request_id: u64) {
-      if let Some(peer) = self.peer(peer_id) {
+      let peers = self.inner.peers.load();
+      if let Some(peer) = peers.get(&stable_id(peer_id)) {
          let _ = peer.requests.cancel(request_id);
       }
    }
@@ -157,24 +363,37 @@ impl PeerManager {
    }
 
    pub fn peer_count(&self) -> usize {
-      self.peers.len()
+      self.inner.peers.load().len()
    }
 
    pub fn peer_ids(&self) -> Vec<String> {
-      self.peers.values().map(|peer| peer.id.clone()).collect()
+      self
+         .inner
+         .peers
+         .load()
+         .values()
+         .map(|peer| peer.id.clone())
+         .collect()
    }
 
    pub fn health(&self, peer_id: &str) -> Option<PeerHealthSnapshot> {
-      self.peer(peer_id).map(|peer| peer.health.snapshot())
+      self
+         .inner
+         .peers
+         .load()
+         .get(&stable_id(peer_id))
+         .map(|peer| peer.health.snapshot())
    }
 
    pub fn record_failure_report(&self, payload: &[u8]) -> bool {
-      decode_failure_report(payload).is_some_and(|report| self.state.record_failure(report))
+      decode_failure_report(payload).is_some_and(|report| self.inner.state.record_failure(report))
    }
 
    pub fn suspect_peers(&self, timeout: Duration) -> Vec<String> {
       self
+         .inner
          .peers
+         .load()
          .values()
          .filter(|peer| peer.health.is_suspect(timeout))
          .map(|peer| peer.id.clone())
@@ -183,16 +402,27 @@ impl PeerManager {
 
    pub fn transport_counters(&self) -> (u64, u64) {
       (
-         self.queue_full_count.load(Ordering::Relaxed),
-         self.reconnect_count.load(Ordering::Relaxed),
+         self.inner.queue_full_count.load(Ordering::Relaxed),
+         self.inner.reconnect_count.load(Ordering::Relaxed),
       )
    }
 
    pub fn replication_lag_totals(&self) -> (u64, u64) {
-      self.peers.values().fold((0, 0), |(total, max), peer| {
-         let lag = peer.replication_lag.load(Ordering::Relaxed);
-         (total.saturating_add(lag), max.max(lag))
-      })
+      self
+         .inner
+         .peers
+         .load()
+         .values()
+         .fold((0, 0), |(total, max), peer| {
+            let lag = peer.replication_lag.load(Ordering::Relaxed);
+            (total.saturating_add(lag), max.max(lag))
+         })
+   }
+
+   fn set_replication_lag(&self, peer_id: &str, lag: u64) {
+      if let Some(peer) = self.inner.peers.load().get(&stable_id(peer_id)) {
+         peer.replication_lag.store(lag, Ordering::Relaxed);
+      }
    }
 
    pub fn migrate_slot(
@@ -306,66 +536,38 @@ impl PeerManager {
 }
 
 pub fn start_peer_manager(config: &ClusterConfig, state: ClusterState) -> PeerManager {
+   let inner = Arc::new(PeerManagerInner {
+      peers: ArcSwap::from_pointee(HashMap::new()),
+      next_request_id: AtomicU64::new(1),
+      workers: Mutex::new(HashMap::new()),
+      sync_lock: Mutex::new(()),
+      meet_peers: Mutex::new(HashSet::new()),
+      local_id: config.local_id.clone(),
+      nodes_config_file: config.nodes_config_file.clone(),
+      peer_queue_capacity: config.peer_queue_capacity,
+      heartbeat_interval: config.heartbeat_interval,
+      auth_token: config.auth_token.clone(),
+      state,
+      queue_full_count: AtomicU64::new(0),
+      reconnect_count: Arc::new(AtomicU64::new(0)),
+   });
    let mut peers = HashMap::new();
-   let mut workers = Vec::new();
-   let reconnect_count = Arc::new(AtomicU64::new(0));
+   let mut workers = HashMap::new();
    for node in config
       .topology
       .nodes
       .iter()
       .filter(|node| node.id != config.local_id)
    {
-      let (sender, receiver) = mpsc::sync_channel(config.peer_queue_capacity);
-      let requests = RequestRegistry::new(config.peer_queue_capacity);
-      let health = PeerHealth::new();
-      let replication_lag = Arc::new(AtomicU64::new(0));
-      peers.insert(
-         stable_id(&node.id),
-         PeerHandle {
-            id: node.id.clone(),
-            sender,
-            requests: requests.clone(),
-            health: health.clone(),
-            replication_lag,
-         },
-      );
-      let local_id = config.local_id.clone();
-      let worker_state = state.clone();
-      let heartbeat_interval = config.heartbeat_interval;
-      let auth_token = config.auth_token.clone();
-      let worker_reconnect_count = Arc::clone(&reconnect_count);
-      let node = node.clone();
-      if let Ok(worker) = thread::Builder::new()
-         .name(format!("fyrodb-cluster-out-{}", node.id))
-         .stack_size(64 * 1024)
-         .spawn(move || {
-            let ctx = PeerWorkerContext {
-               local_id: &local_id,
-               state: worker_state,
-               heartbeat_interval,
-               auth_token: auth_token.as_deref(),
-            };
-            run_peer_worker(
-               receiver,
-               requests,
-               health,
-               &ctx,
-               &node,
-               worker_reconnect_count,
-            )
-         })
-      {
-         workers.push(worker);
+      if let Some((handle, slot)) = inner.spawn_worker(node) {
+         let key = stable_id(&node.id);
+         peers.insert(key, handle);
+         workers.insert(key, slot);
       }
    }
-   PeerManager {
-      peers,
-      next_request_id: AtomicU64::new(1),
-      _workers: workers,
-      state,
-      queue_full_count: AtomicU64::new(0),
-      reconnect_count,
-   }
+   inner.peers.store(Arc::new(peers));
+   *inner.workers.lock() = workers;
+   PeerManager { inner }
 }
 
 /// One bounded ACK-driven stream per replica; one mutation outside the
@@ -508,13 +710,11 @@ pub fn start_replication_streams(
                                 decode_replication_message(&response.payload)
                                 && applied_offset >= record_offset
                             {
-                                if let Some(peer) = manager.peer(&replica_id) {
-                                    peer.replication_lag.store(
-                                        log.next_offset()
-                                            .saturating_sub(applied_offset.saturating_add(1)),
-                                        Ordering::Relaxed,
-                                    );
-                                }
+                                manager.set_replication_lag(
+                                    &replica_id,
+                                    log.next_offset()
+                                        .saturating_sub(applied_offset.saturating_add(1)),
+                                );
                                 next_to_ack = applied_offset.saturating_add(1);
                             } else {
                                 // Replica acked where it is: resend from there, but back off if it made no progress since the last ack.
@@ -702,7 +902,13 @@ pub fn start_health_monitor(
       .stack_size(64 * 1024)
       .spawn(move || {
          let mut reported = HashMap::<String, Instant>::new();
+         let mut synced_version = state.topology_version();
          loop {
+            let current_version = state.topology_version();
+            if current_version != synced_version {
+               manager.sync_peers();
+               synced_version = current_version;
+            }
             let total = manager.peer_count();
             let mut healthy = 0usize;
             let mut suspect = 0usize;
@@ -799,11 +1005,27 @@ pub fn start_health_monitor(
 /// the peer), how often to heartbeat, and how to authenticate.
 struct PeerWorkerContext<'a> {
    local_id: &'a str,
+   nodes_config_file: &'a str,
    state: ClusterState,
    heartbeat_interval: Duration,
    auth_token: Option<&'a str>,
 }
 
+fn sleep_until_shutdown(shutdown: &AtomicBool, duration: Duration) -> bool {
+   let mut remaining = duration;
+   let step = Duration::from_millis(25);
+   while !remaining.is_zero() {
+      if shutdown.load(Ordering::Acquire) {
+         return true;
+      }
+      let nap = remaining.min(step);
+      thread::sleep(nap);
+      remaining = remaining.saturating_sub(nap);
+   }
+   shutdown.load(Ordering::Acquire)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_peer_worker(
    receiver: mpsc::Receiver<Frame>,
    requests: RequestRegistry,
@@ -811,25 +1033,36 @@ fn run_peer_worker(
    ctx: &PeerWorkerContext<'_>,
    node: &NodeInfo,
    reconnect_count: Arc<AtomicU64>,
+   shutdown: Arc<AtomicBool>,
+   inner: Weak<PeerManagerInner>,
 ) {
-   let mut peer = None;
+   let mut peer: Option<PeerConnection> = None;
    let mut backoff = MIN_BACKOFF;
    let mut request_id = 1u64;
    let mut connected_once = false;
    let mut batch: Vec<Frame> = Vec::with_capacity(64);
    let mut scratch: Vec<[u8; 48]> = Vec::new();
    let mut pushed_version = 0u64;
+   let node_key = stable_id(&node.id);
+   let mut target_id = node.id.clone();
+
    loop {
+      if shutdown.load(Ordering::Acquire) {
+         break;
+      }
       batch.clear();
       let first = match receiver.recv_timeout(ctx.heartbeat_interval) {
          Ok(frame) => frame,
          Err(mpsc::RecvTimeoutError::Timeout) => {
+            if shutdown.load(Ordering::Acquire) {
+               break;
+            }
             let frame = Frame {
                message_type: MessageType::Ping,
                flags: 0,
                request_id,
                source_id: stable_id(ctx.local_id),
-               target_id: stable_id(&node.id),
+               target_id: stable_id(&target_id),
                epoch: ctx.state.epoch(),
                payload: Vec::new(),
             };
@@ -847,17 +1080,24 @@ fn run_peer_worker(
             Err(_) => break,
          }
       }
+      let mut id_replaced = false;
       loop {
+         if shutdown.load(Ordering::Acquire) {
+            break;
+         }
          if peer.is_none() {
             health.connecting();
             // Per-attempt resolution: hostnames can change IP on node restart.
             let candidates = resolve_peer_address(&node.cluster_address, &node.id);
             if candidates.is_empty() {
                health.disconnected(None);
-               thread::sleep(backoff);
+               if sleep_until_shutdown(&shutdown, backoff) {
+                  break;
+               }
                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                continue;
             }
+            let accept_any_id = inner.upgrade().is_some_and(|m| m.is_meet_peer(node_key));
             // Try every candidate: dual-stack names often yield IPv6 first.
             let attempt = candidates.iter().find_map(|&address| {
                connect_and_handshake(
@@ -866,17 +1106,47 @@ fn run_peer_worker(
                   node,
                   ctx.state.epoch(),
                   ctx.auth_token,
+                  accept_any_id,
                )
                .ok()
             });
             match attempt {
-               Some(connection) => {
+               Some((connection, remote_id, peer_topology)) => {
                   if connected_once {
                      reconnect_count.fetch_add(1, Ordering::Relaxed);
                   }
                   connected_once = true;
+                  if accept_any_id {
+                     let (changed, replaced) = ctx.state.apply_meet_handshake(
+                        ctx.local_id,
+                        &node.id,
+                        &remote_id,
+                        peer_topology,
+                     );
+                     if let Some(m) = inner.upgrade() {
+                        m.clear_meet_peer(node_key);
+                     }
+                     if changed && !ctx.nodes_config_file.is_empty() {
+                        let topology = ctx.state.topology_arc();
+                        let _ = crate::cluster::save_nodes_conf(
+                           ctx.nodes_config_file,
+                           &topology,
+                           ctx.local_id,
+                        );
+                     }
+                     id_replaced = replaced;
+                     if replaced {
+                        target_id = remote_id.clone();
+                        let new_target = stable_id(&target_id);
+                        for frame in &mut batch {
+                           frame.target_id = new_target;
+                        }
+                     }
+                  }
                   let generation = health.connected();
-                  if let Ok(reader) = connection.try_clone() {
+                  if !id_replaced
+                     && let Ok(reader) = connection.try_clone()
+                  {
                      let pending = requests.clone();
                      let peer_health = health.clone();
                      thread::Builder::new()
@@ -892,25 +1162,40 @@ fn run_peer_worker(
                }
                None => {
                   health.disconnected(None);
-                  thread::sleep(backoff);
+                  if sleep_until_shutdown(&shutdown, backoff) {
+                     break;
+                  }
                   backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                   continue;
                }
             }
          }
          if peer.as_mut().is_some_and(|connection| {
-            push_topology(connection, ctx, &node.id, &mut pushed_version).is_ok()
+            push_topology(connection, ctx, &target_id, &mut pushed_version).is_ok()
                && connection.send_batch(&batch, &mut scratch).is_ok()
          }) {
             break;
          }
-         peer = None;
+         if let Some(connection) = peer.take() {
+            connection.shutdown();
+         }
          health.disconnected(None);
+         if backoff < MAX_BACKOFF && sleep_until_shutdown(&shutdown, backoff) {
+            break;
+         }
          if backoff < MAX_BACKOFF {
-            thread::sleep(backoff);
             backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
          }
       }
+      if id_replaced {
+         if let Some(m) = inner.upgrade() {
+            m.sync_peers();
+         }
+         break;
+      }
+   }
+   if let Some(connection) = peer.take() {
+      connection.shutdown();
    }
 }
 
@@ -991,7 +1276,8 @@ fn connect_and_handshake(
    node: &NodeInfo,
    epoch: u64,
    auth_token: Option<&str>,
-) -> Result<PeerConnection, super::ProtocolError> {
+   accept_any_id: bool,
+) -> Result<(PeerConnection, String, crate::cluster::Topology), super::ProtocolError> {
    let mut peer = PeerConnection::connect(address, CONNECT_TIMEOUT, FrameCodec::default())?;
    peer.send(&Frame {
       message_type: MessageType::Hello,
@@ -1006,7 +1292,16 @@ fn connect_and_handshake(
       },
    })?;
    let response = peer.receive()?;
-   if response.message_type != MessageType::Hello || response.payload != node.id.as_bytes() {
+   if response.message_type != MessageType::Hello {
+      return Err(super::ProtocolError::InvalidHandshake);
+   }
+   let remote_id = std::str::from_utf8(&response.payload)
+      .map_err(|_| super::ProtocolError::InvalidHandshake)?
+      .to_owned();
+   if remote_id.is_empty()
+      || remote_id == local_id
+      || (!accept_any_id && remote_id != node.id)
+   {
       return Err(super::ProtocolError::InvalidHandshake);
    }
    // An older-topology peer is still valid; the post-handshake push catches it up. Rejecting it disconnected nodes.
@@ -1014,9 +1309,10 @@ fn connect_and_handshake(
    if topology.message_type != MessageType::Topology {
       return Err(super::ProtocolError::InvalidHandshake);
    }
-   decode_topology(&topology.payload).map_err(|_| super::ProtocolError::InvalidHandshake)?;
+   let peer_topology =
+      decode_topology(&topology.payload).map_err(|_| super::ProtocolError::InvalidHandshake)?;
    peer.set_read_timeout(None)?;
-   Ok(peer)
+   Ok((peer, remote_id, peer_topology))
 }
 
 #[cfg(test)]
@@ -1224,5 +1520,47 @@ mod tests {
    fn unresolvable_addresses_yield_no_candidates() {
       assert!(super::resolve_peer_address("no-such-host.invalid:18000", "node-1").is_empty());
       assert!(super::resolve_peer_address("garbage", "node-1").is_empty());
+   }
+
+   #[test]
+   fn sync_peers_adds_and_removes_dynamic_peers() {
+      let mut cfg = config();
+      cfg.topology = Topology::new(1, vec![cfg.topology.nodes[0].clone()]);
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), cfg.topology.clone());
+      let manager = start_peer_manager(&cfg, state.clone());
+      assert_eq!(manager.peer_count(), 0);
+
+      let peer_b = NodeInfo {
+         id: "b".into(),
+         address: "127.0.0.1:8001".into(),
+         cluster_address: "127.0.0.1:18001".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(peer_b).is_some());
+      manager.mark_meet_peer("b");
+      assert_eq!(manager.peer_count(), 1);
+      assert_eq!(manager.peer_ids(), vec!["b".to_owned()]);
+
+      assert!(state.forget_node("b").is_some());
+      manager.sync_peers();
+      assert_eq!(manager.peer_count(), 0);
+      assert_eq!(
+         manager.try_send(
+            "b",
+            Frame {
+               message_type: MessageType::Ping,
+               flags: 0,
+               request_id: 1,
+               source_id: 1,
+               target_id: 2,
+               epoch: 1,
+               payload: Vec::new(),
+            }
+         ),
+         Err(PeerSendError::UnknownPeer)
+      );
    }
 }

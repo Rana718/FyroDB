@@ -62,4 +62,8 @@ impl PeerConnection {
    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtocolError> {
       Ok(self.stream.set_write_timeout(timeout)?)
    }
+
+   pub fn shutdown(&self) {
+      let _ = self.stream.shutdown(std::net::Shutdown::Both);
+   }
 }
