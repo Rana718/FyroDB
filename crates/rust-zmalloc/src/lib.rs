@@ -113,6 +113,15 @@ unsafe impl GlobalAlloc for Zmalloc {
 /// `zmalloc_used_memory`. Exact to the granularity of the striped counters.
 #[inline]
 pub fn used_memory() -> usize {
+   // Flush the calling thread's buffered delta so single-threaded checks see exact live bytes.
+   let _ = TRACK.try_with(|cell| {
+      let mut t = cell.get();
+      if t.delta != 0 {
+         let d = t.delta;
+         record_slow(&mut t, d);
+         cell.set(t);
+      }
+   });
    let mut total: i64 = 0;
    for stripe in ALLOCATED.iter() {
       total = total.saturating_add(stripe.0.load(Ordering::Relaxed));
