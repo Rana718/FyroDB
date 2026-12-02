@@ -69,7 +69,7 @@ SSCAN key 0 MATCH "prefix:*" COUNT 100
 
 - `SMOVE` on a wrong type returns `WRONGTYPE`.
 - Set members must be valid UTF-8 (`ERR invalid UTF-8 in request`).
-- `SSCAN` patterns support `*` and `?` only (`[abc]`, `[^a]`, `\` match nothing).
+- `SSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 
 ## Use Cases
 
