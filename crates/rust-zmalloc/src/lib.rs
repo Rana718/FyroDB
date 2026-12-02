@@ -69,6 +69,8 @@ unsafe extern "C" fn on_thread_exit(ptr: *mut libc::c_void) {
    // `in_use`, eliminating any handoff window where `used_memory()` could miss
    // or double-count live bytes across `EXITED_TOTAL` and `slot.total`.
    slot.in_use.store(false, Ordering::Release);
+   #[cfg(test)]
+   test_hooks::signal_allocator_exit();
 }
 
 #[cfg(unix)]
@@ -126,7 +128,7 @@ fn acquire_slot() -> *const ThreadSlot {
 fn record_init_or_fallback(cell: &std::cell::Cell<ThreadTracking>, delta: i64) {
    #[cfg(unix)]
    {
-      record_init_or_fallback_with_key(cell, delta, tls_key);
+      record_init_or_fallback_with_ops(cell, delta, tls_key, set_tls_slot);
    }
    #[cfg(not(unix))]
    {
@@ -158,12 +160,19 @@ fn record_init_or_fallback(cell: &std::cell::Cell<ThreadTracking>, delta: i64) {
 }
 
 #[cfg(unix)]
+#[inline(always)]
+fn set_tls_slot(key: libc::pthread_key_t, slot: *const ThreadSlot) -> libc::c_int {
+   unsafe { libc::pthread_setspecific(key, slot as *mut libc::c_void) }
+}
+
+#[cfg(unix)]
 #[cold]
 #[inline(never)]
-fn record_init_or_fallback_with_key(
+fn record_init_or_fallback_with_ops(
    cell: &std::cell::Cell<ThreadTracking>,
    delta: i64,
    get_key: fn() -> Option<libc::pthread_key_t>,
+   set_specific: fn(libc::pthread_key_t, *const ThreadSlot) -> libc::c_int,
 ) {
    if cell.get().slot == SENTINEL_SLOT {
       EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
@@ -187,7 +196,7 @@ fn record_init_or_fallback_with_key(
       EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
       return;
    }
-   let rc = unsafe { libc::pthread_setspecific(key, slot as *mut libc::c_void) };
+   let rc = set_specific(key, slot);
    if rc != 0 {
       unsafe { (*slot).in_use.store(false, Ordering::Release) };
       EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
@@ -254,11 +263,16 @@ unsafe impl GlobalAlloc for Zmalloc {
    }
 }
 
-/// Live bytes requested from the allocator (`zmalloc_used_memory` analogue); exact when quiescent.
-/// Approximate under concurrent alloc and cross-thread free (slots are summed without a snapshot lock).
+/// Live bytes tracked by the allocator (`zmalloc_used_memory` analogue): requested bytes for
+/// heap allocations and page-rounded mapping lengths for `alloc_pages_zeroed` mmap allocations.
+/// Exact after synchronizing with all producing/freeing threads (e.g. thread join); approximate
+/// under concurrent allocation or cross-thread free because per-thread slots are summed without
+/// a global snapshot lock.
 #[inline]
 pub fn used_memory() -> usize {
    let mut total = EXITED_TOTAL.load(Ordering::Relaxed);
+   #[cfg(test)]
+   test_hooks::maybe_pause_after_exited_total_load();
    let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
    while !cur.is_null() {
       let slot = unsafe { &*cur };
@@ -567,6 +581,72 @@ fn page_size() -> usize {
          size
       }
       cached => cached,
+   }
+}
+
+#[cfg(test)]
+mod test_hooks {
+   use std::cell::Cell;
+   use std::sync::atomic::{AtomicBool, Ordering};
+
+   static PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+   static READER_PAUSED: AtomicBool = AtomicBool::new(false);
+   static ALLOCATOR_EXITED: AtomicBool = AtomicBool::new(false);
+
+   thread_local! {
+      static PAUSE_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+   }
+
+   pub(super) struct ReaderPauseGuard;
+
+   impl Drop for ReaderPauseGuard {
+      fn drop(&mut self) {
+         PAUSE_ARMED.store(false, Ordering::Release);
+         READER_PAUSED.store(false, Ordering::Release);
+      }
+   }
+
+   pub(super) fn set_pause_this_thread(enabled: bool) {
+      PAUSE_THIS_THREAD.with(|c| c.set(enabled));
+   }
+
+   pub(super) fn arm_reader_pause() -> ReaderPauseGuard {
+      ALLOCATOR_EXITED.store(false, Ordering::Release);
+      READER_PAUSED.store(false, Ordering::Release);
+      PAUSE_ARMED.store(true, Ordering::Release);
+      ReaderPauseGuard
+   }
+
+   pub(super) fn allocator_exited() -> bool {
+      ALLOCATOR_EXITED.load(Ordering::Acquire)
+   }
+
+   pub(super) fn wait_reader_paused() {
+      while !READER_PAUSED.load(Ordering::Acquire) {
+         std::hint::spin_loop();
+      }
+   }
+
+   pub(super) fn release_reader() {
+      PAUSE_ARMED.store(false, Ordering::Release);
+   }
+
+   #[inline(always)]
+   pub(super) fn maybe_pause_after_exited_total_load() {
+      if PAUSE_ARMED.load(Ordering::Acquire)
+         && PAUSE_THIS_THREAD.try_with(|c| c.get()).unwrap_or(false)
+      {
+         READER_PAUSED.store(true, Ordering::Release);
+         while PAUSE_ARMED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+         }
+         READER_PAUSED.store(false, Ordering::Release);
+      }
+   }
+
+   #[inline(always)]
+   pub(super) fn signal_allocator_exit() {
+      ALLOCATOR_EXITED.store(true, Ordering::Release);
    }
 }
 
