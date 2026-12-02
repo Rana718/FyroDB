@@ -28,8 +28,8 @@ SMISMEMBER tags:post:1 "rust" "go"   # [1, 0]
 ## SPOP / SRANDMEMBER
 
 ```bash
-SPOP online_users              # remove and return one
-SPOP online_users 3            # remove and return 3
+SPOP online_users              # remove and return one random member
+SPOP online_users 3            # remove and return 3 random members
 SRANDMEMBER online_users 5     # return 5, no removal
 SRANDMEMBER online_users -5    # 5 with possible repeats
 ```
@@ -66,8 +66,6 @@ SSCAN key 0 MATCH "prefix:*" COUNT 100
 ```
 
 ## Compatibility Notes
-
-> **Warning (`SPOP`):** `SPOP` pops a random member only for larger text sets (over 128 members). For integer sets and text sets up to 128 members, `SPOP` deterministically pops the last member. Use `SRANDMEMBER` when you need random selection on small or integer sets.
 
 - `SMOVE` on a wrong type returns `WRONGTYPE`.
 - Set members must be valid UTF-8 (`ERR invalid UTF-8 in request`).
