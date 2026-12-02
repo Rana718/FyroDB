@@ -93,6 +93,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    let mut fanout_gen: u32 = 0;
    let mut completions: Vec<crate::pubsub::Completion> = Vec::new();
    let mut expired: Vec<(usize, u64)> = Vec::new();
+   let mut buf_pool: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(8);
    let busy_window = std::env::var("FYRODB_BUSY_POLL_US")
       .ok()
       .and_then(|v| v.parse::<u64>().ok())
@@ -165,6 +166,10 @@ fn worker_loop<const BATCH_SEND: bool>(
          collect_due_ms = Some(now_ms + IDLE_COLLECT_MS);
       } else if collect_due_ms.is_some_and(|due| now_ms >= due) {
          collect_due_ms = None;
+         buf_pool.clear();
+         for conn in conns.iter_mut().flatten() {
+            conn.parser.shrink_idle();
+         }
          rust_zmalloc::purge();
       }
       if busy_window.is_some() && !events.is_empty() {
@@ -182,7 +187,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                         .as_ref()
                         .is_some_and(|conn| matches!(conn.mode, ConnMode::Subscribed { .. }))
                      {
-                        close_conn(&mut conns, &mut poll, &mut free, id);
+                        close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                      }
                   }
                }
@@ -199,7 +204,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                   if keep {
                      dirty.push(token);
                   } else {
-                     close_conn(&mut conns, &mut poll, &mut free, token);
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
                   }
                }
                fanout_gen = fanout_gen.wrapping_add(1);
@@ -253,7 +258,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                         sync_write_interest(&mut conns, &mut poll, id);
                      }
                   } else {
-                     close_conn(&mut conns, &mut poll, &mut free, id);
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                   }
                }
             }
@@ -297,7 +302,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                      free.push(id);
                      continue;
                   }
-                  conns[id] = Some(Conn::new(
+                  let mut conn = Conn::new(
                      stream,
                      store,
                      pubsub,
@@ -305,7 +310,12 @@ fn worker_loop<const BATCH_SEND: bool>(
                      &notifier,
                      auth,
                      worker_index,
-                  ));
+                  );
+                  if let Some((rbuf, wbuf)) = buf_pool.pop() {
+                     conn.parser.rbuf = rbuf;
+                     conn.parser.wbuf = wbuf;
+                  }
+                  conns[id] = Some(conn);
                }
                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                // The client gave up, or a signal came: the queue may hold more.
@@ -337,7 +347,7 @@ fn worker_loop<const BATCH_SEND: bool>(
             if keep {
                dirty.push(token);
             } else {
-               close_conn(&mut conns, &mut poll, &mut free, token);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
             }
          }
       }
@@ -366,7 +376,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                .and_then(|c| c.as_ref())
                .is_some_and(is_slow_subscriber)
             {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                false
             } else {
                true
@@ -393,7 +403,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                .and_then(|s| s.as_mut())
                .is_some_and(|conn| conn.finish_send(res) && conn.in_use());
             if !keep {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
             } else {
                sync_write_interest(&mut conns, &mut poll, id);
             }
@@ -413,7 +423,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                None => continue,
             };
             if close {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
             } else {
                sync_write_interest(&mut conns, &mut poll, id);
             }
@@ -434,12 +444,12 @@ fn worker_loop<const BATCH_SEND: bool>(
          let id = sub_dirty[i];
          if let Some(Some(conn)) = conns.get_mut(id) {
             if is_slow_subscriber(conn) {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                sub_dirty.swap_remove(i);
                continue;
             }
             if !conn.do_write() {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                sub_dirty.swap_remove(i);
                continue;
             }
@@ -772,11 +782,24 @@ fn alloc_slot(
    id
 }
 
-fn close_conn(conns: &mut [Option<Conn>], poll: &mut Poll, free: &mut Vec<usize>, id: usize) {
+const MAX_POOLED_CONN_BUFFERS: usize = 2;
+
+fn close_conn(
+   conns: &mut [Option<Conn>],
+   poll: &mut Poll,
+   free: &mut Vec<usize>,
+   buf_pool: &mut Vec<(Vec<u8>, Vec<u8>)>,
+   id: usize,
+) {
    if let Some(slot) = conns.get_mut(id)
       && let Some(mut conn) = slot.take()
    {
       let _ = poll.registry().deregister(&mut conn.stream);
+      if buf_pool.len() < MAX_POOLED_CONN_BUFFERS
+         && (conn.parser.rbuf.capacity() > 0 || conn.parser.wbuf.capacity() > 0)
+      {
+         buf_pool.push(conn.parser.take_reusable_buffers());
+      }
       free.push(id);
    }
 }
