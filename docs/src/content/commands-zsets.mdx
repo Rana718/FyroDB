@@ -101,7 +101,7 @@ ZSCAN leaderboard 0 MATCH "user:*" COUNT 100
 
 ## Compatibility Notes
 
-> **Warning (`ZRANGE`):** `ZRANGE` does **not** support `REV`, `BYSCORE`, `BYLEX`, or `LIMIT` (`REV` and `LIMIT` are silently ignored and return wrong results instead of an error). Use `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, and `ZRANGEBYLEX` instead.
+- **`ZRANGE` options**: `ZRANGE` accepts only `WITHSCORES`. Unsupported options such as `REV`, `BYSCORE`, `BYLEX`, and `LIMIT` are rejected with `ERR syntax error` before checking the key type; use `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, and `ZRANGEBYLEX` instead.
 
 - **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, and `ZMPOP` are not supported.
 - **Members & scanning**: Members must be valid UTF-8 (`ERR invalid UTF-8 in request`), emptied sorted sets disappear automatically, and `ZSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
