@@ -608,14 +608,7 @@ fn assert_full_coverage(topology: &Topology) {
    assert_eq!(seen.len(), HASH_SLOTS);
 }
 
-/// STRICT (currently failing — reported, not fixed): every Redis write
-/// command must be classified as a write. `is_write_command`'s
-/// (len, first-byte) match arms have systematic length errors, so the
-/// commands below are treated as reads. Consequences in production:
-/// - replicas accept and apply them locally (no READONLY rejection),
-/// - they bypass the cluster write fence (`Store::begin_write`),
-/// - the OOM denyoom policy misclassifies them.
-/// See the characterization test below for the full current list.
+/// Every Redis write command must be classified as a write by `is_write_command`.
 #[test]
 fn strict_all_redis_write_commands_are_classified_as_writes() {
    let writes = [
@@ -642,22 +635,4 @@ fn strict_all_redis_write_commands_are_classified_as_writes() {
       "write commands misclassified as reads: {:?}",
       misclassified
    );
-}
-
-/// CHARACTERIZATION (current behavior): these 18 write commands are treated
-/// as reads by `is_write_command`. The match arms use the wrong command
-/// lengths (e.g. INCRBY is 6 bytes but only a (7, b'I') arm exists).
-#[test]
-fn characterization_write_commands_misclassified_as_reads() {
-   let misclassified = [
-      "GETEX", "SETRANGE", "INCRBY", "DECRBY", "INCRBYFLOAT", "HMSET", "HINCRBYFLOAT",
-      "BLPOP", "BRPOP", "BLMOVE", "ZINCRBY", "ZRANGESTORE", "ZDIFFSTORE", "PFADD",
-      "EXPIRE", "PERSIST", "RENAME", "MSETNX",
-   ];
-   for command in misclassified {
-      assert!(
-         !fyro_db::cluster::is_write_command(command.as_bytes()),
-         "{command} is currently classified as a read"
-      );
-   }
 }

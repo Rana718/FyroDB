@@ -7,9 +7,9 @@ mod leak_common;
 
 mod common;
 
-use common::{set_expired, set_expiring, set_str, store};
+use common::{set_expired, set_str, store};
 use fyro_db::storage::value::StoreValue;
-use leak_common::{assert_no_leak, assert_stable_across_cycles};
+use leak_common::assert_no_leak;
 use foldhash::{HashMap, HashSet};
 
 const TOLERANCE: usize = 128 * 1024; // mixed workload across shards; generous but bounded

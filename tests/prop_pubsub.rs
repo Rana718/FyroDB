@@ -67,21 +67,20 @@ fn run_worker_fanout(
       if !is_pattern_entry {
          if let Some(tokens) = exact.get(entry.channel.as_ref()) {
             for token in tokens {
-               if let Some((slot, worker)) = slots.get(token) {
-                  if *worker == notifier.worker_index() {
-                     slot.push(Arc::clone(&entry.frame));
-                  }
+               if let Some((slot, worker)) = slots.get(token)
+                  && *worker == notifier.worker_index()
+               {
+                  slot.push(Arc::clone(&entry.frame));
                }
             }
          }
       } else {
          for (pattern, token) in patterns {
-            if pattern == entry.channel.as_ref() {
-               if let Some((slot, worker)) = slots.get(token) {
-                  if *worker == notifier.worker_index() {
-                     slot.push(Arc::clone(&entry.frame));
-                  }
-               }
+            if pattern == entry.channel.as_ref()
+               && let Some((slot, worker)) = slots.get(token)
+               && *worker == notifier.worker_index()
+            {
+               slot.push(Arc::clone(&entry.frame));
             }
          }
       }
@@ -102,7 +101,7 @@ fn split_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
    let mut i = 0;
    let mut current = Vec::new();
    while i < bytes.len() {
-      let marker = MARKERS.iter().find(|m| bytes[i..].starts_with(**m));
+      let marker = MARKERS.iter().find(|m| bytes[i..].starts_with(m));
       if let Some(m) = marker {
          if !current.is_empty() {
             frames.push(std::mem::take(&mut current));
@@ -424,7 +423,7 @@ proptest! {
          for (i, frame) in pattern_frames.iter().enumerate() {
             prop_assert_eq!(
                frame.clone(),
-               ref_pmessage(&pattern, &channel, &refs[i]),
+               ref_pmessage(&pattern, &channel, refs[i]),
                "pmessage {}",
                i
             );
@@ -537,14 +536,13 @@ fn subslot_push_drain_cycle() {
    assert!(tokens2.contains(&5), "post-drain push must notify again");
 }
 
-/// The registry's glob supports only `*` and `?`; document the exact current
-/// behavior so a Redis-compat decision is visible in the report.
+/// The registry's glob supports `*`, `?`, and Valkey `[class]` character classes.
 #[test]
-fn glob_classes_are_treated_literally() {
-   // Current behavior: [class] patterns are matched literally, so a Redis
-   // PSUBSCRIBE pattern like `n[12]ws` never matches `news`.
+fn glob_classes_match_valkey_semantics() {
+   assert!(glob_match_bytes(b"n[12]ws", b"n1ws"));
+   assert!(glob_match_bytes(b"n[12]ws", b"n2ws"));
    assert!(!glob_match_bytes(b"n[12]ws", b"news"));
-   assert!(glob_match_bytes(b"n[12]ws", b"n[12]ws"));
+   assert!(!glob_match_bytes(b"n[12]ws", b"n[12]ws"));
    assert!(glob_match_bytes(b"h?llo", b"hallo"));
    assert!(glob_match_bytes(b"h*llo", b"heello"));
    assert!(glob_match_bytes(b"*", b"anything"));

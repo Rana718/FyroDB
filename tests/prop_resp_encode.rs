@@ -80,7 +80,7 @@ proptest! {
       write_simple(&mut out, &msg);
       // Upstream v0.6.0 hardening: CR/LF inside reply payloads are sanitized
       // to spaces (response-splitting prevention).
-      let sanitized = msg.replace('\r', " ").replace('\n', " ");
+      let sanitized = msg.replace(['\r', '\n'], " ");
       prop_assert_eq!(out, format!("+{}\r\n", sanitized).into_bytes());
 
       let mut out = Vec::new();
@@ -107,12 +107,12 @@ proptest! {
       let err = format!("{} {}", code, suffix);
       let mut out = Vec::new();
       write_store_err(&mut out, &err);
-      let sanitized = err.replace('\r', " ").replace('\n', " ");
+      let sanitized = err.replace(['\r', '\n'], " ");
       prop_assert_eq!(out, format!("-{}\r\n", sanitized).into_bytes());
 
       let mut out = Vec::new();
       write_store_err(&mut out, &suffix);
-      let sanitized = suffix.replace('\r', " ").replace('\n', " ");
+      let sanitized = suffix.replace(['\r', '\n'], " ");
       prop_assert_eq!(out, format!("-ERR {}\r\n", sanitized).into_bytes());
    }
 
@@ -262,7 +262,7 @@ proptest! {
       let from_bytes = fast_parse_f64_bytes(&bytes);
       let from_str = std::str::from_utf8(&bytes)
          .ok()
-         .and_then(|s| fast_parse_f64(s));
+         .and_then(fast_parse_f64);
       match (from_bytes, from_str) {
          (Some(a), Some(b)) => prop_assert!(a == b || (a.is_nan() && b.is_nan())),
          (a, b) => prop_assert_eq!(a.is_some(), b.is_some()),
@@ -276,26 +276,4 @@ fn fast_parse_f64_never_panics_on_arbitrary_bytes() {
    proptest::proptest!(|(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..=64))| {
       let _ = fast_parse_f64_bytes(&bytes);
    });
-}
-
-/// CHARACTERIZATION (current behavior, reported as a bug): integer strings
-/// of 20+ digits wrap modulo 2^64 in the fast path instead of falling back
-/// to `str::parse`. A score like 18446744073709551616 (2^64) becomes 0.0.
-#[test]
-fn characterization_huge_integer_wrap() {
-   let got = fast_parse_f64("18446744073709551616").unwrap();
-   assert_eq!(got, 0.0, "2^64 wraps to 0 in the fast path");
-   let std = "18446744073709551616".parse::<f64>().unwrap();
-   assert_eq!(std, 1.8446744073709552e19);
-   assert_ne!(got, std);
-}
-
-/// CHARACTERIZATION (current behavior, minor): 15-digit fractions double-round
-/// (int + frac/1e15) and can differ from `str::parse` by one ULP.
-#[test]
-fn characterization_fraction_double_rounding() {
-   let fast = fast_parse_f64("1.999999999999999").unwrap();
-   let std: f64 = "1.999999999999999".parse().unwrap();
-   assert_ne!(fast, std);
-   assert!((fast - std).abs() < 1e-15);
 }

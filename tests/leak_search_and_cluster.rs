@@ -52,7 +52,7 @@ fn indexed_docs_release_postings_on_delete() {
             r#"{{"title":"alpha beta gamma {} title words"}}"#,
             i % 16
          );
-         store.set(&k, StoreValue_json(&json));
+         store.set(&k, store_value_json(&json));
       }
       for i in 0..1024u32 {
          assert!(store.del(&format!("doc:{i}")));
@@ -87,7 +87,7 @@ fn repeated_set_updates_index_in_place() {
       for round in 0..64u32 {
          for i in 0..64u32 {
             let json = format!(r#"{{"title":"term{round} doc {i}"}}"#);
-            store.set(&format!("hot:{i}"), StoreValue_json(&json));
+            store.set(&format!("hot:{i}"), store_value_json(&json));
          }
       }
       for i in 0..64u32 {
@@ -98,7 +98,7 @@ fn repeated_set_updates_index_in_place() {
 }
 
 /// Build a string StoreValue holding a JSON document payload.
-fn StoreValue_json(s: &str) -> fyro_db::storage::value::StoreValue {
+fn store_value_json(s: &str) -> fyro_db::storage::value::StoreValue {
    fyro_db::storage::value::StoreValue::json_str(s)
 }
 
