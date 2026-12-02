@@ -193,6 +193,13 @@ fn default_node_id() -> String {
    format!("{nanos:040x}")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NodesConfState {
+   pub topology: Topology,
+   pub pending_meets: std::collections::HashMap<String, u64>,
+   pub forgotten_tombstones: std::collections::HashMap<String, u64>,
+}
+
 /// Redis-style lines: `<id> <addr>@<caddr> <flags> <master> <epoch>
 /// connected <slots...>`; None if missing or unparseable.
 pub fn load_nodes_conf(path: &str, local_id: &str) -> Option<Topology> {
@@ -205,12 +212,42 @@ pub fn load_nodes_conf_with_pending(
    path: &str,
    local_id: &str,
 ) -> Option<(Topology, std::collections::HashSet<String>)> {
+   load_nodes_conf_state(path, local_id)
+      .map(|state| (state.topology, state.pending_meets.into_keys().collect()))
+}
+
+/// Loads `nodes.conf` along with pending `handshake` peers, their generations,
+/// and persisted forgotten-node tombstones.
+pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfState> {
    let content = std::fs::read_to_string(path).ok()?;
    let mut nodes = Vec::new();
-   let mut pending_meets = std::collections::HashSet::new();
+   let mut pending_ids = std::collections::HashSet::new();
+   let mut pending_gens = std::collections::HashMap::new();
+   let mut forgotten_tombstones = std::collections::HashMap::new();
    let mut epoch = 1u64;
    for line in content.lines() {
       let line = line.trim();
+      if let Some(rest) = line.strip_prefix("# fyrodb-tombstone ") {
+         let mut parts = rest.split_whitespace();
+         if let Some(id) = parts.next()
+            && !id.is_empty()
+         {
+            let gen_val = parts.next().and_then(|g| g.parse().ok()).unwrap_or(1).max(1);
+            forgotten_tombstones.insert(id.to_owned(), gen_val);
+         }
+         continue;
+      }
+      if let Some(rest) = line.strip_prefix("# fyrodb-pending ") {
+         let mut parts = rest.split_whitespace();
+         if let Some(id) = parts.next()
+            && let Some(gen_s) = parts.next()
+            && let Ok(gen_val) = gen_s.parse::<u64>()
+            && gen_val > 0
+         {
+            pending_gens.insert(id.to_owned(), gen_val);
+         }
+         continue;
+      }
       if line.is_empty() || line.starts_with('#') {
          continue;
       }
@@ -230,7 +267,7 @@ pub fn load_nodes_conf_with_pending(
          .unwrap_or_else(|| (addrs.to_owned(), addrs.to_owned()));
       let is_replica = flags.contains("slave") || flags.contains("replica");
       if id != local_id && flags.split(',').any(|flag| flag == "handshake") {
-         pending_meets.insert(id.to_owned());
+         pending_ids.insert(id.to_owned());
       }
       let replica_of = if is_replica && master_field != "-" {
          Some(master_field.to_owned())
@@ -273,7 +310,18 @@ pub fn load_nodes_conf_with_pending(
    if nodes.is_empty() || !nodes.iter().any(|n| n.id == local_id) {
       return None;
    }
-   Some((Topology::new(epoch, nodes), pending_meets))
+   let pending_meets = pending_ids
+      .into_iter()
+      .map(|id| {
+         let gen_val = pending_gens.get(&id).copied().unwrap_or(0);
+         (id, gen_val)
+      })
+      .collect();
+   Some(NodesConfState {
+      topology: Topology::new(epoch, nodes),
+      pending_meets,
+      forgotten_tombstones,
+   })
 }
 
 /// Save topology to nodes.conf in Redis-compatible format.
@@ -289,6 +337,36 @@ pub fn save_nodes_conf_with_pending(
    local_id: &str,
    pending_meets: &std::collections::HashSet<String>,
 ) -> std::io::Result<()> {
+   let pending_map: std::collections::HashMap<String, u64> =
+      pending_meets.iter().map(|id| (id.clone(), 0)).collect();
+   save_nodes_conf_state(
+      path,
+      topology,
+      local_id,
+      &pending_map,
+      &std::collections::HashMap::new(),
+   )
+}
+
+/// Save topology, pending `CLUSTER MEET` metadata, and forgotten-node tombstones
+/// atomically and durably (`fsync` temp file + `rename` + `fsync` parent dir).
+pub fn save_nodes_conf_state(
+   path: &str,
+   topology: &Topology,
+   local_id: &str,
+   pending_meets: &std::collections::HashMap<String, u64>,
+   forgotten_tombstones: &std::collections::HashMap<String, u64>,
+) -> std::io::Result<()> {
+   let content = format_nodes_conf(topology, local_id, pending_meets, forgotten_tombstones);
+   save_nodes_conf_durable(path, &content)
+}
+
+pub(crate) fn format_nodes_conf(
+   topology: &Topology,
+   local_id: &str,
+   pending_meets: &std::collections::HashMap<String, u64>,
+   forgotten_tombstones: &std::collections::HashMap<String, u64>,
+) -> String {
    use std::fmt::Write as FmtWrite;
    let mut content = String::new();
    for node in &topology.nodes {
@@ -303,7 +381,7 @@ pub fn save_nodes_conf_with_pending(
       } else {
          "master".to_owned()
       };
-      if node.id != local_id && pending_meets.contains(&node.id) {
+      if node.id != local_id && pending_meets.contains_key(&node.id) {
          flags.push_str(",handshake");
       }
       let master = node.replica_of.as_deref().unwrap_or("-");
@@ -330,18 +408,116 @@ pub fn save_nodes_conf_with_pending(
          slots.join(" ")
       );
    }
+   let mut sorted_pending: Vec<(&String, u64)> = pending_meets
+      .iter()
+      .filter(|(id, g)| {
+         **g > 0
+            && id.as_str() != local_id
+            && topology.nodes.iter().any(|n| &n.id == *id)
+      })
+      .map(|(id, g)| (id, *g))
+      .collect();
+   sorted_pending.sort_by(|a, b| a.0.cmp(b.0));
+   for (id, gen_val) in sorted_pending {
+      let _ = writeln!(content, "# fyrodb-pending {id} {gen_val}");
+   }
+   let mut sorted_tombstones: Vec<(&String, u64)> = forgotten_tombstones
+      .iter()
+      .map(|(id, g)| (id, *g))
+      .collect();
+   sorted_tombstones.sort_by(|a, b| a.0.cmp(b.0));
+   for (id, gen_val) in sorted_tombstones {
+      let _ = writeln!(content, "# fyrodb-tombstone {id} {gen_val}");
+   }
+   content
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistStep {
+   TempWritten,
+   FileSynced,
+   Renamed,
+   DirSynced,
+}
+
+fn next_temp_path(path: &str) -> String {
    static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
    let tmp_id = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-   let tmp = format!("{path}.{}.{tmp_id}.tmp", std::process::id());
-   if let Err(err) = std::fs::write(&tmp, &content) {
+   format!("{path}.{}.{tmp_id}.tmp", std::process::id())
+}
+
+pub(crate) fn write_and_sync_temp(path: &str, content: &str) -> std::io::Result<String> {
+   use std::io::Write;
+   let tmp = next_temp_path(path);
+   let res = (|| -> std::io::Result<()> {
+      let mut file = std::fs::File::create(&tmp)?;
+      file.write_all(content.as_bytes())?;
+      file.flush()?;
+      file.sync_all()
+   })();
+   if let Err(err) = res {
       let _ = std::fs::remove_file(&tmp);
       return Err(err);
    }
+   Ok(tmp)
+}
+
+pub(crate) fn sync_parent_dir(path: &str) -> std::io::Result<()> {
+   let parent = match std::path::Path::new(path).parent() {
+      Some(p) if !p.as_os_str().is_empty() => p,
+      _ => std::path::Path::new("."),
+   };
+   let dir = std::fs::File::open(parent)?;
+   #[cfg(unix)]
+   dir.sync_all()?;
+   #[cfg(not(unix))]
+   let _ = dir.sync_all();
+   Ok(())
+}
+
+fn save_nodes_conf_durable(path: &str, content: &str) -> std::io::Result<()> {
+   let tmp = write_and_sync_temp(path, content)?;
    if let Err(err) = std::fs::rename(&tmp, path) {
       let _ = std::fs::remove_file(&tmp);
       return Err(err);
    }
-   Ok(())
+   sync_parent_dir(path)
+}
+
+#[cfg(test)]
+pub(crate) fn save_nodes_conf_with_step_hook<F>(
+   path: &str,
+   topology: &Topology,
+   local_id: &str,
+   pending_meets: &std::collections::HashMap<String, u64>,
+   forgotten_tombstones: &std::collections::HashMap<String, u64>,
+   mut on_step: F,
+) -> std::io::Result<()>
+where
+   F: FnMut(PersistStep) -> std::io::Result<()>,
+{
+   use std::io::Write;
+   let content = format_nodes_conf(topology, local_id, pending_meets, forgotten_tombstones);
+   let tmp = next_temp_path(path);
+   let res = (|| -> std::io::Result<()> {
+      let mut file = std::fs::File::create(&tmp)?;
+      file.write_all(content.as_bytes())?;
+      file.flush()?;
+      on_step(PersistStep::TempWritten)?;
+      file.sync_all()?;
+      on_step(PersistStep::FileSynced)?;
+      drop(file);
+      std::fs::rename(&tmp, path)?;
+      on_step(PersistStep::Renamed)?;
+      sync_parent_dir(path)?;
+      on_step(PersistStep::DirSynced)?;
+      Ok(())
+   })();
+   if res.is_err() {
+      let _ = std::fs::remove_file(&tmp);
+   }
+   res
 }
 
 #[cfg(test)]
@@ -446,5 +622,143 @@ mod tests {
          ],
       );
       assert!(validate_primary_ranges(&topology).is_err());
+   }
+
+   #[test]
+   fn nodes_conf_durable_write_survives_interruption_at_each_step() {
+      let topo_v1 = Topology::new(
+         2,
+         vec![
+            NodeInfo {
+               id: "node-a".into(),
+               address: "127.0.0.1:8000".into(),
+               cluster_address: "127.0.0.1:18000".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 2,
+               slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+            },
+         ],
+      );
+      let topo_v2 = Topology::new(
+         3,
+         vec![
+            topo_v1.nodes[0].clone(),
+            NodeInfo {
+               id: "node-b".into(),
+               address: "127.0.0.1:8001".into(),
+               cluster_address: "127.0.0.1:18001".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 3,
+               slots: vec![],
+            },
+         ],
+      );
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-test-durable-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap();
+
+      let mut recorded_steps = Vec::new();
+      save_nodes_conf_with_step_hook(
+         path_str,
+         &topo_v1,
+         "node-a",
+         &std::collections::HashMap::new(),
+         &std::collections::HashMap::new(),
+         |step| {
+            recorded_steps.push(step);
+            Ok(())
+         },
+      )
+      .unwrap();
+      assert_eq!(
+         recorded_steps,
+         vec![
+            PersistStep::TempWritten,
+            PersistStep::FileSynced,
+            PersistStep::Renamed,
+            PersistStep::DirSynced,
+         ]
+      );
+
+      for (fail_at, expect_v2) in [
+         (PersistStep::TempWritten, false),
+         (PersistStep::FileSynced, false),
+         (PersistStep::Renamed, true),
+         (PersistStep::DirSynced, true),
+      ] {
+         save_nodes_conf(path_str, &topo_v1, "node-a").unwrap();
+         let err = save_nodes_conf_with_step_hook(
+            path_str,
+            &topo_v2,
+            "node-a",
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            |step| {
+               if step == fail_at {
+                  Err(std::io::Error::other("simulated interruption"))
+               } else {
+                  Ok(())
+               }
+            },
+         );
+         assert!(err.is_err(), "expected failure at {fail_at:?}");
+         let loaded = load_nodes_conf(path_str, "node-a")
+            .expect("nodes.conf must remain complete after simulated interruption");
+         if expect_v2 {
+            assert_eq!(loaded.nodes.len(), 2, "expected v2 after {fail_at:?}");
+         } else {
+            assert_eq!(loaded.nodes.len(), 1, "expected v1 before rename at {fail_at:?}");
+         }
+         assert!(loaded.is_complete());
+      }
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn nodes_conf_round_trips_tombstones_and_pending_gens() {
+      let topology = Topology::new(
+         4,
+         vec![
+            NodeInfo {
+               id: "joiner".into(),
+               address: "127.0.0.1:8000".into(),
+               cluster_address: "127.0.0.1:18000".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 4,
+               slots: vec![],
+            },
+            NodeInfo {
+               id: "127.0.0.1:8002".into(),
+               address: "127.0.0.1:8002".into(),
+               cluster_address: "127.0.0.1:18002".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 4,
+               slots: vec![],
+            },
+         ],
+      );
+      let mut pending = std::collections::HashMap::new();
+      pending.insert("127.0.0.1:8002".to_owned(), 7);
+      let mut tombstones = std::collections::HashMap::new();
+      tombstones.insert("node-a".to_owned(), 5);
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-test-tombstones-{}.conf", std::process::id()));
+      let path_str = path.to_str().unwrap();
+      save_nodes_conf_state(path_str, &topology, "joiner", &pending, &tombstones).unwrap();
+      let loaded = load_nodes_conf_state(path_str, "joiner").unwrap();
+      assert_eq!(loaded.topology.nodes.len(), 2);
+      assert_eq!(loaded.pending_meets, pending);
+      assert_eq!(loaded.forgotten_tombstones, tombstones);
+      let _ = std::fs::remove_file(&path);
    }
 }

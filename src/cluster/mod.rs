@@ -9,8 +9,9 @@ mod topology;
 mod transport;
 
 pub use config::{
-   ClusterConfig, ClusterConfigError, load_nodes_conf, load_nodes_conf_with_pending,
-   save_nodes_conf, save_nodes_conf_with_pending,
+   ClusterConfig, ClusterConfigError, NodesConfState, load_nodes_conf,
+   load_nodes_conf_state, load_nodes_conf_with_pending, save_nodes_conf, save_nodes_conf_state,
+   save_nodes_conf_with_pending,
 };
 pub use failure::{FailureReport, FailureTracker, decode_failure_report, encode_failure_report};
 pub use hash::{HASH_SLOTS, Slot, SlotRange, hash_slot};

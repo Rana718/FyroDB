@@ -19,7 +19,8 @@ pub fn save_cluster_metadata(path: &str, node_id: &str, epoch: u64) -> io::Resul
       file.write_all(&epoch.to_le_bytes())?;
       file.flush()?;
       fsync_file(&file)?;
-      fs::rename(&tmp, path)
+      fs::rename(&tmp, path)?;
+      sync_parent_dir(path)
    })();
    if write_result.is_err() {
       let _ = fs::remove_file(&tmp);
@@ -62,6 +63,20 @@ pub fn save_replication_metadata(path: &str, epoch: u64, offset: u64) -> io::Res
       fsync_file(&file)?;
    }
    fs::rename(tmp, path)?;
+   sync_parent_dir(path)?;
+   Ok(())
+}
+
+fn sync_parent_dir(path: &str) -> io::Result<()> {
+   let parent = match Path::new(path).parent() {
+      Some(p) if !p.as_os_str().is_empty() => p,
+      _ => Path::new("."),
+   };
+   let dir = File::open(parent)?;
+   #[cfg(unix)]
+   fsync_file(&dir)?;
+   #[cfg(not(unix))]
+   let _ = dir.sync_all();
    Ok(())
 }
 
