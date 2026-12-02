@@ -64,11 +64,10 @@ unsafe extern "C" fn on_thread_exit(ptr: *mut libc::c_void) {
       });
    });
    let slot = unsafe { &*(ptr as *const ThreadSlot) };
-   let val = slot.total.load(Ordering::Acquire);
-   if val != 0 {
-      EXITED_TOTAL.fetch_add(val, Ordering::SeqCst);
-      slot.total.store(0, Ordering::SeqCst);
-   }
+   // Leave `slot.total` in place and only release ownership (`in_use = false`).
+   // The next thread that reuses this slot inherits `slot.total` via AcqRel on
+   // `in_use`, eliminating any handoff window where `used_memory()` could miss
+   // or double-count live bytes across `EXITED_TOTAL` and `slot.total`.
    slot.in_use.store(false, Ordering::Release);
 }
 
@@ -111,10 +110,10 @@ fn acquire_slot() -> *const ThreadSlot {
          next: AtomicPtr::new(std::ptr::null_mut()),
       });
    }
-   let mut head = SLOTS_HEAD.load(Ordering::Relaxed);
+   let mut head = SLOTS_HEAD.load(Ordering::Acquire);
    loop {
       unsafe { (*raw).next.store(head, Ordering::Relaxed) };
-      match SLOTS_HEAD.compare_exchange_weak(head, raw, Ordering::Release, Ordering::Relaxed) {
+      match SLOTS_HEAD.compare_exchange_weak(head, raw, Ordering::AcqRel, Ordering::Relaxed) {
          Ok(_) => break,
          Err(actual) => head = actual,
       }
@@ -125,15 +124,60 @@ fn acquire_slot() -> *const ThreadSlot {
 #[cold]
 #[inline(never)]
 fn record_init_or_fallback(cell: &std::cell::Cell<ThreadTracking>, delta: i64) {
+   #[cfg(unix)]
+   {
+      record_init_or_fallback_with_key(cell, delta, tls_key);
+   }
+   #[cfg(not(unix))]
+   {
+      if cell.get().slot == SENTINEL_SLOT {
+         EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+         return;
+      }
+      cell.set(ThreadTracking {
+         total: 0,
+         slot: SENTINEL_SLOT,
+      });
+      let slot = acquire_slot();
+      if slot.is_null() {
+         cell.set(ThreadTracking {
+            total: 0,
+            slot: std::ptr::null(),
+         });
+         EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+         return;
+      }
+      let prev = unsafe { (*slot).total.load(Ordering::Relaxed) };
+      let new_total = prev.wrapping_add(delta);
+      unsafe { (*slot).total.store(new_total, Ordering::Relaxed) };
+      cell.set(ThreadTracking {
+         total: new_total,
+         slot,
+      });
+   }
+}
+
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn record_init_or_fallback_with_key(
+   cell: &std::cell::Cell<ThreadTracking>,
+   delta: i64,
+   get_key: fn() -> Option<libc::pthread_key_t>,
+) {
    if cell.get().slot == SENTINEL_SLOT {
       EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
       return;
    }
-   // Guard against re-entrancy if pthread_setspecific allocates via GlobalAlloc.
+   // Guard against re-entrancy if pthread_key_create / pthread_setspecific allocates via GlobalAlloc.
    cell.set(ThreadTracking {
       total: 0,
       slot: SENTINEL_SLOT,
    });
+   let Some(key) = get_key() else {
+      EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+      return;
+   };
    let slot = acquire_slot();
    if slot.is_null() {
       cell.set(ThreadTracking {
@@ -143,14 +187,19 @@ fn record_init_or_fallback(cell: &std::cell::Cell<ThreadTracking>, delta: i64) {
       EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
       return;
    }
-   #[cfg(unix)]
-   if let Some(key) = tls_key() {
-      unsafe {
-         libc::pthread_setspecific(key, slot as *mut libc::c_void);
-      }
+   let rc = unsafe { libc::pthread_setspecific(key, slot as *mut libc::c_void) };
+   if rc != 0 {
+      unsafe { (*slot).in_use.store(false, Ordering::Release) };
+      EXITED_TOTAL.fetch_add(delta, Ordering::Relaxed);
+      return;
    }
-   unsafe { (*slot).total.store(delta, Ordering::Relaxed) };
-   cell.set(ThreadTracking { total: delta, slot });
+   let prev = unsafe { (*slot).total.load(Ordering::Relaxed) };
+   let new_total = prev.wrapping_add(delta);
+   unsafe { (*slot).total.store(new_total, Ordering::Relaxed) };
+   cell.set(ThreadTracking {
+      total: new_total,
+      slot,
+   });
 }
 
 #[inline(always)]
@@ -209,11 +258,11 @@ unsafe impl GlobalAlloc for Zmalloc {
 /// `zmalloc_used_memory`. Aggregates every thread's live counter plus exited threads.
 #[inline]
 pub fn used_memory() -> usize {
-   let mut total = EXITED_TOTAL.load(Ordering::SeqCst);
+   let mut total = EXITED_TOTAL.load(Ordering::Relaxed);
    let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
    while !cur.is_null() {
       let slot = unsafe { &*cur };
-      total = total.saturating_add(slot.total.load(Ordering::Relaxed));
+      total = total.wrapping_add(slot.total.load(Ordering::Relaxed));
       cur = slot.next.load(Ordering::Relaxed);
    }
    total.max(0) as usize
