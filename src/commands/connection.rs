@@ -236,6 +236,8 @@ fn local_interface_ips() -> Vec<std::net::IpAddr> {
    }
 }
 
+// Wildcard listeners treat all 127.0.0.0/8 (and ::1) plus getifaddrs() IPs
+// as local, matching kernel loopback routing without netlink enumeration.
 fn socket_addrs_match(
    target: std::net::SocketAddr,
    existing: std::net::SocketAddr,
@@ -255,10 +257,12 @@ fn socket_addrs_match(
          std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
             return target_ip.is_ipv4()
                && (target_ip.is_unspecified()
+                  || target_ip.is_loopback()
                   || local_ips.iter().any(|&local| canonical_ip(local) == target_ip));
          }
          std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
             return target_ip.is_unspecified()
+               || target_ip.is_loopback()
                || local_ips.iter().any(|&local| canonical_ip(local) == target_ip);
          }
          _ => {}
@@ -1073,5 +1077,117 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       for item in &items {
          item.write_resp(out);
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::cluster::{NodeInfo, NodeRole, Topology};
+   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+   #[test]
+   fn wildcard_self_check_matches_loopback_aliases_and_host_interfaces_only() {
+      let port = 18000;
+      let v4_wild = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+      let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+      let host_ips = local_interface_ips();
+
+      for addr in [
+         "127.0.0.1:18000",
+         "127.0.0.2:18000",
+         "127.255.255.254:18000",
+         "[::ffff:127.0.0.2]:18000",
+      ] {
+         let target: SocketAddr = addr.parse().unwrap();
+         assert!(
+            socket_addrs_match(target, v4_wild, true, &host_ips),
+            "0.0.0.0 must treat loopback alias {addr} as local"
+         );
+         assert!(
+            socket_addrs_match(target, v6_wild, true, &host_ips),
+            ":: must treat loopback alias {addr} as local"
+         );
+      }
+
+      for &ip in &host_ips {
+         let target = SocketAddr::new(ip, port);
+         if canonical_ip(ip).is_ipv4() {
+            assert!(socket_addrs_match(target, v4_wild, true, &host_ips));
+         }
+         assert!(socket_addrs_match(target, v6_wild, true, &host_ips));
+      }
+
+      let remote_v4: SocketAddr = "203.0.113.10:18000".parse().unwrap();
+      let remote_v6: SocketAddr = "[2001:db8::10]:18000".parse().unwrap();
+      assert!(!socket_addrs_match(remote_v4, v4_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v4, v6_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v6, v4_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v6, v6_wild, true, &host_ips));
+   }
+
+   #[test]
+   fn wildcard_cluster_meet_rejects_loopback_alias_and_local_ips_with_real_listener() {
+      let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+      let bus_port = listener.local_addr().unwrap().port();
+      let client_port = bus_port.saturating_sub(10000).max(1);
+
+      let mut store = Store::with_config_workers(2, usize::MAX, 1);
+      store.cluster.enabled = true;
+      store.cluster.local_id = "wild-local".into();
+      store.cluster.listen_address = format!("0.0.0.0:{bus_port}");
+      store.cluster.nodes_config_file = String::new();
+      store.cluster.topology = Topology::new(
+         1,
+         vec![NodeInfo {
+            id: "wild-local".into(),
+            address: format!("0.0.0.0:{client_port}"),
+            cluster_address: format!("0.0.0.0:{bus_port}"),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 1,
+            slots: vec![],
+         }],
+      );
+      assert!(
+         store
+            .cluster_state()
+            .replace_topology(store.cluster.topology.clone())
+      );
+
+      let bus_s = bus_port.to_string();
+      let cport_s = client_port.to_string();
+      let mut candidates = vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()];
+      for ip in local_interface_ips() {
+         if let IpAddr::V4(v4) = canonical_ip(ip) {
+            candidates.push(v4.to_string());
+         }
+      }
+
+      let mut out = Vec::new();
+      for ip in candidates {
+         out.clear();
+         cluster_cmd(&["CLUSTER", "MEET", &ip, &cport_s, &bus_s], &store, &mut out);
+         assert_eq!(out, b"+OK\r\n");
+         assert_eq!(
+            store.cluster_topology().nodes.len(),
+            1,
+            "0.0.0.0 listener must reject local address {ip}:{bus_port} as self"
+         );
+      }
+
+      out.clear();
+      cluster_cmd(
+         &["CLUSTER", "MEET", "203.0.113.10", &cport_s, &bus_s],
+         &store,
+         &mut out,
+      );
+      assert_eq!(out, b"+OK\r\n");
+      assert_eq!(
+         store.cluster_topology().nodes.len(),
+         2,
+         "0.0.0.0 listener must allow non-local remote address on same bus port"
+      );
+      drop(listener);
    }
 }

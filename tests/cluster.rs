@@ -285,7 +285,7 @@ fn discovery_uses_live_slots_and_complete_resp2_shard_fields() {
 }
 
 #[test]
-fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interface() {
+fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    use fyro_db::cluster::{PeerState, start_listener, start_peer_manager};
    use fyro_db::commands::connection::cluster_cmd;
    use fyro_db::storage::store::Store;
@@ -324,7 +324,7 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
          .replace_topology(remote_cfg.topology.clone())
    );
    let remote_store = Arc::new(remote_store);
-   let _listener = start_listener(
+   let _remote_listener = start_listener(
       remote_cfg,
       remote_store.cluster_state(),
       Arc::clone(&remote_store),
@@ -333,15 +333,15 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
 
    let mut local_cfg = config();
    local_cfg.local_id = "local-node".into();
-   local_cfg.listen_address = format!("0.0.0.0:{shared_bus_port}");
+   local_cfg.listen_address = format!("127.0.0.1:{shared_bus_port}");
    local_cfg.heartbeat_interval = Duration::from_millis(50);
    local_cfg.suspect_timeout = Duration::from_millis(500);
    local_cfg.topology = Topology::new(
       2,
       vec![NodeInfo {
          id: "local-node".into(),
-         address: format!("0.0.0.0:{local_client_port}"),
-         cluster_address: format!("0.0.0.0:{shared_bus_port}"),
+         address: format!("127.0.0.1:{local_client_port}"),
+         cluster_address: format!("127.0.0.1:{shared_bus_port}"),
          role: NodeRole::Primary,
          replica_of: None,
          epoch: 2,
@@ -355,6 +355,13 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
          .cluster_state()
          .replace_topology(local_cfg.topology.clone())
    );
+   let local_store = Arc::new(local_store);
+   let _local_listener = start_listener(
+      local_cfg.clone(),
+      local_store.cluster_state(),
+      Arc::clone(&local_store),
+   )
+   .unwrap();
    let manager = Arc::new(start_peer_manager(&local_cfg, local_store.cluster_state()));
    local_store.install_peer_manager(Arc::clone(&manager));
 
@@ -362,7 +369,7 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
    let local_cport_s = local_client_port.to_string();
    let remote_cport_s = remote_client_port.to_string();
 
-   // 1. Local interface address on the same bus port must be rejected as self.
+   // 1. Own listener address on the same bus port must be rejected as self.
    let mut out = Vec::new();
    cluster_cmd(
       &["CLUSTER", "MEET", "127.0.0.1", &local_cport_s, &bus_port_s],
@@ -373,7 +380,7 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
    assert_eq!(local_store.cluster_topology().nodes.len(), 1);
    assert_eq!(manager.pending_meet_count(), 0);
 
-   // 2. A second address on the same bus port must NOT be treated as self; it must connect.
+   // 2. A second address on the same bus port must connect when bound to 127.0.0.1.
    out.clear();
    cluster_cmd(
       &["CLUSTER", "MEET", "127.0.0.2", &remote_cport_s, &bus_port_s],
@@ -401,4 +408,91 @@ fn wildcard_listener_connects_second_address_same_port_and_rejects_local_interfa
       "MEET to 127.0.0.2 on same bus port {shared_bus_port} did not connect: {:?}",
       local_store.cluster_topology()
    );
+}
+
+#[test]
+fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
+   use fyro_db::cluster::start_listener;
+   use fyro_db::commands::connection::cluster_cmd;
+   use fyro_db::storage::store::Store;
+   use std::net::{TcpListener, TcpStream, UdpSocket};
+   use std::sync::Arc;
+
+   let probe = TcpListener::bind("0.0.0.0:0").unwrap();
+   let bus_port = probe.local_addr().unwrap().port();
+   drop(probe);
+   let client_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+   let mut local_cfg = config();
+   local_cfg.local_id = "wild-node".into();
+   local_cfg.listen_address = format!("0.0.0.0:{bus_port}");
+   local_cfg.topology = Topology::new(
+      2,
+      vec![NodeInfo {
+         id: "wild-node".into(),
+         address: format!("0.0.0.0:{client_port}"),
+         cluster_address: format!("0.0.0.0:{bus_port}"),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 2,
+         slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+      }],
+   );
+   let mut local_store = Store::with_config_workers(2, usize::MAX, 1);
+   *local_store.cluster = local_cfg.clone();
+   assert!(
+      local_store
+         .cluster_state()
+         .replace_topology(local_cfg.topology.clone())
+   );
+   let local_store = Arc::new(local_store);
+   let _listener = start_listener(
+      local_cfg,
+      local_store.cluster_state(),
+      Arc::clone(&local_store),
+   )
+   .unwrap();
+
+   // Confirm the real 0.0.0.0 listener actually accepts loopback alias 127.0.0.2.
+   let stream = TcpStream::connect(("127.0.0.2", bus_port))
+      .expect("0.0.0.0 listener must accept connections to 127.0.0.2");
+   drop(stream);
+
+   let bus_port_s = bus_port.to_string();
+   let cport_s = client_port.to_string();
+   let mut local_ips = vec![
+      "127.0.0.1".to_owned(),
+      "127.0.0.2".to_owned(),
+      "127.255.255.254".to_owned(),
+   ];
+   if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+      && sock.connect("192.0.2.1:80").is_ok()
+      && let Ok(addr) = sock.local_addr()
+   {
+      local_ips.push(addr.ip().to_string());
+   }
+
+   let mut out = Vec::new();
+   for ip in local_ips {
+      out.clear();
+      cluster_cmd(&["CLUSTER", "MEET", &ip, &cport_s, &bus_port_s], &local_store, &mut out);
+      assert_eq!(out, b"+OK\r\n");
+      assert_eq!(
+         local_store.cluster_topology().nodes.len(),
+         1,
+         "0.0.0.0 listener must reject local address {ip}:{bus_port} as self"
+      );
+      assert_eq!(local_store.cluster_state().pending_meet_count(), 0);
+   }
+
+   // A genuine remote host on the same bus port must not be rejected as self.
+   out.clear();
+   cluster_cmd(
+      &["CLUSTER", "MEET", "203.0.113.10", &cport_s, &bus_port_s],
+      &local_store,
+      &mut out,
+   );
+   assert_eq!(out, b"+OK\r\n");
+   assert_eq!(local_store.cluster_topology().nodes.len(), 2);
+   assert_eq!(local_store.cluster_state().pending_meet_count(), 1);
 }
