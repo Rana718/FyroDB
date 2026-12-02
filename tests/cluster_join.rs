@@ -69,6 +69,16 @@ fn start_node(node_id: Option<&str>) -> ClusterNode {
 }
 
 fn start_node_in(dir: TempDir, client_port: u16, bus_port: u16, node_id: Option<&str>) -> ClusterNode {
+   start_node_with_bind(dir, "127.0.0.1", client_port, bus_port, node_id)
+}
+
+fn start_node_with_bind(
+   dir: TempDir,
+   bind: &str,
+   client_port: u16,
+   bus_port: u16,
+   node_id: Option<&str>,
+) -> ClusterNode {
    let id = node_id
       .map(str::to_owned)
       .unwrap_or_else(|| format!("127.0.0.1:{client_port}"));
@@ -80,7 +90,7 @@ fn start_node_in(dir: TempDir, client_port: u16, bus_port: u16, node_id: Option<
    let child = cmd
       .current_dir(&dir.0)
       .env("TMPDIR", &dir.0)
-      .env("FYRODB_BIND", "127.0.0.1")
+      .env("FYRODB_BIND", bind)
       .env("FYRODB_PORT", client_port.to_string())
       .env("FYRODB_WORKERS", "1")
       .env("FYRODB_SHARDS", "4")
@@ -504,4 +514,33 @@ fn cluster_meet_then_forget_does_not_leave_or_resurrect_peer() {
       );
    }
    assert_eq!(client.cluster_nodes().lines().count(), 1);
+}
+
+#[test]
+fn cluster_meet_wildcard_bind_rejects_local_interface_self() {
+   let dir = TempDir::new("fyro-cluster-wildcard-self");
+   let client_port = free_port();
+   let bus_port = free_port();
+   let node = start_node_with_bind(dir, "0.0.0.0", client_port, bus_port, Some("wild-self"));
+   let mut client = Client::connect(node.client_port);
+   let cport = node.client_port.to_string();
+   let bport = node.bus_port.to_string();
+
+   assert_eq!(
+      client.call(&["CLUSTER", "MEET", "127.0.0.1", &cport, &bport]),
+      RespValue::Simple("OK".into())
+   );
+   assert_eq!(
+      client.call(&["CLUSTER", "MEET", "localhost", &cport, &bport]),
+      RespValue::Simple("OK".into())
+   );
+   std::thread::sleep(Duration::from_millis(200));
+
+   let nodes = client.cluster_nodes();
+   assert_eq!(
+      nodes.lines().count(),
+      1,
+      "wildcard bind self-MEET must not create a phantom peer:\n{nodes}"
+   );
+   assert!(has_node(&nodes, "wild-self"));
 }

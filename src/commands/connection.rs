@@ -180,18 +180,87 @@ fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
       .unwrap_or_default()
 }
 
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+   match ip {
+      std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+         Some(v4) => std::net::IpAddr::V4(v4),
+         None => std::net::IpAddr::V6(v6),
+      },
+      v4 => v4,
+   }
+}
+
+#[allow(unsafe_code)]
+fn local_interface_ips() -> Vec<std::net::IpAddr> {
+   #[cfg(unix)]
+   {
+      let mut ips = Vec::new();
+      let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+      // SAFETY: `getifaddrs` initializes `ifap` on success (0) and `freeifaddrs` frees it.
+      if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+         return ips;
+      }
+      let mut cur = ifap;
+      while !cur.is_null() {
+         // SAFETY: `cur` is a non-null node in the linked list returned by `getifaddrs`.
+         let ifa = unsafe { &*cur };
+         if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr` whose `sa_family` selects its layout.
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+               // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+               let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+               ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                  addr.sin_addr.s_addr,
+               ))));
+            } else if family == libc::AF_INET6 {
+               // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+               let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+               ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                  addr.sin6_addr.s6_addr,
+               )));
+            }
+         }
+         cur = ifa.ifa_next;
+      }
+      // SAFETY: `ifap` was allocated by `getifaddrs`.
+      unsafe { libc::freeifaddrs(ifap) };
+      ips
+   }
+   #[cfg(not(unix))]
+   {
+      vec![
+         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+      ]
+   }
+}
+
 fn socket_addrs_match(
    target: std::net::SocketAddr,
    existing: std::net::SocketAddr,
    existing_is_listener: bool,
+   local_ips: &[std::net::IpAddr],
 ) -> bool {
-   if target == existing {
+   if target.port() != existing.port() {
+      return false;
+   }
+   let target_ip = canonical_ip(target.ip());
+   let existing_ip = canonical_ip(existing.ip());
+   if target_ip == existing_ip {
       return true;
    }
-   if existing_is_listener && target.port() == existing.port() {
+   if existing_is_listener {
       match existing.ip() {
-         std::net::IpAddr::V4(ip) if ip.is_unspecified() => return target.is_ipv4(),
-         std::net::IpAddr::V6(ip) if ip.is_unspecified() => return true,
+         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            return target_ip.is_ipv4()
+               && (target_ip.is_unspecified()
+                  || local_ips.iter().any(|&local| canonical_ip(local) == target_ip));
+         }
+         std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            return target_ip.is_unspecified()
+               || local_ips.iter().any(|&local| canonical_ip(local) == target_ip);
+         }
          _ => {}
       }
    }
@@ -343,14 +412,19 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
 
       let target_cluster_addrs = resolve_socket_addrs(&cluster_address);
+      let listen_addrs = resolve_socket_addrs(&cluster.listen_address);
+      let has_unspecified_listener = listen_addrs.iter().any(|addr| addr.ip().is_unspecified());
+      let local_ips = if has_unspecified_listener {
+         local_interface_ips()
+      } else {
+         Vec::new()
+      };
       if !target_cluster_addrs.is_empty()
-         && resolve_socket_addrs(&cluster.listen_address)
-            .into_iter()
-            .any(|listen_addr| {
-               target_cluster_addrs
-                  .iter()
-                  .any(|&target_addr| socket_addrs_match(target_addr, listen_addr, true))
-            })
+         && listen_addrs.iter().any(|&listen_addr| {
+            target_cluster_addrs
+               .iter()
+               .any(|&target_addr| socket_addrs_match(target_addr, listen_addr, true, &local_ips))
+         })
       {
          return resp::write_ok(out);
       }
@@ -365,7 +439,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
                   .any(|existing_addr| {
                      target_cluster_addrs
                         .iter()
-                        .any(|&target_addr| socket_addrs_match(target_addr, existing_addr, false))
+                        .any(|&target_addr| socket_addrs_match(target_addr, existing_addr, false, &[]))
                   }))
       }) {
          if existing.id != cluster.local_id {

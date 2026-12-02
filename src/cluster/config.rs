@@ -62,7 +62,7 @@ impl ClusterConfig {
       let bind = std::env::var("FYRODB_BIND").unwrap_or_else(|_| "127.0.0.1".into());
       let client_port = env_port("FYRODB_PORT", 8000)?;
       let cluster_port = env_port("FYRODB_CLUSTER_PORT", 18000)?;
-      let listen_address = format!("{bind}:{cluster_port}");
+      let listen_address = format_host_port(&bind, cluster_port);
       let advertised = std::env::var("FYRODB_ADVERTISE_ADDR").unwrap_or(bind);
       let heartbeat_interval = env_duration("FYRODB_CLUSTER_HEARTBEAT_MS", 2000)?;
       let suspect_timeout = env_duration("FYRODB_CLUSTER_SUSPECT_MS", 6000)?;
@@ -90,8 +90,8 @@ impl ClusterConfig {
             1,
             vec![NodeInfo {
                id: local_id.clone(),
-               address: format!("{advertised}:{client_port}"),
-               cluster_address: format!("{advertised}:{cluster_port}"),
+               address: format_host_port(&advertised, client_port),
+               cluster_address: format_host_port(&advertised, cluster_port),
                role: NodeRole::Primary,
                replica_of: None,
                epoch: 1,
@@ -127,6 +127,14 @@ impl ClusterConfig {
          .nodes
          .iter()
          .find(|node| node.id == self.local_id)
+   }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+   if matches!(host.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))) {
+      format!("[{host}]:{port}")
+   } else {
+      format!("{host}:{port}")
    }
 }
 
