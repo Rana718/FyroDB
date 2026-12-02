@@ -30,6 +30,8 @@ struct PublishedTopology {
 pub struct ClusterState {
    failures: Arc<Mutex<FailureTracker>>,
    published: Arc<RwLock<PublishedTopology>>,
+   persist_lock: Arc<Mutex<()>>,
+   persist_seq: Arc<AtomicU64>,
    version: Arc<AtomicU64>,
    /// Epoch of the installed topology, readable without the lock: every
    /// outbound bus frame is stamped with it.
@@ -60,6 +62,8 @@ impl ClusterState {
             pending_meets: HashMap::new(),
             next_meet_gen: 1,
          })),
+         persist_lock: Arc::new(Mutex::new(())),
+         persist_seq: Arc::new(AtomicU64::new(1)),
          version: Arc::new(AtomicU64::new(1)),
          epoch: Arc::new(AtomicU64::new(epoch)),
          migrations: Arc::new(ArcSwap::default()),
@@ -93,6 +97,7 @@ impl ClusterState {
          let generation = snapshot.next_meet_gen;
          snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
          snapshot.pending_meets.insert(id, generation);
+         self.persist_seq.fetch_add(1, Ordering::Release);
       }
    }
 
@@ -110,6 +115,56 @@ impl ClusterState {
          Arc::clone(&snapshot.topology),
          snapshot.pending_meets.keys().cloned().collect(),
       )
+   }
+
+   fn topology_and_pending_meets_with_seq(&self) -> (u64, Arc<super::Topology>, HashSet<String>) {
+      let snapshot = self.published.read();
+      (
+         self.persist_seq.load(Ordering::Acquire),
+         Arc::clone(&snapshot.topology),
+         snapshot.pending_meets.keys().cloned().collect(),
+      )
+   }
+
+   pub fn persist_nodes_conf(&self, path: &str, local_id: &str) -> std::io::Result<()> {
+      self.persist_nodes_conf_with_hook(path, local_id, || {})
+   }
+
+   /// Serializes snapshot acquisition and disk write under `persist_lock`,
+   /// re-checking `persist_seq` right before writing so a concurrent state
+   /// change (e.g. `CLUSTER FORGET`) cannot be overwritten by a stale snapshot.
+   pub fn persist_nodes_conf_with_hook<F>(
+      &self,
+      path: &str,
+      local_id: &str,
+      before_write: F,
+   ) -> std::io::Result<()>
+   where
+      F: FnOnce(),
+   {
+      if path.is_empty() {
+         return Ok(());
+      }
+      let _persist = self.persist_lock.lock();
+      let (seq, mut topology, mut pending) = self.topology_and_pending_meets_with_seq();
+      before_write();
+      let latest_seq = self.persist_seq.load(Ordering::Acquire);
+      if latest_seq != seq {
+         let (_, refreshed_topology, refreshed_pending) =
+            self.topology_and_pending_meets_with_seq();
+         topology = refreshed_topology;
+         pending = refreshed_pending;
+      }
+      super::save_nodes_conf_with_pending(path, &topology, local_id, &pending)
+   }
+
+   pub fn with_persist_snapshot<R>(
+      &self,
+      f: impl FnOnce(&super::Topology, &HashSet<String>) -> R,
+   ) -> R {
+      let _persist = self.persist_lock.lock();
+      let (topology, pending) = self.topology_and_pending_meets();
+      f(&topology, &pending)
    }
 
    pub fn topology_and_pending_map(&self) -> (Arc<super::Topology>, HashMap<String, u64>) {
@@ -161,6 +216,7 @@ impl ClusterState {
       snapshot.routing = Arc::new(super::RoutingTable::build(&topology));
       self.epoch.store(topology.epoch, Ordering::Release);
       snapshot.topology = topology;
+      self.persist_seq.fetch_add(1, Ordering::Release);
       self.version.fetch_add(1, Ordering::Release);
    }
 
@@ -426,6 +482,7 @@ impl ClusterState {
       }
       if !snapshot.topology.nodes.iter().any(|n| n.id == provisional_id) {
          snapshot.pending_meets.remove(provisional_id);
+         self.persist_seq.fetch_add(1, Ordering::Release);
          return MeetHandshakeOutcome::Aborted;
       }
       let current = snapshot.topology.as_ref();
@@ -446,6 +503,7 @@ impl ClusterState {
             merged
          } else {
             snapshot.pending_meets.remove(provisional_id);
+            self.persist_seq.fetch_add(1, Ordering::Release);
             return MeetHandshakeOutcome::Unchanged;
          };
          snapshot.pending_meets.remove(provisional_id);
@@ -1177,5 +1235,100 @@ mod tests {
          assert!(state.forget_node(&id).is_some());
          assert_eq!(state.pending_meet_count(), 0);
       }
+   }
+
+   #[test]
+   fn handshake_paused_before_nodes_conf_write_does_not_resurrect_forgotten_peer() {
+      use std::sync::mpsc;
+
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-paused-write-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let _ = std::fs::remove_file(&path);
+
+      let joiner = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8000".into(),
+         cluster_address: "127.0.0.1:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![joiner]),
+      );
+      let provisional = NodeInfo {
+         id: "127.0.0.1:8001".into(),
+         address: "127.0.0.1:8001".into(),
+         cluster_address: "127.0.0.1:18001".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(provisional).is_some());
+      let expected_gen = state.pending_meet_generation("127.0.0.1:8001").unwrap();
+      let seed_topo = Topology::new(
+         3,
+         vec![NodeInfo {
+            id: "seed-custom".into(),
+            address: "127.0.0.1:8001".into(),
+            cluster_address: "127.0.0.1:18001".into(),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 3,
+            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         }],
+      );
+      assert_eq!(
+         state.apply_meet_handshake("joiner", "127.0.0.1:8001", expected_gen, "seed-custom", seed_topo),
+         MeetHandshakeOutcome::Applied { id_replaced: true }
+      );
+
+      let (paused_tx, paused_rx) = mpsc::channel();
+      let (release_tx, release_rx) = mpsc::channel();
+      let state_handshake = state.clone();
+      let path_handshake = path_str.clone();
+      let writer = std::thread::spawn(move || {
+         state_handshake
+            .persist_nodes_conf_with_hook(&path_handshake, "joiner", || {
+               paused_tx.send(()).unwrap();
+               release_rx.recv().unwrap();
+            })
+            .unwrap();
+      });
+
+      paused_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+      assert!(state.forget_node("seed-custom").is_some());
+      let state_forget = state.clone();
+      let path_forget = path_str.clone();
+      let forget_writer = std::thread::spawn(move || {
+         state_forget.persist_nodes_conf(&path_forget, "joiner").unwrap();
+      });
+      std::thread::sleep(Duration::from_millis(50));
+      release_tx.send(()).unwrap();
+      writer.join().unwrap();
+      forget_writer.join().unwrap();
+
+      let on_disk = std::fs::read_to_string(&path_str).unwrap();
+      assert!(
+         !on_disk.contains("seed-custom"),
+         "forgotten peer resurrected in nodes.conf:\n{on_disk}"
+      );
+      let (restarted, pending) =
+         crate::cluster::load_nodes_conf_with_pending(&path_str, "joiner").unwrap();
+      assert_eq!(restarted.nodes.len(), 1);
+      assert_eq!(restarted.nodes[0].id, "joiner");
+      assert!(pending.is_empty());
+      let _ = std::fs::remove_file(&path_str);
    }
 }

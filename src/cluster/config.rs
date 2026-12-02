@@ -322,9 +322,18 @@ pub fn save_nodes_conf_with_pending(
          slots.join(" ")
       );
    }
-   let tmp = format!("{path}.tmp");
-   std::fs::write(&tmp, &content)?;
-   std::fs::rename(tmp, path)
+   static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+   let tmp_id = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+   let tmp = format!("{path}.{}.{tmp_id}.tmp", std::process::id());
+   if let Err(err) = std::fs::write(&tmp, &content) {
+      let _ = std::fs::remove_file(&tmp);
+      return Err(err);
+   }
+   if let Err(err) = std::fs::rename(&tmp, path) {
+      let _ = std::fs::remove_file(&tmp);
+      return Err(err);
+   }
+   Ok(())
 }
 
 #[cfg(test)]
