@@ -254,8 +254,8 @@ unsafe impl GlobalAlloc for Zmalloc {
    }
 }
 
-/// Live bytes requested from the allocator, the analogue of Redis's
-/// `zmalloc_used_memory`. Aggregates every thread's live counter plus exited threads.
+/// Live bytes requested from the allocator (`zmalloc_used_memory` analogue); exact when quiescent.
+/// Approximate under concurrent alloc and cross-thread free (slots are summed without a snapshot lock).
 #[inline]
 pub fn used_memory() -> usize {
    let mut total = EXITED_TOTAL.load(Ordering::Relaxed);
