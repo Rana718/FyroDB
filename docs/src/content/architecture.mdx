@@ -150,7 +150,7 @@ FyroDB embeds a Lua 5.4 scripting runtime powered by `mlua`:
 - **Pre-compiled SHA1 digest caching**: Scripts are compiled once and executed via SHA1 digest lookup; the source cache has no size cap until `SCRIPT FLUSH`
 - **Re-entrant in-process execution**: `redis.call` and `redis.pcall` invoke the server's command dispatcher directly against local storage without TCP loopback or process hops
 - **Write classification & time limit**: `EVAL` and `EVALSHA` are classified as writes (replicas return `READONLY`, and their writes reach AOF and replicas). Scripts exceeding `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000` ms) are stopped; earlier writes are kept. `SCRIPT KILL` answers `NOTBUSY`.
-- **Lua 5.4 semantics**: Libraries include `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, and `sha1hex` (`cmsgpack` and `struct` are absent). Whole-number floats format with `.0` (for example `10/2` becomes `"5.0"`, so use `//` or `math.tointeger` for integer arguments like `EXPIRE`), and table replies continue past `nil` holes.
+- **Lua 5.4 semantics**: Libraries include `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, and `sha1hex` (`cmsgpack` and `struct` are absent). `redis.call` and `redis.pcall` format float arguments like Valkey 9 (`1e-5` → `"0.00001"`, `42.0` → `"42"`, `-0.0` → `"0"`), while Lua's global `tostring()` keeps Lua 5.4 formatting (whole-number floats with `.0`), and table replies continue past `nil` holes.
 
 ## DB Cache Proxy & In-Process L1 Routing
 
