@@ -1,5 +1,5 @@
 use crossbeam_utils::CachePadded;
-use parking_lot::lock_api::RawRwLock as _;
+use parking_lot::lock_api::{GuardNoSend, RawRwLock as _};
 use parking_lot::{Mutex, MutexGuard, RawRwLock};
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -30,7 +30,7 @@ pub struct Isolation {
 
 enum Held<'a> {
    Nested,
-   Shared(&'a RawRwLock),
+   Shared(&'a RawRwLock, Option<GuardNoSend>),
    AtomicShared(&'a Isolation),
    Exclusive {
       isolation: &'a Isolation,
@@ -98,9 +98,9 @@ impl Isolation {
                   self.workers + AUX_STRIPE.with(|stripe| *stripe)
                };
                let slot = &*self.slots[index];
-               slot.lock_shared();
+               let guard = slot.lock_shared();
                CURRENT.set((self, false));
-               Held::Shared(slot)
+               Held::Shared(slot, Some(guard))
             }
          }
       };
@@ -122,17 +122,21 @@ impl Drop for CommandGuard<'_> {
    #[inline]
    fn drop(&mut self) {
       CURRENT.set(self.previous);
-      match &self.held {
+      match &mut self.held {
          Held::Nested => {}
-         Held::Shared(slot) => unsafe { slot.unlock_shared() },
+         Held::Shared(slot, guard) => {
+            if let Some(g) = guard.take() {
+               unsafe { slot.unlock_shared(g) };
+            }
+         }
          Held::AtomicShared(isolation) => {
             for slot in isolation.slots.iter().rev() {
-               unsafe { slot.unlock_shared() };
+               unsafe { slot.unlock_shared(GuardNoSend::new()) };
             }
          }
          Held::Exclusive { isolation, .. } => {
             for slot in isolation.slots.iter().rev() {
-               unsafe { slot.unlock_exclusive() };
+               unsafe { slot.unlock_exclusive(GuardNoSend::new()) };
             }
          }
       }
@@ -183,7 +187,7 @@ mod aux_slot_tests {
             let isolation = std::sync::Arc::clone(&isolation);
             std::thread::spawn(move || {
                let guard = isolation.enter(usize::MAX, IsolationMode::Shared);
-               let Held::Shared(slot) = &guard.held else {
+               let Held::Shared(slot, _) = &guard.held else {
                   panic!("shared")
                };
                let index = isolation
