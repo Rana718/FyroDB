@@ -1028,15 +1028,9 @@ fn sleep_until_shutdown(shutdown: &AtomicBool, duration: Duration) -> bool {
 }
 
 fn persist_nodes_conf(ctx: &PeerWorkerContext<'_>) {
-   if !ctx.nodes_config_file.is_empty() {
-      let (topology, pending) = ctx.state.topology_and_pending_meets();
-      let _ = crate::cluster::save_nodes_conf_with_pending(
-         ctx.nodes_config_file,
-         &topology,
-         ctx.local_id,
-         &pending,
-      );
-   }
+   let _ = ctx
+      .state
+      .persist_nodes_conf(ctx.nodes_config_file, ctx.local_id);
 }
 
 #[allow(clippy::too_many_arguments)]

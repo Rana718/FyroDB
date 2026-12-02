@@ -644,13 +644,10 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("SAVECONFIG") {
-      let (topology, pending_meets) = store.cluster_state_ref().topology_and_pending_meets();
-      match crate::cluster::save_nodes_conf_with_pending(
-         &cluster.nodes_config_file,
-         &topology,
-         &cluster.local_id,
-         &pending_meets,
-      ) {
+      match store
+         .cluster_state_ref()
+         .persist_nodes_conf(&cluster.nodes_config_file, &cluster.local_id)
+      {
          Ok(()) => return resp::write_ok(out),
          Err(e) => return resp::write_err(out, &format!("save failed: {e}")),
       }
