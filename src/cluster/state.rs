@@ -17,12 +17,18 @@ pub enum MeetHandshakeOutcome {
    Applied { id_replaced: bool },
 }
 
+const MAX_FORGOTTEN_TOMBSTONES: usize = 4096;
+
 struct PublishedTopology {
    topology: Arc<super::Topology>,
    routing: Arc<super::RoutingTable>,
    /// Provisional `CLUSTER MEET` nodes awaiting handshake, mapped to a monotonic
    /// generation so a stale worker cannot resurrect or clear a newer MEET.
    pending_meets: HashMap<String, u64>,
+   /// Forgotten node IDs mapped to the generation at which they were forgotten,
+   /// preventing concurrent handshakes or gossip from reinstalling them unless
+   /// explicitly re-added afterwards.
+   forgotten_tombstones: HashMap<String, u64>,
    next_meet_gen: u64,
 }
 
@@ -60,6 +66,7 @@ impl ClusterState {
             topology: Arc::new(topology),
             routing: Arc::new(routing),
             pending_meets: HashMap::new(),
+            forgotten_tombstones: HashMap::new(),
             next_meet_gen: 1,
          })),
          persist_lock: Arc::new(Mutex::new(())),
@@ -94,8 +101,8 @@ impl ClusterState {
          .map(|n| n.id.clone())
          .collect();
       for id in ids {
-         let generation = snapshot.next_meet_gen;
-         snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
+         let generation = alloc_gen(&mut snapshot);
+         snapshot.forgotten_tombstones.remove(&id);
          snapshot.pending_meets.insert(id, generation);
          self.persist_seq.fetch_add(1, Ordering::Release);
       }
@@ -325,11 +332,16 @@ impl ClusterState {
    /// changed it concurrently, so both versions are merged (see
    /// `Topology::merge_concurrent`) instead of leaving the nodes split.
    /// Returns whether the installed topology changed.
-   pub fn replace_topology(&self, topology: super::Topology) -> bool {
+   pub fn replace_topology(&self, mut topology: super::Topology) -> bool {
       if !topology.is_valid() {
          return false;
       }
       let mut snapshot = self.published.write();
+      if !snapshot.forgotten_tombstones.is_empty() {
+         topology
+            .nodes
+            .retain(|n| !snapshot.forgotten_tombstones.contains_key(&n.id));
+      }
       let current = snapshot.topology.as_ref();
       let next = if topology.epoch > current.epoch {
          topology
@@ -450,8 +462,8 @@ impl ClusterState {
       node.epoch = topology.epoch;
       let node_id = node.id.clone();
       topology.nodes.push(node);
-      let generation = snapshot.next_meet_gen;
-      snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
+      let generation = alloc_gen(&mut snapshot);
+      snapshot.forgotten_tombstones.remove(&node_id);
       snapshot.pending_meets.insert(node_id, generation);
       let new_topo = Arc::new(topology.clone());
       self.install_topology(&mut snapshot, new_topo);
@@ -471,7 +483,7 @@ impl ClusterState {
       provisional_id: &str,
       expected_gen: u64,
       remote_id: &str,
-      peer_topology: super::Topology,
+      mut peer_topology: super::Topology,
    ) -> MeetHandshakeOutcome {
       if !peer_topology.is_valid() || remote_id.is_empty() || remote_id == local_id {
          return MeetHandshakeOutcome::Aborted;
@@ -485,13 +497,33 @@ impl ClusterState {
          self.persist_seq.fetch_add(1, Ordering::Release);
          return MeetHandshakeOutcome::Aborted;
       }
-      let current = snapshot.topology.as_ref();
+      if snapshot
+         .forgotten_tombstones
+         .get(remote_id)
+         .is_some_and(|&forget_gen| forget_gen > expected_gen)
+      {
+         snapshot.pending_meets.remove(provisional_id);
+         self.persist_seq.fetch_add(1, Ordering::Release);
+         return MeetHandshakeOutcome::Aborted;
+      }
       let id_replaced = provisional_id != remote_id;
       let peer_knows_us = peer_topology.nodes.iter().any(|n| n.id == local_id);
       let peer_has_remote = peer_topology.nodes.iter().any(|n| n.id == remote_id);
       if id_replaced && !peer_has_remote {
          return MeetHandshakeOutcome::Aborted;
       }
+      if !snapshot.forgotten_tombstones.is_empty() {
+         peer_topology.nodes.retain(|n| {
+            if n.id == local_id {
+               return true;
+            }
+            match snapshot.forgotten_tombstones.get(&n.id) {
+               Some(&forget_gen) => n.id == remote_id && expected_gen > forget_gen,
+               None => true,
+            }
+         });
+      }
+      let current = snapshot.topology.as_ref();
       if !id_replaced && peer_knows_us {
          let next = if peer_topology.epoch > current.epoch {
             peer_topology
@@ -502,10 +534,12 @@ impl ClusterState {
             }
             merged
          } else {
+            snapshot.forgotten_tombstones.remove(remote_id);
             snapshot.pending_meets.remove(provisional_id);
             self.persist_seq.fetch_add(1, Ordering::Release);
             return MeetHandshakeOutcome::Unchanged;
          };
+         snapshot.forgotten_tombstones.remove(remote_id);
          snapshot.pending_meets.remove(provisional_id);
          snapshot
             .pending_meets
@@ -531,6 +565,7 @@ impl ClusterState {
       if !next.is_valid() {
          return MeetHandshakeOutcome::Aborted;
       }
+      snapshot.forgotten_tombstones.remove(remote_id);
       snapshot.pending_meets.remove(provisional_id);
       snapshot
          .pending_meets
@@ -588,6 +623,7 @@ impl ClusterState {
       let idx = topology.nodes.iter().position(|n| n.id == node_id)?;
       topology.nodes.remove(idx);
       snapshot.pending_meets.remove(node_id);
+      record_tombstone(&mut snapshot, node_id);
       topology.epoch = topology.epoch.saturating_add(1);
       self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
@@ -624,6 +660,28 @@ impl ClusterState {
       }
       self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       topology
+   }
+}
+
+fn alloc_gen(snapshot: &mut PublishedTopology) -> u64 {
+   let generation = snapshot.next_meet_gen;
+   snapshot.next_meet_gen = snapshot.next_meet_gen.saturating_add(1).max(1);
+   generation
+}
+
+fn record_tombstone(snapshot: &mut PublishedTopology, node_id: &str) {
+   let generation = alloc_gen(snapshot);
+   snapshot
+      .forgotten_tombstones
+      .insert(node_id.to_owned(), generation);
+   if snapshot.forgotten_tombstones.len() > MAX_FORGOTTEN_TOMBSTONES
+      && let Some(oldest_id) = snapshot
+         .forgotten_tombstones
+         .iter()
+         .min_by_key(|(_, g)| **g)
+         .map(|(id, _)| id.clone())
+   {
+      snapshot.forgotten_tombstones.remove(&oldest_id);
    }
 }
 
@@ -1330,5 +1388,64 @@ mod tests {
       assert_eq!(restarted.nodes[0].id, "joiner");
       assert!(pending.is_empty());
       let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
+   fn forgotten_node_tombstone_blocks_reinstall_from_other_seed_and_gossip_until_remeet() {
+      let node = |id: &str, port: u16| NodeInfo {
+         id: id.into(),
+         address: format!("127.0.0.1:{port}"),
+         cluster_address: format!("127.0.0.1:{}", port + 10000),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 2,
+         slots: vec![],
+      };
+      let joiner = node("joiner", 8000);
+      let node_a = node("node-a", 8001);
+      let node_b = node("node-b", 8002);
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(2, vec![joiner.clone(), node_a.clone()]),
+      );
+
+      let prov_b = NodeInfo {
+         id: "127.0.0.1:8002".into(),
+         address: "127.0.0.1:8002".into(),
+         cluster_address: "127.0.0.1:18002".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(prov_b).is_some());
+      let gen_b = state.pending_meet_generation("127.0.0.1:8002").unwrap();
+
+      // Forget A while B's handshake (whose topology includes A) is in flight.
+      assert!(state.forget_node("node-a").is_some());
+
+      let seed_b_topo = Topology::new(4, vec![node_b.clone(), node_a.clone()]);
+      assert_eq!(
+         state.apply_meet_handshake("joiner", "127.0.0.1:8002", gen_b, "node-b", seed_b_topo),
+         MeetHandshakeOutcome::Applied { id_replaced: true }
+      );
+      let topo = state.topology();
+      assert!(topo.nodes.iter().any(|n| n.id == "node-b"));
+      assert!(
+         !topo.nodes.iter().any(|n| n.id == "node-a"),
+         "forgotten node-a was reinstalled by seed B: {topo:?}"
+      );
+
+      // Higher-epoch gossip containing A must also not reinstall A.
+      assert!(state.replace_topology(Topology::new(10, vec![joiner, node_b, node_a.clone()])));
+      assert!(
+         !state.topology().nodes.iter().any(|n| n.id == "node-a"),
+         "forgotten node-a was reinstalled by gossip"
+      );
+
+      // Explicit re-MEET clears the tombstone and allows A back in.
+      assert!(state.meet_node(node_a).is_some());
+      assert!(state.topology().nodes.iter().any(|n| n.id == "node-a"));
    }
 }
