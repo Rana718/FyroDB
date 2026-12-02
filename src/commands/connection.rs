@@ -214,6 +214,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("NODES") {
       let topology = store.cluster_topology();
+      let has_pm = store.has_peer_manager();
       let mut text = String::new();
       for node in &topology.nodes {
          let flags = match (
@@ -226,6 +227,21 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             (false, false) => "master",
          };
          let master = node.replica_of.as_deref().unwrap_or("-");
+         let link_state = if node.id == cluster.local_id || !has_pm {
+            "connected"
+         } else {
+            match store.peer_health(&node.id) {
+               Some(health)
+                  if matches!(
+                     health.state,
+                     crate::cluster::PeerState::Connected | crate::cluster::PeerState::Healthy
+                  ) =>
+               {
+                  "connected"
+               }
+               _ => "disconnected",
+            }
+         };
          let slots: Vec<String> = node
             .slots
             .iter()
@@ -238,7 +254,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             })
             .collect();
          text.push_str(&format!(
-            "{} {}@{} {} {} {} 0 {} connected {}\n",
+            "{} {}@{} {} {} {} 0 {} {} {}\n",
             node.id,
             node.address,
             node.cluster_address,
@@ -246,6 +262,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             master,
             node.epoch,
             node.epoch,
+            link_state,
             slots.join(" ")
          ));
       }
@@ -262,21 +279,48 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("MEET") {
       // CLUSTER MEET <ip> <port> [cluster-port]
-      let (ip, port) = match parts {
-         [_, _, ip, port, ..] => (*ip, *port),
-         _ => return resp::write_wrong_args(out, "cluster meet"),
-      };
+      if parts.len() < 4 || parts.len() > 5 {
+         return resp::write_wrong_args(out, "cluster meet");
+      }
+      let ip = parts[2];
+      let port = parts[3];
+      if ip.is_empty() || ip.chars().any(char::is_whitespace) || ip.contains('@') {
+         return resp::write_err(out, "invalid ip address");
+      }
       let client_port: u16 = match port.parse() {
-         Ok(p) => p,
-         Err(_) => return resp::write_err(out, "invalid port"),
+         Ok(p) if p > 0 => p,
+         _ => return resp::write_err(out, "invalid port"),
       };
-      let cluster_port: u16 = parts
-         .get(4)
-         .and_then(|p| p.parse().ok())
-         .unwrap_or(client_port + 10000);
-      let address = format!("{ip}:{client_port}");
-      let cluster_address = format!("{ip}:{cluster_port}");
-      let new_id = format!("{ip}:{client_port}");
+      let cluster_port: u16 = match parts.get(4) {
+         Some(p) => match p.parse() {
+            Ok(cp) if cp > 0 => cp,
+            _ => return resp::write_err(out, "invalid cluster port"),
+         },
+         None => client_port.saturating_add(10000),
+      };
+      let format_addr = |port: u16| {
+         if matches!(ip.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))) {
+            format!("[{ip}]:{port}")
+         } else {
+            format!("{ip}:{port}")
+         }
+      };
+      let address = format_addr(client_port);
+      let cluster_address = format_addr(cluster_port);
+      let new_id = address.clone();
+
+      let topology = store.cluster_topology_arc();
+      if let Some(existing) = topology
+         .nodes
+         .iter()
+         .find(|n| n.id == new_id || n.cluster_address == cluster_address)
+      {
+         if existing.id != cluster.local_id {
+            store.wake_cluster_peer(&existing.id);
+         }
+         return resp::write_ok(out);
+      }
+
       let new_node = crate::cluster::NodeInfo {
          id: new_id.clone(),
          address,
@@ -288,6 +332,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       };
       if store.cluster_state_ref().meet_node(new_node).is_some() {
          store.persist_cluster_topology();
+         store.meet_cluster_peer(&new_id);
       }
       return resp::write_ok(out);
    }
@@ -419,6 +464,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
       if store.cluster_state_ref().forget_node(node_id).is_some() {
          store.persist_cluster_topology();
+         store.sync_cluster_peers();
       }
       return resp::write_ok(out);
    }

@@ -331,6 +331,64 @@ impl ClusterState {
       Some(topology)
    }
 
+   /// Reconcile local topology with a seed peer's topology learned during a
+   /// `CLUSTER MEET` handshake. Adopts the peer's real node ID (replacing any
+   /// provisional `ip:port` placeholder), preserves the peer's existing cluster
+   /// view and slot ownership, keeps local/other nodes not yet known to the
+   /// peer, and bumps the epoch so the subsequent topology push updates the seed.
+   /// Returns `(changed, id_replaced)`.
+   pub fn apply_meet_handshake(
+      &self,
+      local_id: &str,
+      provisional_id: &str,
+      remote_id: &str,
+      peer_topology: super::Topology,
+   ) -> (bool, bool) {
+      if !peer_topology.is_valid() || remote_id.is_empty() || remote_id == local_id {
+         return (false, false);
+      }
+      let mut snapshot = self.published.write();
+      let current = snapshot.topology.as_ref();
+      let id_replaced = provisional_id != remote_id;
+      let peer_knows_us = peer_topology.nodes.iter().any(|n| n.id == local_id);
+      let peer_has_remote = peer_topology.nodes.iter().any(|n| n.id == remote_id);
+      if !id_replaced && peer_knows_us {
+         let next = if peer_topology.epoch > current.epoch {
+            peer_topology
+         } else if peer_topology.epoch == current.epoch && peer_topology.nodes != current.nodes {
+            let merged = super::Topology::merge_concurrent(current, &peer_topology);
+            if !merged.is_valid() {
+               return (false, false);
+            }
+            merged
+         } else {
+            return (false, false);
+         };
+         self.install_topology(&mut snapshot, Arc::new(next));
+         return (true, false);
+      }
+
+      let new_epoch = current.epoch.max(peer_topology.epoch).saturating_add(1);
+      let mut merged_nodes = peer_topology.nodes;
+      for node in &current.nodes {
+         if id_replaced && peer_has_remote && node.id == provisional_id && node.id != local_id {
+            continue;
+         }
+         if !merged_nodes.iter().any(|n| n.id == node.id) {
+            let mut kept = node.clone();
+            kept.epoch = new_epoch;
+            merged_nodes.push(kept);
+         }
+      }
+      merged_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+      let next = super::Topology::new(new_epoch, merged_nodes);
+      if !next.is_valid() {
+         return (false, false);
+      }
+      self.install_topology(&mut snapshot, Arc::new(next));
+      (true, id_replaced && peer_has_remote)
+   }
+
    /// Assign slots to a node (CLUSTER ADDSLOTS).
    /// Returns updated topology, or None if node not found or slots already owned.
    pub fn add_slots(&self, node_id: &str, slots: &[super::Slot]) -> Option<super::Topology> {
@@ -831,5 +889,56 @@ mod tests {
             );
          }
       }
+   }
+
+   #[test]
+   fn meet_handshake_replaces_provisional_id_and_preserves_seed_slots() {
+      let joiner = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8002".into(),
+         cluster_address: "127.0.0.1:18002".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![joiner]),
+      );
+      let provisional = NodeInfo {
+         id: "127.0.0.1:8001".into(),
+         address: "127.0.0.1:8001".into(),
+         cluster_address: "127.0.0.1:18001".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      assert!(state.meet_node(provisional).is_some());
+
+      let seed_topo = Topology::new(
+         4,
+         vec![NodeInfo {
+            id: "seed".into(),
+            address: "127.0.0.1:8001".into(),
+            cluster_address: "127.0.0.1:18001".into(),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 4,
+            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         }],
+      );
+      let (changed, replaced) =
+         state.apply_meet_handshake("joiner", "127.0.0.1:8001", "seed", seed_topo);
+      assert!(changed);
+      assert!(replaced);
+      let merged = state.topology();
+      assert_eq!(merged.epoch, 5);
+      assert_eq!(merged.nodes.len(), 2);
+      assert!(merged.nodes.iter().any(|n| n.id == "joiner" && n.epoch == 5));
+      assert!(merged.nodes.iter().all(|n| n.id != "127.0.0.1:8001"));
+      assert_eq!(merged.owner(Slot(100)).unwrap().id, "seed");
    }
 }
