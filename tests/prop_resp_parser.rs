@@ -24,9 +24,19 @@ fn encode_command(parts: &[Vec<u8>]) -> Vec<u8> {
    out
 }
 
+fn fill_parser(parser: &mut RespParser, input: &[u8], limit: usize) -> usize {
+   parser
+      .fill_with(|buf| {
+         let n = buf.len().min(input.len()).min(limit);
+         buf[..n].copy_from_slice(&input[..n]);
+         Ok::<_, std::convert::Infallible>(n)
+      })
+      .unwrap()
+}
+
 /// Feed `input` through the parser in `chunk`-sized writes, collecting every
 /// completed command. Parts are copied out immediately: `parts_raw` pointers
-/// are only valid until the next `read_buf`.
+/// are only valid until the next `fill_with`.
 fn feed_all(
    parser: &mut RespParser,
    input: &[u8],
@@ -40,13 +50,7 @@ fn feed_all(
       if guard > 100_000 {
          return Err("parser made no progress".into());
       }
-      let buf = parser.read_buf();
-      let room = buf.len();
-      let want = input.len() - consumed;
-      let n = room.min(chunk).min(want);
-      buf[..n].copy_from_slice(&input[consumed..consumed + n]);
-      parser.did_fill(n);
-      consumed += n;
+      consumed += fill_parser(parser, &input[consumed..], chunk);
       loop {
          match parser.parse_one() {
             ParseResult::Complete => {
@@ -206,21 +210,23 @@ fn malformed_inputs_are_rejected() {
       let mut fed = 0;
       let mut saw_error = false;
       while fed < wire.len() {
-         let buf = parser.read_buf();
-         let n = buf.len().min(7).min(wire.len() - fed);
-         buf[..n].copy_from_slice(&wire[fed..fed + n]);
-         parser.did_fill(n);
-         fed += n;
+         fed += fill_parser(&mut parser, &wire[fed..], 7);
          match parser.parse_one() {
             ParseResult::Error => {
                saw_error = true;
                break;
             }
-            ParseResult::Complete => panic!("{:?} parsed as Complete", String::from_utf8_lossy(&wire)),
+            ParseResult::Complete => {
+               panic!("{:?} parsed as Complete", String::from_utf8_lossy(&wire))
+            }
             ParseResult::Incomplete => {}
          }
       }
-      assert!(saw_error, "{:?} never reported Error", String::from_utf8_lossy(&wire));
+      assert!(
+         saw_error,
+         "{:?} never reported Error",
+         String::from_utf8_lossy(&wire)
+      );
    }
 }
 
@@ -232,19 +238,18 @@ fn empty_multibulk_is_complete_with_zero_parts() {
    let mut fed = 0;
    let mut parts = None;
    while fed < wire.len() {
-      let buf = parser.read_buf();
-      let n = buf.len().min(2).min(wire.len() - fed);
-      buf[..n].copy_from_slice(&wire[fed..fed + n]);
-      parser.did_fill(n);
-      fed += n;
+      fed += fill_parser(&mut parser, &wire[fed..], 2);
       if let ParseResult::Complete = parser.parse_one() {
          parts = Some(parser.parts_raw.len());
          break;
       }
    }
-   assert_eq!(parts, Some(0), "*0\\r\\n must parse as a complete zero-element command");
+   assert_eq!(
+      parts,
+      Some(0),
+      "*0\\r\\n must parse as a complete zero-element command"
+   );
 }
-
 
 /// CHARACTERIZATION (upstream v0.6.0): inline commands are now supported
 /// (Redis-compatible). Non-multibulk lines parse as space-split commands
@@ -262,9 +267,10 @@ fn characterization_inline_commands_parse() {
    ];
    for (wire, expected) in cases {
       let mut parser = RespParser::new();
-      let buf = parser.read_buf();
-      buf[..wire.len()].copy_from_slice(wire);
-      parser.did_fill(wire.len());
+      let mut fed = 0;
+      while fed < wire.len() {
+         fed += fill_parser(&mut parser, &wire[fed..], wire.len());
+      }
       match parser.parse_one() {
          ParseResult::Complete => {
             let parts: Vec<String> = parser
@@ -274,9 +280,17 @@ fn characterization_inline_commands_parse() {
                   String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, l) }).to_string()
                })
                .collect();
-            assert_eq!(parts, expected, "inline {:?}", String::from_utf8_lossy(wire));
+            assert_eq!(
+               parts,
+               expected,
+               "inline {:?}",
+               String::from_utf8_lossy(wire)
+            );
          }
-         _ => panic!("inline {:?} must parse as Complete", String::from_utf8_lossy(wire)),
+         _ => panic!(
+            "inline {:?} must parse as Complete",
+            String::from_utf8_lossy(wire)
+         ),
       }
    }
 }
