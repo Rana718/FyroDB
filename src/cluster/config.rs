@@ -1,6 +1,10 @@
 use super::{HASH_SLOTS, NodeInfo, NodeRole, Slot, SlotRange, Topology};
 use std::time::Duration;
 
+/// Pending `CLUSTER MEET` handshakes expire after this deadline so unreachable
+/// seeds drop their generation pin and stop retrying.
+pub const DEFAULT_PENDING_MEET_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct ClusterConfig {
    pub enabled: bool,
@@ -10,6 +14,7 @@ pub struct ClusterConfig {
    pub peer_queue_capacity: usize,
    pub heartbeat_interval: Duration,
    pub suspect_timeout: Duration,
+   pub pending_meet_timeout: Duration,
    pub failure_quorum: usize,
    pub max_inbound_peers: usize,
    pub auth_token: Option<String>,
@@ -41,6 +46,7 @@ impl ClusterConfig {
          peer_queue_capacity: 1024,
          heartbeat_interval: Duration::from_secs(2),
          suspect_timeout: Duration::from_secs(6),
+         pending_meet_timeout: DEFAULT_PENDING_MEET_TIMEOUT,
          failure_quorum: 2,
          max_inbound_peers: 1024,
          auth_token: None,
@@ -66,6 +72,10 @@ impl ClusterConfig {
       let advertised = std::env::var("FYRODB_ADVERTISE_ADDR").unwrap_or(bind);
       let heartbeat_interval = env_duration("FYRODB_CLUSTER_HEARTBEAT_MS", 2000)?;
       let suspect_timeout = env_duration("FYRODB_CLUSTER_SUSPECT_MS", 6000)?;
+      let pending_meet_timeout = env_duration(
+         "FYRODB_CLUSTER_MEET_TIMEOUT_MS",
+         DEFAULT_PENDING_MEET_TIMEOUT.as_millis() as u64,
+      )?;
       let peer_queue_capacity = env_usize("FYRODB_CLUSTER_QUEUE_CAPACITY", 1024)?.max(1);
       let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 2)?.max(1);
       let max_inbound_peers = env_usize("FYRODB_CLUSTER_MAX_INBOUND", 1024)?.max(1);
@@ -112,6 +122,7 @@ impl ClusterConfig {
          peer_queue_capacity,
          heartbeat_interval,
          suspect_timeout,
+         pending_meet_timeout,
          failure_quorum,
          max_inbound_peers,
          auth_token,

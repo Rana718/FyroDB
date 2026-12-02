@@ -673,3 +673,99 @@ fn cluster_forget_persists_tombstone_across_restart_and_blocks_gossip() {
       "forgotten node-a was resurrected by gossip after restart:\n{final_nodes}"
    );
 }
+
+#[test]
+fn cluster_meet_deadline_drops_unreachable_peer_while_live_seed_completes() {
+   let dir1 = TempDir::new("fyro-cluster-meet-deadline");
+   let port1 = free_port();
+   let bus1 = free_port();
+   let dead_port = free_port();
+   let dead_bus = free_port();
+   let seed = start_node(Some("live-seed"));
+
+   let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
+   for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {
+      cmd.env_remove(name);
+   }
+   let child = cmd
+      .current_dir(&dir1.0)
+      .env("TMPDIR", &dir1.0)
+      .env("FYRODB_BIND", "127.0.0.1")
+      .env("FYRODB_PORT", port1.to_string())
+      .env("FYRODB_WORKERS", "1")
+      .env("FYRODB_SHARDS", "4")
+      .env("FYRODB_RDB_PATH", dir1.0.join("dump.rdb"))
+      .env("FYRODB_RDB_INTERVAL", "0")
+      .env("FYRODB_CLUSTER_ENABLED", "true")
+      .env("FYRODB_NODE_ID", "joiner")
+      .env("FYRODB_CLUSTER_PORT", bus1.to_string())
+      .env("FYRODB_CLUSTER_CONFIG_FILE", dir1.0.join("nodes.conf"))
+      .env("FYRODB_CLUSTER_HEARTBEAT_MS", "100")
+      .env("FYRODB_CLUSTER_SUSPECT_MS", "2000")
+      .env("FYRODB_CLUSTER_MEET_TIMEOUT_MS", "400")
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn()
+      .unwrap();
+   let node1 = ClusterNode {
+      child,
+      client_port: port1,
+      bus_port: bus1,
+      dir: dir1,
+   };
+   let startup_deadline = Instant::now() + Duration::from_secs(10);
+   while Instant::now() < startup_deadline {
+      if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port1)) {
+         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+         if client.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+            let mut buf = [0u8; 7];
+            if client.read_exact(&mut buf).is_ok() && &buf == b"+PONG\r\n" {
+               break;
+            }
+         }
+      }
+      std::thread::sleep(Duration::from_millis(20));
+   }
+
+   let mut c1 = Client::connect(node1.client_port);
+   assert_eq!(
+      c1.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &seed.client_port.to_string(),
+         &seed.bus_port.to_string(),
+      ]),
+      RespValue::Simple("OK".into())
+   );
+   assert_eq!(
+      c1.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &dead_port.to_string(),
+         &dead_bus.to_string(),
+      ]),
+      RespValue::Simple("OK".into())
+   );
+
+   let dead_id = format!("127.0.0.1:{dead_port}");
+   let deadline = Instant::now() + Duration::from_secs(5);
+   while Instant::now() < deadline {
+      let nodes = c1.cluster_nodes();
+      if has_peer_with_state(&nodes, "live-seed", "connected") && !has_node(&nodes, &dead_id) {
+         break;
+      }
+      std::thread::sleep(Duration::from_millis(50));
+   }
+
+   let nodes = c1.cluster_nodes();
+   assert!(
+      has_peer_with_state(&nodes, "live-seed", "connected"),
+      "live seed should complete before deadline:\n{nodes}"
+   );
+   assert!(
+      !has_node(&nodes, &dead_id),
+      "unreachable pending MEET should expire:\n{nodes}"
+   );
+}

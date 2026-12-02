@@ -433,6 +433,10 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          return resp::write_ok(out);
       }
 
+      if store.cluster_state_ref().expire_pending_meets() {
+         store.persist_cluster_topology();
+         store.sync_cluster_peers();
+      }
       let topology = store.cluster_topology_arc();
       if let Some(existing) = topology.nodes.iter().find(|n| {
          n.id == new_id
@@ -593,7 +597,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if node_id == cluster.local_id {
          return resp::write_err(out, "Can't forget myself");
       }
-      if store.cluster_state_ref().forget_node(node_id).is_some() {
+      let expired = store.cluster_state_ref().expire_pending_meets();
+      if store.cluster_state_ref().forget_node(node_id).is_some() || expired {
          store.persist_cluster_topology();
          store.sync_cluster_peers();
       }
