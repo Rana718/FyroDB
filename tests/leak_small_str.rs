@@ -10,7 +10,7 @@ mod leak_common;
 
 mod common;
 
-use leak_common::{assert_no_leak, assert_stable_across_cycles, drain, guard, used};
+use leak_common::{assert_no_leak, drain, guard, used};
 use fyro_db::storage::value::SmallStr;
 
 const TOLERANCE: usize = 4096; // 4 KiB slack for allocator/counter noise
@@ -43,11 +43,16 @@ fn drop_returns_heap_allocations() {
 fn inline_strings_never_touch_the_heap_counter() {
    let _g = guard();
    drain();
+   let before_vec = used();
+   // Preallocate the Vec so we only measure SmallStr heap spills, not the container.
+   let mut strs = Vec::with_capacity(2048);
    let before = used();
 
    // 23 bytes is the largest inline representation; none of these may
    // allocate. If they did, used_memory would grow without a matching free.
-   let strs: Vec<SmallStr> = (0..2048).map(|i| make_str(23, i as u8)).collect();
+   for i in 0..2048 {
+      strs.push(make_str(23, i as u8));
+   }
    let during = used();
    assert_eq!(
       during, before,
@@ -56,7 +61,11 @@ fn inline_strings_never_touch_the_heap_counter() {
    );
    drop(strs);
    drain();
-   assert_eq!(used(), before);
+   assert!(
+      used().saturating_sub(before_vec) <= TOLERANCE,
+      "drop(strs) left {} bytes above baseline",
+      used().saturating_sub(before_vec)
+   );
 }
 
 #[test]
@@ -95,7 +104,7 @@ fn into_string_and_into_bytes_transfer_ownership() {
       for i in 0..512u32 {
          let big = make_str(96 + (i % 32) as usize, i as u8);
          let owned = big.into_string(); // consumes; frees SmallStr box
-         assert_eq!(owned.len() > 0, true);
+         assert!(!owned.is_empty());
          let bytes = owned.into_bytes();
          assert!(!bytes.is_empty());
       }

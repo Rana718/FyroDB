@@ -14,6 +14,7 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 static POOLS: std::sync::Mutex<Vec<Arc<mio::Poll>>> = std::sync::Mutex::new(Vec::new());
+static DHAT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use dhat::HeapStats;
 use fyro_db::storage::store::Store;
@@ -198,7 +199,7 @@ fn hard_multidatatype_chaos() {
                      let _ = store.zrem(key, &[&stamp]);
                   }
                   10 => {
-                     let _ = store.setbit(key, (i % 512) as u64, i % 2 == 0);
+                     let _ = store.setbit(key, (i % 512) as u64, i.is_multiple_of(2));
                   }
                   11 => {
                      let _ = store.del(key);
@@ -224,7 +225,7 @@ fn hard_multidatatype_chaos() {
             }
             // Panic-closure errors carry the integrity failure.
             let _ = outcome;
-            if i % 500 == 0 {
+            if i.is_multiple_of(500) {
                std::thread::yield_now();
             }
          }
@@ -245,6 +246,7 @@ fn hard_multidatatype_chaos() {
 ///    verify strict expiry semantics; dhat leak delta around the cycle.
 #[test]
 fn hard_ttl_expiry_storm() {
+   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    {
@@ -311,6 +313,7 @@ fn hard_ttl_expiry_storm() {
 /// 4. Pubsub churn + publish storm with CRC-stamped messages; leak delta.
 #[test]
 fn hard_pubsub_churn_leak() {
+   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    {
@@ -334,10 +337,10 @@ fn hard_pubsub_churn_leak() {
                let channel = format!("ch-{}", (i % 50));
                let pattern = format!("ch-{}*", (i % 50));
                let slot = Arc::new(fyro_db::pubsub::SubSlot::new(
-                  (w * 1000 + i as usize % 1000) + 1,
+                  (w * 1000 + i % 1000) + 1,
                   Arc::clone(&notifier),
                ));
-               if i % 2 == 0 {
+               if i.is_multiple_of(2) {
                   pubsub.subscribe(&channel, Arc::clone(&slot));
                } else {
                   pubsub.psubscribe(&pattern, Arc::clone(&slot));
@@ -387,6 +390,7 @@ fn hard_pubsub_churn_leak() {
 ///    (EBR garbage, shard tables, entries, values all reclaimed).
 #[test]
 fn hard_store_lifecycle_leak() {
+   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    for cycle in 0..3usize {
