@@ -51,12 +51,12 @@ crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 foldhash = "0.2"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
-parking_lot = "0.12"
+parking_lot = { version = "0.13", features = ["arc_lock"] }
 
 bytemuck = "1"
 memchr = "2.8"
 
-mlua = { version = "0.12.2", features = ["lua54", "vendored", "serde"] }
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "serde"] }
 ryu = "1.0.23"
 serde_json = "1.0.154"
 sha1 = "0.11.0"
