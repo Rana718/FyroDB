@@ -9,9 +9,10 @@ mod topology;
 mod transport;
 
 pub use config::{
-   ClusterConfig, ClusterConfigError, DEFAULT_PENDING_MEET_TIMEOUT, NodesConfState,
-   load_nodes_conf, load_nodes_conf_state, load_nodes_conf_with_pending, save_nodes_conf,
-   save_nodes_conf_state, save_nodes_conf_with_pending,
+   ClusterConfig, ClusterConfigError, DEFAULT_PENDING_MEET_TIMEOUT, DEFAULT_TOMBSTONE_MAX_ENTRIES,
+   DEFAULT_TOMBSTONE_WINDOW, DEFAULT_TOMBSTONE_WINDOW_LIMIT, NodesConfState, load_nodes_conf,
+   load_nodes_conf_state, load_nodes_conf_with_pending, save_nodes_conf, save_nodes_conf_state,
+   save_nodes_conf_with_pending,
 };
 pub use failure::{FailureReport, FailureTracker, decode_failure_report, encode_failure_report};
 pub use hash::{HASH_SLOTS, Slot, SlotRange, hash_slot};
@@ -28,7 +29,7 @@ pub use routing::{
    route_single_key, routing_scope,
 };
 pub use server::start_listener;
-pub use state::{ClusterState, MeetHandshakeOutcome};
+pub use state::{ClusterState, MeetHandshakeOutcome, TombstoneLimitError};
 pub use topology::{NodeInfo, NodeRole, RoutingTable, Topology};
 pub use transport::{
    Frame, FrameCodec, MessageType, PeerConnection, PeerHealthSnapshot, PeerManager,

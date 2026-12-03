@@ -68,7 +68,12 @@ fn start_node(node_id: Option<&str>) -> ClusterNode {
    start_node_in(dir, client_port, bus_port, node_id)
 }
 
-fn start_node_in(dir: TempDir, client_port: u16, bus_port: u16, node_id: Option<&str>) -> ClusterNode {
+fn start_node_in(
+   dir: TempDir,
+   client_port: u16,
+   bus_port: u16,
+   node_id: Option<&str>,
+) -> ClusterNode {
    start_node_with_bind(dir, "127.0.0.1", client_port, bus_port, node_id)
 }
 
@@ -110,7 +115,9 @@ fn start_node_with_bind(
    let deadline = Instant::now() + Duration::from_secs(10);
    loop {
       if let Ok(mut client) = TcpStream::connect(("127.0.0.1", client_port)) {
-         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+         client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
          if client.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
             let mut buf = [0u8; 7];
             if client.read_exact(&mut buf).is_ok() && &buf == b"+PONG\r\n" {
@@ -118,7 +125,10 @@ fn start_node_with_bind(
             }
          }
       }
-      assert!(Instant::now() < deadline, "node failed to start on port {client_port}");
+      assert!(
+         Instant::now() < deadline,
+         "node failed to start on port {client_port}"
+      );
       std::thread::sleep(Duration::from_millis(20));
    }
 
@@ -206,8 +216,7 @@ enum RespValue {
 fn has_peer_with_state(nodes_text: &str, target_id: &str, expected_state: &str) -> bool {
    nodes_text.lines().any(|line| {
       let mut fields = line.split_whitespace();
-      fields.next() == Some(target_id)
-         && line.split_whitespace().any(|tok| tok == expected_state)
+      fields.next() == Some(target_id) && line.split_whitespace().any(|tok| tok == expected_state)
    })
 }
 
@@ -233,7 +242,13 @@ fn cluster_meet_gossips_to_seed_and_converges_both_views() {
    let seed_port_str = seed.client_port.to_string();
    let seed_bus_str = seed.bus_port.to_string();
    assert_eq!(
-      joiner_client.call(&["CLUSTER", "MEET", "127.0.0.1", &seed_port_str, &seed_bus_str]),
+      joiner_client.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &seed_port_str,
+         &seed_bus_str
+      ]),
       RespValue::Simple("OK".into())
    );
 
@@ -276,7 +291,13 @@ fn cluster_meet_with_custom_node_ids_and_preassigned_slots_converges() {
    let seed_port_str = seed.client_port.to_string();
    let seed_bus_str = seed.bus_port.to_string();
    assert_eq!(
-      joiner_client.call(&["CLUSTER", "MEET", "127.0.0.1", &seed_port_str, &seed_bus_str]),
+      joiner_client.call(&[
+         "CLUSTER",
+         "MEET",
+         "127.0.0.1",
+         &seed_port_str,
+         &seed_bus_str
+      ]),
       RespValue::Simple("OK".into())
    );
 
@@ -412,7 +433,10 @@ fn cluster_meet_down_custom_id_seed_survives_joiner_restart() {
          RespValue::Simple("OK".into())
       );
       let nodes = join_client.cluster_nodes();
-      assert!(has_node(&nodes, &provisional_id), "expected pending node:\n{nodes}");
+      assert!(
+         has_node(&nodes, &provisional_id),
+         "expected pending node:\n{nodes}"
+      );
    }
 
    let nodes_conf = std::fs::read_to_string(joiner.dir.0.join("nodes.conf")).unwrap();
@@ -426,7 +450,12 @@ fn cluster_meet_down_custom_id_seed_survives_joiner_restart() {
    let mut join_client = Client::connect(join_cport);
 
    let seed_dir = TempDir::new("fyro-cluster-seed");
-   let _seed = start_node_in(seed_dir, seed_client_port, seed_bus_port, Some("seed-primary"));
+   let _seed = start_node_in(
+      seed_dir,
+      seed_client_port,
+      seed_bus_port,
+      Some("seed-primary"),
+   );
    let mut seed_client = Client::connect(seed_client_port);
    assert_eq!(
       seed_client.call(&["CLUSTER", "ADDSLOTSRANGE", "0", "8191"]),
@@ -618,7 +647,11 @@ fn cluster_forget_persists_tombstone_across_restart_and_blocks_gossip() {
       }
       std::thread::sleep(Duration::from_millis(50));
    }
-   assert!(has_peer_with_state(&cb.cluster_nodes(), "node-a", "connected"));
+   assert!(has_peer_with_state(
+      &cb.cluster_nodes(),
+      "node-a",
+      "connected"
+   ));
 
    // Pause node-b and node-a so node-b retains node-a in its topology.
    drop(cb);
@@ -638,7 +671,10 @@ fn cluster_forget_persists_tombstone_across_restart_and_blocks_gossip() {
    let node_b = start_node_in(dir_b, port_b, bus_b, Some("node-b"));
    let mut cb = Client::connect(node_b.client_port);
    for _ in 0..10 {
-      assert_eq!(cb.call(&["CLUSTER", "FLUSHSLOTS"]), RespValue::Simple("OK".into()));
+      assert_eq!(
+         cb.call(&["CLUSTER", "FLUSHSLOTS"]),
+         RespValue::Simple("OK".into())
+      );
    }
    let b_epoch = match cb.call(&["CLUSTER", "INFO"]) {
       RespValue::Bulk(info) => cluster_current_epoch(&info),
@@ -675,12 +711,13 @@ fn cluster_forget_persists_tombstone_across_restart_and_blocks_gossip() {
 }
 
 #[test]
-fn cluster_meet_deadline_drops_unreachable_peer_while_live_seed_completes() {
+fn cluster_meet_keeps_retrying_seed_after_deadline_while_live_seed_completes() {
    let dir1 = TempDir::new("fyro-cluster-meet-deadline");
    let port1 = free_port();
    let bus1 = free_port();
-   let dead_port = free_port();
-   let dead_bus = free_port();
+   let late_dir = TempDir::new("fyro-cluster-meet-late-seed");
+   let late_port = free_port();
+   let late_bus = free_port();
    let seed = start_node(Some("live-seed"));
 
    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
@@ -702,7 +739,7 @@ fn cluster_meet_deadline_drops_unreachable_peer_while_live_seed_completes() {
       .env("FYRODB_CLUSTER_CONFIG_FILE", dir1.0.join("nodes.conf"))
       .env("FYRODB_CLUSTER_HEARTBEAT_MS", "100")
       .env("FYRODB_CLUSTER_SUSPECT_MS", "2000")
-      .env("FYRODB_CLUSTER_MEET_TIMEOUT_MS", "400")
+      .env("FYRODB_CLUSTER_MEET_TIMEOUT_MS", "250")
       .stdout(Stdio::null())
       .stderr(Stdio::null())
       .spawn()
@@ -716,7 +753,9 @@ fn cluster_meet_deadline_drops_unreachable_peer_while_live_seed_completes() {
    let startup_deadline = Instant::now() + Duration::from_secs(10);
    while Instant::now() < startup_deadline {
       if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port1)) {
-         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+         client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
          if client.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
             let mut buf = [0u8; 7];
             if client.read_exact(&mut buf).is_ok() && &buf == b"+PONG\r\n" {
@@ -743,29 +782,158 @@ fn cluster_meet_deadline_drops_unreachable_peer_while_live_seed_completes() {
          "CLUSTER",
          "MEET",
          "127.0.0.1",
-         &dead_port.to_string(),
-         &dead_bus.to_string(),
+         &late_port.to_string(),
+         &late_bus.to_string(),
       ]),
       RespValue::Simple("OK".into())
    );
 
-   let dead_id = format!("127.0.0.1:{dead_port}");
    let deadline = Instant::now() + Duration::from_secs(5);
    while Instant::now() < deadline {
       let nodes = c1.cluster_nodes();
-      if has_peer_with_state(&nodes, "live-seed", "connected") && !has_node(&nodes, &dead_id) {
+      if has_peer_with_state(&nodes, "live-seed", "connected") {
          break;
       }
       std::thread::sleep(Duration::from_millis(50));
    }
+   assert!(has_peer_with_state(
+      &c1.cluster_nodes(),
+      "live-seed",
+      "connected"
+   ));
 
-   let nodes = c1.cluster_nodes();
+   // Sleep well past the 250ms prune-pin deadline while late-seed is still down.
+   std::thread::sleep(Duration::from_millis(600));
+   let late_id = format!("127.0.0.1:{late_port}");
+   let mid_nodes = c1.cluster_nodes();
    assert!(
-      has_peer_with_state(&nodes, "live-seed", "connected"),
-      "live seed should complete before deadline:\n{nodes}"
+      has_node(&mid_nodes, &late_id),
+      "down seed should remain retrying past prune-pin deadline:\n{mid_nodes}"
    );
+
+   // Bring late-seed online after the outage; joiner must still connect and join it.
+   let _late_seed = start_node_in(late_dir, late_port, late_bus, Some("late-seed"));
+   let join_deadline = Instant::now() + Duration::from_secs(10);
+   while Instant::now() < join_deadline {
+      let nodes = c1.cluster_nodes();
+      if has_peer_with_state(&nodes, "late-seed", "connected") {
+         break;
+      }
+      std::thread::sleep(Duration::from_millis(50));
+   }
+   let final_nodes = c1.cluster_nodes();
    assert!(
-      !has_node(&nodes, &dead_id),
-      "unreachable pending MEET should expire:\n{nodes}"
+      has_peer_with_state(&final_nodes, "late-seed", "connected"),
+      "seed recovering after deadline outage did not join:\n{final_nodes}"
    );
+}
+
+#[test]
+fn cluster_meet_and_forget_reject_excess_in_window_and_stay_bounded_after_restart() {
+   let dir1 = TempDir::new("fyro-cluster-tombstone-window");
+   let port1 = free_port();
+   let bus1 = free_port();
+   let conf_path = dir1.0.join("nodes.conf");
+
+   let spawn_node = |dir: &std::path::Path| {
+      let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
+      for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {
+         cmd.env_remove(name);
+      }
+      let child = cmd
+         .current_dir(dir)
+         .env("TMPDIR", dir)
+         .env("FYRODB_BIND", "127.0.0.1")
+         .env("FYRODB_PORT", port1.to_string())
+         .env("FYRODB_WORKERS", "1")
+         .env("FYRODB_SHARDS", "4")
+         .env("FYRODB_RDB_PATH", dir.join("dump.rdb"))
+         .env("FYRODB_RDB_INTERVAL", "0")
+         .env("FYRODB_CLUSTER_ENABLED", "true")
+         .env("FYRODB_NODE_ID", "window-node")
+         .env("FYRODB_CLUSTER_PORT", bus1.to_string())
+         .env("FYRODB_CLUSTER_CONFIG_FILE", dir.join("nodes.conf"))
+         .env("FYRODB_CLUSTER_HEARTBEAT_MS", "100")
+         .env("FYRODB_CLUSTER_SUSPECT_MS", "2000")
+         .env("FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT", "12")
+         .env("FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS", "60000")
+         .stdout(Stdio::null())
+         .stderr(Stdio::null())
+         .spawn()
+         .unwrap();
+      let startup_deadline = Instant::now() + Duration::from_secs(10);
+      while Instant::now() < startup_deadline {
+         if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port1)) {
+            client
+               .set_read_timeout(Some(Duration::from_secs(2)))
+               .unwrap();
+            if client.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+               let mut buf = [0u8; 7];
+               if client.read_exact(&mut buf).is_ok() && &buf == b"+PONG\r\n" {
+                  break;
+               }
+            }
+         }
+         std::thread::sleep(Duration::from_millis(20));
+      }
+      child
+   };
+
+   let child = spawn_node(&dir1.0);
+   let node = ClusterNode {
+      child,
+      client_port: port1,
+      bus_port: bus1,
+      dir: dir1,
+   };
+   let mut c = Client::connect(port1);
+   let mut rejected = false;
+   for i in 0..20u16 {
+      let port = 22000 + i;
+      let meet_reply = c.call(&["CLUSTER", "MEET", "198.51.100.1", &port.to_string()]);
+      if matches!(meet_reply, RespValue::Error(_)) {
+         rejected = true;
+         break;
+      }
+      assert_eq!(meet_reply, RespValue::Simple("OK".into()));
+      let id = format!("198.51.100.1:{port}");
+      let forget_reply = c.call(&["CLUSTER", "FORGET", &id]);
+      if matches!(forget_reply, RespValue::Error(_)) {
+         rejected = true;
+         break;
+      }
+      assert_eq!(forget_reply, RespValue::Simple("OK".into()));
+   }
+   assert!(
+      rejected,
+      "excess MEET/FORGET changes in one window must return an error"
+   );
+
+   let disk_before = std::fs::read_to_string(&conf_path).unwrap();
+   let tombs_before = disk_before
+      .lines()
+      .filter(|l| l.starts_with("# fyrodb-tombstone "))
+      .count();
+   assert!(
+      tombs_before <= 12,
+      "tombstones exceeded window limit: {tombs_before}"
+   );
+
+   drop(c);
+   let (dir1, _, _) = node.stop();
+   let restarted = ClusterNode {
+      child: spawn_node(&dir1.0),
+      client_port: port1,
+      bus_port: bus1,
+      dir: dir1,
+   };
+   let mut c2 = Client::connect(port1);
+   assert_eq!(c2.call(&["PING"]), RespValue::Simple("PONG".into()));
+   let disk_after = std::fs::read_to_string(&conf_path).unwrap();
+   let tombs_after = disk_after
+      .lines()
+      .filter(|l| l.starts_with("# fyrodb-tombstone "))
+      .count();
+   assert_eq!(tombs_after, tombs_before);
+   drop(restarted);
 }

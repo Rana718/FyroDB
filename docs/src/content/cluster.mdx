@@ -168,7 +168,9 @@ done
 | `FYRODB_CLUSTER_CONFIG_FILE`    | `fyrodb-nodes.conf`  | Topology file, Redis `nodes.conf` format               |
 | `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Ping interval on the bus                               |
 | `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | Continuous peer outage before a failure vote, including at startup. Must exceed the heartbeat interval. |
-| `FYRODB_CLUSTER_MEET_TIMEOUT_MS`| `30000`              | Pending `CLUSTER MEET` deadline before dropping it and stopping retries |
+| `FYRODB_CLUSTER_MEET_TIMEOUT_MS`| `30000`              | Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff) |
+| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window; excess returns an error; reload conservatively exhausts one window |
+| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; 4096 retained FORGET exclusions maximum, never evicted (oversized legacy files refuse startup) |
 | `FYRODB_CLUSTER_FAILURE_QUORUM` | `2`                  | Reports needed to confirm a failure                    |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |

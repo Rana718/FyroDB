@@ -38,6 +38,8 @@ fn config() -> ClusterConfig {
       heartbeat_interval: Duration::from_secs(2),
       suspect_timeout: Duration::from_secs(6),
       pending_meet_timeout: fyro_db::cluster::DEFAULT_PENDING_MEET_TIMEOUT,
+      tombstone_window_limit: fyro_db::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
+      tombstone_window: fyro_db::cluster::DEFAULT_TOMBSTONE_WINDOW,
       failure_quorum: 2,
       max_inbound_peers: 16,
       auth_token: None,
