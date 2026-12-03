@@ -115,19 +115,20 @@ impl Store {
       )
       .with_meet_timeout(cluster.pending_meet_timeout)
       .with_tombstone_limits(cluster.tombstone_window_limit, cluster.tombstone_window);
-      if cluster.enabled
-         && !cluster.nodes_config_file.is_empty()
-         && let Some(loaded) = crate::cluster::load_nodes_conf_state(
+      if cluster.enabled && !cluster.nodes_config_file.is_empty() {
+         let loaded = crate::cluster::load_nodes_conf_state_checked(
             &cluster.nodes_config_file,
             &cluster.local_id,
          )
-      {
-         cluster_state.restore_persisted_state_with_pins(
-            &loaded.pending_meets,
-            &loaded.pending_pin_remaining_ms,
-            &loaded.forgotten_tombstones,
-         );
-         cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
+         .unwrap_or_else(|error| panic!("cannot load cluster state: {error}"));
+         if let Some(loaded) = loaded {
+            cluster_state.restore_persisted_state_with_pins(
+               &loaded.pending_meets,
+               &loaded.pending_pin_remaining_ms,
+               &loaded.forgotten_tombstones,
+            );
+            cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
+         }
       }
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
