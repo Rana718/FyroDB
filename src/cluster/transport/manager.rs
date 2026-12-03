@@ -25,6 +25,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const DNS_MAX_CONCURRENT: usize = 4;
+const DNS_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const SNAPSHOT_START: u16 = 1;
 const SNAPSHOT_END: u16 = 2;
 const SNAPSHOT_CHUNK: usize = 1024 * 1024;
@@ -1444,17 +1445,19 @@ struct DnsPool {
    /// Unique per pool so tests can count only the threads this pool spawned.
    thread_name: String,
    shutdown: Arc<AtomicBool>,
-   permits: Mutex<usize>,
+   /// A slot is held by the running resolver thread until it actually returns,
+   /// so a caller deadline can never release it while the OS lookup continues.
+   permits: Arc<Mutex<usize>>,
    threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
-struct DnsPermit<'a> {
-   pool: &'a DnsPool,
+struct DnsPermit {
+   permits: Arc<Mutex<usize>>,
 }
 
-impl Drop for DnsPermit<'_> {
+impl Drop for DnsPermit {
    fn drop(&mut self) {
-      *self.pool.permits.lock() += 1;
+      *self.permits.lock() += 1;
    }
 }
 
@@ -1466,7 +1469,7 @@ impl DnsPool {
          // Keep the id inside the 15-byte `/proc/self/task/*/comm` limit.
          thread_name: format!("fyrodb-dn{id:X}"),
          shutdown: Arc::new(AtomicBool::new(false)),
-         permits: Mutex::new(DNS_MAX_CONCURRENT),
+         permits: Arc::new(Mutex::new(DNS_MAX_CONCURRENT)),
          threads: Mutex::new(Vec::new()),
       })
    }
@@ -1478,16 +1481,23 @@ impl DnsPool {
 
    /// Non-blocking admission. `None` means the cap is reached and the caller
    /// must fail the lookup immediately instead of queueing behind a hung one.
-   fn try_acquire(&self) -> Option<DnsPermit<'_>> {
+   fn try_acquire(&self) -> Option<DnsPermit> {
       let mut permits = self.permits.lock();
       if *permits == 0 {
          return None;
       }
       *permits -= 1;
-      Some(DnsPermit { pool: self })
+      Some(DnsPermit {
+         permits: Arc::clone(&self.permits),
+      })
    }
 
-   fn spawn<F>(&self, resolver: F, reply: SyncSender<std::io::Result<Vec<SocketAddr>>>) -> bool
+   fn spawn<F>(
+      &self,
+      resolver: F,
+      reply: SyncSender<std::io::Result<Vec<SocketAddr>>>,
+      permit: DnsPermit,
+   ) -> bool
    where
       F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
    {
@@ -1496,6 +1506,9 @@ impl DnsPool {
          .name(self.thread_name.clone())
          .stack_size(64 * 1024)
          .spawn(move || {
+            // Hold the admission slot for as long as the resolver actually
+            // runs, even after the waiting caller has given up.
+            let _permit = permit;
             if shutdown.load(Ordering::Acquire) {
                return;
             }
@@ -1518,8 +1531,25 @@ impl Drop for DnsPool {
    fn drop(&mut self) {
       self.shutdown.store(true, Ordering::Release);
       let threads = std::mem::take(&mut *self.threads.lock());
+      // A blocked OS resolver cannot be cancelled or interrupted, so wait only
+      // a short bound for workers to observe shutdown, then detach the rest.
+      let deadline = Instant::now() + DNS_SHUTDOWN_GRACE;
+      while Instant::now() < deadline && !threads.iter().all(thread::JoinHandle::is_finished) {
+         thread::sleep(Duration::from_millis(2));
+      }
+      let mut detached = 0usize;
       for handle in threads {
-         let _ = handle.join();
+         if handle.is_finished() {
+            let _ = handle.join();
+         } else {
+            // Dropping the handle detaches the thread instead of hanging here.
+            detached += 1;
+         }
+      }
+      if detached > 0 {
+         eprintln!(
+            "fyrodb: detaching {detached} cluster DNS resolver thread(s) still blocked after {DNS_SHUTDOWN_GRACE:?}; they will exit when the OS resolver returns"
+         );
       }
    }
 }
@@ -1564,7 +1594,7 @@ where
    {
       return Vec::new();
    }
-   let Some(_permit) = pool.try_acquire() else {
+   let Some(permit) = pool.try_acquire() else {
       eprintln!(
          "fyrodb: cluster DNS resolver saturated ({DNS_MAX_CONCURRENT} lookups in flight); refusing lookup of {address} for node {node_id}"
       );
@@ -1572,7 +1602,7 @@ where
    };
    let (tx, rx) = mpsc::sync_channel(1);
    let addr_owned = address.to_owned();
-   if !pool.spawn(move || resolver(addr_owned), tx) {
+   if !pool.spawn(move || resolver(addr_owned), tx, permit) {
       eprintln!(
          "fyrodb: cannot start cluster DNS resolver thread for {address} (node {node_id})"
       );
@@ -1604,8 +1634,9 @@ where
          Err(mpsc::RecvTimeoutError::Disconnected) => break,
       }
    }
-   // `_permit` is released here whether the lookup completed, failed, or hit
-   // its deadline, so a blackholed lookup cannot starve later good lookups.
+   // The resolver thread owns the admission slot and releases it only when it
+   // really returns, so the running-thread cap still holds after this caller
+   // gives up at its deadline.
    resolved
 }
 
@@ -2931,10 +2962,11 @@ mod tests {
       tasks
          .flatten()
          .filter(|task| match std::fs::read_to_string(task.path().join("comm")) {
-            Ok(comm) => comm.trim_end().starts_with(thread_name),
-            // A task can exit between read_dir and reading its comm.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => panic!("read /proc/self/task/<tid>/comm: {error}"),
+            // Exact match, not a prefix: another pool's id may extend this one.
+            Ok(comm) => comm.trim_end() == thread_name,
+            // A task can exit between read_dir and reading its comm; the
+            // kernel then reports ESRCH for that task.
+            Err(_) => false,
          })
          .count()
    }
@@ -2954,133 +2986,252 @@ mod tests {
    #[cfg(target_os = "linux")]
    #[test]
    fn blackholed_dns_lookups_stay_within_fixed_resolver_pool() {
+      use std::sync::atomic::AtomicUsize;
       use std::sync::{Arc, Condvar, Mutex};
       let pool = super::DnsPool::new();
       let thread_name = pool.thread_name.clone();
       let gate = Arc::new((Mutex::new(false), Condvar::new()));
-      let mut callers = Vec::new();
-      for i in 0..200usize {
-         let gate = Arc::clone(&gate);
-         let pool = Arc::clone(&pool);
-         callers.push(thread::spawn(move || {
-            let never = AtomicBool::new(false);
-            super::resolve_with_pool(
-               &pool,
-               &format!("blackhole-{i}.invalid:18000"),
-               "blackhole",
-               Instant::now() + Duration::from_millis(40),
-               &never,
-               move |_address: String| block_on_gate(&gate),
-            )
-         }));
+      let entered = Arc::new(AtomicUsize::new(0));
+      let mut peak = 0usize;
+      let mut lookups = 0usize;
+      // 50 waves of 4 probes: each wave launches only after the previous
+      // callers hit their deadline, so on the regressed version every wave
+      // spawns four more uncancellable resolvers while the old ones stay
+      // blocked. The fixed version holds each slot until the resolver returns,
+      // so later waves fail fast and the thread count stays flat.
+      for wave in 0..50usize {
+         let mut callers = Vec::new();
+         for i in 0..4usize {
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let pool = Arc::clone(&pool);
+            lookups += 1;
+            callers.push(thread::spawn(move || {
+               let never = AtomicBool::new(false);
+               super::resolve_with_pool(
+                  &pool,
+                  &format!("blackhole-{wave}-{i}.invalid:18000"),
+                  "blackhole",
+                  Instant::now() + Duration::from_millis(20),
+                  &never,
+                  move |_address: String| {
+                     entered.fetch_add(1, Ordering::SeqCst);
+                     block_on_gate(&gate)
+                  },
+               )
+            }));
+         }
+         for caller in callers {
+            let _ = caller.join();
+         }
+         peak = peak.max(dns_resolver_thread_count(&thread_name));
       }
-      // Callers time out, but only the bounded number of in-flight lookups may
-      // spawn resolver threads instead of one uncancellable thread per lookup.
-      thread::sleep(Duration::from_millis(120));
-      let peak = dns_resolver_thread_count(&thread_name);
+
+      assert_eq!(lookups, 200, "test must exercise 200 lookups");
+      assert!(
+         entered.load(Ordering::SeqCst) >= 1,
+         "at least one resolver must actually have started, or this proves nothing"
+      );
+
+      {
+         let (lock, condvar) = &*gate;
+         *lock.lock().unwrap() = true;
+         condvar.notify_all();
+      }
+      let drain_deadline = Instant::now() + Duration::from_secs(3);
+      while Instant::now() < drain_deadline
+         && dns_resolver_thread_count(&thread_name) > 0
+      {
+         thread::sleep(Duration::from_millis(5));
+      }
+
       assert!(
          peak <= super::DNS_MAX_CONCURRENT,
-         "DNS resolver threads exceeded the fixed bound: {peak}"
+         "DNS resolver threads exceeded the hard cap after caller deadlines: peak {peak}"
       );
-
-      {
-         let (lock, condvar) = &*gate;
-         *lock.lock().unwrap() = true;
-         condvar.notify_all();
-      }
-      for caller in callers {
-         let _ = caller.join();
-      }
-      // Let any retained resolver threads drain before checking recovery.
-      thread::sleep(Duration::from_millis(50));
-
-      let never = AtomicBool::new(false);
-      let good = super::resolve_with_pool(
-         &pool,
-         "good.invalid:18000",
-         "good",
-         Instant::now() + Duration::from_secs(2),
-         &never,
-         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
-      );
-      assert_eq!(
-         good,
-         vec!["127.0.0.1:1234".parse().unwrap()],
-         "blackholed lookups must not stop a later good lookup"
-      );
-   }
-
-   #[cfg(target_os = "linux")]
-   #[test]
-   fn blackholed_dns_lookups_do_not_starve_a_later_good_lookup() {
-      use std::sync::{Arc, Condvar, Mutex};
-      let pool = super::DnsPool::new();
-      let gate = Arc::new((Mutex::new(false), Condvar::new()));
-      let mut callers = Vec::new();
-      for i in 0..100usize {
-         let gate = Arc::clone(&gate);
-         let pool = Arc::clone(&pool);
-         callers.push(thread::spawn(move || {
-            let never = AtomicBool::new(false);
-            super::resolve_with_pool(
-               &pool,
-               &format!("blackhole-{i}.invalid:18000"),
-               "blackhole",
-               Instant::now() + Duration::from_millis(40),
-               &never,
-               move |_address: String| block_on_gate(&gate),
-            )
-         }));
-      }
-      // Let every blackholed caller hit its deadline while the OS lookups are
-      // still blocked in their resolver threads.
-      thread::sleep(Duration::from_millis(150));
-
-      let never = AtomicBool::new(false);
-      let good = super::resolve_with_pool(
-         &pool,
-         "good.invalid:18000",
-         "good",
-         Instant::now() + Duration::from_secs(2),
-         &never,
-         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
-      );
-      assert_eq!(
-         good,
-         vec!["127.0.0.1:1234".parse().unwrap()],
-         "a good lookup must succeed while blackholed lookups are still running"
-      );
-
-      {
-         let (lock, condvar) = &*gate;
-         *lock.lock().unwrap() = true;
-         condvar.notify_all();
-      }
-      for caller in callers {
-         let _ = caller.join();
-      }
-   }
-
-   #[cfg(target_os = "linux")]
-   #[test]
-   fn dropping_dns_pool_stops_its_threads() {
-      let pool = super::DnsPool::new();
-      let thread_name = pool.thread_name.clone();
-      let never = AtomicBool::new(false);
-      let resolved = super::resolve_with_pool(
-         &pool,
-         "quick.invalid:18000",
-         "quick",
-         Instant::now() + Duration::from_secs(2),
-         &never,
-         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
-      );
-      assert_eq!(resolved, vec!["127.0.0.1:1234".parse().unwrap()]);
-      drop(pool);
       assert_eq!(
          dns_resolver_thread_count(&thread_name),
          0,
-         "dropping the pool must stop and join every thread it spawned"
+         "released resolvers must exit once the gate opens"
       );
+
+      let never = AtomicBool::new(false);
+      let good = super::resolve_with_pool(
+         &pool,
+         "good.invalid:18000",
+         "good",
+         Instant::now() + Duration::from_secs(2),
+         &never,
+         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
+      );
+      assert_eq!(
+         good,
+         vec!["127.0.0.1:1234".parse().unwrap()],
+         "a good lookup must succeed once slots are free"
+      );
+   }
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn saturated_dns_pool_fails_fast_and_recovers_when_a_slot_frees() {
+      use std::sync::atomic::AtomicUsize;
+      use std::sync::{Arc, Condvar, Mutex};
+      let pool = super::DnsPool::new();
+      let thread_name = pool.thread_name.clone();
+      let gate = Arc::new((Mutex::new(false), Condvar::new()));
+      let entered = Arc::new(AtomicUsize::new(0));
+      let mut callers = Vec::new();
+      for i in 0..super::DNS_MAX_CONCURRENT {
+         let gate = Arc::clone(&gate);
+         let entered = Arc::clone(&entered);
+         let pool = Arc::clone(&pool);
+         callers.push(thread::spawn(move || {
+            let never = AtomicBool::new(false);
+            super::resolve_with_pool(
+               &pool,
+               &format!("blackhole-{i}.invalid:18000"),
+               "blackhole",
+               Instant::now() + Duration::from_millis(25),
+               &never,
+               move |_address: String| {
+                  entered.fetch_add(1, Ordering::SeqCst);
+                  block_on_gate(&gate)
+               },
+            )
+         }));
+      }
+      for caller in callers {
+         let _ = caller.join();
+      }
+      // Callers are gone, but the blocked resolvers still own every slot.
+      let deadline = Instant::now() + Duration::from_secs(2);
+      while Instant::now() < deadline
+         && dns_resolver_thread_count(&thread_name) < super::DNS_MAX_CONCURRENT
+      {
+         thread::sleep(Duration::from_millis(5));
+      }
+      assert_eq!(
+         dns_resolver_thread_count(&thread_name),
+         super::DNS_MAX_CONCURRENT,
+         "all slots must be held by running resolvers"
+      );
+
+      let never = AtomicBool::new(false);
+      let saturated = super::resolve_with_pool(
+         &pool,
+         "good.invalid:18000",
+         "good",
+         Instant::now() + Duration::from_secs(2),
+         &never,
+         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
+      );
+
+      {
+         let (lock, condvar) = &*gate;
+         *lock.lock().unwrap() = true;
+         condvar.notify_all();
+      }
+      let drain_deadline = Instant::now() + Duration::from_secs(3);
+      while Instant::now() < drain_deadline
+         && dns_resolver_thread_count(&thread_name) > 0
+      {
+         thread::sleep(Duration::from_millis(5));
+      }
+
+      assert!(
+         saturated.is_empty(),
+         "a lookup with every slot held by a blocked resolver must fail fast, not spawn another thread"
+      );
+      assert!(
+         entered.load(Ordering::SeqCst) >= super::DNS_MAX_CONCURRENT,
+         "the blocked resolvers must have entered their gates"
+      );
+
+      let good = super::resolve_with_pool(
+         &pool,
+         "good.invalid:18000",
+         "good",
+         Instant::now() + Duration::from_secs(2),
+         &never,
+         |_| Ok(vec!["127.0.0.1:1234".parse().unwrap()]),
+      );
+      assert_eq!(
+         good,
+         vec!["127.0.0.1:1234".parse().unwrap()],
+         "a good lookup must succeed once a slot is free again"
+      );
+   }
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn dropping_dns_pool_with_a_blocked_lookup_returns_within_bound() {
+      use std::sync::atomic::AtomicUsize;
+      use std::sync::mpsc;
+      use std::sync::{Arc, Condvar, Mutex};
+      let gate = Arc::new((Mutex::new(false), Condvar::new()));
+      let entered = Arc::new(AtomicUsize::new(0));
+      let pool = super::DnsPool::new();
+      let thread_name = pool.thread_name.clone();
+      let (tx, rx) = mpsc::channel();
+      let lookup_gate = Arc::clone(&gate);
+      let lookup_entered = Arc::clone(&entered);
+      // The lookup thread owns the last pool reference, so its explicit drop
+      // is the one that runs `DnsPool::drop`, which we time.
+      let lookup = thread::spawn(move || {
+         let never = AtomicBool::new(false);
+         let _ = super::resolve_with_pool(
+            &pool,
+            "blocked.invalid:18000",
+            "blocked",
+            Instant::now() + Duration::from_millis(25),
+            &never,
+            move |_address: String| {
+               lookup_entered.fetch_add(1, Ordering::SeqCst);
+               block_on_gate(&lookup_gate)
+            },
+         );
+         let started = Instant::now();
+         drop(pool);
+         let _ = tx.send(started.elapsed());
+      });
+
+      let entered_deadline = Instant::now() + Duration::from_secs(2);
+      while Instant::now() < entered_deadline && entered.load(Ordering::SeqCst) == 0 {
+         thread::sleep(Duration::from_millis(5));
+      }
+      assert!(
+         entered.load(Ordering::SeqCst) >= 1,
+         "the resolver must be blocked before the pool is dropped"
+      );
+
+      let elapsed = match rx.recv_timeout(Duration::from_secs(3)) {
+         Ok(elapsed) => elapsed,
+         Err(_) => {
+            // Release the baseline pool's unbounded join before failing so the
+            // test process does not leave the stuck worker behind.
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            condvar.notify_all();
+            let _ = lookup.join();
+            panic!("dropping the pool with a blocked lookup did not return in time");
+         }
+      };
+
+      {
+         let (lock, condvar) = &*gate;
+         *lock.lock().unwrap() = true;
+         condvar.notify_all();
+      }
+      let _ = lookup.join();
+      assert!(
+         elapsed < Duration::from_secs(1),
+         "pool drop must return within its short bound even with a blocked resolver, took {elapsed:?}"
+      );
+      let drain_deadline = Instant::now() + Duration::from_secs(3);
+      while Instant::now() < drain_deadline
+         && dns_resolver_thread_count(&thread_name) > 0
+      {
+         thread::sleep(Duration::from_millis(5));
+      }
    }
 }
