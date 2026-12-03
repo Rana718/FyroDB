@@ -127,6 +127,7 @@ impl Store {
             &loaded.pending_pin_remaining_ms,
             &loaded.forgotten_tombstones,
          );
+         cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
       }
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
