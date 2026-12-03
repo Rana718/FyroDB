@@ -91,34 +91,6 @@ unsafe fn stream_copy(destination: &mut [u8], source: &[u8]) {
 const CRLF_U16: u16 = u16::from_ne_bytes(*b"\r\n");
 
 impl SmallStr {
-   #[inline]
-   fn store_heap_len(data: &mut [u8; SMALL_STR_CAP], len: usize) {
-      let lb = (len as u64).to_le_bytes();
-      data[8..15].copy_from_slice(&lb[..7]);
-   }
-
-   #[inline(always)]
-   fn read_heap_len(data: &[u8; SMALL_STR_CAP]) -> usize {
-      unsafe {
-         let word = std::ptr::read_unaligned(data.as_ptr().add(8).cast::<u64>());
-         (word.to_le() & 0x00FF_FFFF_FFFF_FFFF) as usize
-      }
-   }
-
-   #[inline]
-   fn store_heap_cap(data: &mut [u8; SMALL_STR_CAP], cap: usize) {
-      let cb = (cap as u64).to_le_bytes();
-      data[15..22].copy_from_slice(&cb[..7]);
-   }
-
-   #[inline(always)]
-   fn read_heap_cap(data: &[u8; SMALL_STR_CAP]) -> usize {
-      unsafe {
-         let word = std::ptr::read_unaligned(data.as_ptr().add(15).cast::<u64>());
-         (word.to_le() & 0x00FF_FFFF_FFFF_FFFF) as usize
-      }
-   }
-
    /// Formats an integer into the inline buffer. i64 never exceeds 20 ASCII
    /// digits, so this allocates only when the digits exceed SMALL_STR_CAP.
    #[inline]
@@ -162,8 +134,8 @@ impl SmallStr {
          let mut data = [0u8; SMALL_STR_CAP];
          let bytes = (ptr as *const u8 as usize).to_ne_bytes();
          data[..8].copy_from_slice(&bytes);
-         Self::store_heap_len(&mut data, len);
-         Self::store_heap_cap(&mut data, len);
+         store_heap_len(&mut data, len);
+         store_heap_cap(&mut data, len);
          Self {
             data,
             len: Tag::Heap,
@@ -187,7 +159,7 @@ impl SmallStr {
       if self.len != Tag::Heap {
          self.len as usize
       } else {
-         Self::read_heap_len(&self.data)
+         read_heap_len(&self.data)
       }
    }
 
@@ -251,7 +223,7 @@ impl SmallStr {
       if self.len == Tag::Heap && len > SMALL_STR_CAP {
          let capacity = self.heap_capacity();
          if len <= capacity && capacity - len <= len / 8 {
-            Self::store_heap_len(&mut self.data, len);
+            store_heap_len(&mut self.data, len);
             let destination = self.as_bytes_mut();
             if (65..=256).contains(&len) {
                copy_medium_payload(destination, s);
@@ -268,7 +240,7 @@ impl SmallStr {
    pub fn overwrite_bytes_streaming(&mut self, bytes: &[u8]) {
       if bytes.len() >= 8192
          && self.len == Tag::Heap
-         && Self::read_heap_len(&self.data) == bytes.len()
+         && read_heap_len(&self.data) == bytes.len()
       {
          copy_large_payload(self.as_bytes_mut(), bytes);
       } else {
@@ -308,7 +280,7 @@ impl SmallStr {
          &mut self.data[..self.len as usize]
       } else {
          let ptr_val = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
-         let len_val = Self::read_heap_len(&self.data);
+         let len_val = read_heap_len(&self.data);
          unsafe { std::slice::from_raw_parts_mut(ptr_val, len_val) }
       }
    }
@@ -319,7 +291,7 @@ impl SmallStr {
          &self.data[..self.len as usize]
       } else {
          let ptr = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*const u8>()) };
-         unsafe { std::slice::from_raw_parts(ptr, Self::read_heap_len(&self.data)) }
+         unsafe { std::slice::from_raw_parts(ptr, read_heap_len(&self.data)) }
       }
    }
 
@@ -463,9 +435,9 @@ impl SmallStr {
       }
    }
 
-   #[inline]
+   #[inline(always)]
    fn heap_capacity(&self) -> usize {
-      Self::read_heap_cap(&self.data)
+      read_heap_cap(&self.data)
    }
 
    #[inline]
@@ -474,7 +446,7 @@ impl SmallStr {
          return self.as_bytes().to_vec();
       }
       let ptr = usize::from_ne_bytes(self.data[..8].try_into().unwrap()) as *mut u8;
-      let len = Self::read_heap_len(&self.data);
+      let len = read_heap_len(&self.data);
       let bytes = unsafe { Vec::from_raw_parts(ptr, len, self.heap_capacity()) };
       std::mem::forget(self);
       bytes
@@ -528,8 +500,8 @@ impl SmallStr {
          let ptr = Box::into_raw(Box::<[u8]>::from(bytes)) as *mut u8;
          let mut data = [0u8; SMALL_STR_CAP];
          data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
-         Self::store_heap_len(&mut data, len);
-         Self::store_heap_cap(&mut data, len);
+         store_heap_len(&mut data, len);
+         store_heap_cap(&mut data, len);
          Self {
             data,
             len: Tag::Heap,
@@ -563,8 +535,8 @@ impl SmallStr {
       let ptr = Box::into_raw(bytes.into_boxed_slice()) as *mut u8;
       let mut data = [0u8; SMALL_STR_CAP];
       data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
-      Self::store_heap_len(&mut data, len);
-      Self::store_heap_cap(&mut data, len);
+      store_heap_len(&mut data, len);
+      store_heap_cap(&mut data, len);
       Self {
          data,
          len: Tag::Heap,
@@ -598,7 +570,7 @@ impl SmallStr {
                      std::ptr::write_bytes(ptr.add(current), 0, min_len - current);
                   }
                }
-               Self::store_heap_len(&mut self.data, min_len);
+               store_heap_len(&mut self.data, min_len);
                return;
             }
          }
@@ -615,8 +587,8 @@ impl SmallStr {
          let ptr = Box::into_raw(owned.into_boxed_slice()) as *mut u8;
          let mut data = [0u8; SMALL_STR_CAP];
          data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
-         Self::store_heap_len(&mut data, min_len);
-         Self::store_heap_cap(&mut data, alloc_cap);
+         store_heap_len(&mut data, min_len);
+         store_heap_cap(&mut data, alloc_cap);
          if self.len == Tag::Heap {
             let old_ptr = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
             let old_cap = self.heap_capacity();
@@ -675,7 +647,7 @@ impl Clone for SmallStr {
          }
          self.data = source.data;
          self.len = source.len;
-      } else if self.len == Tag::Heap && Self::read_heap_len(&self.data) == source.len() {
+      } else if self.len == Tag::Heap && read_heap_len(&self.data) == source.len() {
          self.as_bytes_mut().copy_from_slice(source.as_bytes());
       } else {
          *self = source.clone();
@@ -807,6 +779,35 @@ impl PartialEq<SmallStr> for &str {
       self.as_bytes() == other.as_bytes()
    }
 }
+
+#[inline]
+fn store_heap_len(data: &mut [u8; SMALL_STR_CAP], len: usize) {
+   let lb = (len as u64).to_le_bytes();
+   data[8..15].copy_from_slice(&lb[..7]);
+}
+
+#[inline(always)]
+fn read_heap_len(data: &[u8; SMALL_STR_CAP]) -> usize {
+   unsafe {
+      let word = std::ptr::read_unaligned(data.as_ptr().add(8).cast::<u64>());
+      (word.to_le() & 0x00FF_FFFF_FFFF_FFFF) as usize
+   }
+}
+
+#[inline]
+fn store_heap_cap(data: &mut [u8; SMALL_STR_CAP], cap: usize) {
+   let cb = (cap as u64).to_le_bytes();
+   data[15..].copy_from_slice(&cb);
+}
+
+#[inline(always)]
+fn read_heap_cap(data: &[u8; SMALL_STR_CAP]) -> usize {
+   unsafe {
+      let word = std::ptr::read_unaligned(data.as_ptr().add(15).cast::<u64>());
+      word.to_le() as usize
+   }
+}
+
 
 #[cfg(test)]
 #[path = "../../../tests/unit/storage/small_str.rs"]
