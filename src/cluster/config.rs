@@ -233,6 +233,8 @@ pub struct NodesConfState {
    pub pending_meets: std::collections::HashMap<String, u64>,
    pub pending_pin_remaining_ms: std::collections::HashMap<String, u64>,
    pub forgotten_tombstones: std::collections::HashMap<String, u64>,
+   /// Ages (milliseconds before load) of recent MEET/FORGET admissions.
+   pub tombstone_window_event_age_ms: Vec<u64>,
 }
 
 /// Redis-style lines: `<id> <addr>@<caddr> <flags> <master> <epoch>
@@ -260,9 +262,16 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
    let mut pending_gens = std::collections::HashMap::new();
    let mut pending_pin_remaining_ms = std::collections::HashMap::new();
    let mut forgotten_tombstones = std::collections::HashMap::new();
+   let mut tombstone_window_event_age_ms = Vec::new();
    let mut epoch = 1u64;
    for line in content.lines() {
       let line = line.trim();
+      if let Some(rest) = line.strip_prefix("# fyrodb-window ") {
+         if let Ok(age_ms) = rest.trim().parse::<u64>() {
+            tombstone_window_event_age_ms.push(age_ms);
+         }
+         continue;
+      }
       if let Some(rest) = line.strip_prefix("# fyrodb-tombstone ") {
          let mut parts = rest.split_whitespace();
          if let Some(id) = parts.next()
@@ -372,6 +381,7 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
       pending_meets,
       pending_pin_remaining_ms,
       forgotten_tombstones,
+      tombstone_window_event_age_ms,
    })
 }
 
@@ -424,6 +434,7 @@ pub(crate) fn format_nodes_conf(
       pending_meets,
       None,
       forgotten_tombstones,
+      &[],
    )
 }
 
@@ -433,6 +444,7 @@ pub(crate) fn format_nodes_conf_with_pins(
    pending_meets: &std::collections::HashMap<String, u64>,
    pending_pin_remaining_ms: Option<&std::collections::HashMap<String, u64>>,
    forgotten_tombstones: &std::collections::HashMap<String, u64>,
+   tombstone_window_event_age_ms: &[u64],
 ) -> String {
    use std::fmt::Write as FmtWrite;
    let mut content = String::new();
@@ -498,6 +510,9 @@ pub(crate) fn format_nodes_conf_with_pins(
    sorted_tombstones.sort_by(|a, b| a.0.cmp(b.0));
    for (id, gen_val) in sorted_tombstones {
       let _ = writeln!(content, "# fyrodb-tombstone {id} {gen_val}");
+   }
+   for age_ms in tombstone_window_event_age_ms {
+      let _ = writeln!(content, "# fyrodb-window {age_ms}");
    }
    content
 }
