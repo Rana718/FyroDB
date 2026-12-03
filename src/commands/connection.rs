@@ -465,11 +465,15 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          epoch: 1,
          slots: Vec::new(),
       };
-      if store.cluster_state_ref().meet_node(new_node).is_some() {
-         store.persist_cluster_topology();
-         store.sync_cluster_peers();
+      match store.cluster_state_ref().try_meet_node(new_node) {
+         Ok(Some(_)) => {
+            store.persist_cluster_topology();
+            store.sync_cluster_peers();
+            return resp::write_ok(out);
+         }
+         Ok(None) => return resp::write_ok(out),
+         Err(err) => return resp::write_err(out, &err.to_string()),
       }
-      return resp::write_ok(out);
    }
 
    if sub.eq_ignore_ascii_case("ADDSLOTS") {
@@ -598,11 +602,27 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          return resp::write_err(out, "Can't forget myself");
       }
       let expired = store.cluster_state_ref().expire_pending_meets();
-      if store.cluster_state_ref().forget_node(node_id).is_some() || expired {
-         store.persist_cluster_topology();
-         store.sync_cluster_peers();
+      match store.cluster_state_ref().try_forget_node(node_id) {
+         Ok(Some(_)) => {
+            store.persist_cluster_topology();
+            store.sync_cluster_peers();
+            return resp::write_ok(out);
+         }
+         Ok(None) => {
+            if expired {
+               store.persist_cluster_topology();
+               store.sync_cluster_peers();
+            }
+            return resp::write_ok(out);
+         }
+         Err(err) => {
+            if expired {
+               store.persist_cluster_topology();
+               store.sync_cluster_peers();
+            }
+            return resp::write_err(out, &err.to_string());
+         }
       }
-      return resp::write_ok(out);
    }
 
    if sub.eq_ignore_ascii_case("RESET") {

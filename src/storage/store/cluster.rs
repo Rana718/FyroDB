@@ -258,12 +258,15 @@ impl Store {
    /// Installs a topology learned from a peer (newer, or merged with a
    /// concurrent change) and persists whatever ended up installed.
    pub fn install_cluster_topology(&self, topology: crate::cluster::Topology) -> bool {
-      if !self.cluster_state.replace_topology(topology) {
-         return false;
+      let seq_before = self.cluster_state.persist_seq();
+      let changed = self.cluster_state.replace_topology(topology);
+      if changed || self.cluster_state.persist_seq() != seq_before {
+         self.persist_cluster_topology();
       }
-      self.persist_cluster_topology();
-      self.sync_cluster_peers();
-      true
+      if changed {
+         self.sync_cluster_peers();
+      }
+      changed
    }
 
    /// Persists the installed topology. Local changes (failover, SETSLOT,

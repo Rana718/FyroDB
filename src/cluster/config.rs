@@ -1,9 +1,14 @@
 use super::{HASH_SLOTS, NodeInfo, NodeRole, Slot, SlotRange, Topology};
 use std::time::Duration;
 
-/// Pending `CLUSTER MEET` handshakes expire after this deadline so unreachable
-/// seeds drop their generation pin and stop retrying.
+/// Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff).
 pub const DEFAULT_PENDING_MEET_TIMEOUT: Duration = Duration::from_secs(30);
+/// All-times hard upper bound on retained forgotten-node tombstones.
+pub const DEFAULT_TOMBSTONE_MAX_ENTRIES: usize = 4096;
+/// Default max `CLUSTER MEET`/`FORGET` tombstone changes accepted per window.
+pub const DEFAULT_TOMBSTONE_WINDOW_LIMIT: usize = 1024;
+/// Default sliding window duration for `CLUSTER MEET`/`FORGET` tombstone rate limiting.
+pub const DEFAULT_TOMBSTONE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct ClusterConfig {
@@ -15,6 +20,8 @@ pub struct ClusterConfig {
    pub heartbeat_interval: Duration,
    pub suspect_timeout: Duration,
    pub pending_meet_timeout: Duration,
+   pub tombstone_window_limit: usize,
+   pub tombstone_window: Duration,
    pub failure_quorum: usize,
    pub max_inbound_peers: usize,
    pub auth_token: Option<String>,
@@ -47,6 +54,8 @@ impl ClusterConfig {
          heartbeat_interval: Duration::from_secs(2),
          suspect_timeout: Duration::from_secs(6),
          pending_meet_timeout: DEFAULT_PENDING_MEET_TIMEOUT,
+         tombstone_window_limit: DEFAULT_TOMBSTONE_WINDOW_LIMIT,
+         tombstone_window: DEFAULT_TOMBSTONE_WINDOW,
          failure_quorum: 2,
          max_inbound_peers: 1024,
          auth_token: None,
@@ -75,6 +84,15 @@ impl ClusterConfig {
       let pending_meet_timeout = env_duration(
          "FYRODB_CLUSTER_MEET_TIMEOUT_MS",
          DEFAULT_PENDING_MEET_TIMEOUT.as_millis() as u64,
+      )?;
+      let tombstone_window_limit = env_usize(
+         "FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT",
+         DEFAULT_TOMBSTONE_WINDOW_LIMIT,
+      )?
+      .max(1);
+      let tombstone_window = env_duration(
+         "FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS",
+         DEFAULT_TOMBSTONE_WINDOW.as_millis() as u64,
       )?;
       let peer_queue_capacity = env_usize("FYRODB_CLUSTER_QUEUE_CAPACITY", 1024)?.max(1);
       let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 2)?.max(1);
@@ -123,6 +141,8 @@ impl ClusterConfig {
          heartbeat_interval,
          suspect_timeout,
          pending_meet_timeout,
+         tombstone_window_limit,
+         tombstone_window,
          failure_quorum,
          max_inbound_peers,
          auth_token,
@@ -142,7 +162,10 @@ impl ClusterConfig {
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
-   if matches!(host.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))) {
+   if matches!(
+      host.parse::<std::net::IpAddr>(),
+      Ok(std::net::IpAddr::V6(_))
+   ) {
       format!("[{host}]:{port}")
    } else {
       format!("{host}:{port}")
@@ -208,6 +231,7 @@ fn default_node_id() -> String {
 pub struct NodesConfState {
    pub topology: Topology,
    pub pending_meets: std::collections::HashMap<String, u64>,
+   pub pending_pin_remaining_ms: std::collections::HashMap<String, u64>,
    pub forgotten_tombstones: std::collections::HashMap<String, u64>,
 }
 
@@ -234,6 +258,7 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
    let mut nodes = Vec::new();
    let mut pending_ids = std::collections::HashSet::new();
    let mut pending_gens = std::collections::HashMap::new();
+   let mut pending_pin_remaining_ms = std::collections::HashMap::new();
    let mut forgotten_tombstones = std::collections::HashMap::new();
    let mut epoch = 1u64;
    for line in content.lines() {
@@ -243,7 +268,16 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
          if let Some(id) = parts.next()
             && !id.is_empty()
          {
-            let gen_val = parts.next().and_then(|g| g.parse().ok()).unwrap_or(1).max(1);
+            let gen_val = parts
+               .next()
+               .and_then(|g| g.parse().ok())
+               .unwrap_or(1)
+               .max(1);
+            assert!(
+               forgotten_tombstones.contains_key(id)
+                  || forgotten_tombstones.len() < DEFAULT_TOMBSTONE_MAX_ENTRIES,
+               "nodes.conf exceeds cluster tombstone capacity (4096); refusing startup rather than discarding FORGET exclusions"
+            );
             forgotten_tombstones.insert(id.to_owned(), gen_val);
          }
          continue;
@@ -256,6 +290,11 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
             && gen_val > 0
          {
             pending_gens.insert(id.to_owned(), gen_val);
+            if let Some(rem_s) = parts.next()
+               && let Ok(rem_ms) = rem_s.parse::<u64>()
+            {
+               pending_pin_remaining_ms.insert(id.to_owned(), rem_ms);
+            }
          }
          continue;
       }
@@ -331,6 +370,7 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
    Some(NodesConfState {
       topology: Topology::new(epoch, nodes),
       pending_meets,
+      pending_pin_remaining_ms,
       forgotten_tombstones,
    })
 }
@@ -378,6 +418,22 @@ pub(crate) fn format_nodes_conf(
    pending_meets: &std::collections::HashMap<String, u64>,
    forgotten_tombstones: &std::collections::HashMap<String, u64>,
 ) -> String {
+   format_nodes_conf_with_pins(
+      topology,
+      local_id,
+      pending_meets,
+      None,
+      forgotten_tombstones,
+   )
+}
+
+pub(crate) fn format_nodes_conf_with_pins(
+   topology: &Topology,
+   local_id: &str,
+   pending_meets: &std::collections::HashMap<String, u64>,
+   pending_pin_remaining_ms: Option<&std::collections::HashMap<String, u64>>,
+   forgotten_tombstones: &std::collections::HashMap<String, u64>,
+) -> String {
    use std::fmt::Write as FmtWrite;
    let mut content = String::new();
    for node in &topology.nodes {
@@ -422,15 +478,18 @@ pub(crate) fn format_nodes_conf(
    let mut sorted_pending: Vec<(&String, u64)> = pending_meets
       .iter()
       .filter(|(id, g)| {
-         **g > 0
-            && id.as_str() != local_id
-            && topology.nodes.iter().any(|n| &n.id == *id)
+         **g > 0 && id.as_str() != local_id && topology.nodes.iter().any(|n| &n.id == *id)
       })
       .map(|(id, g)| (id, *g))
       .collect();
    sorted_pending.sort_by(|a, b| a.0.cmp(b.0));
    for (id, gen_val) in sorted_pending {
-      let _ = writeln!(content, "# fyrodb-pending {id} {gen_val}");
+      if let Some(pins) = pending_pin_remaining_ms {
+         let rem_ms = pins.get(id.as_str()).copied().unwrap_or(0);
+         let _ = writeln!(content, "# fyrodb-pending {id} {gen_val} {rem_ms}");
+      } else {
+         let _ = writeln!(content, "# fyrodb-pending {id} {gen_val}");
+      }
    }
    let mut sorted_tombstones: Vec<(&String, u64)> = forgotten_tombstones
       .iter()
@@ -639,17 +698,15 @@ mod tests {
    fn nodes_conf_durable_write_survives_interruption_at_each_step() {
       let topo_v1 = Topology::new(
          2,
-         vec![
-            NodeInfo {
-               id: "node-a".into(),
-               address: "127.0.0.1:8000".into(),
-               cluster_address: "127.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 2,
-               slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-            },
-         ],
+         vec![NodeInfo {
+            id: "node-a".into(),
+            address: "127.0.0.1:8000".into(),
+            cluster_address: "127.0.0.1:18000".into(),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 2,
+            slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+         }],
       );
       let topo_v2 = Topology::new(
          3,
@@ -726,7 +783,11 @@ mod tests {
          if expect_v2 {
             assert_eq!(loaded.nodes.len(), 2, "expected v2 after {fail_at:?}");
          } else {
-            assert_eq!(loaded.nodes.len(), 1, "expected v1 before rename at {fail_at:?}");
+            assert_eq!(
+               loaded.nodes.len(),
+               1,
+               "expected v1 before rename at {fail_at:?}"
+            );
          }
          assert!(loaded.is_complete());
       }
@@ -762,8 +823,10 @@ mod tests {
       pending.insert("127.0.0.1:8002".to_owned(), 7);
       let mut tombstones = std::collections::HashMap::new();
       tombstones.insert("node-a".to_owned(), 5);
-      let path =
-         std::env::temp_dir().join(format!("fyrodb-test-tombstones-{}.conf", std::process::id()));
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-test-tombstones-{}.conf",
+         std::process::id()
+      ));
       let path_str = path.to_str().unwrap();
       save_nodes_conf_state(path_str, &topology, "joiner", &pending, &tombstones).unwrap();
       let loaded = load_nodes_conf_state(path_str, "joiner").unwrap();

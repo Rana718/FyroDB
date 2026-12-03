@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -24,6 +24,7 @@ use crate::cluster::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_INFLIGHT_DNS_LOOKUPS: usize = 128;
 const SNAPSHOT_START: u16 = 1;
 const SNAPSHOT_END: u16 = 2;
 const SNAPSHOT_CHUNK: usize = 1024 * 1024;
@@ -45,10 +46,12 @@ struct PeerManagerInner {
    nodes_config_file: String,
    peer_queue_capacity: usize,
    heartbeat_interval: Duration,
+   connect_timeout: Duration,
    auth_token: Option<String>,
    state: ClusterState,
    queue_full_count: AtomicU64,
    reconnect_count: Arc<AtomicU64>,
+   live_workers: Arc<AtomicUsize>,
 }
 
 struct PeerWorkerSlot {
@@ -142,7 +145,7 @@ impl PeerManagerInner {
    fn spawn_worker(
       self: &Arc<Self>,
       node: &NodeInfo,
-      initial_meet: Option<(u64, Instant)>,
+      initial_meet: Option<(u64, Option<Instant>)>,
    ) -> Option<(PeerHandle, PeerWorkerSlot)> {
       let meet_gen = initial_meet.map(|(generation, _)| generation);
       let (sender, receiver) = mpsc::sync_channel(self.peer_queue_capacity);
@@ -161,21 +164,26 @@ impl PeerManagerInner {
       let nodes_config_file = self.nodes_config_file.clone();
       let worker_state = self.state.clone();
       let heartbeat_interval = self.heartbeat_interval;
+      let connect_timeout = self.connect_timeout;
       let auth_token = self.auth_token.clone();
       let worker_reconnect_count = Arc::clone(&self.reconnect_count);
       let worker_shutdown = Arc::clone(&shutdown);
       let weak_inner = Arc::downgrade(self);
+      let live_workers = Arc::clone(&self.live_workers);
       let cluster_address = node.cluster_address.clone();
       let worker_node = node.clone();
-      let thread_handle = thread::Builder::new()
+      live_workers.fetch_add(1, Ordering::AcqRel);
+      let thread_handle = match thread::Builder::new()
          .name(format!("fyrodb-cluster-out-{}", node.id))
          .stack_size(64 * 1024)
          .spawn(move || {
+            let _live_guard = WorkerLiveGuard(live_workers);
             let ctx = PeerWorkerContext {
                local_id: &local_id,
                nodes_config_file: &nodes_config_file,
                state: worker_state,
                heartbeat_interval,
+               connect_timeout,
                auth_token: auth_token.as_deref(),
             };
             run_peer_worker(
@@ -189,8 +197,13 @@ impl PeerManagerInner {
                worker_shutdown,
                weak_inner,
             )
-         })
-         .ok()?;
+         }) {
+         Ok(h) => h,
+         Err(_) => {
+            self.live_workers.fetch_sub(1, Ordering::AcqRel);
+            return None;
+         }
+      };
       Some((
          handle_data,
          PeerWorkerSlot {
@@ -225,8 +238,7 @@ impl PeerManagerInner {
       let mut workers = self.workers.lock();
       let needs_update = old_peers.len() != desired.len()
          || desired.iter().any(|(key, node)| {
-            !old_peers.contains_key(key)
-               || workers.get(key).is_some_and(|w| worker_stale(w, node))
+            !old_peers.contains_key(key) || workers.get(key).is_some_and(|w| worker_stale(w, node))
          });
       if !needs_update {
          return;
@@ -280,6 +292,11 @@ impl PeerManager {
 
    pub fn pending_meet_count(&self) -> usize {
       self.inner.state.pending_meet_count()
+   }
+
+   #[cfg(test)]
+   pub(crate) fn live_worker_count(&self) -> usize {
+      self.inner.live_workers.load(Ordering::Acquire)
    }
 
    pub fn wake_peer(&self, peer_id: &str) {
@@ -538,6 +555,14 @@ impl PeerManager {
 }
 
 pub fn start_peer_manager(config: &ClusterConfig, state: ClusterState) -> PeerManager {
+   start_peer_manager_with_connect_timeout(config, state, CONNECT_TIMEOUT)
+}
+
+pub(crate) fn start_peer_manager_with_connect_timeout(
+   config: &ClusterConfig,
+   state: ClusterState,
+   connect_timeout: Duration,
+) -> PeerManager {
    let inner = Arc::new(PeerManagerInner {
       peers: ArcSwap::from_pointee(HashMap::new()),
       next_request_id: AtomicU64::new(1),
@@ -547,10 +572,12 @@ pub fn start_peer_manager(config: &ClusterConfig, state: ClusterState) -> PeerMa
       nodes_config_file: config.nodes_config_file.clone(),
       peer_queue_capacity: config.peer_queue_capacity,
       heartbeat_interval: config.heartbeat_interval,
+      connect_timeout,
       auth_token: config.auth_token.clone(),
       state,
       queue_full_count: AtomicU64::new(0),
       reconnect_count: Arc::new(AtomicU64::new(0)),
+      live_workers: Arc::new(AtomicUsize::new(0)),
    });
    let mut peers = HashMap::new();
    let mut workers = HashMap::new();
@@ -1007,6 +1034,14 @@ pub fn start_health_monitor(
       });
 }
 
+struct WorkerLiveGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerLiveGuard {
+   fn drop(&mut self) {
+      self.0.fetch_sub(1, Ordering::AcqRel);
+   }
+}
+
 /// Local-node identity the outbound worker needs: who we are, the live
 /// cluster state (its epoch stamps every frame and its topology is pushed to
 /// the peer), how often to heartbeat, and how to authenticate.
@@ -1015,6 +1050,7 @@ struct PeerWorkerContext<'a> {
    nodes_config_file: &'a str,
    state: ClusterState,
    heartbeat_interval: Duration,
+   connect_timeout: Duration,
    auth_token: Option<&'a str>,
 }
 
@@ -1038,42 +1074,42 @@ fn persist_nodes_conf(ctx: &PeerWorkerContext<'_>) {
       .persist_nodes_conf(ctx.nodes_config_file, ctx.local_id);
 }
 
-fn remaining_meet_time(active_meet: Option<(u64, Instant)>) -> Option<Duration> {
-   active_meet.map(|(_, deadline)| deadline.saturating_duration_since(Instant::now()))
+fn remaining_pin_time(active_meet: Option<(u64, Option<Instant>)>) -> Option<Duration> {
+   active_meet.and_then(|(_, pin)| pin.map(|d| d.saturating_duration_since(Instant::now())))
 }
 
-fn expire_meet_if_due(
-   active_meet: Option<(u64, Instant)>,
+fn expire_meet_pin_if_due(
+   active_meet: &mut Option<(u64, Option<Instant>)>,
    ctx: &PeerWorkerContext<'_>,
-   inner: &Weak<PeerManagerInner>,
-) -> bool {
-   let Some((_, deadline)) = active_meet else {
-      return false;
+) {
+   let Some((_, pin_deadline)) = active_meet.as_mut() else {
+      return;
+   };
+   let Some(deadline) = *pin_deadline else {
+      return;
    };
    if Instant::now() < deadline {
-      return false;
+      return;
    }
+   *pin_deadline = None;
    if ctx.state.expire_pending_meets() {
       persist_nodes_conf(ctx);
    }
-   if let Some(m) = inner.upgrade() {
-      m.sync_peers();
-   }
-   true
 }
 
 fn sleep_meet_backoff(
    shutdown: &AtomicBool,
    backoff: Duration,
-   active_meet: Option<(u64, Instant)>,
+   active_meet: &mut Option<(u64, Option<Instant>)>,
    ctx: &PeerWorkerContext<'_>,
-   inner: &Weak<PeerManagerInner>,
 ) -> bool {
-   let wait = match remaining_meet_time(active_meet) {
+   let wait = match remaining_pin_time(*active_meet) {
       Some(remaining) => backoff.min(remaining),
       None => backoff,
    };
-   sleep_until_shutdown(shutdown, wait) || expire_meet_if_due(active_meet, ctx, inner)
+   let stopped = sleep_until_shutdown(shutdown, wait);
+   expire_meet_pin_if_due(active_meet, ctx);
+   stopped
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1083,7 +1119,7 @@ fn run_peer_worker(
    health: PeerHealth,
    ctx: &PeerWorkerContext<'_>,
    node: &NodeInfo,
-   initial_meet: Option<(u64, Instant)>,
+   initial_meet: Option<(u64, Option<Instant>)>,
    reconnect_count: Arc<AtomicU64>,
    shutdown: Arc<AtomicBool>,
    inner: Weak<PeerManagerInner>,
@@ -1099,20 +1135,22 @@ fn run_peer_worker(
    let mut active_meet = initial_meet;
 
    loop {
-      if shutdown.load(Ordering::Acquire) || expire_meet_if_due(active_meet, ctx, &inner) {
+      if shutdown.load(Ordering::Acquire) {
          break;
       }
+      expire_meet_pin_if_due(&mut active_meet, ctx);
       batch.clear();
-      let wait_timeout = match remaining_meet_time(active_meet) {
+      let wait_timeout = match remaining_pin_time(active_meet) {
          Some(remaining) => ctx.heartbeat_interval.min(remaining),
          None => ctx.heartbeat_interval,
       };
       let first = match receiver.recv_timeout(wait_timeout) {
          Ok(frame) => frame,
          Err(mpsc::RecvTimeoutError::Timeout) => {
-            if shutdown.load(Ordering::Acquire) || expire_meet_if_due(active_meet, ctx, &inner) {
+            if shutdown.load(Ordering::Acquire) {
                break;
             }
+            expire_meet_pin_if_due(&mut active_meet, ctx);
             let frame = Frame {
                message_type: MessageType::Ping,
                flags: 0,
@@ -1138,16 +1176,29 @@ fn run_peer_worker(
       }
       let mut id_replaced = false;
       loop {
-         if shutdown.load(Ordering::Acquire) || expire_meet_if_due(active_meet, ctx, &inner) {
+         if shutdown.load(Ordering::Acquire) {
             break;
          }
+         expire_meet_pin_if_due(&mut active_meet, ctx);
          if peer.is_none() {
             health.connecting();
+            let attempt_deadline = Instant::now()
+               .checked_add(ctx.connect_timeout)
+               .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
             // Per-attempt resolution: hostnames can change IP on node restart.
-            let candidates = resolve_peer_address(&node.cluster_address, &node.id);
+            let candidates = resolve_peer_address_cancellable(
+               &node.cluster_address,
+               &node.id,
+               attempt_deadline,
+               &shutdown,
+            );
+            if shutdown.load(Ordering::Acquire) {
+               break;
+            }
             if candidates.is_empty() {
+               expire_meet_pin_if_due(&mut active_meet, ctx);
                health.disconnected(None);
-               if sleep_meet_backoff(&shutdown, backoff, active_meet, ctx, &inner) {
+               if sleep_meet_backoff(&shutdown, backoff, &mut active_meet, ctx) {
                   break;
                }
                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
@@ -1157,14 +1208,14 @@ fn run_peer_worker(
             let mut hit_self = false;
             // Try every candidate: dual-stack names often yield IPv6 first.
             let attempt = candidates.iter().find_map(|&address| {
-               let connect_timeout = match remaining_meet_time(active_meet) {
-                  Some(remaining) if remaining.is_zero() => return None,
-                  Some(remaining) => CONNECT_TIMEOUT.min(remaining),
-                  None => CONNECT_TIMEOUT,
-               };
+               if shutdown.load(Ordering::Acquire) || Instant::now() >= attempt_deadline {
+                  return None;
+               }
                match connect_and_handshake(
                   address,
-                  connect_timeout,
+                  attempt_deadline,
+                  ctx.connect_timeout,
+                  &shutdown,
                   ctx.local_id,
                   node,
                   ctx.state.epoch(),
@@ -1190,26 +1241,32 @@ fn run_peer_worker(
                   }
                   connected_once = true;
                   if let Some((expected_gen, _)) = active_meet {
-                     match ctx.state.apply_meet_handshake(
+                     let seq_before = ctx.state.persist_seq();
+                     let outcome = ctx.state.apply_meet_handshake(
                         ctx.local_id,
                         &node.id,
                         expected_gen,
                         &remote_id,
                         peer_topology,
-                     ) {
+                     );
+                     let state_mutated = ctx.state.persist_seq() != seq_before;
+                     match outcome {
                         MeetHandshakeOutcome::Aborted => {
                            connection.shutdown();
+                           if state_mutated {
+                              persist_nodes_conf(ctx);
+                           }
                            if shutdown.load(Ordering::Acquire)
                               || ctx.state.pending_meet_generation(&node.id) != Some(expected_gen)
-                              || expire_meet_if_due(active_meet, ctx, &inner)
                            {
                               if let Some(m) = inner.upgrade() {
                                  m.sync_peers();
                               }
                               return;
                            }
+                           expire_meet_pin_if_due(&mut active_meet, ctx);
                            health.disconnected(None);
-                           if sleep_meet_backoff(&shutdown, backoff, active_meet, ctx, &inner) {
+                           if sleep_meet_backoff(&shutdown, backoff, &mut active_meet, ctx) {
                               return;
                            }
                            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
@@ -1220,7 +1277,9 @@ fn run_peer_worker(
                            persist_nodes_conf(ctx);
                            id_replaced = false;
                         }
-                        MeetHandshakeOutcome::Applied { id_replaced: replaced } => {
+                        MeetHandshakeOutcome::Applied {
+                           id_replaced: replaced,
+                        } => {
                            active_meet = None;
                            persist_nodes_conf(ctx);
                            id_replaced = replaced;
@@ -1239,9 +1298,7 @@ fn run_peer_worker(
                      break;
                   }
                   let generation = health.connected();
-                  if !id_replaced
-                     && let Ok(reader) = connection.try_clone()
-                  {
+                  if !id_replaced && let Ok(reader) = connection.try_clone() {
                      let pending = requests.clone();
                      let peer_health = health.clone();
                      thread::Builder::new()
@@ -1256,6 +1313,9 @@ fn run_peer_worker(
                   backoff = MIN_BACKOFF;
                }
                None => {
+                  if shutdown.load(Ordering::Acquire) {
+                     break;
+                  }
                   if hit_self && let Some((expected_gen, _)) = active_meet {
                      if ctx.state.forget_pending_meet(&node.id, expected_gen) {
                         persist_nodes_conf(ctx);
@@ -1265,11 +1325,9 @@ fn run_peer_worker(
                      }
                      return;
                   }
-                  if expire_meet_if_due(active_meet, ctx, &inner) {
-                     return;
-                  }
+                  expire_meet_pin_if_due(&mut active_meet, ctx);
                   health.disconnected(None);
-                  if sleep_meet_backoff(&shutdown, backoff, active_meet, ctx, &inner) {
+                  if sleep_meet_backoff(&shutdown, backoff, &mut active_meet, ctx) {
                      break;
                   }
                   backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
@@ -1360,49 +1418,122 @@ fn read_replies(
 }
 
 /// Accepts hostnames, not just ip:port; returns all candidates because
-/// resolution order is not connectability order.
+/// resolution order is not connectability order, bounded by `deadline` and `shutdown`.
+fn resolve_peer_address_cancellable(
+   address: &str,
+   node_id: &str,
+   deadline: Instant,
+   shutdown: &AtomicBool,
+) -> Vec<SocketAddr> {
+   resolve_with_deadline(address, node_id, deadline, shutdown, |addr| {
+      addr.to_socket_addrs().map(|iter| iter.collect())
+   })
+}
+
+#[cfg(test)]
 fn resolve_peer_address(address: &str, node_id: &str) -> Vec<SocketAddr> {
+   let never = AtomicBool::new(false);
+   resolve_peer_address_cancellable(address, node_id, Instant::now() + CONNECT_TIMEOUT, &never)
+}
+
+fn resolve_with_deadline<F>(
+   address: &str,
+   node_id: &str,
+   deadline: Instant,
+   shutdown: &AtomicBool,
+   resolver: F,
+) -> Vec<SocketAddr>
+where
+   F: FnOnce(String) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
    if let Ok(parsed) = address.parse::<SocketAddr>() {
       return vec![parsed];
    }
-   match address.to_socket_addrs() {
-      Ok(resolved) => {
-         let candidates: Vec<SocketAddr> = resolved.collect();
-         if candidates.is_empty() {
-            eprintln!("fyrodb: cluster address {address} for node {node_id} resolved to nothing");
-         }
-         candidates
-      }
-      Err(error) => {
-         eprintln!("fyrodb: cannot resolve cluster address {address} for node {node_id}: {error}");
-         Vec::new()
+   if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+      return Vec::new();
+   }
+   static INFLIGHT_DNS: AtomicUsize = AtomicUsize::new(0);
+   if INFLIGHT_DNS.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT_DNS_LOOKUPS {
+      INFLIGHT_DNS.fetch_sub(1, Ordering::AcqRel);
+      return Vec::new();
+   }
+   struct DnsGuard;
+   impl Drop for DnsGuard {
+      fn drop(&mut self) {
+         INFLIGHT_DNS.fetch_sub(1, Ordering::AcqRel);
       }
    }
+   let (tx, rx) = mpsc::sync_channel(1);
+   let addr_owned = address.to_owned();
+   let spawned = thread::Builder::new()
+      .name("fyrodb-cluster-dns".into())
+      .stack_size(64 * 1024)
+      .spawn(move || {
+         let _guard = DnsGuard;
+         let _ = tx.send(resolver(addr_owned));
+      });
+   if spawned.is_err() {
+      INFLIGHT_DNS.fetch_sub(1, Ordering::AcqRel);
+      return Vec::new();
+   }
+   while !shutdown.load(Ordering::Acquire) {
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
+         break;
+      }
+      match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+         Ok(Ok(candidates)) => {
+            if candidates.is_empty() {
+               eprintln!(
+                  "fyrodb: cluster address {address} for node {node_id} resolved to nothing"
+               );
+            }
+            return candidates;
+         }
+         Ok(Err(error)) => {
+            eprintln!(
+               "fyrodb: cannot resolve cluster address {address} for node {node_id}: {error}"
+            );
+            return Vec::new();
+         }
+         Err(mpsc::RecvTimeoutError::Timeout) => continue,
+         Err(mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
+      }
+   }
+   Vec::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_and_handshake(
    address: SocketAddr,
-   timeout: Duration,
+   deadline: Instant,
+   write_timeout: Duration,
+   shutdown: &AtomicBool,
    local_id: &str,
    node: &NodeInfo,
    epoch: u64,
    auth_token: Option<&str>,
    accept_any_id: bool,
 ) -> Result<(PeerConnection, String, crate::cluster::Topology), super::ProtocolError> {
-   let mut peer = PeerConnection::connect(address, timeout, FrameCodec::default())?;
-   peer.send(&Frame {
-      message_type: MessageType::Hello,
-      flags: 0,
-      request_id: 0,
-      source_id: stable_id(local_id),
-      target_id: stable_id(&node.id),
-      epoch,
-      payload: match auth_token {
-         Some(token) => format!("{token}\0{local_id}").into_bytes(),
-         None => local_id.as_bytes().to_vec(),
+   let mut peer =
+      PeerConnection::connect_cancellable(address, deadline, FrameCodec::default(), shutdown)?;
+   peer.send_until(
+      &Frame {
+         message_type: MessageType::Hello,
+         flags: 0,
+         request_id: 0,
+         source_id: stable_id(local_id),
+         target_id: stable_id(&node.id),
+         epoch,
+         payload: match auth_token {
+            Some(token) => format!("{token}\0{local_id}").into_bytes(),
+            None => local_id.as_bytes().to_vec(),
+         },
       },
-   })?;
-   let response = peer.receive()?;
+      deadline,
+      shutdown,
+   )?;
+   let response = peer.receive_until(deadline, shutdown)?;
    if response.message_type != MessageType::Hello {
       return Err(super::ProtocolError::InvalidHandshake);
    }
@@ -1419,13 +1550,13 @@ fn connect_and_handshake(
       return Err(super::ProtocolError::InvalidHandshake);
    }
    // An older-topology peer is still valid; the post-handshake push catches it up. Rejecting it disconnected nodes.
-   let topology = peer.receive()?;
+   let topology = peer.receive_until(deadline, shutdown)?;
    if topology.message_type != MessageType::Topology {
       return Err(super::ProtocolError::InvalidHandshake);
    }
    let peer_topology =
       decode_topology(&topology.payload).map_err(|_| super::ProtocolError::InvalidHandshake)?;
-   peer.set_read_timeout(None)?;
+   peer.finish_handshake(Some(write_timeout))?;
    Ok((peer, remote_id, peer_topology))
 }
 
@@ -1560,6 +1691,8 @@ mod tests {
          heartbeat_interval: Duration::from_secs(2),
          suspect_timeout: Duration::from_secs(6),
          pending_meet_timeout: crate::cluster::DEFAULT_PENDING_MEET_TIMEOUT,
+         tombstone_window_limit: crate::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
+         tombstone_window: crate::cluster::DEFAULT_TOMBSTONE_WINDOW,
          failure_quorum: 2,
          max_inbound_peers: 16,
          auth_token: None,
@@ -1768,7 +1901,11 @@ mod tests {
       thread::sleep(Duration::from_millis(100));
 
       let topo = state.topology();
-      assert_eq!(topo.nodes.len(), 1, "forgotten node was resurrected: {topo:?}");
+      assert_eq!(
+         topo.nodes.len(),
+         1,
+         "forgotten node was resurrected: {topo:?}"
+      );
       assert_eq!(topo.nodes[0].id, "a");
       assert_eq!(manager.peer_count(), 0);
       assert_eq!(manager.pending_meet_count(), 0);
@@ -1853,7 +1990,9 @@ mod tests {
       server.join().unwrap();
 
       let deadline = Instant::now() + Duration::from_secs(3);
-      while Instant::now() < deadline && (manager.peer_count() != 0 || state.topology().nodes.len() != 1) {
+      while Instant::now() < deadline
+         && (manager.peer_count() != 0 || state.topology().nodes.len() != 1)
+      {
          thread::sleep(Duration::from_millis(20));
       }
       assert_eq!(state.topology().nodes.len(), 1);
@@ -1976,7 +2115,7 @@ mod tests {
    }
 
    #[test]
-   fn unreachable_pending_meet_expires_stops_retrying_and_bounds_tombstones() {
+   fn pending_meet_pin_expires_keeps_retrying_and_bounds_tombstones() {
       use std::sync::atomic::AtomicUsize;
 
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2025,7 +2164,7 @@ mod tests {
       assert!(
          state
             .meet_node(NodeInfo {
-               id: dead_id,
+               id: dead_id.clone(),
                address: dead_addr.to_string(),
                cluster_address: dead_addr.to_string(),
                role: NodeRole::Primary,
@@ -2039,50 +2178,59 @@ mod tests {
 
       for i in 0..10_000usize {
          let id = format!("198.51.100.{}:{}", (i % 254) + 1, 25_000 + (i / 254));
-         assert!(
-            state
-               .meet_node(NodeInfo {
-                  id: id.clone(),
-                  address: id.clone(),
-                  cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
-               .is_some()
-         );
-         assert!(state.forget_node(&id).is_some());
+         if state
+            .try_meet_node(NodeInfo {
+               id: id.clone(),
+               address: id.clone(),
+               cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .is_ok_and(|opt| opt.is_some())
+         {
+            let _ = state.try_forget_node(&id);
+         }
       }
 
       let deadline = Instant::now() + Duration::from_secs(3);
-      while Instant::now() < deadline && manager.pending_meet_count() > 0 {
+      while Instant::now() < deadline && state.pinned_meet_count() > 0 {
+         if state.expire_pending_meets() {
+            state.persist_nodes_conf(&path_str, "a").unwrap();
+         }
          thread::sleep(Duration::from_millis(20));
       }
-      assert_eq!(manager.pending_meet_count(), 0);
-      assert_eq!(state.topology().nodes.len(), 1);
+      assert_eq!(state.pinned_meet_count(), 0);
+      assert_eq!(manager.pending_meet_count(), 1);
+      assert_eq!(state.topology().nodes.len(), 2);
 
       let attempts_at_expiry = attempts.load(Ordering::Relaxed);
-      thread::sleep(Duration::from_millis(250));
-      assert_eq!(
-         attempts.load(Ordering::Relaxed),
-         attempts_at_expiry,
-         "expired pending MEET worker continued retrying"
+      let retry_deadline = Instant::now() + Duration::from_secs(2);
+      while Instant::now() < retry_deadline
+         && attempts.load(Ordering::Relaxed) <= attempts_at_expiry
+      {
+         thread::sleep(Duration::from_millis(20));
+      }
+      assert!(
+         attempts.load(Ordering::Relaxed) > attempts_at_expiry,
+         "pending MEET worker must keep retrying past pin expiry"
       );
 
       let loaded = crate::cluster::load_nodes_conf_state(&path_str, "a").unwrap();
       let file_bytes = std::fs::metadata(&path).unwrap().len();
-      assert!(loaded.pending_meets.is_empty());
-      assert!(loaded.forgotten_tombstones.len() <= 4096);
+      assert_eq!(loaded.pending_pin_remaining_ms.get(&dead_id), Some(&0));
+      assert!(loaded.forgotten_tombstones.len() <= crate::cluster::DEFAULT_TOMBSTONE_MAX_ENTRIES);
       assert!(file_bytes <= 256 * 1024);
 
+      drop(manager);
       stop.store(true, Ordering::Relaxed);
       server.join().unwrap();
       let _ = std::fs::remove_file(&path);
    }
 
    #[test]
-   fn expired_pending_meet_handshake_after_deadline_does_not_reinstall_forgotten_node() {
+   fn late_pending_meet_handshake_after_deadline_joins_seed_without_reinstalling_forgotten_node() {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let seed_b_bus = listener.local_addr().unwrap();
 
@@ -2129,12 +2277,25 @@ mod tests {
             epoch: 3,
             payload: super::super::encode_topology(&seed_b_topo).unwrap(),
          });
+         while conn.receive().is_ok() {}
       });
+
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-late-handshake-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let _ = std::fs::remove_file(&path);
 
       let mut cfg = config();
       cfg.topology = Topology::new(2, vec![cfg.topology.nodes[0].clone(), node_a]);
       cfg.heartbeat_interval = Duration::from_millis(30);
       cfg.pending_meet_timeout = Duration::from_millis(80);
+      cfg.nodes_config_file = path_str.clone();
       let state = ClusterState::with_topology(2, Duration::from_secs(30), cfg.topology.clone())
          .with_meet_timeout(cfg.pending_meet_timeout);
       let manager = start_peer_manager(&cfg, state.clone());
@@ -2157,15 +2318,422 @@ mod tests {
       manager.sync_peers();
 
       let deadline = Instant::now() + Duration::from_secs(3);
-      while Instant::now() < deadline && manager.pending_meet_count() > 0 {
+      while Instant::now() < deadline
+         && (!state.topology().nodes.iter().any(|n| n.id == "seed-b")
+            || manager.pending_meet_count() > 0)
+      {
+         let _ = state.expire_pending_meets();
          thread::sleep(Duration::from_millis(15));
       }
       assert_eq!(manager.pending_meet_count(), 0);
-      let _ = server.join();
-
       let topo = state.topology();
       assert!(!topo.nodes.iter().any(|n| n.id == "node-a"));
-      assert!(!topo.nodes.iter().any(|n| n.id == "seed-b"));
+      assert!(topo.nodes.iter().any(|n| n.id == "seed-b"));
+
+      let on_disk = std::fs::read_to_string(&path_str).unwrap();
+      assert!(
+         !on_disk.contains("# fyrodb-pending ") && !on_disk.contains(",handshake"),
+         "stale handshake left in nodes.conf:\n{on_disk}"
+      );
+
+      drop(manager);
+      let _ = server.join();
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn late_handshake_vs_expiry_and_forget_race_leaves_no_persisted_handshake_in_nodes_conf() {
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-race-nodes-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let _ = std::fs::remove_file(&path);
+
+      let local = config().topology.nodes[0].clone();
+      let seed_b = NodeInfo {
+         id: "seed-b".into(),
+         address: "127.0.0.1:9002".into(),
+         cluster_address: "127.0.0.1:19002".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 3,
+         slots: vec![],
+      };
+
+      // Case 1: expire_pending_meets races with apply_meet_handshake right at deadline.
+      for iter in 0..8 {
+         let state = ClusterState::with_topology(
+            2,
+            Duration::from_secs(30),
+            Topology::new(1, vec![local.clone()]),
+         )
+         .with_meet_timeout(Duration::from_millis(20));
+         assert!(
+            state
+               .meet_node(NodeInfo {
+                  id: "127.0.0.1:9002".into(),
+                  address: "127.0.0.1:9002".into(),
+                  cluster_address: "127.0.0.1:19002".into(),
+                  role: NodeRole::Primary,
+                  replica_of: None,
+                  epoch: 1,
+                  slots: vec![],
+               })
+               .is_some()
+         );
+         let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
+         state.persist_nodes_conf(&path_str, "a").unwrap();
+         thread::sleep(Duration::from_millis(22));
+
+         let s1 = state.clone();
+         let p1 = path_str.clone();
+         let s2 = state.clone();
+         let p2 = path_str.clone();
+         let seed_topo = Topology::new(3, vec![seed_b.clone()]);
+         let barrier = Arc::new(std::sync::Barrier::new(2));
+         let b1 = Arc::clone(&barrier);
+         let b2 = Arc::clone(&barrier);
+
+         let t_exp = thread::spawn(move || {
+            b1.wait();
+            if s1.expire_pending_meets() {
+               s1.persist_nodes_conf(&p1, "a").unwrap();
+            }
+         });
+         let t_apply = thread::spawn(move || {
+            b2.wait();
+            let seq_before = s2.persist_seq();
+            let outcome =
+               s2.apply_meet_handshake("a", "127.0.0.1:9002", gen_b, "seed-b", seed_topo);
+            if outcome != MeetHandshakeOutcome::Aborted || s2.persist_seq() != seq_before {
+               s2.persist_nodes_conf(&p2, "a").unwrap();
+            }
+            outcome
+         });
+
+         t_exp.join().unwrap();
+         let outcome = t_apply.join().unwrap();
+         assert_ne!(
+            outcome,
+            MeetHandshakeOutcome::Aborted,
+            "iter {iter}: valid late reply should still join"
+         );
+         let on_disk = std::fs::read_to_string(&path_str).unwrap();
+         assert!(
+            !on_disk.contains("# fyrodb-pending ") && !on_disk.contains(",handshake"),
+            "iter {iter}: persisted handshake left behind in nodes.conf:\n{on_disk}"
+         );
+         let loaded = crate::cluster::load_nodes_conf_state(&path_str, "a").unwrap();
+         assert!(loaded.pending_meets.is_empty());
+      }
+
+      // Case 2: forget_node races with apply_meet_handshake; exactly one wins and nothing stays pending.
+      for iter in 0..8 {
+         let state = ClusterState::with_topology(
+            2,
+            Duration::from_secs(30),
+            Topology::new(1, vec![local.clone()]),
+         );
+         assert!(
+            state
+               .meet_node(NodeInfo {
+                  id: "127.0.0.1:9002".into(),
+                  address: "127.0.0.1:9002".into(),
+                  cluster_address: "127.0.0.1:19002".into(),
+                  role: NodeRole::Primary,
+                  replica_of: None,
+                  epoch: 1,
+                  slots: vec![],
+               })
+               .is_some()
+         );
+         let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
+         state.persist_nodes_conf(&path_str, "a").unwrap();
+
+         let s1 = state.clone();
+         let p1 = path_str.clone();
+         let s2 = state.clone();
+         let p2 = path_str.clone();
+         let seed_topo = Topology::new(3, vec![seed_b.clone()]);
+         let barrier = Arc::new(std::sync::Barrier::new(2));
+         let b1 = Arc::clone(&barrier);
+         let b2 = Arc::clone(&barrier);
+
+         let t_forget = thread::spawn(move || {
+            b1.wait();
+            if s1.forget_node("127.0.0.1:9002").is_some() {
+               s1.persist_nodes_conf(&p1, "a").unwrap();
+            }
+         });
+         let t_apply = thread::spawn(move || {
+            b2.wait();
+            let seq_before = s2.persist_seq();
+            let outcome =
+               s2.apply_meet_handshake("a", "127.0.0.1:9002", gen_b, "seed-b", seed_topo);
+            if outcome != MeetHandshakeOutcome::Aborted || s2.persist_seq() != seq_before {
+               s2.persist_nodes_conf(&p2, "a").unwrap();
+            }
+         });
+         t_forget.join().unwrap();
+         t_apply.join().unwrap();
+         let on_disk = std::fs::read_to_string(&path_str).unwrap();
+         assert!(
+            !on_disk.contains("# fyrodb-pending ") && !on_disk.contains(",handshake"),
+            "forget race iter {iter}: persisted handshake left behind:\n{on_disk}"
+         );
+      }
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn seed_down_past_deadline_joins_when_it_comes_back() {
+      let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let seed_b_bus = reserved.local_addr().unwrap();
+      drop(reserved);
+
+      let mut cfg = config();
+      cfg.topology = Topology::new(1, vec![cfg.topology.nodes[0].clone()]);
+      cfg.heartbeat_interval = Duration::from_millis(30);
+      cfg.pending_meet_timeout = Duration::from_millis(80);
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), cfg.topology.clone())
+         .with_meet_timeout(cfg.pending_meet_timeout);
+      let manager = start_peer_manager(&cfg, state.clone());
+
+      assert!(
+         state
+            .meet_node(NodeInfo {
+               id: "127.0.0.1:9002".into(),
+               address: "127.0.0.1:9002".into(),
+               cluster_address: seed_b_bus.to_string(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .is_some()
+      );
+      manager.sync_peers();
+
+      // Exercise an actual 60-second outage, beyond the default 30-second pin too.
+      thread::sleep(Duration::from_secs(60));
+      assert!(state.expire_pending_meets() || state.pinned_meet_count() == 0);
+      assert_eq!(state.pinned_meet_count(), 0);
+      assert_eq!(manager.pending_meet_count(), 1);
+
+      let listener = std::net::TcpListener::bind(seed_b_bus).unwrap();
+      let seed_b = NodeInfo {
+         id: "seed-b".into(),
+         address: "127.0.0.1:9002".into(),
+         cluster_address: seed_b_bus.to_string(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 3,
+         slots: vec![],
+      };
+      let seed_b_topo = Topology::new(3, vec![seed_b]);
+      let server = thread::spawn(move || {
+         let (stream, _) = listener.accept().unwrap();
+         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
+         let hello = conn.receive().unwrap();
+         assert_eq!(hello.message_type, MessageType::Hello);
+         conn
+            .send(&Frame {
+               message_type: MessageType::Hello,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload: b"seed-b".to_vec(),
+            })
+            .unwrap();
+         conn
+            .send(&Frame {
+               message_type: MessageType::Topology,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
+            })
+            .unwrap();
+         while conn.receive().is_ok() {}
+      });
+
+      let deadline = Instant::now() + Duration::from_secs(10);
+      while Instant::now() < deadline
+         && (!state.topology().nodes.iter().any(|n| n.id == "seed-b")
+            || manager.pending_meet_count() > 0)
+      {
+         thread::sleep(Duration::from_millis(15));
+      }
+      assert_eq!(manager.pending_meet_count(), 0);
+      assert!(
+         state.topology().nodes.iter().any(|n| n.id == "seed-b"),
+         "seed down past deadline must join once reachable"
+      );
+
+      drop(manager);
+      let _ = server.join();
+   }
+
+   #[test]
+   fn blackholed_worker_stops_promptly_on_forget_and_timeout() {
+      // 1. Worker blocked waiting on a blackholed socket stops immediately when cancelled.
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let blackhole_addr = listener.local_addr().unwrap();
+      let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+      let stop_server = Arc::new(AtomicBool::new(false));
+      let stop_flag = Arc::clone(&stop_server);
+      let _ = listener.set_nonblocking(true);
+      let server = thread::spawn(move || {
+         let mut held = Vec::new();
+         while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+               Ok((stream, _)) => {
+                  let _ = accepted_tx.send(());
+                  held.push(stream);
+               }
+               Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                  thread::sleep(Duration::from_millis(5));
+               }
+               Err(_) => break,
+            }
+         }
+      });
+
+      let mut cfg = config();
+      cfg.topology = Topology::new(1, vec![cfg.topology.nodes[0].clone()]);
+      cfg.heartbeat_interval = Duration::from_millis(20);
+      let state = ClusterState::with_topology(2, Duration::from_secs(30), cfg.topology.clone());
+      let manager =
+         start_peer_manager_with_connect_timeout(&cfg, state.clone(), Duration::from_secs(5));
+
+      let prov_id = "127.0.0.1:9099";
+      assert!(
+         state
+            .meet_node(NodeInfo {
+               id: prov_id.into(),
+               address: prov_id.into(),
+               cluster_address: blackhole_addr.to_string(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .is_some()
+      );
+      manager.sync_peers();
+      accepted_rx
+         .recv_timeout(Duration::from_secs(2))
+         .expect("worker must connect to blackhole listener");
+
+      let cancel_start = Instant::now();
+      assert!(state.forget_node(prov_id).is_some());
+      manager.sync_peers();
+      let deadline = Instant::now() + Duration::from_millis(300);
+      while Instant::now() < deadline && manager.live_worker_count() > 0 {
+         thread::sleep(Duration::from_millis(5));
+      }
+      assert_eq!(
+         manager.live_worker_count(),
+         0,
+         "blocked worker did not stop promptly (elapsed {:?})",
+         cancel_start.elapsed()
+      );
+
+      // 2. Trickling peer cannot extend connect_and_handshake past its absolute deadline.
+      let trickle_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let trickle_addr = trickle_listener.local_addr().unwrap();
+      let trickle_thread = thread::spawn(move || {
+         use std::io::Write;
+         if let Ok((mut stream, _)) = trickle_listener.accept() {
+            for _ in 0..30 {
+               if stream.write_all(b"F").is_err() {
+                  break;
+               }
+               thread::sleep(Duration::from_millis(15));
+            }
+         }
+      });
+      let dummy_node = NodeInfo {
+         id: "trickle".into(),
+         address: trickle_addr.to_string(),
+         cluster_address: trickle_addr.to_string(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let never = AtomicBool::new(false);
+      let t0 = Instant::now();
+      let res = super::connect_and_handshake(
+         trickle_addr,
+         Instant::now() + Duration::from_millis(80),
+         Duration::from_millis(80),
+         &never,
+         "a",
+         &dummy_node,
+         1,
+         None,
+         true,
+      );
+      assert!(res.is_err());
+      assert!(
+         t0.elapsed() < Duration::from_millis(250),
+         "trickling handshake exceeded deadline: {:?}",
+         t0.elapsed()
+      );
+      let _ = trickle_thread.join();
+
+      // 3. Hung DNS lookup respects both deadline and shutdown cancellation.
+      let t_dns = Instant::now();
+      let resolved = super::resolve_with_deadline(
+         "slow-dns.invalid:18000",
+         "slow-dns",
+         Instant::now() + Duration::from_millis(80),
+         &never,
+         |_| {
+            thread::sleep(Duration::from_secs(2));
+            Ok(vec![])
+         },
+      );
+      assert!(resolved.is_empty());
+      assert!(
+         t_dns.elapsed() < Duration::from_millis(250),
+         "DNS resolution exceeded deadline: {:?}",
+         t_dns.elapsed()
+      );
+
+      let shutdown = Arc::new(AtomicBool::new(false));
+      let shutdown_trigger = Arc::clone(&shutdown);
+      let killer = thread::spawn(move || {
+         thread::sleep(Duration::from_millis(25));
+         shutdown_trigger.store(true, Ordering::Release);
+      });
+      let t_dns_cancel = Instant::now();
+      let resolved = super::resolve_with_deadline(
+         "slow-dns.invalid:18000",
+         "slow-dns",
+         Instant::now() + Duration::from_secs(5),
+         &shutdown,
+         |_| {
+            thread::sleep(Duration::from_secs(2));
+            Ok(vec![])
+         },
+      );
+      assert!(resolved.is_empty());
+      assert!(t_dns_cancel.elapsed() < Duration::from_millis(250));
+      let _ = killer.join();
+
+      stop_server.store(true, Ordering::Relaxed);
+      let _ = server.join();
    }
 
    #[test]
@@ -2187,26 +2755,28 @@ mod tests {
          let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
          let hello = conn.receive().unwrap();
          assert_eq!(hello.message_type, MessageType::Hello);
-         conn.send(&Frame {
-            message_type: MessageType::Hello,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: b"seed-b".to_vec(),
-         })
-         .unwrap();
-         conn.send(&Frame {
-            message_type: MessageType::Topology,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-         })
-         .unwrap();
+         conn
+            .send(&Frame {
+               message_type: MessageType::Hello,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload: b"seed-b".to_vec(),
+            })
+            .unwrap();
+         conn
+            .send(&Frame {
+               message_type: MessageType::Topology,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
+            })
+            .unwrap();
          while conn.receive().is_ok() {}
       });
 

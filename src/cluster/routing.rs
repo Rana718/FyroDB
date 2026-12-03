@@ -658,6 +658,8 @@ mod tests {
          heartbeat_interval: std::time::Duration::from_secs(2),
          suspect_timeout: std::time::Duration::from_secs(6),
          pending_meet_timeout: crate::cluster::DEFAULT_PENDING_MEET_TIMEOUT,
+         tombstone_window_limit: crate::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
+         tombstone_window: crate::cluster::DEFAULT_TOMBSTONE_WINDOW,
          failure_quorum: 2,
          max_inbound_peers: 16,
          auth_token: None,
