@@ -256,7 +256,48 @@ pub fn load_nodes_conf_with_pending(
 /// Loads `nodes.conf` along with pending `handshake` peers, their generations,
 /// and persisted forgotten-node tombstones.
 pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfState> {
-   let content = std::fs::read_to_string(path).ok()?;
+   // Lenient callers treat corruption as "no state"; startup uses
+   // `load_nodes_conf_state_checked` so corruption is rejected, not reset.
+   load_nodes_conf_state_checked(path, local_id).ok().flatten()
+}
+
+/// Strict loader for startup. A missing file means no persisted admission
+/// window (start with an empty one); an unreadable or corrupt file is an error
+/// so startup fails instead of silently resetting admission credit.
+pub fn load_nodes_conf_state_checked(
+   path: &str,
+   local_id: &str,
+) -> Result<Option<NodesConfState>, String> {
+   let content = match std::fs::read_to_string(path) {
+      Ok(content) => content,
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      Err(error) => return Err(format!("cannot read nodes.conf at {path}: {error}")),
+   };
+   validate_admission_metadata(&content)
+      .map_err(|error| format!("corrupt nodes.conf at {path}: {error}"))?;
+   match parse_nodes_conf_state(&content, local_id) {
+      Some(state) => Ok(Some(state)),
+      None => Err(format!(
+         "corrupt nodes.conf at {path}: no valid topology containing local node {local_id}"
+      )),
+   }
+}
+
+/// Rejects malformed admission-window metadata instead of silently dropping
+/// the line and replenishing credit on restart.
+fn validate_admission_metadata(content: &str) -> Result<(), String> {
+   for (index, line) in content.lines().enumerate() {
+      let line = line.trim();
+      if let Some(rest) = line.strip_prefix("# fyrodb-window") {
+         rest.trim().parse::<u64>().map_err(|_| {
+            format!("invalid admission window age on line {}: {line:?}", index + 1)
+         })?;
+      }
+   }
+   Ok(())
+}
+
+fn parse_nodes_conf_state(content: &str, local_id: &str) -> Option<NodesConfState> {
    let mut nodes = Vec::new();
    let mut pending_ids = std::collections::HashSet::new();
    let mut pending_gens = std::collections::HashMap::new();
@@ -850,4 +891,66 @@ mod tests {
       assert_eq!(loaded.forgotten_tombstones, tombstones);
       let _ = std::fs::remove_file(&path);
    }
+
+   fn admission_test_path(tag: &str) -> std::path::PathBuf {
+      std::env::temp_dir().join(format!(
+         "fyrodb-{tag}-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ))
+   }
+
+   fn single_node_topology(id: &str) -> Topology {
+      Topology::new(
+         1,
+         vec![NodeInfo {
+            id: id.into(),
+            address: "127.0.0.1:8000".into(),
+            cluster_address: "127.0.0.1:18000".into(),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 1,
+            slots: vec![],
+         }],
+      )
+   }
+
+   #[test]
+   fn missing_admission_file_starts_with_an_empty_window() {
+      let path = admission_test_path("missing-window");
+      let _ = std::fs::remove_file(&path);
+      let loaded = load_nodes_conf_state_checked(path.to_str().unwrap(), "joiner")
+         .expect("a missing nodes.conf must be allowed");
+      assert!(
+         loaded.is_none(),
+         "a missing file must not restore any admission events"
+      );
+   }
+
+   #[test]
+   fn corrupt_admission_file_is_rejected_instead_of_reset() {
+      let path = admission_test_path("corrupt-window");
+      let path_str = path.to_str().unwrap();
+      let _ = std::fs::remove_file(&path);
+      save_nodes_conf(path_str, &single_node_topology("joiner"), "joiner").unwrap();
+      let mut content = std::fs::read_to_string(&path).unwrap();
+      content.push_str("# fyrodb-window not-a-number\n");
+      std::fs::write(&path, content).unwrap();
+
+      let error = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect_err("a corrupt admission window must be rejected at startup");
+      assert!(
+         error.contains("admission window"),
+         "the error must name the corrupt admission metadata: {error}"
+      );
+      assert!(
+         load_nodes_conf_state(path_str, "joiner").is_none(),
+         "corrupt admission metadata must not be silently accepted and reset"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
 }
