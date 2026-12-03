@@ -705,7 +705,9 @@ impl ClusterState {
    ) -> Result<Option<super::Topology>, TombstoneLimitError> {
       let mut snapshot = self.published.write();
       let now = Instant::now();
-      self.expire_pending_meets_locked(&mut snapshot, now);
+      // Pins are released only by `expire_pending_meets`, whose callers persist
+      // the cleared pin. Expiring here as a side effect let a duplicate or
+      // rate-limited MEET clear an elapsed pin and return without persistence.
       if snapshot
          .topology
          .nodes
@@ -782,7 +784,8 @@ impl ClusterState {
          return MeetHandshakeOutcome::Aborted;
       }
       let mut snapshot = self.published.write();
-      self.expire_pending_meets_locked(&mut snapshot, Instant::now());
+      let now = Instant::now();
+      self.expire_pending_meets_locked(&mut snapshot, now);
       if snapshot
          .pending_meets
          .get(provisional_id)
@@ -846,11 +849,21 @@ impl ClusterState {
             }
             merged
          } else {
+            if snapshot.forgotten_tombstones.contains_key(remote_id)
+               && !self.charge_tombstone_change_locked(&mut snapshot, now)
+            {
+               return MeetHandshakeOutcome::Aborted;
+            }
             snapshot.forgotten_tombstones.remove(remote_id);
             snapshot.pending_meets.remove(provisional_id);
             self.persist_seq.fetch_add(1, Ordering::Release);
             return MeetHandshakeOutcome::Unchanged;
          };
+         if snapshot.forgotten_tombstones.contains_key(remote_id)
+            && !self.charge_tombstone_change_locked(&mut snapshot, now)
+         {
+            return MeetHandshakeOutcome::Aborted;
+         }
          snapshot.forgotten_tombstones.remove(remote_id);
          snapshot.pending_meets.remove(provisional_id);
          snapshot
@@ -875,6 +888,11 @@ impl ClusterState {
       merged_nodes.sort_by(|a, b| a.id.cmp(&b.id));
       let next = super::Topology::new(new_epoch, merged_nodes);
       if !next.is_valid() {
+         return MeetHandshakeOutcome::Aborted;
+      }
+      if snapshot.forgotten_tombstones.contains_key(remote_id)
+         && !self.charge_tombstone_change_locked(&mut snapshot, now)
+      {
          return MeetHandshakeOutcome::Aborted;
       }
       snapshot.forgotten_tombstones.remove(remote_id);
@@ -1004,6 +1022,25 @@ impl ClusterState {
       }
       let mut snapshot = self.published.write();
       self.expire_pending_meets_locked(&mut snapshot, now)
+   }
+
+   /// Charges one tombstone add/remove against the admission window. Returns
+   /// false when the window is full, so callers must leave the tombstone alone.
+   fn charge_tombstone_change_locked(
+      &self,
+      snapshot: &mut PublishedTopology,
+      now: Instant,
+   ) -> bool {
+      prune_window_events(
+         &mut snapshot.tombstone_window_events,
+         now,
+         self.tombstone_window,
+      );
+      if snapshot.tombstone_window_events.len() >= self.tombstone_window_limit {
+         return false;
+      }
+      snapshot.tombstone_window_events.push_back(now);
+      true
    }
 
    fn expire_pending_meets_locked(&self, snapshot: &mut PublishedTopology, now: Instant) -> bool {
@@ -2245,7 +2282,13 @@ mod tests {
          Duration::from_secs(30),
          Topology::new(2, vec![joiner.clone(), node_a.clone(), node_c.clone()]),
       )
-      .with_meet_timeout(Duration::from_millis(40));
+      .with_meet_timeout(Duration::from_millis(40))
+      // Raise the window above the retained-entry cap so the churn can reach
+      // the capacity boundary instead of stopping at the rate limit.
+      .with_tombstone_limits(
+         super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES * 2,
+         Duration::from_secs(60),
+      );
 
       // Pending seed B starts before A is forgotten, pinning A's generation.
       assert!(
@@ -2263,9 +2306,10 @@ mod tests {
       );
       assert!(state.forget_node("node-a").is_some());
 
-      for i in 0..super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES {
+      let mut capacity_rejected = false;
+      for i in 0..super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES * 2 {
          let id = format!("churn-{i}");
-         let _ = state.meet_node(NodeInfo {
+         match state.try_meet_node(NodeInfo {
             id: id.clone(),
             address: format!("127.0.0.3:{}", 10000 + (i % 50000)),
             cluster_address: format!("127.0.0.3:{}", 20000 + (i % 40000)),
@@ -2273,9 +2317,30 @@ mod tests {
             replica_of: None,
             epoch: 1,
             slots: vec![],
-         });
-         let _ = state.forget_node(&id);
+         }) {
+            Ok(Some(_)) => {
+               assert!(state.try_forget_node(&id).unwrap().is_some());
+            }
+            Ok(None) => panic!("unexpected duplicate churn id {id}"),
+            Err(TombstoneLimitError::CapacityExceeded) => {
+               capacity_rejected = true;
+               break;
+            }
+            Err(err) => panic!("unexpected churn error {err:?}"),
+         }
       }
+      assert!(
+         capacity_rejected,
+         "gossip churn must reach the retained-tombstone capacity boundary"
+      );
+      assert!(
+         state
+            .published
+            .read()
+            .forgotten_tombstones
+            .contains_key("node-a"),
+         "capacity churn evicted the forgotten node"
+      );
 
       std::thread::sleep(Duration::from_millis(60));
       let _ = state.expire_pending_meets();
@@ -2346,17 +2411,38 @@ mod tests {
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let mut content = String::from(
-         "joiner 127.0.0.1:8000@127.0.0.1:18000 myself,master - 10 0 connected\n\
+      let header = "joiner 127.0.0.1:8000@127.0.0.1:18000 myself,master - 10 0 connected\n\
           127.0.0.1:8002 127.0.0.1:8002@127.0.0.1:18002 master,handshake - 10 0 connected\n\
-          # fyrodb-pending 127.0.0.1:8002 5 0\n",
-      );
-      for i in 0..super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES {
+          # fyrodb-pending 127.0.0.1:8002 5 0\n";
+      let build_fixture = |tombstones: usize| {
          use std::fmt::Write;
-         let _ = writeln!(content, "# fyrodb-tombstone old-{i} {}", i + 10);
-      }
-      std::fs::write(&path_str, content).unwrap();
+         let mut content = String::from(header);
+         for i in 0..tombstones {
+            let _ = writeln!(content, "# fyrodb-tombstone old-{i} {}", i + 10);
+         }
+         content
+      };
 
+      // The oversized fixture really has one entry past the cap.
+      std::fs::write(
+         &path_str,
+         build_fixture(super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES + 1),
+      )
+      .unwrap();
+      assert!(
+         std::panic::catch_unwind(|| {
+            crate::cluster::load_nodes_conf_state(&path_str, "joiner")
+         })
+         .is_err(),
+         "oversized tombstone state must refuse startup"
+      );
+
+      // An exactly-at-capacity fixture still reloads and keeps the expired pin.
+      std::fs::write(
+         &path_str,
+         build_fixture(super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES),
+      )
+      .unwrap();
       let loaded = crate::cluster::load_nodes_conf_state(&path_str, "joiner").unwrap();
       assert!(
          loaded.forgotten_tombstones.len() <= super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES,
@@ -2409,5 +2495,153 @@ mod tests {
             <= super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES
       );
       let _ = std::fs::remove_file(&path_str);
+   }
+   #[test]
+   fn duplicate_meet_leaves_elapsed_pin_for_the_persisted_expiry_path() {
+      let node = |id: &str, port: u16| NodeInfo {
+         id: id.into(),
+         address: format!("127.0.0.1:{port}"),
+         cluster_address: format!("127.0.0.1:{}", port + 10000),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let local = node("local", 8000);
+      let unreachable = NodeInfo {
+         id: "198.51.100.9:28000".into(),
+         address: "198.51.100.9:28000".into(),
+         cluster_address: "198.51.100.9:38000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state =
+         ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![local]))
+            .with_meet_timeout(Duration::from_millis(40));
+      assert!(state.try_meet_node(unreachable.clone()).unwrap().is_some());
+
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-duplicate-meet-pin-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      state.persist_nodes_conf(&path_str, "local").unwrap();
+
+      std::thread::sleep(Duration::from_millis(75));
+      // A duplicate MEET must not clear the elapsed pin as a side effect: only
+      // expire_pending_meets has a caller that persists the cleared pin.
+      assert!(state.try_meet_node(unreachable).unwrap().is_none());
+      assert_eq!(
+         state.pinned_meet_count(),
+         1,
+         "duplicate MEET silently cleared an elapsed pin"
+      );
+      assert!(state.expire_pending_meets());
+      state.persist_nodes_conf(&path_str, "local").unwrap();
+
+      let loaded = crate::cluster::load_nodes_conf_state(&path_str, "local").unwrap();
+      assert_eq!(
+         loaded.pending_pin_remaining_ms.get("198.51.100.9:28000"),
+         Some(&0),
+         "cleared pin was not persisted"
+      );
+      let restarted = ClusterState::with_topology(2, Duration::from_secs(30), loaded.topology)
+         .with_meet_timeout(Duration::from_secs(30));
+      restarted.restore_persisted_state_with_pins(
+         &loaded.pending_meets,
+         &loaded.pending_pin_remaining_ms,
+         &loaded.forgotten_tombstones,
+      );
+      assert_eq!(
+         restarted.pinned_meet_count(),
+         0,
+         "restart re-armed a pin that was already cleared"
+      );
+      let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
+   fn alias_handshake_cannot_remove_tombstone_without_window_credit() {
+      let node = |id: &str, port: u16| NodeInfo {
+         id: id.into(),
+         address: format!("127.0.0.1:{port}"),
+         cluster_address: format!("127.0.0.1:{}", port + 10000),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 2,
+         slots: vec![],
+      };
+      let local = node("joiner", 8000);
+      let seed = node("custom-seed", 8001);
+      let filler_a = node("filler-a", 8101);
+      let filler_b = node("filler-b", 8102);
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![local.clone(), seed.clone(), filler_a, filler_b]),
+      )
+      .with_tombstone_limits(3, Duration::from_millis(50))
+      .with_meet_timeout(Duration::from_secs(30));
+
+      assert!(state.try_forget_node("custom-seed").unwrap().is_some());
+      let alias = seed.cluster_address.clone();
+      assert!(
+         state
+            .try_meet_node(NodeInfo {
+               id: alias.clone(),
+               address: alias.clone(),
+               cluster_address: alias.clone(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch: 1,
+               slots: vec![],
+            })
+            .unwrap()
+            .is_some()
+      );
+      let generation = state.pending_meet_generation(&alias).unwrap();
+      // Fill the admission window: two more charged tombstones (the alias MEET
+      // of a fresh address itself is not a tombstone change).
+      assert!(state.try_forget_node("filler-a").unwrap().is_some());
+      assert!(state.try_forget_node("filler-b").unwrap().is_some());
+
+      let peer_topology = Topology::new(2, vec![seed.clone(), local.clone()]);
+      assert_eq!(
+         state.apply_meet_handshake(
+            "joiner",
+            &alias,
+            generation,
+            "custom-seed",
+            peer_topology.clone(),
+         ),
+         MeetHandshakeOutcome::Aborted,
+         "alias handshake removed a tombstone while the admission window was full"
+      );
+      assert!(
+         state
+            .published
+            .read()
+            .forgotten_tombstones
+            .contains_key("custom-seed")
+      );
+
+      std::thread::sleep(Duration::from_millis(75));
+      assert_eq!(
+         state.apply_meet_handshake("joiner", &alias, generation, "custom-seed", peer_topology,),
+         MeetHandshakeOutcome::Applied { id_replaced: true }
+      );
+      assert!(
+         !state
+            .published
+            .read()
+            .forgotten_tombstones
+            .contains_key("custom-seed")
+      );
    }
 }
