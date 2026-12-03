@@ -935,5 +935,13 @@ fn cluster_meet_and_forget_reject_excess_in_window_and_stay_bounded_after_restar
       .filter(|l| l.starts_with("# fyrodb-tombstone "))
       .count();
    assert_eq!(tombs_after, tombs_before);
+
+   // Restored tombstones must consume admission credit: a post-restart MEET
+   // cannot bypass the window just because the process restarted.
+   let post_restart_meet = c2.call(&["CLUSTER", "MEET", "198.51.100.250", "30100", "40100"]);
+   assert!(
+      matches!(post_restart_meet, RespValue::Error(_)),
+      "restart replenished the tombstone admission window: {post_restart_meet:?}"
+   );
    drop(restarted);
 }
