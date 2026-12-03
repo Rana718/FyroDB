@@ -73,7 +73,12 @@ impl ClusterConfig {
          return Ok(Self::disabled());
       }
 
-      let local_id = std::env::var("FYRODB_NODE_ID").unwrap_or_else(|_| default_node_id());
+      let nodes_config_file = std::env::var("FYRODB_CLUSTER_CONFIG_FILE")
+         .unwrap_or_else(|_| "fyrodb-nodes.conf".to_string());
+      // Generated identities are persisted next to nodes.conf so a restart
+      // keeps the same ID instead of failing to find itself in the saved
+      // topology.
+      let local_id = resolve_local_id(std::env::var("FYRODB_NODE_ID").ok(), &nodes_config_file)?;
       let bind = std::env::var("FYRODB_BIND").unwrap_or_else(|_| "127.0.0.1".into());
       let client_port = env_port("FYRODB_PORT", 8000)?;
       let cluster_port = env_port("FYRODB_CLUSTER_PORT", 18000)?;
@@ -106,9 +111,6 @@ impl ClusterConfig {
             "FYRODB_CLUSTER_SUSPECT_MS must exceed FYRODB_CLUSTER_HEARTBEAT_MS".into(),
          ));
       }
-      let nodes_config_file = std::env::var("FYRODB_CLUSTER_CONFIG_FILE")
-         .unwrap_or_else(|_| "fyrodb-nodes.conf".to_string());
-
       // Without nodes.conf, start unconfigured; wire via CLUSTER MEET /
       // ADDSLOTS.
       let topology = if let Some(t) = load_nodes_conf(&nodes_config_file, &local_id) {
@@ -227,6 +229,105 @@ fn default_node_id() -> String {
    format!("{nanos:040x}")
 }
 
+/// Upper bound on restored admission-window entries. Saves above this are
+/// rejected at load so a damaged or hostile file cannot allocate unbounded
+/// history.
+pub const MAX_PERSISTED_WINDOW_EVENTS: usize = 100_000;
+
+const NODES_CONF_META_PREFIX: &str = "# fyrodb-file-meta ";
+
+fn identity_path(nodes_config_file: &str) -> Option<String> {
+   if nodes_config_file.is_empty() {
+      None
+   } else {
+      Some(format!("{nodes_config_file}.id"))
+   }
+}
+
+/// Resolves the local node ID. An explicit `FYRODB_NODE_ID` always wins; a
+/// generated ID is stored in a sibling `<nodes.conf>.id` file on first start
+/// and reused on every later start. When the ID file is missing, a `myself`
+/// row in an existing nodes.conf can supply the identity (and is then saved).
+fn resolve_local_id(
+   explicit: Option<String>,
+   nodes_config_file: &str,
+) -> Result<String, ClusterConfigError> {
+   if let Some(id) = explicit {
+      let id = id.trim();
+      if !id.is_empty() {
+         return Ok(id.to_owned());
+      }
+   }
+   if let Some(path) = identity_path(nodes_config_file) {
+      match std::fs::read_to_string(&path) {
+         Ok(stored) => {
+            let id = stored.trim();
+            if id.is_empty() {
+               return Err(ClusterConfigError(format!(
+                  "empty node identity at {path}; refusing to invent a new ID"
+               )));
+            }
+            return Ok(id.to_owned());
+         }
+         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+         Err(error) => {
+            return Err(ClusterConfigError(format!(
+               "cannot read node identity at {path}: {error}"
+            )));
+         }
+      }
+      if let Some(recovered) = recover_local_id_from_nodes_conf(nodes_config_file) {
+         save_node_identity(&path, &recovered).map_err(|error| {
+            ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
+         })?;
+         return Ok(recovered);
+      }
+   }
+   let id = default_node_id();
+   if let Some(path) = identity_path(nodes_config_file) {
+      save_node_identity(&path, &id).map_err(|error| {
+         ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
+      })?;
+   }
+   Ok(id)
+}
+
+fn recover_local_id_from_nodes_conf(path: &str) -> Option<String> {
+   let content = std::fs::read_to_string(path).ok()?;
+   for line in content.lines() {
+      let line = line.trim();
+      if line.is_empty() || line.starts_with('#') {
+         continue;
+      }
+      let parts: Vec<&str> = line.split_whitespace().collect();
+      if parts.len() < 7 {
+         continue;
+      }
+      if parts[2].split(',').any(|flag| flag == "myself") {
+         return Some(parts[0].to_owned());
+      }
+   }
+   None
+}
+
+fn save_node_identity(path: &str, id: &str) -> std::io::Result<()> {
+   let tmp = write_and_sync_temp(path, &format!("{id}\n"))?;
+   if let Err(error) = std::fs::rename(&tmp, path) {
+      let _ = std::fs::remove_file(&tmp);
+      return Err(error);
+   }
+   sync_parent_dir(path)
+}
+
+fn file_checksum(bytes: &[u8]) -> u64 {
+   let mut hash = 0xcbf2_9ce4_8422_2325u64;
+   for byte in bytes {
+      hash ^= u64::from(*byte);
+      hash = hash.wrapping_mul(0x100_0000_01b3);
+   }
+   hash
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NodesConfState {
    pub topology: Topology,
@@ -258,7 +359,11 @@ pub fn load_nodes_conf_with_pending(
 pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfState> {
    // Lenient callers treat corruption as "no state"; startup uses
    // `load_nodes_conf_state_checked` so corruption is rejected, not reset.
-   load_nodes_conf_state_checked(path, local_id).ok().flatten()
+   // Legacy fixtures without the completeness marker stay readable here; a
+   // marker that is present is always verified.
+   let content = std::fs::read_to_string(path).ok()?;
+   validate_admission_metadata(&content, false).ok()?;
+   parse_nodes_conf_state(&content, local_id)
 }
 
 /// Strict loader for startup. A missing file means no persisted admission
@@ -273,7 +378,7 @@ pub fn load_nodes_conf_state_checked(
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
       Err(error) => return Err(format!("cannot read nodes.conf at {path}: {error}")),
    };
-   validate_admission_metadata(&content)
+   validate_admission_metadata(&content, true)
       .map_err(|error| format!("corrupt nodes.conf at {path}: {error}"))?;
    match parse_nodes_conf_state(&content, local_id) {
       Some(state) => Ok(Some(state)),
@@ -284,15 +389,91 @@ pub fn load_nodes_conf_state_checked(
 }
 
 /// Rejects malformed admission-window metadata instead of silently dropping
-/// the line and replenishing credit on restart.
-fn validate_admission_metadata(content: &str) -> Result<(), String> {
-   for (index, line) in content.lines().enumerate() {
-      let line = line.trim();
-      if let Some(rest) = line.strip_prefix("# fyrodb-window") {
-         rest.trim().parse::<u64>().map_err(|_| {
-            format!("invalid admission window age on line {}: {line:?}", index + 1)
-         })?;
+/// the line and replenishing credit on restart. When `require_marker` is set,
+/// the trailing completeness marker must be present, last, and match both the
+/// window-entry count and the checksum of the file before it, so a truncated
+/// file can never silently restore a partial window.
+fn validate_admission_metadata(content: &str, require_marker: bool) -> Result<(), String> {
+   let chunks: Vec<&str> = content.split_inclusive('\n').collect();
+   let mut window_count = 0usize;
+   let mut previous_age = None::<u64>;
+   let mut marker = None::<(usize, u64, u64)>;
+   for (index, chunk) in chunks.iter().enumerate() {
+      let line = chunk.trim_end_matches(['\n', '\r']).trim();
+      if line.is_empty() {
+         continue;
       }
+      if let Some(rest) = line.strip_prefix("# fyrodb-window ") {
+         let age_ms = rest.trim().parse::<u64>().map_err(|_| {
+            format!(
+               "invalid admission window age on line {}: {line:?}",
+               index + 1
+            )
+         })?;
+         if let Some(previous) = previous_age
+            && age_ms > previous
+         {
+            return Err(format!(
+               "admission window ages are not oldest-first on line {}: {age_ms} after {previous}",
+               index + 1
+            ));
+         }
+         previous_age = Some(age_ms);
+         window_count += 1;
+         continue;
+      }
+      if line.starts_with("# fyrodb-window") {
+         return Err(format!(
+            "invalid admission window age on line {}: {line:?}",
+            index + 1
+         ));
+      }
+      if let Some(rest) = line.strip_prefix(NODES_CONF_META_PREFIX) {
+         if marker.is_some() {
+            return Err("multiple nodes.conf completeness markers".into());
+         }
+         let mut parts = rest.split_whitespace();
+         let count = parts
+            .next()
+            .ok_or_else(|| "missing window count in completeness marker".to_owned())?
+            .parse::<u64>()
+            .map_err(|_| "invalid window count in completeness marker".to_owned())?;
+         let checksum_text = parts
+            .next()
+            .ok_or_else(|| "missing checksum in completeness marker".to_owned())?;
+         if parts.next().is_some() {
+            return Err("trailing fields in completeness marker".into());
+         }
+         let checksum = u64::from_str_radix(checksum_text.trim_start_matches("0x"), 16)
+            .map_err(|_| "invalid checksum in completeness marker".to_owned())?;
+         marker = Some((index, count, checksum));
+      }
+   }
+   if window_count > MAX_PERSISTED_WINDOW_EVENTS {
+      return Err(format!(
+         "admission window has {window_count} entries, above the persisted cap of {MAX_PERSISTED_WINDOW_EVENTS}"
+      ));
+   }
+   let Some((index, count, checksum)) = marker else {
+      if require_marker {
+         return Err("missing nodes.conf completeness marker".into());
+      }
+      return Ok(());
+   };
+   if index + 1 != chunks.len() {
+      return Err("nodes.conf completeness marker is not the last line".into());
+   }
+   if count != window_count as u64 {
+      return Err(format!(
+         "completeness marker counts {count} window entries but found {window_count}"
+      ));
+   }
+   let prefix_len: usize = chunks[..index].iter().map(|chunk| chunk.len()).sum();
+   let actual = file_checksum(&content.as_bytes()[..prefix_len]);
+   if actual != checksum {
+      return Err(format!(
+         "nodes.conf checksum mismatch: marker {checksum:016x}, file {actual:016x}"
+      ));
    }
    Ok(())
 }
@@ -555,6 +736,12 @@ pub(crate) fn format_nodes_conf_with_pins(
    for age_ms in tombstone_window_event_age_ms {
       let _ = writeln!(content, "# fyrodb-window {age_ms}");
    }
+   let checksum = file_checksum(content.as_bytes());
+   let _ = writeln!(
+      content,
+      "{NODES_CONF_META_PREFIX}{} {checksum:016x}",
+      tombstone_window_event_age_ms.len()
+   );
    content
 }
 
@@ -953,4 +1140,92 @@ mod tests {
       let _ = std::fs::remove_file(&path);
    }
 
+   #[test]
+   fn generated_node_identity_is_persisted_and_reused_across_restarts() {
+      let path = admission_test_path("identity");
+      let config_path = path.to_str().unwrap();
+      let first = resolve_local_id(None, config_path)
+         .expect("first start without FYRODB_NODE_ID must generate an identity");
+      let identity_path = format!("{config_path}.id");
+      assert!(
+         std::fs::metadata(&identity_path).is_ok(),
+         "the generated identity must be persisted for the next start"
+      );
+      let second = resolve_local_id(None, config_path)
+         .expect("a restart without FYRODB_NODE_ID must reuse its identity");
+      assert_eq!(
+         first, second,
+         "a restart must keep the same generated node ID"
+      );
+      let _ = std::fs::remove_file(&identity_path);
+   }
+
+   fn window_fixture(ages: &[u64]) -> String {
+      format_nodes_conf_with_pins(
+         &single_node_topology("joiner"),
+         "joiner",
+         &std::collections::HashMap::new(),
+         Some(&std::collections::HashMap::new()),
+         &std::collections::HashMap::new(),
+         ages,
+      )
+   }
+
+   #[test]
+   fn truncated_admission_files_are_rejected_or_restore_the_full_window() {
+      let path = admission_test_path("truncated-window");
+      let path_str = path.to_str().unwrap();
+      let ages = [100u64, 80, 60, 40, 20];
+      let content = window_fixture(&ages);
+      for cut in 1..content.len() {
+         std::fs::write(&path, &content[..cut]).unwrap();
+         match load_nodes_conf_state_checked(path_str, "joiner") {
+            Ok(Some(state)) => assert_eq!(
+               state.tombstone_window_event_age_ms.len(),
+               ages.len(),
+               "a truncated file at byte {cut} restored a partial window"
+            ),
+            Ok(None) => panic!("truncated file at byte {cut} was treated as missing"),
+            Err(_) => {}
+         }
+      }
+      std::fs::write(&path, &content).unwrap();
+      let loaded =
+         load_nodes_conf_state_checked(path_str, "joiner").expect("the complete file must load");
+      assert_eq!(
+         loaded.unwrap().tombstone_window_event_age_ms.len(),
+         ages.len()
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn oversized_admission_window_is_rejected_on_load() {
+      let path = admission_test_path("oversized-window");
+      let path_str = path.to_str().unwrap();
+      let count = MAX_PERSISTED_WINDOW_EVENTS + 100;
+      let ages: Vec<u64> = (0..count).map(|i| (count - i) as u64).collect();
+      std::fs::write(&path, window_fixture(&ages)).unwrap();
+      let error = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect_err("an oversized admission window must be rejected");
+      assert!(
+         error.contains("above the persisted cap"),
+         "the error must name the window cap: {error}"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn unordered_admission_window_ages_are_rejected() {
+      let path = admission_test_path("unordered-window");
+      let path_str = path.to_str().unwrap();
+      std::fs::write(&path, window_fixture(&[10, 20])).unwrap();
+      let error = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect_err("out-of-order ages must be rejected or sorted");
+      assert!(
+         error.contains("oldest-first"),
+         "the error must explain the ordering problem: {error}"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
 }
