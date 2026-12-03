@@ -1021,6 +1021,24 @@ impl ClusterState {
       self.try_forget_node(node_id).ok().flatten()
    }
 
+   /// FORGET plus the persistence decision, taken around the same locked step.
+   /// Returns whether the command must persist: a successful removal always
+   /// does, and so does a pin expiry released by the locked FORGET even when
+   /// the node is unknown or the request is rejected.
+   pub fn try_forget_node_tracked(
+      &self,
+      node_id: &str,
+   ) -> (
+      Result<Option<super::Topology>, TombstoneLimitError>,
+      bool,
+   ) {
+      let seq_before = self.persist_seq.load(Ordering::Acquire);
+      let result = self.try_forget_node(node_id);
+      let persist =
+         matches!(&result, Ok(Some(_))) || self.persist_seq.load(Ordering::Acquire) != seq_before;
+      (result, persist)
+   }
+
    /// Remove a pending MEET node only if it is still at `expected_gen`.
    pub fn forget_pending_meet(&self, node_id: &str, expected_gen: u64) -> bool {
       let mut snapshot = self.published.write();
@@ -1901,6 +1919,86 @@ mod tests {
       let _ = std::fs::remove_file(&path_str);
    }
 
+   #[test]
+   fn forget_tracked_persists_pin_expiry_that_lands_inside_locked_forget() {
+      use std::sync::mpsc;
+
+      let node = |id: &str, port: u16| NodeInfo {
+         id: id.into(),
+         address: format!("127.0.0.1:{port}"),
+         cluster_address: format!("127.0.0.1:{}", port + 10000),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let local = node("local", 8000);
+      let peer = node("peer", 8001);
+      let state = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         Topology::new(1, vec![local, peer]),
+      )
+      .with_meet_timeout(Duration::from_secs(30));
+      let mut pending = HashMap::new();
+      pending.insert("peer".to_owned(), 1u64);
+      let mut pins = HashMap::new();
+      pins.insert("peer".to_owned(), 100u64);
+      state.restore_persisted_state_with_pins(&pending, &pins, &HashMap::new());
+      assert_eq!(state.pinned_meet_count(), 1);
+
+      // Hold the publication write lock while the pin deadline passes, so the
+      // command's earlier expiry check would have seen it as not yet due.
+      let (locked_tx, locked_rx) = mpsc::channel();
+      let writer_state = state.clone();
+      let writer = std::thread::spawn(move || {
+         let _guard = writer_state.published.write();
+         locked_tx.send(()).unwrap();
+         std::thread::sleep(Duration::from_millis(250));
+      });
+      locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+      let (result, persist) = state.try_forget_node_tracked("unknown");
+      writer.join().unwrap();
+      assert!(matches!(result, Ok(None)));
+      assert!(
+         persist,
+         "FORGET must persist a pin expiry that happened inside its locked step"
+      );
+      assert_eq!(state.pinned_meet_count(), 0);
+
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-forget-pin-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let _ = std::fs::remove_file(&path);
+      state.persist_nodes_conf(&path_str, "local").unwrap();
+      let loaded = crate::cluster::load_nodes_conf_state(&path_str, "local").unwrap();
+      assert_eq!(
+         loaded.pending_pin_remaining_ms.get("peer"),
+         Some(&0),
+         "restart must not re-arm a pin cleared by FORGET"
+      );
+      let restarted = ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         loaded.topology.clone(),
+      )
+      .with_meet_timeout(Duration::from_secs(30));
+      restarted.restore_persisted_state_with_pins(
+         &loaded.pending_meets,
+         &loaded.pending_pin_remaining_ms,
+         &loaded.forgotten_tombstones,
+      );
+      assert_eq!(restarted.pinned_meet_count(), 0);
+      let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
    fn admission_window_survives_restart_with_empty_persisted_maps() {
       let path = std::env::temp_dir().join(format!(
          "fyrodb-restart-window-{}-{}.conf",

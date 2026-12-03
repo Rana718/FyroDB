@@ -601,27 +601,17 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if node_id == cluster.local_id {
          return resp::write_err(out, "Can't forget myself");
       }
-      let expired = store.cluster_state_ref().expire_pending_meets();
-      match store.cluster_state_ref().try_forget_node(node_id) {
-         Ok(Some(_)) => {
-            store.persist_cluster_topology();
-            store.sync_cluster_peers();
-            return resp::write_ok(out);
-         }
-         Ok(None) => {
-            if expired {
-               store.persist_cluster_topology();
-               store.sync_cluster_peers();
-            }
-            return resp::write_ok(out);
-         }
-         Err(err) => {
-            if expired {
-               store.persist_cluster_topology();
-               store.sync_cluster_peers();
-            }
-            return resp::write_err(out, &err.to_string());
-         }
+      // The locked FORGET step can release a pin that was still pending when
+      // the command started. The tracked call reports that in the same step,
+      // so the cleared pin is never left only in memory.
+      let (result, persist) = store.cluster_state_ref().try_forget_node_tracked(node_id);
+      if persist {
+         store.persist_cluster_topology();
+         store.sync_cluster_peers();
+      }
+      match result {
+         Ok(_) => return resp::write_ok(out),
+         Err(err) => return resp::write_err(out, &err.to_string()),
       }
    }
 
