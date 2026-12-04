@@ -94,7 +94,7 @@ impl Store {
       shard_capacity: Option<usize>,
    ) -> Self {
       rust_zmalloc::configure_allocator();
-      let cluster = crate::cluster::ClusterConfig::from_env()
+      let (cluster, persisted) = crate::cluster::ClusterConfig::from_env_with_state()
          .unwrap_or_else(|error| panic!("invalid cluster configuration: {error}"));
       // An all-primary topology has no replication destination. Avoid
       // allocating and maintaining a mutation log that no peer can consume.
@@ -115,20 +115,15 @@ impl Store {
       )
       .with_meet_timeout(cluster.pending_meet_timeout)
       .with_tombstone_limits(cluster.tombstone_window_limit, cluster.tombstone_window);
-      if cluster.enabled && !cluster.nodes_config_file.is_empty() {
-         let loaded = crate::cluster::load_nodes_conf_state_checked(
-            &cluster.nodes_config_file,
-            &cluster.local_id,
-         )
-         .unwrap_or_else(|error| panic!("cannot load cluster state: {error}"));
-         if let Some(loaded) = loaded {
-            cluster_state.restore_persisted_state_with_pins(
-               &loaded.pending_meets,
-               &loaded.pending_pin_remaining_ms,
-               &loaded.forgotten_tombstones,
-            );
-            cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
-         }
+      // The state was read with the topology in `from_env_with_state`, from the
+      // same bytes, so the file is not opened a second time here.
+      if let Some(loaded) = &persisted {
+         cluster_state.restore_persisted_state_with_pins(
+            &loaded.pending_meets,
+            &loaded.pending_pin_remaining_ms,
+            &loaded.forgotten_tombstones,
+         );
+         cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
       }
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
