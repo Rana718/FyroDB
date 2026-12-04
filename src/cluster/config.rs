@@ -239,10 +239,24 @@ fn default_node_id() -> String {
 /// history.
 pub const MAX_PERSISTED_WINDOW_EVENTS: usize = 100_000;
 
-/// No single line in `nodes.conf` may exceed this, so a corrupt file cannot
-/// force a huge line buffer while it is being validated.
-const MAX_NODES_CONF_LINE_BYTES: usize = 1024 * 1024;
+/// Longest line (newline included) that the loader and the writer accept. The
+/// writer checks its own output against this same constant, so anything it
+/// saves can be loaded again.
+pub const MAX_NODES_CONF_LINE_BYTES: usize = 1024 * 1024;
 
+/// Largest `nodes.conf` the loader reads or the writer produces. The window is
+/// already capped in entries; this bounds the topology lines around it.
+pub const MAX_NODES_CONF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest node-identity sidecar. A real identity is a short token.
+const MAX_IDENTITY_BYTES: u64 = 4096;
+
+/// First line of every file written with a completeness marker. A file that
+/// has this line or the completeness line is a current file and must be whole;
+/// only a file with neither is a legacy file.
+const NODES_CONF_FORMAT_LINE: &str = "# fyrodb-file-format 1";
+/// Prefix shared by the format line and the completeness line.
+const NODES_CONF_FILE_PREFIX: &str = "# fyrodb-file-";
 const NODES_CONF_META_PREFIX: &str = "# fyrodb-file-meta ";
 
 fn identity_path(nodes_config_file: &str) -> Option<String> {
@@ -266,46 +280,32 @@ fn resolve_local_id(
    let explicit = explicit
       .map(|id| id.trim().to_owned())
       .filter(|id| !id.is_empty());
-   if let Some(path) = identity_path(nodes_config_file) {
-      match std::fs::read_to_string(&path) {
-         Ok(stored) => {
-            let saved = stored.trim();
-            if saved.is_empty() {
-               return Err(ClusterConfigError(format!(
-                  "empty node identity at {path}; refusing to invent a new ID"
-               )));
-            }
-            if let Some(id) = explicit {
-               if id != saved {
-                  return Err(ClusterConfigError(format!(
-                     "FYRODB_NODE_ID {id} conflicts with the saved node identity {saved} at {path}; use {saved} or remove {path} to start a new identity"
-                  )));
-               }
-               return Ok(id);
-            }
-            return Ok(saved.to_owned());
-         }
-         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-         Err(error) => {
-            return Err(ClusterConfigError(format!(
-               "cannot read node identity at {path}: {error}"
-            )));
-         }
+   let Some(path) = identity_path(nodes_config_file) else {
+      return Ok(explicit.unwrap_or_else(default_node_id));
+   };
+   let saved = read_saved_identity(&path)?;
+   // Every way of choosing the ID is checked against the `myself` row of the
+   // saved topology, so a sidecar, an explicit ID or a generated ID cannot
+   // start the node as a different member than the one nodes.conf describes.
+   let myself = recover_local_id_from_nodes_conf(nodes_config_file);
+   let id = match (&saved, explicit) {
+      (Some(saved), Some(id)) if id != *saved => {
+         return Err(ClusterConfigError(format!(
+            "FYRODB_NODE_ID {id} conflicts with the saved node identity {saved} at {path}; use {saved} or remove {path} to start a new identity"
+         )));
       }
-      if let Some(id) = explicit {
-         return Ok(id);
-      }
-      if let Some(recovered) = recover_local_id_from_nodes_conf(nodes_config_file) {
-         save_node_identity(&path, &recovered).map_err(|error| {
-            ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
-         })?;
-         return Ok(recovered);
-      }
-   } else if let Some(id) = explicit {
-      return Ok(id);
+      (Some(saved), _) => saved.clone(),
+      (None, Some(id)) => id,
+      (None, None) => myself.clone().unwrap_or_else(default_node_id),
+   };
+   if let Some(myself) = &myself
+      && *myself != id
+   {
+      return Err(ClusterConfigError(format!(
+         "node identity {id} conflicts with the myself row {myself} in {nodes_config_file}; use {myself} or move {nodes_config_file} aside to start a new identity"
+      )));
    }
-   let id = default_node_id();
-   if let Some(path) = identity_path(nodes_config_file) {
+   if saved.is_none() {
       save_node_identity(&path, &id).map_err(|error| {
          ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
       })?;
@@ -313,8 +313,41 @@ fn resolve_local_id(
    Ok(id)
 }
 
+/// Reads the sidecar identity, if any. An empty or oversized sidecar is an
+/// error rather than a reason to invent a new identity.
+fn read_saved_identity(path: &str) -> Result<Option<String>, ClusterConfigError> {
+   use std::io::Read;
+   let file = match std::fs::File::open(path) {
+      Ok(file) => file,
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      Err(error) => {
+         return Err(ClusterConfigError(format!(
+            "cannot read node identity at {path}: {error}"
+         )));
+      }
+   };
+   let mut stored = String::new();
+   file
+      .take(MAX_IDENTITY_BYTES + 1)
+      .read_to_string(&mut stored)
+      .map_err(|error| ClusterConfigError(format!("cannot read node identity at {path}: {error}")))?;
+   if stored.len() as u64 > MAX_IDENTITY_BYTES {
+      return Err(ClusterConfigError(format!(
+         "node identity at {path} is larger than {MAX_IDENTITY_BYTES} bytes; refusing to read it"
+      )));
+   }
+   let saved = stored.trim();
+   if saved.is_empty() {
+      return Err(ClusterConfigError(format!(
+         "empty node identity at {path}; refusing to invent a new ID"
+      )));
+   }
+   Ok(Some(saved.to_owned()))
+}
+
 fn recover_local_id_from_nodes_conf(path: &str) -> Option<String> {
-   let content = std::fs::read_to_string(path).ok()?;
+   let bytes = read_nodes_conf_snapshot(path).ok()?;
+   let content = std::str::from_utf8(&bytes).ok()?;
    for line in content.lines() {
       let line = line.trim();
       if line.is_empty() || line.starts_with('#') {
@@ -380,90 +413,126 @@ pub fn load_nodes_conf_with_pending(
 pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfState> {
    // Lenient callers treat corruption as "no state"; startup uses
    // `load_nodes_conf_state_checked` so corruption is rejected, not reset.
-   // Legacy fixtures without the completeness marker stay readable here; a
-   // marker that is present is always verified.
-   let content = std::fs::read_to_string(path).ok()?;
-   validate_admission_metadata(&content, false).ok()?;
-   parse_nodes_conf_state(&content, local_id)
+   let bytes = read_nodes_conf_snapshot(path).ok()?;
+   load_from_snapshot(&bytes, local_id).ok().map(|(state, _)| state)
+}
+
+/// Reads a whole `nodes.conf` exactly once. The size is checked against
+/// `MAX_NODES_CONF_BYTES` from the file metadata before any buffer is reserved,
+/// and the read itself is capped, so a file that grows after the check still
+/// cannot exceed the cap. The returned bytes are the only copy that validation
+/// and parsing use, so the file cannot change between check and use.
+fn read_nodes_conf_snapshot(path: &str) -> std::io::Result<Vec<u8>> {
+   use std::io::Read;
+   let file = std::fs::File::open(path)?;
+   let len = file.metadata()?.len();
+   if len > MAX_NODES_CONF_BYTES as u64 {
+      return Err(std::io::Error::new(
+         std::io::ErrorKind::InvalidData,
+         format!("nodes.conf is {len} bytes, above the {MAX_NODES_CONF_BYTES}-byte size cap"),
+      ));
+   }
+   let mut bytes = Vec::with_capacity(len as usize);
+   file
+      .take(MAX_NODES_CONF_BYTES as u64 + 1)
+      .read_to_end(&mut bytes)?;
+   if bytes.len() > MAX_NODES_CONF_BYTES {
+      return Err(std::io::Error::new(
+         std::io::ErrorKind::InvalidData,
+         format!("nodes.conf grew above the {MAX_NODES_CONF_BYTES}-byte size cap while it was read"),
+      ));
+   }
+   Ok(bytes)
+}
+
+/// Validates and parses one snapshot. Returns the state and whether the file
+/// was legacy (no format line and no completeness line).
+fn load_from_snapshot(bytes: &[u8], local_id: &str) -> Result<(NodesConfState, bool), String> {
+   let current = validate_nodes_conf_bytes(bytes)?;
+   // Every line was checked as UTF-8 during validation.
+   let content = std::str::from_utf8(bytes).map_err(|_| "nodes.conf is not valid UTF-8")?;
+   let state = parse_nodes_conf_state(content, local_id).ok_or_else(|| {
+      format!("no valid topology containing local node {local_id}")
+   })?;
+   Ok((state, !current))
 }
 
 /// Strict loader for startup. A missing file means no persisted admission
 /// window (start with an empty one); an unreadable or corrupt file is an error
 /// so startup fails instead of silently resetting admission credit. A file
-/// written before the completeness marker existed is accepted as legacy and
-/// the marker is written by the next save; a file that has a marker but fails
-/// it is rejected.
+/// with neither the format line nor the completeness line is legacy and is
+/// accepted; the next save writes both. Any file with either line must be
+/// whole, and a file that fails validation is rejected.
 pub fn load_nodes_conf_state_checked(
    path: &str,
    local_id: &str,
 ) -> Result<Option<NodesConfState>, String> {
-   let file = match std::fs::File::open(path) {
-      Ok(file) => file,
+   load_nodes_conf_state_checked_with(path, local_id, || {})
+}
+
+/// `load_nodes_conf_state_checked` with a hook that runs after the file is read
+/// and before it is validated, so tests can change the file mid-load.
+fn load_nodes_conf_state_checked_with<F: FnOnce()>(
+   path: &str,
+   local_id: &str,
+   after_read: F,
+) -> Result<Option<NodesConfState>, String> {
+   let bytes = match read_nodes_conf_snapshot(path) {
+      Ok(bytes) => bytes,
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
       Err(error) => return Err(format!("cannot read nodes.conf at {path}: {error}")),
    };
-   // Validate while streaming so an oversized/corrupt file is rejected before
-   // the whole file is buffered in memory.
-   let marker_present = validate_admission_reader(std::io::BufReader::new(file), false)
+   after_read();
+   let (state, legacy) = load_from_snapshot(&bytes, local_id)
       .map_err(|error| format!("corrupt nodes.conf at {path}: {error}"))?;
-   let content = std::fs::read_to_string(path)
-      .map_err(|error| format!("cannot read nodes.conf at {path}: {error}"))?;
-   if !marker_present {
+   if legacy {
       eprintln!(
          "fyrodb: nodes.conf at {path} has no completeness marker; loading it as a legacy file (the next save writes the marker)"
       );
    }
-   match parse_nodes_conf_state(&content, local_id) {
-      Some(state) => Ok(Some(state)),
-      None => Err(format!(
-         "corrupt nodes.conf at {path}: no valid topology containing local node {local_id}"
-      )),
+   Ok(Some(state))
+}
+
+/// Validates a complete `nodes.conf` image. Returns `Ok(true)` for a current
+/// file (format line or completeness line present, and both verified) and
+/// `Ok(false)` for a legacy file with neither. Every line is bounded before
+/// it is inspected, and the marker count and checksum are checked before any
+/// caller parses or allocates from the contents.
+pub(crate) fn validate_nodes_conf_bytes(bytes: &[u8]) -> Result<bool, String> {
+   if bytes.len() > MAX_NODES_CONF_BYTES {
+      return Err(format!(
+         "nodes.conf is {} bytes, above the {MAX_NODES_CONF_BYTES}-byte size cap",
+         bytes.len()
+      ));
    }
-}
-
-/// Rejects malformed admission-window metadata instead of silently dropping
-/// the line and replenishing credit on restart. A missing completeness marker
-/// is legacy (allowed unless `require_marker` is set); a marker that is present
-/// must be last and match both the window-entry count and the checksum of the
-/// file before it, so a corrupt marker can never silently restore a window.
-fn validate_admission_metadata(content: &str, require_marker: bool) -> Result<bool, String> {
-   validate_admission_reader(std::io::Cursor::new(content.as_bytes()), require_marker)
-}
-
-fn validate_admission_reader<R: std::io::BufRead>(
-   mut reader: R,
-   require_marker: bool,
-) -> Result<bool, String> {
-   let mut line = Vec::new();
    let mut line_number = 0usize;
    let mut window_count = 0usize;
    let mut previous_age = None::<u64>;
+   // (declared window count, declared checksum, checksum of the lines before it)
    let mut marker = None::<(u64, u64, u64)>;
-   let mut marker_seen = false;
+   let mut file_marker_seen = false;
    let mut prefix_checksum = 0xcbf2_9ce4_8422_2325u64;
-   loop {
-      line.clear();
-      let read = reader
-         .read_until(b'\n', &mut line)
-         .map_err(|error| format!("cannot read nodes.conf: {error}"))?;
-      if read == 0 {
-         break;
-      }
-      if marker_seen {
+   for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+      line_number += 1;
+      if marker.is_some() {
          return Err("nodes.conf completeness marker is not the last line".into());
       }
       if line.len() > MAX_NODES_CONF_LINE_BYTES {
          return Err(format!(
-            "nodes.conf line {} is {read} bytes, above the {MAX_NODES_CONF_LINE_BYTES}-byte line cap",
-            line_number + 1
+            "nodes.conf line {line_number} is {} bytes, above the {MAX_NODES_CONF_LINE_BYTES}-byte line cap",
+            line.len()
          ));
       }
-      line_number += 1;
-      let text = std::str::from_utf8(&line)
+      let text = std::str::from_utf8(line)
          .map_err(|_| format!("nodes.conf line {line_number} is not valid UTF-8"))?;
       let trimmed = text.trim_end_matches(['\n', '\r']).trim();
+      if line_number == 1 && trimmed == NODES_CONF_FORMAT_LINE {
+         file_marker_seen = true;
+         checksum_bytes(&mut prefix_checksum, line);
+         continue;
+      }
       if trimmed.is_empty() {
-         checksum_bytes(&mut prefix_checksum, &line);
+         checksum_bytes(&mut prefix_checksum, line);
          continue;
       }
       if let Some(rest) = trimmed.strip_prefix("# fyrodb-window ") {
@@ -484,7 +553,7 @@ fn validate_admission_reader<R: std::io::BufRead>(
                "admission window has {window_count} entries, above the persisted cap of {MAX_PERSISTED_WINDOW_EVENTS}"
             ));
          }
-         checksum_bytes(&mut prefix_checksum, &line);
+         checksum_bytes(&mut prefix_checksum, line);
          continue;
       }
       if trimmed.starts_with("# fyrodb-window") {
@@ -492,7 +561,17 @@ fn validate_admission_reader<R: std::io::BufRead>(
             "invalid admission window age on line {line_number}: {trimmed:?}"
          ));
       }
-      if let Some(rest) = trimmed.strip_prefix(NODES_CONF_META_PREFIX) {
+      if trimmed.starts_with(NODES_CONF_FILE_PREFIX) {
+         let Some(rest) = trimmed.strip_prefix(NODES_CONF_META_PREFIX) else {
+            return Err(format!(
+               "unexpected file marker on line {line_number}: {trimmed:?}"
+            ));
+         };
+         // The writer always ends this line with a newline, so a line without
+         // one was cut short.
+         if !line.ends_with(b"\n") {
+            return Err("completeness marker is cut short (truncated file)".into());
+         }
          let mut parts = rest.split_whitespace();
          let count = parts
             .next()
@@ -513,14 +592,16 @@ fn validate_admission_reader<R: std::io::BufRead>(
             ));
          }
          marker = Some((count, checksum, prefix_checksum));
-         marker_seen = true;
+         file_marker_seen = true;
          continue;
       }
-      checksum_bytes(&mut prefix_checksum, &line);
+      checksum_bytes(&mut prefix_checksum, line);
    }
    let Some((count, checksum, actual)) = marker else {
-      if require_marker {
-         return Err("missing nodes.conf completeness marker".into());
+      if file_marker_seen {
+         return Err(
+            "nodes.conf is truncated: it has a format line but no completeness marker".into(),
+         );
       }
       return Ok(false);
    };
@@ -535,6 +616,18 @@ fn validate_admission_reader<R: std::io::BufRead>(
       ));
    }
    Ok(true)
+}
+
+/// Rejects output the loaders would refuse, so a save fails instead of
+/// writing a `nodes.conf` that cannot be reloaded.
+pub(crate) fn check_nodes_conf_loadable(content: &str) -> std::io::Result<()> {
+   validate_nodes_conf_bytes(content.as_bytes())
+      .map(|_| ())
+      .map_err(|error| {
+         std::io::Error::other(format!(
+            "refusing to write nodes.conf that cannot be reloaded: {error}"
+         ))
+      })
 }
 
 fn checksum_bytes(hash: &mut u64, bytes: &[u8]) {
@@ -736,6 +829,7 @@ pub(crate) fn format_nodes_conf_with_pins(
 ) -> String {
    use std::fmt::Write as FmtWrite;
    let mut content = String::new();
+   let _ = writeln!(content, "{NODES_CONF_FORMAT_LINE}");
    for node in &topology.nodes {
       let mut flags = if node.id == local_id {
          if node.role == NodeRole::Replica {
@@ -856,6 +950,7 @@ pub(crate) fn sync_parent_dir(path: &str) -> std::io::Result<()> {
 }
 
 fn save_nodes_conf_durable(path: &str, content: &str) -> std::io::Result<()> {
+   check_nodes_conf_loadable(content)?;
    let tmp = write_and_sync_temp(path, content)?;
    if let Err(err) = std::fs::rename(&tmp, path) {
       let _ = std::fs::remove_file(&tmp);
@@ -1238,13 +1333,16 @@ mod tests {
    }
 
    fn legacy_content(ages: &[u64]) -> String {
-      // Previous-format files ended after the window lines and had no
-      // completeness marker.
+      // Previous-format files ended after the window lines and had neither the
+      // format line nor the completeness marker.
       let full = window_fixture(ages);
       let marker = full
          .rfind(NODES_CONF_META_PREFIX)
          .expect("fixture must contain the marker");
-      full[..marker].to_owned()
+      full[..marker]
+         .strip_prefix(&format!("{NODES_CONF_FORMAT_LINE}\n"))
+         .expect("fixture must start with the format line")
+         .to_owned()
    }
 
    #[test]
@@ -1379,5 +1477,208 @@ mod tests {
          "the error must explain the ordering problem: {error}"
       );
       let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn truncated_current_file_is_rejected_at_every_offset() {
+      let path = admission_test_path("truncated-current");
+      let path_str = path.to_str().unwrap();
+      let content = window_fixture(&[100, 80, 60]);
+      std::fs::write(&path, &content).unwrap();
+      assert!(
+         load_nodes_conf_state_checked(path_str, "joiner")
+            .unwrap()
+            .is_some(),
+         "the complete file must load"
+      );
+      for cut in 0..content.len() {
+         std::fs::write(&path, &content.as_bytes()[..cut]).unwrap();
+         let result = load_nodes_conf_state_checked(path_str, "joiner");
+         assert!(
+            result.is_err(),
+            "a current file cut to {cut} of {} bytes loaded instead of being rejected: {:?}",
+            content.len(),
+            result.map(|state| state.map(|state| state.tombstone_window_event_age_ms))
+         );
+      }
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn file_over_the_size_cap_is_rejected_before_it_is_read() {
+      let path = admission_test_path("size-cap");
+      let path_str = path.to_str().unwrap();
+      // A sparse file of cap + 1 bytes: rejecting it must not depend on
+      // reading or buffering its contents.
+      let file = std::fs::File::create(&path).unwrap();
+      file.set_len(MAX_NODES_CONF_BYTES as u64 + 1).unwrap();
+      drop(file);
+      let error = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect_err("a file over the size cap must be rejected");
+      assert!(
+         error.contains("size cap"),
+         "the error must name the size cap: {error}"
+      );
+      assert!(load_nodes_conf_state(path_str, "joiner").is_none());
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn marker_declaring_a_huge_window_count_is_rejected_before_parsing() {
+      let path = admission_test_path("huge-count");
+      let path_str = path.to_str().unwrap();
+      let full = window_fixture(&[100]);
+      let marker = full.rfind(NODES_CONF_META_PREFIX).unwrap();
+      let content = format!(
+         "{}{NODES_CONF_META_PREFIX}{} 0000000000000000\n",
+         &full[..marker],
+         u64::MAX
+      );
+      std::fs::write(&path, content).unwrap();
+      let error = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect_err("a huge declared count must be rejected");
+      assert!(
+         error.contains("above the persisted cap"),
+         "the declared count must be rejected by the cap: {error}"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn file_changed_after_it_was_read_is_not_applied() {
+      let path = admission_test_path("changed-after-read");
+      let path_str = path.to_str().unwrap();
+      std::fs::write(&path, window_fixture(&[100, 80])).unwrap();
+      let loaded = load_nodes_conf_state_checked_with(path_str, "joiner", || {
+         // Another writer replaces the file between the read and the use.
+         std::fs::write(&path, window_fixture(&[50, 40, 30])).unwrap();
+      })
+      .expect("the snapshot that was read is valid")
+      .expect("the file exists");
+      assert_eq!(
+         loaded.tombstone_window_event_age_ms,
+         vec![100, 80],
+         "the loader must apply the bytes it validated, not the replacement"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn sidecar_identity_that_disagrees_with_nodes_conf_is_rejected_at_start() {
+      let path = admission_test_path("sidecar-mismatch");
+      let config_path = path.to_str().unwrap();
+      save_nodes_conf(config_path, &single_node_topology("node-a"), "node-a").unwrap();
+      std::fs::write(format!("{config_path}.id"), "node-b\n").unwrap();
+      let error = resolve_local_id(None, config_path)
+         .expect_err("a sidecar that names another member must stop startup");
+      assert!(
+         error.0.contains("myself row node-a"),
+         "the error must name the saved member: {error}"
+      );
+      let _ = std::fs::remove_file(format!("{config_path}.id"));
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn explicit_identity_that_disagrees_with_nodes_conf_is_rejected_without_a_sidecar() {
+      let path = admission_test_path("explicit-mismatch");
+      let config_path = path.to_str().unwrap();
+      save_nodes_conf(config_path, &single_node_topology("node-a"), "node-a").unwrap();
+      let error = resolve_local_id(Some("node-b".to_owned()), config_path)
+         .expect_err("an explicit ID that is not the saved member must stop startup");
+      assert!(
+         error.0.contains("myself row node-a"),
+         "the error must name the saved member: {error}"
+      );
+      assert!(
+         std::fs::metadata(format!("{config_path}.id")).is_err(),
+         "a rejected identity must not be persisted"
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   fn saved_row_len(id: &str) -> usize {
+      let content = format_nodes_conf(
+         &single_node_topology(id),
+         id,
+         &std::collections::HashMap::new(),
+         &std::collections::HashMap::new(),
+      );
+      content
+         .split_inclusive('\n')
+         .find(|line| line.starts_with(id))
+         .expect("the node row is present")
+         .len()
+   }
+
+   #[test]
+   fn node_line_over_the_line_cap_is_rejected_before_it_is_written() {
+      let path = admission_test_path("line-cap-write");
+      let path_str = path.to_str().unwrap();
+      let id = "x".repeat(MAX_NODES_CONF_LINE_BYTES);
+      let error = save_nodes_conf(path_str, &single_node_topology(&id), &id)
+         .expect_err("a node row above the line cap must not be written");
+      assert!(
+         error.to_string().contains("line cap"),
+         "the error must name the line cap: {error}"
+      );
+      assert!(!path.exists(), "nothing may be written for an unloadable file");
+   }
+
+   #[test]
+   fn node_line_at_the_line_cap_round_trips() {
+      let path = admission_test_path("line-cap-exact");
+      let path_str = path.to_str().unwrap();
+      // Size the identity so its whole row, newline included, is exactly the cap.
+      let base = saved_row_len("x") - 1;
+      let id = "x".repeat(MAX_NODES_CONF_LINE_BYTES - base);
+      assert_eq!(saved_row_len(&id), MAX_NODES_CONF_LINE_BYTES);
+      save_nodes_conf(path_str, &single_node_topology(&id), &id)
+         .expect("a row at the cap must be written");
+      let loaded = load_nodes_conf_state_checked(path_str, &id)
+         .expect("a row at the cap must load")
+         .expect("the file exists");
+      assert_eq!(loaded.topology.nodes[0].id, id);
+      let _ = std::fs::remove_file(&path);
+   }
+
+   fn descending_ages(count: usize) -> Vec<u64> {
+      (0..count).map(|i| (count - i) as u64).collect()
+   }
+
+   #[test]
+   fn window_at_the_persisted_cap_is_written_and_loads() {
+      let path = admission_test_path("window-at-cap");
+      let path_str = path.to_str().unwrap();
+      let content = window_fixture(&descending_ages(MAX_PERSISTED_WINDOW_EVENTS));
+      save_nodes_conf_durable(path_str, &content).expect("a window at the cap must be written");
+      let loaded = load_nodes_conf_state_checked(path_str, "joiner")
+         .expect("a window at the cap must load")
+         .expect("the file exists");
+      assert_eq!(
+         loaded.tombstone_window_event_age_ms.len(),
+         MAX_PERSISTED_WINDOW_EVENTS
+      );
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn window_over_the_persisted_cap_is_rejected_by_writer_and_reader() {
+      let path = admission_test_path("window-over-cap");
+      let path_str = path.to_str().unwrap();
+      let content = window_fixture(&descending_ages(MAX_PERSISTED_WINDOW_EVENTS + 1));
+      let error = save_nodes_conf_durable(path_str, &content)
+         .expect_err("a window one over the cap must not be written");
+      assert!(
+         error.to_string().contains("persisted cap"),
+         "the writer must name the cap: {error}"
+      );
+      assert!(!path.exists());
+      // The reader rejects the same image if it is presented anyway.
+      assert!(
+         validate_nodes_conf_bytes(content.as_bytes())
+            .unwrap_err()
+            .contains("persisted cap")
+      );
    }
 }
