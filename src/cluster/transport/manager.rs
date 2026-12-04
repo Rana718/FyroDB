@@ -1607,16 +1607,37 @@ impl DnsPool {
 impl Drop for DnsPool {
    fn drop(&mut self) {
       self.shutdown.store(true, Ordering::Release);
+      // One bound covers the collector and the resolvers together, so shutdown
+      // never waits longer than DNS_SHUTDOWN_GRACE for either.
+      let deadline = Instant::now() + DNS_SHUTDOWN_GRACE;
       // Stop the collector first so every handle it received is in the vector
       // before we snapshot it. Dropping the sender ends its receive loop.
       self.handle_tx.take();
       if let Some(collector) = self.collector.take() {
-         let _ = collector.join();
+         while !collector.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+         }
+         if collector.is_finished() {
+            let _ = collector.join();
+         } else {
+            // Dropping the handle detaches the collector. The handles it has
+            // not stored yet are detached when it finally drops them.
+            log_async(format!(
+               "fyrodb: cluster DNS handle collector did not finish within {DNS_SHUTDOWN_GRACE:?}; detaching it"
+            ));
+         }
       }
-      let threads = std::mem::take(&mut *self.threads.lock());
+      let threads = match self.threads.try_lock_until(deadline) {
+         Some(mut guard) => std::mem::take(&mut *guard),
+         None => {
+            log_async(format!(
+               "fyrodb: cluster DNS handle list still locked after {DNS_SHUTDOWN_GRACE:?}; detaching its resolver threads"
+            ));
+            Vec::new()
+         }
+      };
       // A blocked OS resolver cannot be cancelled or interrupted, so wait only
       // a short bound for workers to observe shutdown, then detach the rest.
-      let deadline = Instant::now() + DNS_SHUTDOWN_GRACE;
       while Instant::now() < deadline && !threads.iter().all(thread::JoinHandle::is_finished) {
          thread::sleep(Duration::from_millis(2));
       }
@@ -2070,6 +2091,44 @@ mod tests {
       assert!(
          elapsed < Duration::from_millis(250),
          "the fallback lookup waited {elapsed:?} on the resolver handle lock"
+      );
+   }
+
+   #[test]
+   fn pool_drop_is_bounded_when_the_collector_never_finishes() {
+      use std::sync::mpsc as std_mpsc;
+      let _guard = dns_test_guard();
+      let stuck = thread::Builder::new()
+         .name("fyrodb-pool-stuck".to_owned())
+         .spawn(|| {
+            loop {
+               thread::sleep(Duration::from_secs(3600));
+            }
+         })
+         .unwrap();
+      let pool = super::DnsPool {
+         thread_name: "fyrodb-dn-stuck".to_owned(),
+         shutdown: Arc::new(AtomicBool::new(false)),
+         permits: super::shared_dns_permits(),
+         threads: Arc::new(parking_lot::Mutex::new(Vec::new())),
+         handle_tx: None,
+         collector: Some(stuck),
+      };
+      let (done_tx, done_rx) = std_mpsc::channel();
+      let started = Instant::now();
+      // Drop runs on its own thread so a regression that blocks fails the test
+      // with a message instead of hanging it.
+      thread::spawn(move || {
+         drop(pool);
+         let _ = done_tx.send(());
+      });
+      done_rx
+         .recv_timeout(Duration::from_secs(5))
+         .expect("dropping the pool must not wait forever for a collector that never finishes");
+      let elapsed = started.elapsed();
+      assert!(
+         elapsed < Duration::from_secs(2),
+         "dropping the pool waited {elapsed:?} for a stuck collector"
       );
    }
 
