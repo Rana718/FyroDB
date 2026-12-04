@@ -1450,7 +1450,11 @@ struct DnsPool {
    /// All pools share the process-wide counter, so dropping a pool and making
    /// a new one cannot add fresh resolver threads while old ones are blocked.
    permits: Arc<AtomicUsize>,
-   threads: Mutex<Vec<thread::JoinHandle<()>>>,
+   /// Resolver handles are registered by a separate collector thread, so a
+   /// lookup never takes this lock; only `Drop` and the collector touch it.
+   threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+   handle_tx: Option<mpsc::Sender<thread::JoinHandle<()>>>,
+   collector: Option<thread::JoinHandle<()>>,
 }
 
 struct DnsPermit {
@@ -1505,12 +1509,29 @@ impl DnsPool {
    fn new() -> Arc<DnsPool> {
       static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
       let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+      let threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+      let (handle_tx, handle_rx) = mpsc::channel::<thread::JoinHandle<()>>();
+      let collector_threads = Arc::clone(&threads);
+      // The name must not share the resolver prefix, or tests that count
+      // `fyrodb-dn*` threads would count the collector too.
+      let collector = thread::Builder::new()
+         .name("fyrodb-pool".to_owned())
+         .spawn(move || {
+            for handle in handle_rx {
+               let mut threads = collector_threads.lock();
+               threads.retain(|thread| !thread.is_finished());
+               threads.push(handle);
+            }
+         })
+         .ok();
       Arc::new(DnsPool {
          // Keep the id inside the 15-byte `/proc/self/task/*/comm` limit.
          thread_name: format!("fyrodb-dn{id:X}"),
          shutdown: Arc::new(AtomicBool::new(false)),
          permits: shared_dns_permits(),
-         threads: Mutex::new(Vec::new()),
+         threads,
+         handle_tx: collector.is_some().then_some(handle_tx),
+         collector,
       })
    }
 
@@ -1569,9 +1590,19 @@ impl DnsPool {
          });
       match handle {
          Ok(handle) => {
+            // Registering the handle goes through the collector channel, never
+            // through the handles mutex, so a lookup keeps running while some
+            // other thread holds that lock.
+            let mut handle = Some(handle);
+            if let Some(sender) = &self.handle_tx {
+               match sender.send(handle.take().expect("handle present")) {
+                  Ok(()) => return true,
+                  Err(error) => handle = Some(error.0),
+               }
+            }
             let mut threads = self.threads.lock();
             threads.retain(|thread| !thread.is_finished());
-            threads.push(handle);
+            threads.push(handle.expect("handle present"));
             true
          }
          Err(_) => false,
@@ -1582,6 +1613,12 @@ impl DnsPool {
 impl Drop for DnsPool {
    fn drop(&mut self) {
       self.shutdown.store(true, Ordering::Release);
+      // Stop the collector first so every handle it received is in the vector
+      // before we snapshot it. Dropping the sender ends its receive loop.
+      self.handle_tx.take();
+      if let Some(collector) = self.collector.take() {
+         let _ = collector.join();
+      }
       let threads = std::mem::take(&mut *self.threads.lock());
       // A blocked OS resolver cannot be cancelled or interrupted, so wait only
       // a short bound for workers to observe shutdown, then detach the rest.
@@ -1952,6 +1989,46 @@ mod tests {
       assert_eq!(
          super::resolve_peer_address("10.0.0.7:18000", "node-1"),
          vec!["10.0.0.7:18000".parse::<std::net::SocketAddr>().unwrap()]
+      );
+   }
+
+   #[test]
+   fn lookup_does_not_wait_for_the_resolver_handle_lock() {
+      use std::sync::{Arc, mpsc as std_mpsc};
+      let _guard = dns_test_guard();
+      let pool = super::DnsPool::new();
+      let holder_pool = Arc::clone(&pool);
+      let (acquired_tx, acquired_rx) = std_mpsc::channel();
+      // Another thread holds the handle bookkeeping lock for a bounded time.
+      let holder = thread::spawn(move || {
+         let _held = holder_pool.threads.lock();
+         acquired_tx.send(()).unwrap();
+         thread::sleep(Duration::from_millis(700));
+      });
+      acquired_rx
+         .recv_timeout(Duration::from_secs(2))
+         .expect("the lock holder must acquire the handle lock");
+      let never = AtomicBool::new(false);
+      let expected: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+      let started = Instant::now();
+      let resolved = super::resolve_with_pool(
+         &pool,
+         "lock-held.invalid:18000",
+         "lock-held",
+         Instant::now() + Duration::from_millis(300),
+         &never,
+         move |_| Ok(vec![expected]),
+      );
+      let elapsed = started.elapsed();
+      holder.join().unwrap();
+      assert_eq!(
+         resolved,
+         vec![expected],
+         "a lookup must not block on the resolver handle lock"
+      );
+      assert!(
+         elapsed < Duration::from_millis(250),
+         "the lookup waited {elapsed:?} on the resolver handle lock"
       );
    }
 
@@ -3056,7 +3133,6 @@ mod tests {
       }
    }
 
-   #[cfg(target_os = "linux")]
    fn dns_test_guard() -> std::sync::MutexGuard<'static, ()> {
       static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
       LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
