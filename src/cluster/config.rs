@@ -66,11 +66,19 @@ impl ClusterConfig {
    }
 
    pub fn from_env() -> Result<Self, ClusterConfigError> {
+      Self::from_env_with_state().map(|(config, _)| config)
+   }
+
+   /// `from_env`, also returning the persisted admission and topology state.
+   /// That state is read from the same bytes as `topology`, in this one call,
+   /// and is `None` when there is no nodes.conf.
+   pub(crate) fn from_env_with_state()
+   -> Result<(Self, Option<NodesConfState>), ClusterConfigError> {
       let enabled = std::env::var("FYRODB_CLUSTER_ENABLED")
          .ok()
          .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
       if !enabled {
-         return Ok(Self::disabled());
+         return Ok((Self::disabled(), None));
       }
 
       let nodes_config_file = std::env::var("FYRODB_CLUSTER_CONFIG_FILE")
@@ -78,7 +86,10 @@ impl ClusterConfig {
       // Generated identities are persisted next to nodes.conf so a restart
       // keeps the same ID instead of failing to find itself in the saved
       // topology.
-      let local_id = resolve_local_id(std::env::var("FYRODB_NODE_ID").ok(), &nodes_config_file)?;
+      // The identity, the topology and the admission state all come from one
+      // read of nodes.conf (see `load_startup`).
+      let startup = load_startup(std::env::var("FYRODB_NODE_ID").ok(), &nodes_config_file)?;
+      let local_id = startup.local_id;
       let bind = std::env::var("FYRODB_BIND").unwrap_or_else(|_| "127.0.0.1".into());
       let client_port = env_port("FYRODB_PORT", 8000)?;
       let cluster_port = env_port("FYRODB_CLUSTER_PORT", 18000)?;
@@ -116,10 +127,11 @@ impl ClusterConfig {
             "FYRODB_CLUSTER_SUSPECT_MS must exceed FYRODB_CLUSTER_HEARTBEAT_MS".into(),
          ));
       }
+      let persisted = startup.state;
       // Without nodes.conf, start unconfigured; wire via CLUSTER MEET /
       // ADDSLOTS.
-      let topology = if let Some(t) = load_nodes_conf(&nodes_config_file, &local_id) {
-         t
+      let topology = if let Some(state) = &persisted {
+         state.topology.clone()
       } else {
          Topology::new(
             1,
@@ -139,7 +151,7 @@ impl ClusterConfig {
          .nodes
          .iter()
          .any(|node| node.id == local_id && node.role == NodeRole::Replica);
-      Ok(Self {
+      let config = Self {
          enabled: true,
          local_id,
          listen_address,
@@ -156,7 +168,8 @@ impl ClusterConfig {
          replication_log_capacity,
          is_replica,
          nodes_config_file,
-      })
+      };
+      Ok((config, persisted))
    }
 
    pub fn local_node(&self) -> Option<&NodeInfo> {
@@ -274,21 +287,108 @@ fn identity_path(nodes_config_file: &str) -> Option<String> {
 /// starting under a different ID would abandon the saved topology, so a
 /// mismatch is a startup error. When the ID file is missing, a `myself` row in
 /// an existing nodes.conf can supply the identity (and is then saved).
-fn resolve_local_id(
+/// What startup takes from `nodes.conf` and its identity sidecar.
+#[derive(Debug, Clone)]
+pub(crate) struct StartupNodesConf {
+   pub local_id: String,
+   /// Topology and admission state from the same bytes that named `local_id`.
+   /// `None` when there is no `nodes.conf`.
+   pub state: Option<NodesConfState>,
+}
+
+/// Resolves the local node ID and loads the persisted state for startup. The
+/// file is read once. Its bytes are validated once, and the `myself` check,
+/// the topology and the admission state are all taken from that buffer, so a
+/// replacement written during startup cannot be applied in part.
+pub(crate) fn load_startup(
    explicit: Option<String>,
    nodes_config_file: &str,
-) -> Result<String, ClusterConfigError> {
+) -> Result<StartupNodesConf, ClusterConfigError> {
+   load_startup_with(explicit, nodes_config_file, || {})
+}
+
+/// `load_startup` with a hook that runs right after nodes.conf is read, so
+/// tests can replace the file while startup is in progress.
+fn load_startup_with<F: FnOnce()>(
+   explicit: Option<String>,
+   nodes_config_file: &str,
+   after_read: F,
+) -> Result<StartupNodesConf, ClusterConfigError> {
    let explicit = explicit
       .map(|id| id.trim().to_owned())
       .filter(|id| !id.is_empty());
    let Some(path) = identity_path(nodes_config_file) else {
-      return Ok(explicit.unwrap_or_else(default_node_id));
+      return Ok(StartupNodesConf {
+         local_id: explicit.unwrap_or_else(default_node_id),
+         state: None,
+      });
    };
-   let saved = read_saved_identity(&path)?;
+   let bytes = match read_nodes_conf_snapshot(nodes_config_file) {
+      Ok(bytes) => Some(bytes),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+      Err(error) => {
+         return Err(ClusterConfigError(format!(
+            "cannot read nodes.conf at {nodes_config_file}: {error}"
+         )));
+      }
+   };
+   after_read();
+   let (legacy, myself) = match &bytes {
+      Some(bytes) => {
+         let current = validate_nodes_conf_bytes(bytes).map_err(|error| {
+            ClusterConfigError(format!(
+               "corrupt nodes.conf at {nodes_config_file}: {error}"
+            ))
+         })?;
+         (!current, recover_local_id(bytes))
+      }
+      None => (false, None),
+   };
    // Every way of choosing the ID is checked against the `myself` row of the
    // saved topology, so a sidecar, an explicit ID or a generated ID cannot
    // start the node as a different member than the one nodes.conf describes.
-   let myself = recover_local_id_from_nodes_conf(nodes_config_file);
+   let (local_id, save_identity) = choose_local_id(explicit, &path, nodes_config_file, myself)?;
+   let state = match &bytes {
+      Some(bytes) => {
+         // Validation above has already checked that the bytes are UTF-8.
+         let content = std::str::from_utf8(bytes).map_err(|_| {
+            ClusterConfigError(format!(
+               "corrupt nodes.conf at {nodes_config_file}: not UTF-8"
+            ))
+         })?;
+         let state = parse_nodes_conf_state(content, &local_id).ok_or_else(|| {
+            ClusterConfigError(format!(
+               "corrupt nodes.conf at {nodes_config_file}: no valid topology containing local node {local_id}"
+            ))
+         })?;
+         if legacy {
+            eprintln!(
+               "fyrodb: nodes.conf at {nodes_config_file} has no completeness marker; loading it as a legacy file (the next save writes the marker)"
+            );
+         }
+         Some(state)
+      }
+      None => None,
+   };
+   // The identity is saved only after the topology it names has loaded.
+   if save_identity {
+      save_node_identity(&path, &local_id).map_err(|error| {
+         ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
+      })?;
+   }
+   Ok(StartupNodesConf { local_id, state })
+}
+
+/// Picks the local ID from the sidecar, the explicit ID or the `myself` row,
+/// and checks the choice against that row. Returns the ID and whether it still
+/// has to be saved to the sidecar.
+fn choose_local_id(
+   explicit: Option<String>,
+   path: &str,
+   nodes_config_file: &str,
+   myself: Option<String>,
+) -> Result<(String, bool), ClusterConfigError> {
+   let saved = read_saved_identity(path)?;
    let id = match (&saved, explicit) {
       (Some(saved), Some(id)) if id != *saved => {
          return Err(ClusterConfigError(format!(
@@ -306,12 +406,16 @@ fn resolve_local_id(
          "node identity {id} conflicts with the myself row {myself} in {nodes_config_file}; use {myself} or move {nodes_config_file} aside to start a new identity"
       )));
    }
-   if saved.is_none() {
-      save_node_identity(&path, &id).map_err(|error| {
-         ClusterConfigError(format!("cannot save node identity at {path}: {error}"))
-      })?;
-   }
-   Ok(id)
+   Ok((id, saved.is_none()))
+}
+
+/// Test wrapper: the local ID that startup would choose for this path.
+#[cfg(test)]
+fn resolve_local_id(
+   explicit: Option<String>,
+   nodes_config_file: &str,
+) -> Result<String, ClusterConfigError> {
+   load_startup(explicit, nodes_config_file).map(|startup| startup.local_id)
 }
 
 /// Reads the sidecar identity, if any. An empty or oversized sidecar is an
@@ -353,9 +457,9 @@ fn identity_exceeds_cap(len: usize) -> bool {
    len as u64 > MAX_IDENTITY_BYTES
 }
 
-fn recover_local_id_from_nodes_conf(path: &str) -> Option<String> {
-   let bytes = read_nodes_conf_snapshot(path).ok()?;
-   let content = std::str::from_utf8(&bytes).ok()?;
+/// The ID on the `myself` row of a nodes.conf image.
+fn recover_local_id(bytes: &[u8]) -> Option<String> {
+   let content = std::str::from_utf8(bytes).ok()?;
    for line in content.lines() {
       let line = line.trim();
       if line.is_empty() || line.starts_with('#') {
@@ -402,7 +506,7 @@ fn file_checksum(bytes: &[u8]) -> u64 {
    hash
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodesConfState {
    pub topology: Topology,
    pub pending_meets: std::collections::HashMap<String, u64>,
@@ -1700,6 +1804,75 @@ mod tests {
             .unwrap_err()
             .contains("persisted cap")
       );
+   }
+
+   fn startup_topology(epoch: u64, split: u16) -> Topology {
+      Topology::new(
+         epoch,
+         vec![
+            NodeInfo {
+               id: "node-a".into(),
+               address: "127.0.0.1:8000".into(),
+               cluster_address: "127.0.0.1:18000".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch,
+               slots: vec![SlotRange::new(Slot(0), Slot(split)).unwrap()],
+            },
+            NodeInfo {
+               id: "node-b".into(),
+               address: "127.0.0.2:8000".into(),
+               cluster_address: "127.0.0.2:18000".into(),
+               role: NodeRole::Primary,
+               replica_of: None,
+               epoch,
+               slots: vec![SlotRange::new(Slot(split + 1), Slot(16383)).unwrap()],
+            },
+         ],
+      )
+   }
+
+   fn startup_fixture(epoch: u64, split: u16, pending: bool, window: &[u64]) -> String {
+      let mut pending_meets = std::collections::HashMap::new();
+      let mut tombstones = std::collections::HashMap::new();
+      if pending {
+         pending_meets.insert("node-b".to_owned(), 1u64);
+         tombstones.insert("gone".to_owned(), 2u64);
+      }
+      format_nodes_conf_with_pins(
+         &startup_topology(epoch, split),
+         "node-a",
+         &pending_meets,
+         Some(&std::collections::HashMap::new()),
+         &tombstones,
+         window,
+      )
+   }
+
+   #[test]
+   fn startup_applies_one_read_when_the_file_is_replaced_during_startup() {
+      let path = admission_test_path("startup-one-read");
+      let path_str = path.to_str().unwrap();
+      let sidecar = format!("{path_str}.id");
+      let original = startup_fixture(5, 8191, true, &[100, 80]);
+      let replacement = startup_fixture(9, 100, false, &[50, 40, 30]);
+      std::fs::write(&path, &original).unwrap();
+      let expected = load_nodes_conf_state_checked(path_str, "node-a")
+         .expect("the original file is valid")
+         .expect("the file exists");
+      let startup = load_startup_with(Some("node-a".to_owned()), path_str, || {
+         // Another writer replaces the file while startup is running.
+         std::fs::write(&path, &replacement).unwrap();
+      })
+      .expect("startup must load the snapshot it read");
+      assert_eq!(startup.local_id, "node-a");
+      assert_eq!(
+         startup.state,
+         Some(expected),
+         "startup must apply one consistent version: the bytes it read, not a mix or the replacement"
+      );
+      let _ = std::fs::remove_file(&sidecar);
+      let _ = std::fs::remove_file(&path);
    }
 
    #[test]
