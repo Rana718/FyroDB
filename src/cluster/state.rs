@@ -393,6 +393,13 @@ impl ClusterState {
       loop {
          let (seq, topology, pending_meets, pin_remaining_ms, tombstones, window_event_age_ms) =
             self.snapshot_for_persist();
+         if window_event_age_ms.len() > crate::cluster::config::MAX_PERSISTED_WINDOW_EVENTS {
+            return Err(std::io::Error::other(format!(
+               "admission window has {} entries, above the persisted cap of {}; refusing to write a nodes.conf that cannot be reloaded",
+               window_event_age_ms.len(),
+               crate::cluster::config::MAX_PERSISTED_WINDOW_EVENTS
+            )));
+         }
          if let Some(hook) = before_write.take() {
             hook();
          }
@@ -2070,6 +2077,90 @@ mod tests {
             Err(TombstoneLimitError::WindowExceeded)
          ),
          "restart must not replenish admission credit while the window is still full"
+      );
+      let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
+   fn persisted_admission_window_round_trips_same_ages() {
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-roundtrip-window-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let node = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8000".into(),
+         cluster_address: "127.0.0.1:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state =
+         ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![node]))
+            .with_tombstone_limits(16, Duration::from_secs(3600));
+      let ages = [3_000u64, 2_000, 1_000, 500];
+      state.restore_admission_window_events(&ages);
+      state.persist_nodes_conf(&path_str, "joiner").unwrap();
+
+      let loaded = crate::cluster::load_nodes_conf_state(&path_str, "joiner").unwrap();
+      assert_eq!(
+         loaded.tombstone_window_event_age_ms.len(),
+         ages.len(),
+         "save then load must preserve the whole window"
+      );
+      for (saved, loaded) in ages.iter().zip(&loaded.tombstone_window_event_age_ms) {
+         assert!(
+            saved.abs_diff(*loaded) <= 2,
+            "saved age {saved} did not round-trip (got {loaded})"
+         );
+      }
+      let _ = std::fs::remove_file(&path_str);
+   }
+
+   #[test]
+   fn oversized_runtime_window_is_rejected_instead_of_written() {
+      let path = std::env::temp_dir().join(format!(
+         "fyrodb-oversized-persist-{}-{}.conf",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      let path_str = path.to_str().unwrap().to_owned();
+      let node = NodeInfo {
+         id: "joiner".into(),
+         address: "127.0.0.1:8000".into(),
+         cluster_address: "127.0.0.1:18000".into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch: 1,
+         slots: vec![],
+      };
+      let state =
+         ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![node]))
+            .with_tombstone_limits(
+               crate::cluster::config::MAX_PERSISTED_WINDOW_EVENTS + 1,
+               Duration::from_secs(3600),
+            );
+      let ages = vec![1u64; crate::cluster::config::MAX_PERSISTED_WINDOW_EVENTS + 1];
+      state.restore_admission_window_events(&ages);
+      let error = state
+         .persist_nodes_conf(&path_str, "joiner")
+         .expect_err("a runtime window above the persisted cap must not be written");
+      assert!(
+         error.to_string().contains("above the persisted cap"),
+         "the error must name the persisted cap: {error}"
+      );
+      assert!(
+         !path.exists(),
+         "nothing may be written when the window cannot round-trip"
       );
       let _ = std::fs::remove_file(&path_str);
    }
