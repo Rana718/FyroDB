@@ -418,6 +418,7 @@ impl ClusterState {
             &tombstones,
             &window_event_age_ms,
          );
+         super::config::check_nodes_conf_loadable(&content)?;
          let tmp = super::config::write_and_sync_temp(path, &content)?;
          if let Some(hook) = before_rename.take() {
             hook();
