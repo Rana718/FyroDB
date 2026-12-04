@@ -1033,7 +1033,7 @@ impl Store {
                None
             };
             if !may_set(exists) {
-               return Ok((false, old));
+               return Ok::<(bool, Option<SmallStr>), &'static str>((false, old));
             }
             had_ttl = current.expires_ms != 0;
             *current = fresh();
