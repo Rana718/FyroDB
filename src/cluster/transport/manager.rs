@@ -1590,19 +1590,13 @@ impl DnsPool {
          });
       match handle {
          Ok(handle) => {
-            // Registering the handle goes through the collector channel, never
-            // through the handles mutex, so a lookup keeps running while some
-            // other thread holds that lock.
-            let mut handle = Some(handle);
+            // The lookup never takes the handles mutex. The handle goes to the
+            // collector; if there is no collector, or it has gone, the handle is
+            // dropped, which detaches the thread just as `Drop` does for a
+            // resolver it finds still blocked.
             if let Some(sender) = &self.handle_tx {
-               match sender.send(handle.take().expect("handle present")) {
-                  Ok(()) => return true,
-                  Err(error) => handle = Some(error.0),
-               }
+               let _ = sender.send(handle);
             }
-            let mut threads = self.threads.lock();
-            threads.retain(|thread| !thread.is_finished());
-            threads.push(handle.expect("handle present"));
             true
          }
          Err(_) => false,
@@ -2029,6 +2023,53 @@ mod tests {
       assert!(
          elapsed < Duration::from_millis(250),
          "the lookup waited {elapsed:?} on the resolver handle lock"
+      );
+   }
+
+   #[test]
+   fn lookup_without_a_collector_does_not_wait_for_the_resolver_handle_lock() {
+      use std::sync::{Arc, mpsc as std_mpsc};
+      let _guard = dns_test_guard();
+      // No collector thread: the lookup takes the fallback path for handles.
+      let pool = Arc::new(super::DnsPool {
+         thread_name: "fyrodb-dn-fallback".to_owned(),
+         shutdown: Arc::new(AtomicBool::new(false)),
+         permits: super::shared_dns_permits(),
+         threads: Arc::new(parking_lot::Mutex::new(Vec::new())),
+         handle_tx: None,
+         collector: None,
+      });
+      let holder_pool = Arc::clone(&pool);
+      let (acquired_tx, acquired_rx) = std_mpsc::channel();
+      let holder = thread::spawn(move || {
+         let _held = holder_pool.threads.lock();
+         acquired_tx.send(()).unwrap();
+         thread::sleep(Duration::from_millis(700));
+      });
+      acquired_rx
+         .recv_timeout(Duration::from_secs(2))
+         .expect("the lock holder must acquire the handle lock");
+      let never = AtomicBool::new(false);
+      let expected: SocketAddr = "127.0.0.1:1235".parse().unwrap();
+      let started = Instant::now();
+      let resolved = super::resolve_with_pool(
+         &pool,
+         "fallback-lock-held.invalid:18000",
+         "fallback-lock-held",
+         Instant::now() + Duration::from_millis(300),
+         &never,
+         move |_| Ok(vec![expected]),
+      );
+      let elapsed = started.elapsed();
+      holder.join().unwrap();
+      assert_eq!(
+         resolved,
+         vec![expected],
+         "a lookup without a collector must not block on the resolver handle lock"
+      );
+      assert!(
+         elapsed < Duration::from_millis(250),
+         "the fallback lookup waited {elapsed:?} on the resolver handle lock"
       );
    }
 
