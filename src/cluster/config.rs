@@ -248,7 +248,8 @@ pub const MAX_NODES_CONF_LINE_BYTES: usize = 1024 * 1024;
 /// already capped in entries; this bounds the topology lines around it.
 pub const MAX_NODES_CONF_BYTES: usize = 64 * 1024 * 1024;
 
-/// Largest node-identity sidecar. A real identity is a short token.
+/// Largest node-identity sidecar, newline included. A real identity is a short
+/// token. The writer and the reader both enforce this one cap.
 const MAX_IDENTITY_BYTES: u64 = 4096;
 
 /// First line of every file written with a completeness marker. A file that
@@ -331,7 +332,7 @@ fn read_saved_identity(path: &str) -> Result<Option<String>, ClusterConfigError>
       .take(MAX_IDENTITY_BYTES + 1)
       .read_to_string(&mut stored)
       .map_err(|error| ClusterConfigError(format!("cannot read node identity at {path}: {error}")))?;
-   if stored.len() as u64 > MAX_IDENTITY_BYTES {
+   if identity_exceeds_cap(stored.len()) {
       return Err(ClusterConfigError(format!(
          "node identity at {path} is larger than {MAX_IDENTITY_BYTES} bytes; refusing to read it"
       )));
@@ -343,6 +344,13 @@ fn read_saved_identity(path: &str) -> Result<Option<String>, ClusterConfigError>
       )));
    }
    Ok(Some(saved.to_owned()))
+}
+
+/// Whether a sidecar of this many bytes, newline included, is above the cap.
+/// The writer and the reader both use it, so neither accepts what the other
+/// refuses.
+fn identity_exceeds_cap(len: usize) -> bool {
+   len as u64 > MAX_IDENTITY_BYTES
 }
 
 fn recover_local_id_from_nodes_conf(path: &str) -> Option<String> {
@@ -365,7 +373,19 @@ fn recover_local_id_from_nodes_conf(path: &str) -> Option<String> {
 }
 
 fn save_node_identity(path: &str, id: &str) -> std::io::Result<()> {
-   let tmp = write_and_sync_temp(path, &format!("{id}\n"))?;
+   let content = format!("{id}\n");
+   // Refuse before anything is written, so the reader never sees a sidecar
+   // that this node itself saved and then cannot start from.
+   if identity_exceeds_cap(content.len()) {
+      return Err(std::io::Error::new(
+         std::io::ErrorKind::InvalidInput,
+         format!(
+            "node identity is {} bytes with its newline, above the {MAX_IDENTITY_BYTES}-byte sidecar cap",
+            content.len()
+         ),
+      ));
+   }
+   let tmp = write_and_sync_temp(path, &content)?;
    if let Err(error) = std::fs::rename(&tmp, path) {
       let _ = std::fs::remove_file(&tmp);
       return Err(error);
@@ -1680,5 +1700,47 @@ mod tests {
             .unwrap_err()
             .contains("persisted cap")
       );
+   }
+
+   #[test]
+   fn identity_sidecar_cap_is_enforced_by_writer_and_reader() {
+      let path = admission_test_path("identity-cap");
+      let config_path = path.to_str().unwrap();
+      let sidecar = format!("{config_path}.id");
+      // A sidecar of exactly the cap, newline included, must round-trip.
+      let at_cap = "a".repeat(MAX_IDENTITY_BYTES as usize - 1);
+      save_node_identity(&sidecar, &at_cap).expect("a sidecar at the cap must be written");
+      assert_eq!(
+         read_saved_identity(&sidecar).expect("a sidecar at the cap must be read"),
+         Some(at_cap.clone())
+      );
+      assert_eq!(
+         resolve_local_id(None, config_path).expect("startup must accept a sidecar at the cap"),
+         at_cap
+      );
+      // One byte over the cap is refused by the writer before anything is written.
+      let over = "a".repeat(MAX_IDENTITY_BYTES as usize);
+      let over_sidecar = format!("{config_path}.over.id");
+      save_node_identity(&over_sidecar, &over)
+         .expect_err("a sidecar over the cap must not be written");
+      assert!(
+         !std::path::Path::new(&over_sidecar).exists(),
+         "nothing may be written for an unreadable sidecar"
+      );
+      // The reader refuses the same over-cap sidecar if it is already on disk.
+      std::fs::write(&over_sidecar, format!("{over}\n")).unwrap();
+      read_saved_identity(&over_sidecar).expect_err("a sidecar over the cap must not be read");
+      // Startup with an over-cap explicit identity fails and persists nothing.
+      let fresh = admission_test_path("identity-cap-explicit");
+      let fresh_str = fresh.to_str().unwrap();
+      resolve_local_id(Some(over.clone()), fresh_str)
+         .expect_err("an over-cap identity must stop startup");
+      assert!(
+         !std::path::Path::new(&format!("{fresh_str}.id")).exists(),
+         "an over-cap identity must not be persisted"
+      );
+      let _ = std::fs::remove_file(&sidecar);
+      let _ = std::fs::remove_file(&over_sidecar);
+      let _ = std::fs::remove_file(&path);
    }
 }
