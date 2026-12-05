@@ -67,6 +67,9 @@ pub struct Store {
    pub(crate) store_id: u64,
    pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
    script_clock: AtomicU64,
+   /// Test hook run by SCRIPT LOAD between its read miss and its write-lock acquisition.
+   #[cfg(test)]
+   script_miss_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
    eval_scripts: AtomicUsize,
    pub(crate) script_epoch: std::sync::atomic::AtomicU64,
    isolation: isolation::Isolation,
@@ -173,6 +176,8 @@ impl Store {
          store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
          script_cache: Default::default(),
          script_clock: AtomicU64::new(0),
+         #[cfg(test)]
+         script_miss_hook: parking_lot::Mutex::new(None),
          eval_scripts: AtomicUsize::new(0),
          script_epoch: std::sync::atomic::AtomicU64::new(0),
          isolation: isolation::Isolation::new(workers),
@@ -216,6 +221,13 @@ impl Store {
                   .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
             }
             return;
+         }
+      }
+      #[cfg(test)]
+      if pin {
+         let hook = self.script_miss_hook.lock().clone();
+         if let Some(hook) = hook {
+            hook();
          }
       }
       let mut write = self.script_cache.write();
@@ -508,48 +520,31 @@ mod tests {
 
    #[test]
    fn script_load_pins_even_when_eval_inserts_the_same_sha_first() {
-      use std::sync::{Arc, Barrier};
+      use std::sync::Arc;
       let store = Arc::new(Store::with_config(2, usize::MAX));
-      let scripts: Vec<String> = (0..3_000).map(|n| format!("return 'race{n}'")).collect();
-      let barrier = Arc::new(Barrier::new(2));
-      let eval = {
-         let (store, barrier, scripts) = (store.clone(), barrier.clone(), scripts.clone());
-         std::thread::spawn(move || {
-            for body in &scripts {
-               barrier.wait();
-               let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
-               store.ensure_script_cached(&sha, body);
-            }
-         })
+      let body = "return 'race'";
+      let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
+      // SCRIPT LOAD misses the read lookup and holds no lock; an EVAL then inserts the
+      // same SHA unpinned before LOAD takes the write lock. No other order reaches the bug.
+      let hook: Arc<dyn Fn() + Send + Sync> = {
+         let (store, sha) = (Arc::clone(&store), sha.clone());
+         Arc::new(move || store.ensure_script_cached(&sha, body))
       };
-      let load = {
-         let (store, barrier, scripts) = (store.clone(), barrier.clone(), scripts.clone());
-         std::thread::spawn(move || {
-            for body in &scripts {
-               barrier.wait();
-               store.load_script(body);
-            }
-         })
-      };
-      eval.join().unwrap();
-      load.join().unwrap();
-      for body in &scripts {
-         let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
-         let pinned = store
-            .script_cache
-            .read()
-            .get(sha.as_str())
-            .map(|e| e.pinned.load(Ordering::Relaxed));
-         assert_eq!(pinned, Some(true), "SCRIPT LOAD left {body:?} unpinned");
-      }
+      *store.script_miss_hook.lock() = Some(hook);
+      assert_eq!(store.load_script(body), sha);
+      *store.script_miss_hook.lock() = None;
+      let pinned = store
+         .script_cache
+         .read()
+         .get(sha.as_str())
+         .map(|e| e.pinned.load(Ordering::Relaxed));
+      assert_eq!(pinned, Some(true), "SCRIPT LOAD left the script unpinned");
+      assert_eq!(store.eval_scripts.load(Ordering::Relaxed), 0);
       for n in 0..10_000 {
-         let body = format!("return {n}");
-         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+         let other = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(other.as_bytes()), &other);
       }
-      for body in &scripts {
-         let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
-         assert!(store.script_exists(&sha), "loaded {body:?} was evicted");
-      }
+      assert!(store.script_exists(&sha), "the loaded script was evicted");
    }
 
    #[test]
