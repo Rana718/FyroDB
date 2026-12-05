@@ -365,6 +365,13 @@ fn sorted_order(rows: &[Row], sort: &[(String, bool)], keep: usize) -> Vec<usize
    order
 }
 
+#[cfg(test)]
+thread_local! {
+   /// Runs on this thread right after a WITHCURSOR query is admitted, before it collects rows.
+   static ADMITTED_HOOK: std::cell::RefCell<Option<std::sync::Arc<dyn Fn()>>> =
+      const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if parts.len() < 3 {
       return resp::write_store_err(out, "ERR wrong number of arguments for 'ft.aggregate'");
@@ -389,6 +396,11 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    } else {
       None
    };
+
+   #[cfg(test)]
+   if let Some(hook) = ADMITTED_HOOK.with_borrow(Clone::clone) {
+      hook();
+   }
 
    let mut rows: Vec<Row> = Vec::new();
    let mut lists: ListMap = HashMap::new();
@@ -575,6 +587,8 @@ pub(super) fn ft_cursor(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use std::sync::Arc;
+   use std::time::Duration;
 
    #[test]
    fn maxidle_sets_the_cursor_lifetime() {
@@ -585,5 +599,104 @@ mod tests {
          plan.cursor_max_idle_ms,
          crate::search::DEFAULT_CURSOR_IDLE_MS
       );
+   }
+
+   fn run(store: &Arc<Store>, parts: &[&str]) -> String {
+      let mut out = Vec::new();
+      crate::commands::execute(parts, store, &mut out);
+      String::from_utf8(out).unwrap()
+   }
+
+   /// Queries racing for the last cursor slots. Each admitted query is held between its
+   /// admission and its row collection until every query has either been admitted or refused,
+   /// so admissions overlap no matter how the threads are scheduled. Only the free slots may
+   /// be admitted; a check that does not reserve would let all of them through to build rows.
+   #[test]
+   fn only_the_free_cursor_slots_are_admitted_while_queries_overlap() {
+      use std::sync::{Condvar, Mutex};
+      const FREE: usize = 2;
+      const THREADS: usize = 6;
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      run(
+         &store,
+         &[
+            "FT.CREATE",
+            "i",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "d:",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+         ],
+      );
+      for i in 0..50 {
+         run(&store, &["HSET", &format!("d:{i}"), "n", &i.to_string()]);
+      }
+      let query = [
+         "FT.AGGREGATE",
+         "i",
+         "*",
+         "LOAD",
+         "1",
+         "@n",
+         "WITHCURSOR",
+         "COUNT",
+         "1",
+      ];
+      for _ in 0..(1024 - FREE) {
+         assert!(run(&store, &query).starts_with("*2\r\n"));
+      }
+      // (admitted, refused) counts, and the gate that holds admitted queries.
+      let gate = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+      let start = Arc::new(std::sync::Barrier::new(THREADS));
+      let handles: Vec<_> = (0..THREADS)
+         .map(|_| {
+            let (store, gate, start) = (Arc::clone(&store), Arc::clone(&gate), Arc::clone(&start));
+            std::thread::spawn(move || {
+               let hook_gate = Arc::clone(&gate);
+               ADMITTED_HOOK.with_borrow_mut(|h| {
+                  *h = Some(Arc::new(move || {
+                     let (state, cv) = &*hook_gate;
+                     let mut counts = state.lock().unwrap();
+                     counts.0 += 1;
+                     cv.notify_all();
+                     let deadline = Duration::from_secs(20);
+                     let (counts, timeout) = cv
+                        .wait_timeout_while(counts, deadline, |c| c.0 + c.1 < THREADS)
+                        .unwrap();
+                     assert!(
+                        !timeout.timed_out(),
+                        "queries never all settled: {counts:?}"
+                     );
+                  }));
+               });
+               start.wait();
+               let reply = run(&store, &query);
+               if reply.starts_with("-ERR Too many cursors") {
+                  let (state, cv) = &*gate;
+                  state.lock().unwrap().1 += 1;
+                  cv.notify_all();
+               }
+               reply
+            })
+         })
+         .collect();
+      let replies: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+      let granted = replies.iter().filter(|r| r.starts_with("*2\r\n")).count();
+      let admitted = gate.0.lock().unwrap().0;
+      assert_eq!(
+         admitted, FREE,
+         "queries admitted to collect rows: {replies:?}"
+      );
+      assert_eq!(granted, FREE, "{replies:?}");
+      let refused = replies
+         .iter()
+         .filter(|r| r.starts_with("-ERR Too many cursors"))
+         .count();
+      assert_eq!(refused, THREADS - FREE, "{replies:?}");
+      assert!(run(&store, &query).starts_with("-ERR Too many cursors"));
    }
 }
