@@ -250,6 +250,9 @@ impl Store {
             for (_, key) in &loose[..drop_n] {
                write.remove(key);
             }
+            // Every worker keeps compiled copies and a source snapshot; a new epoch makes
+            // them drop those, so an evicted script is gone for all workers alike.
+            self.script_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
          }
          self.eval_scripts.store(loose.len().min(keep), Relaxed);
       }
