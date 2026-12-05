@@ -629,20 +629,15 @@ impl DbCacheManager {
          }
          let excess = total - max;
          let mut keys = Vec::with_capacity(excess);
+         // Detach as we go: the next oldest is then the next live key.
          while keys.len() < excess {
-            match tracker.insert_order.pop_front() {
-               Some(k) if tracker.contains_key(&k) => keys.push(k),
-               Some(_) => {}
-               None => break,
-            }
+            let Some(key) = tracker.oldest_key() else {
+               break;
+            };
+            let markers = tracker.detach_key(prefix, &key);
+            keys.push((key, markers));
          }
          keys
-            .into_iter()
-            .map(|key| {
-               let markers = tracker.detach_key(prefix, &key);
-               (key, markers)
-            })
-            .collect()
       };
 
       for (key, markers) in &evicted {
