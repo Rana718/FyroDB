@@ -666,19 +666,11 @@ impl ReplicationCoordinator {
          };
          // Pass 1 checks every record and the offset order without keeping any.
          let (mut ordered, mut last) = (true, 0u64);
-         let valid_end = read_journal_records(&mut file, |record| {
+         read_journal_records(&mut file, |record| {
             ordered &= record.offset >= last;
             last = record.offset;
          })?;
-         if !ordered {
-            // The journal is append-only, so this file was not written by us; sorting it
-            // would hold every record at once.
-            return Err(std::io::Error::new(
-               std::io::ErrorKind::InvalidData,
-               "replication journal offsets out of order",
-            ));
-         }
-         existing_file = Some((file, valid_end));
+         existing_file = Some((file, ordered));
       }
       let exists = std::path::Path::new(path).exists();
       let mut file = std::fs::OpenOptions::new()
@@ -704,14 +696,16 @@ impl ReplicationCoordinator {
             .append(record)
             .expect("restore assigns fresh offsets");
       };
-      if let Some((mut old, valid_end)) = existing_file {
-         // A crash can leave a torn record at the end; cut it off so the next append
-         // starts on a record boundary.
-         if file.metadata()?.len() > valid_end {
-            file.set_len(valid_end)?;
+      if let Some((mut old, ordered)) = existing_file {
+         if ordered {
+            // Pass 2 feeds the log directly, so the file is never held whole.
+            read_journal_records(&mut old, &mut restore)?;
+         } else {
+            let mut restored = Vec::new();
+            read_journal_records(&mut old, |record| restored.push(record))?;
+            restored.sort_by_key(|record| record.offset);
+            restored.into_iter().for_each(&mut restore);
          }
-         // Pass 2 feeds the log directly, so the file is never held whole.
-         read_journal_records(&mut old, &mut restore)?;
       }
       state.journal = Some(ReplicationJournal::new(file, identity));
       Ok(())
@@ -724,23 +718,22 @@ const JOURNAL_HEADER_LEN: u64 = 21;
 /// record the writer journals fits in (larger ones are written as placeholders).
 const JOURNAL_MAX_RECORD: usize = crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD;
 
-/// Decodes the journal records after the header, reading in 64 KiB chunks, and returns
-/// the file offset where the last complete record ends. A record cut short by a crash
-/// (a partial length or payload at the end of the file) ends the read there instead of
-/// failing. A declared size over the cap is rejected before anything is allocated for it.
+/// Decodes the journal records after the header, reading in 64 KiB chunks. A partial
+/// length prefix at the end of the file ends the read; a payload cut short fails with
+/// `UnexpectedEof`. A declared size over the cap is rejected before anything is
+/// allocated for it.
 fn read_journal_records(
    file: &mut std::fs::File,
    mut each: impl FnMut(MutationRecord),
-) -> std::io::Result<u64> {
+) -> std::io::Result<()> {
    std::io::Seek::seek(file, std::io::SeekFrom::Start(JOURNAL_HEADER_LEN))?;
    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
    let mut payload = Vec::new();
-   let mut end = JOURNAL_HEADER_LEN;
    loop {
       let mut length = [0u8; 4];
       match reader.read_exact(&mut length) {
          Ok(()) => {}
-         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(end),
+         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
          Err(error) => return Err(error),
       }
       let length = u32::from_le_bytes(length) as usize;
@@ -757,7 +750,10 @@ fn read_journal_records(
          .take(length as u64)
          .read_to_end(&mut payload)?;
       if payload.len() < length {
-         return Ok(end);
+         return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+         ));
       }
       each(decode_mutation(&payload).map_err(|_| {
          std::io::Error::new(
@@ -765,7 +761,6 @@ fn read_journal_records(
             "invalid replication journal record",
          )
       })?);
-      end += 4 + length as u64;
    }
 }
 
@@ -1057,7 +1052,7 @@ mod tests {
    }
 
    #[test]
-   fn journal_with_records_out_of_offset_order_is_rejected() {
+   fn journal_with_records_out_of_offset_order_still_restores_sorted() {
       let path =
          std::env::temp_dir().join(format!("fyrodb-journal-order-{}.log", std::process::id()));
       let path_str = path.to_str().unwrap().to_owned();
@@ -1074,49 +1069,57 @@ mod tests {
       journal.pending.clear();
       std::fs::write(&path, &bytes).unwrap();
       let restored = ReplicationCoordinator::new(8);
-      let error = restored.open_journal(&path_str, [4; 16]).unwrap_err();
-      assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-      assert_eq!(restored.next_offset(), 1, "nothing was restored");
+      restored.open_journal(&path_str, [4; 16]).unwrap();
+      let values: Vec<u8> = (1..=3)
+         .map(|i| restored.record_at(i).unwrap().unwrap().value[0])
+         .collect();
+      assert_eq!(values, [1, 2, 3]);
       let _ = std::fs::remove_file(&path);
    }
 
    #[test]
-   fn a_torn_length_prefix_is_cut_off_before_later_appends() {
+   fn a_torn_journal_tail_is_not_truncated_and_a_torn_payload_fails_open() {
       let path =
          std::env::temp_dir().join(format!("fyrodb-journal-torn-{}.log", std::process::id()));
       let path_str = path.to_str().unwrap().to_owned();
       let record = |tag: u8| MutationRecord::replace(Slot(1), vec![b'k', tag], vec![tag; 8], None);
-      for torn in [&[0x2au8][..], &[0x2a, 0, 0], b"\x2a\0\0\0\x01\x02"] {
+      // (bytes left behind by the crash, whether the journal still opens)
+      let cases: [(&[u8], bool); 4] = [
+         (&[0x2a], true),
+         (&[0x2a, 0, 0], true),
+         (b"\x2a\0\0\0\x01\x02", false),
+         (b"\x2a\0\0\0", false),
+      ];
+      for (torn, opens) in cases {
          let _ = std::fs::remove_file(&path);
          let first = ReplicationCoordinator::new(16);
          first.open_journal(&path_str, [6; 16]).unwrap();
          first.append(record(1)).unwrap();
          first.flush_journal();
          drop(first);
-         let intact = std::fs::metadata(&path).unwrap().len();
-         // The crash left part of the next record behind.
          let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap();
          file.write_all(torn).unwrap();
          drop(file);
+         let torn_len = std::fs::metadata(&path).unwrap().len();
 
          let second = ReplicationCoordinator::new(16);
-         second.open_journal(&path_str, [6; 16]).unwrap();
-         assert_eq!(second.next_offset(), 2, "the torn bytes are not a record");
-         assert_eq!(std::fs::metadata(&path).unwrap().len(), intact);
-         second.append(record(2)).unwrap();
-         second.flush_journal();
-         drop(second);
-
-         let third = ReplicationCoordinator::new(16);
-         third.open_journal(&path_str, [6; 16]).unwrap();
-         assert_eq!(third.next_offset(), 3);
-         for (offset, tag) in [(1, 1u8), (2, 2)] {
-            let restored = third.record_at(offset).unwrap().unwrap();
-            assert_eq!(restored.value, vec![tag; 8]);
+         let result = second.open_journal(&path_str, [6; 16]);
+         if opens {
+            result.unwrap();
+            assert_eq!(second.next_offset(), 2, "the torn bytes are not a record");
+         } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(error.to_string(), "failed to fill whole buffer");
          }
+         assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            torn_len,
+            "the torn tail is left in place"
+         );
       }
       let _ = std::fs::remove_file(&path);
    }
