@@ -704,7 +704,12 @@ impl ReplicationCoordinator {
             .append(record)
             .expect("restore assigns fresh offsets");
       };
-      if let Some((mut old, _valid_end)) = existing_file {
+      if let Some((mut old, valid_end)) = existing_file {
+         // A crash can leave a torn record at the end; cut it off so the next append
+         // starts on a record boundary.
+         if file.metadata()?.len() > valid_end {
+            file.set_len(valid_end)?;
+         }
          // Pass 2 feeds the log directly, so the file is never held whole.
          read_journal_records(&mut old, &mut restore)?;
       }
@@ -1072,6 +1077,47 @@ mod tests {
       let error = restored.open_journal(&path_str, [4; 16]).unwrap_err();
       assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
       assert_eq!(restored.next_offset(), 1, "nothing was restored");
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn a_torn_length_prefix_is_cut_off_before_later_appends() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-torn-{}.log", std::process::id()));
+      let path_str = path.to_str().unwrap().to_owned();
+      let record = |tag: u8| MutationRecord::replace(Slot(1), vec![b'k', tag], vec![tag; 8], None);
+      for torn in [&[0x2au8][..], &[0x2a, 0, 0], b"\x2a\0\0\0\x01\x02"] {
+         let _ = std::fs::remove_file(&path);
+         let first = ReplicationCoordinator::new(16);
+         first.open_journal(&path_str, [6; 16]).unwrap();
+         first.append(record(1)).unwrap();
+         first.flush_journal();
+         drop(first);
+         let intact = std::fs::metadata(&path).unwrap().len();
+         // The crash left part of the next record behind.
+         let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+         file.write_all(torn).unwrap();
+         drop(file);
+
+         let second = ReplicationCoordinator::new(16);
+         second.open_journal(&path_str, [6; 16]).unwrap();
+         assert_eq!(second.next_offset(), 2, "the torn bytes are not a record");
+         assert_eq!(std::fs::metadata(&path).unwrap().len(), intact);
+         second.append(record(2)).unwrap();
+         second.flush_journal();
+         drop(second);
+
+         let third = ReplicationCoordinator::new(16);
+         third.open_journal(&path_str, [6; 16]).unwrap();
+         assert_eq!(third.next_offset(), 3);
+         for (offset, tag) in [(1, 1u8), (2, 2)] {
+            let restored = third.record_at(offset).unwrap().unwrap();
+            assert_eq!(restored.value, vec![tag; 8]);
+         }
+      }
       let _ = std::fs::remove_file(&path);
    }
 

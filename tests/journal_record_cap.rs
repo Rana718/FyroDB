@@ -75,5 +75,10 @@ fn a_torn_record_declaring_a_big_size_allocates_only_what_is_present() {
    let (result, bytes) = open_measured(&path);
    result.unwrap();
    assert!(bytes < 1 << 20, "allocated {bytes} bytes for 100 present");
+   assert_eq!(
+      std::fs::metadata(&path).unwrap().len(),
+      21,
+      "torn tail cut off"
+   );
    let _ = std::fs::remove_file(&path);
 }
