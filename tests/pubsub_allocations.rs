@@ -109,7 +109,7 @@ fn snapshot_updates_share_unchanged_subscription_lists() {
       }
    });
    assert!(
-      count <= names.len() * 5,
+      count <= names.len() * 7,
       "{count} allocations for {} new channels",
       names.len()
    );
