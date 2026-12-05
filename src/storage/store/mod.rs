@@ -219,7 +219,15 @@ impl Store {
          }
       }
       let mut write = self.script_cache.write();
-      if write.contains_key(sha1) {
+      // An EVAL on another worker may have inserted this SHA after our read missed:
+      // reconcile the entry here so SCRIPT LOAD still pins it.
+      if let Some(entry) = write.get(sha1) {
+         entry.used.store(stamp, Relaxed);
+         if pin && !entry.pinned.swap(true, Relaxed) {
+            let _ = self
+               .eval_scripts
+               .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+         }
          return;
       }
       write.insert(
@@ -493,6 +501,52 @@ mod tests {
       store.flush_scripts();
       assert_eq!(store.script_cache.read().len(), 0);
       assert!(!store.script_exists(&loaded));
+   }
+
+   #[test]
+   fn script_load_pins_even_when_eval_inserts_the_same_sha_first() {
+      use std::sync::{Arc, Barrier};
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      let scripts: Vec<String> = (0..3_000).map(|n| format!("return 'race{n}'")).collect();
+      let barrier = Arc::new(Barrier::new(2));
+      let eval = {
+         let (store, barrier, scripts) = (store.clone(), barrier.clone(), scripts.clone());
+         std::thread::spawn(move || {
+            for body in &scripts {
+               barrier.wait();
+               let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
+               store.ensure_script_cached(&sha, body);
+            }
+         })
+      };
+      let load = {
+         let (store, barrier, scripts) = (store.clone(), barrier.clone(), scripts.clone());
+         std::thread::spawn(move || {
+            for body in &scripts {
+               barrier.wait();
+               store.load_script(body);
+            }
+         })
+      };
+      eval.join().unwrap();
+      load.join().unwrap();
+      for body in &scripts {
+         let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
+         let pinned = store
+            .script_cache
+            .read()
+            .get(sha.as_str())
+            .map(|e| e.pinned.load(Ordering::Relaxed));
+         assert_eq!(pinned, Some(true), "SCRIPT LOAD left {body:?} unpinned");
+      }
+      for n in 0..10_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+      }
+      for body in &scripts {
+         let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
+         assert!(store.script_exists(&sha), "loaded {body:?} was evicted");
+      }
    }
 
    #[test]
