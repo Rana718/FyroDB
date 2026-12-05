@@ -10,6 +10,8 @@ pub struct TableCounters {
    pub deletes: u64,
 }
 
+const ORDER_SLACK: usize = 1024;
+
 pub(super) struct TableTracker {
    tables: HashMap<String, HashSet<String, FixedState>, FixedState>,
    markers: HashMap<String, Vec<String>, FixedState>,
@@ -42,7 +44,23 @@ impl TableTracker {
       }
       if is_new {
          self.insert_order.push_back(key);
+         if self.insert_order.len() > 2 * self.markers.len() + ORDER_SLACK {
+            self.compact_order();
+         }
       }
+   }
+
+   // Drops invalidated keys and older duplicates; amortised O(1) per register.
+   fn compact_order(&mut self) {
+      let mut seen: HashSet<String, FixedState> =
+         HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
+      let mut kept = VecDeque::with_capacity(self.markers.len() + ORDER_SLACK);
+      for key in self.insert_order.drain(..).rev() {
+         if self.markers.contains_key(&key) && seen.insert(key.clone()) {
+            kept.push_front(key);
+         }
+      }
+      self.insert_order = kept;
    }
 
    pub(super) fn remove_markers(&mut self, key: &str) -> Vec<String> {
@@ -193,4 +211,47 @@ fn normalized_table_slice(name: &str) -> &str {
 
 fn normalize_table_name(name: &str) -> String {
    normalized_table_slice(name).to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn insert_order_stays_bounded_across_fill_and_invalidate() {
+      let mut tracker = TableTracker::default();
+      for round in 0..50_000u64 {
+         let key = format!("db:t:{}", round % 8);
+         let marker = format!("db:idx:t:{:016x}", round % 8);
+         tracker.register("t", key.clone(), marker);
+         tracker.remove_markers(&key);
+      }
+      assert_eq!(tracker.key_count(), 0);
+      assert!(
+         tracker.insert_order.len() <= 2048,
+         "insert_order leaked {} stale keys",
+         tracker.insert_order.len()
+      );
+   }
+
+   #[test]
+   fn insert_order_compaction_keeps_live_keys_in_order() {
+      let mut tracker = TableTracker::default();
+      for i in 0..10_000u64 {
+         let key = format!("db:t:{i}");
+         tracker.register("t", key.clone(), format!("db:idx:t:{i:016x}"));
+         if i % 100 != 0 {
+            tracker.remove_markers(&key);
+         }
+      }
+      let live: Vec<&String> = tracker
+         .insert_order
+         .iter()
+         .filter(|k| tracker.contains_key(k))
+         .collect();
+      assert_eq!(live.len(), 100);
+      assert_eq!(live[0], "db:t:0");
+      assert_eq!(live[99], "db:t:9900");
+      assert!(tracker.insert_order.len() <= 2048 + 100);
+   }
 }
