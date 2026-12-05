@@ -380,9 +380,15 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_store_err(out, "ERR syntax error");
    };
 
-   if plan.cursor.is_some() && !store.search_state().cursor_admit() {
-      return resp::write_store_err(out, "ERR Too many cursors allocated");
-   }
+   // The slot is held until the cursor is stored or this function returns by any path.
+   let reservation = if plan.cursor.is_some() {
+      match store.search_state().cursor_reserve() {
+         Some(r) => Some(r),
+         None => return resp::write_store_err(out, "ERR Too many cursors allocated"),
+      }
+   } else {
+      None
+   };
 
    let mut rows: Vec<Row> = Vec::new();
    let mut lists: ListMap = HashMap::new();
@@ -478,15 +484,12 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             .iter()
             .map(|r| vec![(String::new(), r.clone())])
             .collect();
-         let next = if rest.is_empty() {
-            0
-         } else if store
-            .search_state()
-            .cursor_put(id, rest, plan.cursor_max_idle_ms)
-         {
-            id
-         } else {
-            return resp::write_store_err(out, "ERR Too many cursors allocated");
+         let next = match reservation {
+            Some(slot) if !rest.is_empty() => {
+               slot.put(id, rest, plan.cursor_max_idle_ms);
+               id
+            }
+            _ => 0,
          };
          resp::write_array_header(out, 2);
          write_rendered(total, &page, out);
