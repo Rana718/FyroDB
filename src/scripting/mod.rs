@@ -248,6 +248,8 @@ thread_local! {
    static LOCAL_STORE_ID: Cell<u64> = const { Cell::new(0) };
    static LOCAL_SCRIPT_EPOCH: Cell<u64> = const { Cell::new(0) };
    /// SHA-1s of cached scripts that could run unboundedly.
+   /// Recency counters of the scripts compiled on this worker, bumped on every execution.
+   static RECENCY: std::cell::RefCell<foldhash::HashMap<Box<str>, Arc<std::sync::atomic::AtomicU64>>> = std::cell::RefCell::new(Default::default());
    static LOOPING: std::cell::RefCell<foldhash::HashSet<Box<str>>> = std::cell::RefCell::new(Default::default());
    static SCRATCH: std::cell::RefCell<ScratchBuffers> = std::cell::RefCell::new(ScratchBuffers::new());
 }
@@ -941,6 +943,7 @@ fn eval_internal(
             }
          });
          LOOPING.with_borrow_mut(|set| set.clear());
+         RECENCY.with_borrow_mut(|map| map.clear());
          CACHED_SCRIPTS.set(0);
          LOCAL_STORE_ID.set(store.store_id);
          LOCAL_SCRIPT_EPOCH.set(store_epoch);
@@ -949,6 +952,14 @@ fn eval_internal(
       // 2. Fast path: Fetch precompiled function directly from thread-local registry without cloning
       let cached_func: Option<LuaFunction> =
          SCRIPTS_TABLE.with_borrow(|opt| opt.as_ref().and_then(|t| t.raw_get(sha1).ok()));
+      // A compiled hit never reaches the source cache, so refresh its recency here.
+      if cached_func.is_some() {
+         RECENCY.with_borrow(|map| {
+            if let Some(used) = map.get(sha1) {
+               store.touch_script(used);
+            }
+         });
+      }
 
       // 3. Fallback: If not cached in thread-local VM, compile or retrieve from Store
       let func: LuaFunction = match cached_func {
@@ -982,6 +993,7 @@ fn eval_internal(
             if CACHED_SCRIPTS.get() >= MAX_CACHED_SCRIPTS {
                let _ = scripts_table.clear();
                LOOPING.with_borrow_mut(|set| set.clear());
+               RECENCY.with_borrow_mut(|map| map.clear());
                CACHED_SCRIPTS.set(0);
             }
             let compile = |src: &str| {
@@ -1003,6 +1015,10 @@ fn eval_internal(
             match compile_res {
                Ok(f) => {
                   let _ = scripts_table.raw_set(sha1, f.clone());
+                  if let Some(used) = store.script_recency(sha1) {
+                     store.touch_script(&used);
+                     RECENCY.with_borrow_mut(|map| map.insert(Box::from(sha1), used));
+                  }
                   CACHED_SCRIPTS.set(CACHED_SCRIPTS.get() + 1);
                   f
                }
