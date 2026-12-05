@@ -131,16 +131,39 @@ impl Cursor {
 #[derive(Default)]
 struct CursorTable {
    cursors: FxHashMap<u64, Cursor>,
+   /// Slots promised to queries that are still building their rows.
+   reserved: usize,
 }
 
 impl CursorTable {
-   fn put(&mut self, id: u64, rows: CursorRows, max_idle: std::time::Duration) -> bool {
-      if self.cursors.len() >= MAX_CURSORS && !self.cursors.contains_key(&id) {
+   fn full(&self) -> bool {
+      self.cursors.len().saturating_add(self.reserved) >= MAX_CURSORS
+   }
+
+   /// Promises one slot to the caller; false when live cursors plus promises fill the table.
+   fn reserve(&mut self) -> bool {
+      if self.full() {
          self.evict_idle();
-         if self.cursors.len() >= MAX_CURSORS {
+         if self.full() {
             return false;
          }
       }
+      self.reserved += 1;
+      true
+   }
+
+   fn put(&mut self, id: u64, rows: CursorRows, max_idle: std::time::Duration) -> bool {
+      if self.full() && !self.cursors.contains_key(&id) {
+         self.evict_idle();
+         if self.full() {
+            return false;
+         }
+      }
+      self.insert(id, rows, max_idle);
+      true
+   }
+
+   fn insert(&mut self, id: u64, rows: CursorRows, max_idle: std::time::Duration) {
       let last_access = std::time::Instant::now();
       self.cursors.insert(
          id,
@@ -150,7 +173,6 @@ impl CursorTable {
             max_idle,
          },
       );
-      true
    }
 
    /// Up to `count` rows and the cursor to continue with (0 when drained).
@@ -180,6 +202,30 @@ impl CursorTable {
    fn evict_idle(&mut self) {
       let now = std::time::Instant::now();
       self.cursors.retain(|_, c| !c.expired(now));
+   }
+}
+
+/// A cursor slot promised to one query; dropping it gives the slot back.
+pub struct CursorReservation<'a> {
+   state: &'a SearchState,
+}
+
+impl CursorReservation<'_> {
+   /// Spends the reservation on a cursor holding `rows`.
+   pub fn put(self, id: u64, rows: CursorRows, max_idle_ms: u64) {
+      let max_idle = std::time::Duration::from_millis(max_idle_ms);
+      let mut table = self.state.cursors.lock();
+      // The slot is converted in one critical section, so it is never visible as both.
+      table.reserved = table.reserved.saturating_sub(1);
+      table.insert(id, rows, max_idle);
+      std::mem::forget(self);
+   }
+}
+
+impl Drop for CursorReservation<'_> {
+   fn drop(&mut self) {
+      let mut table = self.state.cursors.lock();
+      table.reserved = table.reserved.saturating_sub(1);
    }
 }
 
@@ -341,15 +387,20 @@ impl SearchState {
       self.cursors.lock().put(id, rows, max_idle)
    }
 
-   /// Whether a new cursor can be kept: sweeps idle ones when full. Checked before a
-   /// query builds its rows, so a refused query costs nothing; `cursor_put` stays the
-   /// final guard against queries admitted at the same moment.
-   pub fn cursor_admit(&self) -> bool {
-      let mut cursors = self.cursors.lock();
-      if cursors.cursors.len() >= MAX_CURSORS {
-         cursors.evict_idle();
+   /// Reserves one cursor slot before a query builds its rows, sweeping idle cursors when
+   /// full. Live cursors plus outstanding reservations never exceed the cap, so concurrent
+   /// queries cannot all be admitted into the last slot. `None` means the table is full and
+   /// the query must not collect anything. The slot is released when the reservation is
+   /// dropped or turned into a cursor with `CursorReservation::put`.
+   pub fn cursor_reserve(&self) -> Option<CursorReservation<'_>> {
+      // Built only after the table lock is released and only when a slot was granted:
+      // dropping a reservation takes that lock and returns a slot.
+      let granted = self.cursors.lock().reserve();
+      if granted {
+         Some(CursorReservation { state: self })
+      } else {
+         None
       }
-      cursors.cursors.len() < MAX_CURSORS
    }
 
    /// Frees cursors whose idle time ran out, so an abandoned one does not wait for the next `put`.
@@ -418,6 +469,44 @@ mod tests {
       state.sweep_cursors();
       assert_eq!(state.cursor_count(), 0, "sweep frees without a later put");
       assert!(state.cursor_read(stale, 1).is_none());
+   }
+
+   #[test]
+   fn reservations_never_exceed_the_cap_and_are_released() {
+      let state = SearchState::new();
+      for _ in 0..MAX_CURSORS - 2 {
+         assert!(state.cursor_put(state.cursor_create(), one_row(), 60_000));
+      }
+      let barrier = std::sync::Barrier::new(8);
+      let held: Vec<_> = std::thread::scope(|scope| {
+         let handles: Vec<_> = (0..8)
+            .map(|_| {
+               scope.spawn(|| {
+                  barrier.wait();
+                  state.cursor_reserve()
+               })
+            })
+            .collect();
+         handles.into_iter().map(|h| h.join().unwrap()).collect()
+      });
+      assert_eq!(held.iter().flatten().count(), 2, "exactly the free slots");
+      assert!(state.cursor_reserve().is_none());
+      assert!(!state.cursor_put(state.cursor_create(), one_row(), 60_000));
+      let mut held = held.into_iter().flatten();
+      let (a, b) = (held.next().unwrap(), held.next().unwrap());
+      drop(a);
+      let again = state
+         .cursor_reserve()
+         .expect("a dropped reservation frees its slot");
+      assert!(state.cursor_reserve().is_none());
+      again.put(state.cursor_create(), one_row(), 60_000);
+      assert!(
+         state.cursor_reserve().is_none(),
+         "a stored cursor keeps its slot"
+      );
+      b.put(state.cursor_create(), one_row(), 60_000);
+      assert_eq!(state.cursor_count(), MAX_CURSORS);
+      assert_eq!(state.cursors.lock().reserved, 0);
    }
 
    fn numbered(n: usize) -> CursorRows {
