@@ -71,7 +71,60 @@ type Members = SmallVec<[Subscriber; 1]>;
 /// source lets anyone compute colliding names offline and degrade lookups to
 /// linear probing (hash flooding); `RandomState` seeds from the process's
 /// random seed instead.
-type Subscriptions = HashMap<Arc<str>, Members, RandomState>;
+type SubMap = HashMap<Arc<str>, Members, RandomState>;
+const SUB_SHARDS: usize = 64;
+
+/// A subscription map split into shared shards: a change clones one shard and
+/// the shard pointers, not every subscription on the worker.
+#[derive(Clone)]
+pub(crate) struct Subscriptions {
+   hasher: RandomState,
+   shards: [Arc<SubMap>; SUB_SHARDS],
+   len: usize,
+}
+impl Subscriptions {
+   fn new() -> Self {
+      let hasher = RandomState::default();
+      let empty = Arc::new(HashMap::with_hasher(hasher.clone()));
+      Self {
+         shards: std::array::from_fn(|_| Arc::clone(&empty)),
+         hasher,
+         len: 0,
+      }
+   }
+   fn shard_of(&self, name: &str) -> usize {
+      std::hash::BuildHasher::hash_one(&self.hasher, name) as usize % SUB_SHARDS
+   }
+   pub(crate) fn get(&self, name: &str) -> Option<&Members> {
+      self.shards[self.shard_of(name)].get(name)
+   }
+   fn is_empty(&self) -> bool {
+      self.len == 0
+   }
+   fn get_mut(&mut self, name: &str) -> Option<&mut Members> {
+      let shard = self.shard_of(name);
+      self.shards[shard].contains_key(name).then(|| {
+         Arc::make_mut(&mut self.shards[shard])
+            .get_mut(name)
+            .unwrap()
+      })
+   }
+   fn entry_or_default(&mut self, name: Arc<str>) -> &mut Members {
+      let shard = self.shard_of(&name);
+      let map = Arc::make_mut(&mut self.shards[shard]);
+      if !map.contains_key(&name) {
+         self.len += 1;
+      }
+      map.entry(name).or_default()
+   }
+   fn remove(&mut self, name: &str) {
+      let shard = self.shard_of(name);
+      if self.shards[shard].contains_key(name) {
+         Arc::make_mut(&mut self.shards[shard]).remove(name);
+         self.len -= 1;
+      }
+   }
+}
 #[derive(Clone)]
 pub(crate) struct LocalSubscriptions {
    pub channels: Subscriptions,
@@ -80,8 +133,8 @@ pub(crate) struct LocalSubscriptions {
 impl LocalSubscriptions {
    fn new() -> Self {
       Self {
-         channels: HashMap::with_hasher(RandomState::default()),
-         patterns: HashMap::with_hasher(RandomState::default()),
+         channels: Subscriptions::new(),
+         patterns: Subscriptions::new(),
       }
    }
 }
@@ -258,13 +311,13 @@ impl WorkerNotifier {
             });
          }
       } else {
-         subs.channels.insert(
-            Arc::from(channel),
-            smallvec::smallvec![Subscriber {
+         subs
+            .channels
+            .entry_or_default(Arc::from(channel))
+            .push(Subscriber {
                token,
-               generation: 0
-            }],
-         );
+               generation: 0,
+            });
       }
       self.local_subs.store(Some(Arc::new(subs)));
    }
@@ -288,7 +341,7 @@ impl WorkerNotifier {
       } else {
          &mut subs.channels
       };
-      let members = map.entry(name).or_default();
+      let members = map.entry_or_default(name);
       if let Some(member) = members.iter_mut().find(|member| member.token == token) {
          member.generation = generation;
       } else {
