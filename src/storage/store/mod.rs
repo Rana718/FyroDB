@@ -37,7 +37,8 @@ const MAX_EVAL_SCRIPTS: usize = 4096;
 /// A script source; `pinned` ones came from SCRIPT LOAD and are never evicted.
 pub(crate) struct CachedScript {
    src: Arc<str>,
-   used: AtomicU64,
+   /// Shared with each worker's compiled-function cache so a hit can refresh it lock-free.
+   used: Arc<AtomicU64>,
    pinned: std::sync::atomic::AtomicBool,
 }
 
@@ -246,7 +247,7 @@ impl Store {
          Arc::from(sha1),
          CachedScript {
             src: Arc::from(script),
-            used: AtomicU64::new(stamp),
+            used: Arc::new(AtomicU64::new(stamp)),
             pinned: std::sync::atomic::AtomicBool::new(pin),
          },
       );
@@ -267,6 +268,27 @@ impl Store {
             self.script_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
          }
          self.eval_scripts.store(loose.len().min(keep), Relaxed);
+      }
+   }
+
+   /// Recency handle of a cached script, kept by a worker beside its compiled copy.
+   pub fn script_recency(&self, sha1: &str) -> Option<Arc<AtomicU64>> {
+      let mut buf = [0u8; 40];
+      let norm = crate::scripting::normalize_sha1(sha1, &mut buf);
+      self
+         .script_cache
+         .read()
+         .get(norm)
+         .map(|e| Arc::clone(&e.used))
+   }
+
+   /// Marks a script as just executed: one relaxed load of the clock and, only when the
+   /// stamp is stale, one store to the script's own counter. No lock, no clock bump.
+   pub fn touch_script(&self, used: &AtomicU64) {
+      use std::sync::atomic::Ordering::Relaxed;
+      let now = self.script_clock.load(Relaxed);
+      if used.load(Relaxed) != now {
+         used.store(now, Relaxed);
       }
    }
 
@@ -516,6 +538,33 @@ mod tests {
       store.flush_scripts();
       assert_eq!(store.script_cache.read().len(), 0);
       assert!(!store.script_exists(&loaded));
+   }
+
+   #[test]
+   fn script_run_through_the_compiled_cache_survives_eviction_of_colder_ones() {
+      use std::sync::Arc;
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      let hot = "return 'hot'";
+      let hot_sha = crate::scripting::compute_sha1_hex(hot.as_bytes());
+      let mut out = Vec::new();
+      // The first EVAL compiles and caches the source; every later run is a compiled hit
+      // that never reaches the source cache, yet must count as use.
+      crate::scripting::eval_script(hot, &[], &[], &store, &mut out);
+      for n in 0..10_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+         out.clear();
+         assert!(crate::scripting::eval_sha(
+            &hot_sha,
+            &[],
+            &[],
+            &store,
+            &mut out
+         ));
+         assert_eq!(out, b"$3\r\nhot\r\n");
+      }
+      assert!(store.script_exists(&hot_sha), "a hot script was evicted");
+      assert!(store.script_cache.read().len() <= 4_097);
    }
 
    #[test]
