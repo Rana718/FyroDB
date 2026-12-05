@@ -380,6 +380,10 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_store_err(out, "ERR syntax error");
    };
 
+   if plan.cursor.is_some() && !store.search_state().cursor_admit() {
+      return resp::write_store_err(out, "ERR Too many cursors allocated");
+   }
+
    let mut rows: Vec<Row> = Vec::new();
    let mut lists: ListMap = HashMap::new();
    if let Some((keys, reducers)) = &plan.group {

@@ -341,6 +341,17 @@ impl SearchState {
       self.cursors.lock().put(id, rows, max_idle)
    }
 
+   /// Whether a new cursor can be kept: sweeps idle ones when full. Checked before a
+   /// query builds its rows, so a refused query costs nothing; `cursor_put` stays the
+   /// final guard against queries admitted at the same moment.
+   pub fn cursor_admit(&self) -> bool {
+      let mut cursors = self.cursors.lock();
+      if cursors.cursors.len() >= MAX_CURSORS {
+         cursors.evict_idle();
+      }
+      cursors.cursors.len() < MAX_CURSORS
+   }
+
    /// Frees cursors whose idle time ran out, so an abandoned one does not wait for the next `put`.
    pub fn sweep_cursors(&self) {
       let mut cursors = self.cursors.lock();
