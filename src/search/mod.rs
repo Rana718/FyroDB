@@ -116,7 +116,8 @@ const MAX_CURSORS: usize = 1024;
 pub const DEFAULT_CURSOR_IDLE_MS: u64 = 300_000;
 
 struct Cursor {
-   rows: CursorRows,
+   /// Unread rows; a page pops the front, so paging never moves the tail.
+   rows: std::collections::VecDeque<Vec<(String, Vec<u8>)>>,
    last_access: std::time::Instant,
    max_idle: std::time::Duration,
 }
@@ -144,7 +145,7 @@ impl CursorTable {
       self.cursors.insert(
          id,
          Cursor {
-            rows,
+            rows: rows.into(),
             last_access,
             max_idle,
          },
@@ -152,9 +153,28 @@ impl CursorTable {
       true
    }
 
-   fn take(&mut self, id: u64) -> Option<CursorRows> {
-      let cursor = self.cursors.remove(&id)?;
-      (!cursor.expired(std::time::Instant::now())).then_some(cursor.rows)
+   /// Up to `count` rows and the cursor to continue with (0 when drained).
+   fn read(&mut self, id: u64, count: usize) -> Option<(CursorRows, u64)> {
+      let cursor = self.cursors.get_mut(&id)?;
+      let now = std::time::Instant::now();
+      if cursor.expired(now) {
+         self.cursors.remove(&id);
+         return None;
+      }
+      let page: CursorRows = cursor.rows.drain(..count.min(cursor.rows.len())).collect();
+      if cursor.rows.is_empty() {
+         self.cursors.remove(&id);
+         return Some((page, 0));
+      }
+      cursor.last_access = now;
+      Some((page, id))
+   }
+
+   fn remove(&mut self, id: u64) -> bool {
+      self
+         .cursors
+         .remove(&id)
+         .is_some_and(|c| !c.expired(std::time::Instant::now()))
    }
 
    fn evict_idle(&mut self) {
@@ -335,17 +355,7 @@ impl SearchState {
    }
 
    pub fn cursor_read(&self, id: u64, count: usize) -> Option<(CursorRows, u64)> {
-      let mut cursors = self.cursors.lock();
-      let cursor = cursors.cursors.get(&id)?;
-      let max_idle = cursor.max_idle;
-      let mut rows = cursors.take(id)?;
-      if rows.len() <= count {
-         Some((rows, 0))
-      } else {
-         let tail = rows.split_off(count);
-         cursors.put(id, tail, max_idle);
-         Some((rows, id))
-      }
+      self.cursors.lock().read(id, count)
    }
 
    #[cfg(test)]
@@ -354,7 +364,7 @@ impl SearchState {
    }
 
    pub fn cursor_del(&self, id: u64) -> bool {
-      self.cursors.lock().take(id).is_some()
+      self.cursors.lock().remove(id)
    }
 }
 
@@ -397,6 +407,55 @@ mod tests {
       state.sweep_cursors();
       assert_eq!(state.cursor_count(), 0, "sweep frees without a later put");
       assert!(state.cursor_read(stale, 1).is_none());
+   }
+
+   fn numbered(n: usize) -> CursorRows {
+      (0..n)
+         .map(|i| vec![(String::new(), i.to_le_bytes().to_vec())])
+         .collect()
+   }
+
+   #[test]
+   fn paging_returns_every_row_once_in_order() {
+      let state = SearchState::new();
+      let id = state.cursor_create();
+      assert!(state.cursor_put(id, numbered(25), DEFAULT_CURSOR_IDLE_MS));
+      let mut seen = Vec::new();
+      let mut next = id;
+      let mut pages = 0;
+      while next != 0 {
+         let (page, after) = state.cursor_read(next, 10).unwrap();
+         assert!(page.len() <= 10);
+         seen.extend(
+            page
+               .into_iter()
+               .map(|r| usize::from_le_bytes(r[0].1[..].try_into().unwrap())),
+         );
+         next = after;
+         pages += 1;
+      }
+      assert_eq!((pages, seen), (3, (0..25).collect::<Vec<_>>()));
+      assert!(
+         state.cursor_read(id, 10).is_none(),
+         "an exhausted cursor is gone"
+      );
+   }
+
+   /// `cargo test --release --lib paging_cost -- --ignored --nocapture`
+   #[test]
+   #[ignore]
+   fn paging_cost() {
+      let state = SearchState::new();
+      let id = state.cursor_create();
+      assert!(state.cursor_put(id, numbered(200_000), DEFAULT_CURSOR_IDLE_MS));
+      let start = std::time::Instant::now();
+      let mut next = id;
+      let mut pages = 0;
+      while next != 0 {
+         next = state.cursor_read(next, 10).unwrap().1;
+         pages += 1;
+      }
+      println!("{pages} pages of 10: {:?}", start.elapsed());
    }
 
    #[test]
