@@ -4,8 +4,7 @@ use crate::storage::blocking::Waiter;
 use crate::utils::resp;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,28 +46,30 @@ pub trait BlockingOp: Send {
 
 thread_local! {
     /// Per-worker deadlines of blocked connections: (deadline, token, uid).
-    static TIMERS: RefCell<BinaryHeap<Reverse<(Instant, usize, u64)>>> =
-        const { RefCell::new(BinaryHeap::new()) };
+    static TIMERS: RefCell<BTreeSet<(Instant, usize, u64)>> =
+        const { RefCell::new(BTreeSet::new()) };
+}
+
+#[cfg(test)]
+fn pending_timers() -> usize {
+   TIMERS.with(|t| t.borrow().len())
 }
 
 /// Earliest pending deadline on this worker.
 pub fn next_deadline() -> Option<Instant> {
-   TIMERS.with(|t| t.borrow().peek().map(|Reverse((d, ..))| *d))
+   TIMERS.with(|t| t.borrow().first().map(|(d, ..)| *d))
 }
 
 /// Pop every deadline at or before `now` as (token, uid).
 pub fn take_expired(now: Instant, out: &mut Vec<(usize, u64)>) {
    TIMERS.with(|t| {
       let mut t = t.borrow_mut();
-      while let Some(Reverse((d, token, uid))) = t.peek().copied() {
+      while let Some((d, token, uid)) = t.first().copied() {
          if d > now {
             break;
          }
-         t.pop();
+         t.pop_first();
          out.push((token, uid));
-      }
-      if t.is_empty() && t.capacity() > 128 {
-         t.shrink_to(64);
       }
    });
 }
@@ -78,25 +79,19 @@ pub fn take_expired(now: Instant, out: &mut Vec<(usize, u64)>) {
 pub fn take_expired_into(out: &mut Vec<(usize, u64)>) {
    TIMERS.with(|t| {
       let mut t = t.borrow_mut();
-      let Some(Reverse((d, ..))) = t.peek() else {
-         if t.capacity() > 128 {
-            t.shrink_to(64);
-         }
+      let Some((d, ..)) = t.first() else {
          return;
       };
       let now = Instant::now();
       if *d > now {
          return;
       }
-      while let Some(Reverse((d, token, uid))) = t.peek().copied() {
+      while let Some((d, token, uid)) = t.first().copied() {
          if d > now {
             break;
          }
-         t.pop();
+         t.pop_first();
          out.push((token, uid));
-      }
-      if t.is_empty() && t.capacity() > 128 {
-         t.shrink_to(64);
       }
    });
 }
@@ -194,7 +189,7 @@ impl<'a> Conn<'a> {
       }
       let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
       if let Some(d) = deadline {
-         TIMERS.with(|t| t.borrow_mut().push(Reverse((d, self.token, self.uid))));
+         TIMERS.with(|t| t.borrow_mut().insert((d, self.token, self.uid)));
       }
       self.park = Some(Parked::Blocking(Box::new(Blocked {
          op,
@@ -261,6 +256,9 @@ impl<'a> Conn<'a> {
    /// Leave the blocking state and drop this connection's key waiters.
    pub(super) fn unblock(&mut self) {
       if let Some(Parked::Blocking(b)) = self.park.take() {
+         if let Some(d) = b.deadline {
+            TIMERS.with(|t| t.borrow_mut().remove(&(d, self.token, self.uid)));
+         }
          self.store.blocking.unregister(&b.keys, self.uid);
       }
    }
@@ -608,6 +606,71 @@ mod tests {
       assert!(parse_timeout("inf").is_err());
       for huge in ["1e16", "9223372036854775807", "1e19", "1e308"] {
          assert_eq!(parse_timeout(huge), Err("ERR timeout is out of range"));
+      }
+   }
+}
+
+#[cfg(test)]
+mod timer_tests {
+   use super::*;
+   use crate::pubsub::{PubSub, WorkerNotifier};
+   use crate::storage::store::Store;
+
+   fn parked_conn<'a>(
+      store: &'a Arc<Store>,
+      pubsub: &'a PubSub,
+      notifier: &'a Arc<WorkerNotifier>,
+      key: &str,
+   ) -> Conn<'a> {
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+      let (_peer, _) = listener.accept().unwrap();
+      client.set_nonblocking(true).unwrap();
+      let mut conn = Conn::new(
+         Stream::Tcp(mio::net::TcpStream::from_std(client)),
+         store,
+         pubsub,
+         1,
+         notifier,
+         None,
+         0,
+      );
+      let wire = format!(
+         "*3\r\n$5\r\nBLPOP\r\n${}\r\n{key}\r\n$4\r\n3600\r\n",
+         key.len()
+      );
+      conn.parser.filled = wire.len();
+      conn.parser.rbuf = wire.into_bytes();
+      assert!(conn.process_buffered());
+      assert!(conn.is_parked());
+      conn
+   }
+
+   fn notifier() -> (mio::Poll, Arc<WorkerNotifier>) {
+      let poll = mio::Poll::new().unwrap();
+      let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
+      (poll, WorkerNotifier::new(waker, 0))
+   }
+
+   #[test]
+   fn served_and_disconnected_clients_leave_no_timer() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let pubsub = PubSub::new();
+      let (_poll, notifier) = notifier();
+      let base = pending_timers();
+      for round in 0..50 {
+         let key = format!("q{round}");
+         let mut served = parked_conn(&store, &pubsub, &notifier, &key);
+         assert_eq!(pending_timers(), base + 1);
+         store.lpush(&key, &["v"]).unwrap();
+         let uid = served.uid;
+         assert!(served.on_completion(Completion::Retry { token: 1, uid }));
+         assert!(!served.is_parked());
+         assert_eq!(pending_timers(), base, "served client left its timer");
+         let gone = parked_conn(&store, &pubsub, &notifier, &format!("g{round}"));
+         assert_eq!(pending_timers(), base + 1);
+         drop(gone);
+         assert_eq!(pending_timers(), base, "disconnected client left its timer");
       }
    }
 }
