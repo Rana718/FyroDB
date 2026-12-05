@@ -14,6 +14,9 @@ impl Store {
          let _guard = self.command_guard(usize::MAX);
          self.sweep_hash_field_ttls(FIELD_SWEEP_BUDGET);
       }
+      if tick.is_multiple_of(10) {
+         self.search_state().sweep_cursors();
+      }
       if tick.is_multiple_of(10) && self.ai().has_semcache() {
          self.ai().sweep_semcache();
       }
