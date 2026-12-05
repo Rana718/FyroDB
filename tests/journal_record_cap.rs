@@ -68,17 +68,18 @@ fn a_record_declaring_a_huge_size_is_rejected_without_allocating_it() {
 }
 
 #[test]
-fn a_torn_record_declaring_a_big_size_allocates_only_what_is_present() {
+fn a_torn_record_declaring_a_big_size_fails_open_and_allocates_only_what_is_present() {
    let mut tail = (15u32 << 20).to_le_bytes().to_vec();
    tail.extend_from_slice(&[0; 100]);
    let path = journal_with_tail("torn", &tail);
    let (result, bytes) = open_measured(&path);
-   result.unwrap();
+   let error = result.unwrap_err();
+   assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
    assert!(bytes < 1 << 20, "allocated {bytes} bytes for 100 present");
    assert_eq!(
       std::fs::metadata(&path).unwrap().len(),
-      21,
-      "torn tail cut off"
+      21 + 4 + 100,
+      "torn tail left in place"
    );
    let _ = std::fs::remove_file(&path);
 }
