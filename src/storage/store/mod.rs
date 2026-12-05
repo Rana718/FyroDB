@@ -31,6 +31,16 @@ thread_local! {
       const { std::cell::RefCell::new(None) };
 }
 
+/// Scripts cached by EVAL (not SCRIPT LOAD) before the least recently used are dropped.
+const MAX_EVAL_SCRIPTS: usize = 4096;
+
+/// A script source; `pinned` ones came from SCRIPT LOAD and are never evicted.
+pub(crate) struct CachedScript {
+   src: Arc<str>,
+   used: AtomicU64,
+   pinned: std::sync::atomic::AtomicBool,
+}
+
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
@@ -55,7 +65,9 @@ pub struct Store {
    peer_manager: OnceLock<Arc<crate::cluster::PeerManager>>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
    pub(crate) store_id: u64,
-   pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, Arc<str>>>,
+   pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
+   script_clock: AtomicU64,
+   eval_scripts: AtomicUsize,
    pub(crate) script_epoch: std::sync::atomic::AtomicU64,
    isolation: isolation::Isolation,
    watches: Arc<watch::WatchRegistry>,
@@ -160,6 +172,8 @@ impl Store {
          dbcache_manager: OnceLock::new(),
          store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
          script_cache: Default::default(),
+         script_clock: AtomicU64::new(0),
+         eval_scripts: AtomicUsize::new(0),
          script_epoch: std::sync::atomic::AtomicU64::new(0),
          isolation: isolation::Isolation::new(workers),
          watches,
@@ -180,22 +194,57 @@ impl Store {
 
    pub fn load_script(&self, script: &str) -> String {
       let sha1 = crate::scripting::compute_sha1_hex(script.as_bytes());
-      self.ensure_script_cached(&sha1, script);
+      self.cache_script(&sha1, script, true);
       sha1
    }
 
+   /// Caches a script compiled by EVAL; the least recently used are dropped past the cap.
    pub fn ensure_script_cached(&self, sha1: &str, script: &str) {
+      self.cache_script(sha1, script, false);
+   }
+
+   fn cache_script(&self, sha1: &str, script: &str, pin: bool) {
+      use std::sync::atomic::Ordering::Relaxed;
+      let stamp = self.script_clock.fetch_add(1, Relaxed);
       {
          let read = self.script_cache.read();
-         if read.contains_key(sha1) {
+         if let Some(entry) = read.get(sha1) {
+            entry.used.store(stamp, Relaxed);
+            if pin && !entry.pinned.swap(true, Relaxed) {
+               let _ = self
+                  .eval_scripts
+                  .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+            }
             return;
          }
       }
-      self
-         .script_cache
-         .write()
-         .entry(Arc::from(sha1))
-         .or_insert_with(|| Arc::from(script));
+      let mut write = self.script_cache.write();
+      if write.contains_key(sha1) {
+         return;
+      }
+      write.insert(
+         Arc::from(sha1),
+         CachedScript {
+            src: Arc::from(script),
+            used: AtomicU64::new(stamp),
+            pinned: std::sync::atomic::AtomicBool::new(pin),
+         },
+      );
+      if !pin && self.eval_scripts.fetch_add(1, Relaxed) + 1 > MAX_EVAL_SCRIPTS {
+         let mut loose: Vec<(u64, Arc<str>)> = write
+            .iter()
+            .filter(|(_, e)| !e.pinned.load(Relaxed))
+            .map(|(k, e)| (e.used.load(Relaxed), Arc::clone(k)))
+            .collect();
+         let keep = MAX_EVAL_SCRIPTS / 4 * 3;
+         if let Some(drop_n) = loose.len().checked_sub(keep).filter(|n| *n > 0) {
+            loose.select_nth_unstable(drop_n - 1);
+            for (_, key) in &loose[..drop_n] {
+               write.remove(key);
+            }
+         }
+         self.eval_scripts.store(loose.len().min(keep), Relaxed);
+      }
    }
 
    pub fn with_script<R>(&self, sha1: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -216,7 +265,14 @@ impl Store {
          }
          let script = {
             let read = self.script_cache.read();
-            read.get(norm).map(Arc::clone)?
+            let entry = read.get(norm)?;
+            let stamp = self
+               .script_clock
+               .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            entry
+               .used
+               .store(stamp, std::sync::atomic::Ordering::Relaxed);
+            Arc::clone(&entry.src)
          };
          *slot = Some((self.store_id, epoch, norm.to_owned(), Arc::clone(&script)));
          Some((f.take().unwrap())(script.as_ref()))
@@ -227,7 +283,7 @@ impl Store {
       // Re-entrant (nested EVAL) or miss inside the snapshot path: the
       // shared map. `f` is only consumed when a script was actually found.
       let read = self.script_cache.read();
-      read.get(norm).map(|s| f.take().unwrap()(s.as_ref()))
+      read.get(norm).map(|e| f.take().unwrap()(e.src.as_ref()))
    }
 
    pub fn get_script(&self, sha1: &str) -> Option<String> {
@@ -249,7 +305,7 @@ impl Store {
          }
          let read = self.script_cache.read();
          let hit = read.contains_key(norm);
-         if hit && let Some(script) = read.get(norm).map(Arc::clone) {
+         if hit && let Some(script) = read.get(norm).map(|e| Arc::clone(&e.src)) {
             *slot = Some((self.store_id, epoch, norm.to_owned(), script));
          }
          hit
@@ -258,6 +314,9 @@ impl Store {
 
    pub fn flush_scripts(&self) {
       self.script_cache.write().clear();
+      self
+         .eval_scripts
+         .store(0, std::sync::atomic::Ordering::Relaxed);
       self
          .script_epoch
          .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -398,6 +457,43 @@ mod tests {
    use crate::storage::value::StoreValue;
    use std::sync::atomic::Ordering;
    use std::time::{Duration, Instant};
+
+   #[test]
+   fn eval_script_sources_are_capped() {
+      let store = Store::with_config(2, usize::MAX);
+      for n in 0..20_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+      }
+      let held = store.script_cache.read().len();
+      assert!(held <= 4_097, "script cache holds {held} sources");
+   }
+
+   #[test]
+   fn eval_cache_evicts_least_recent_keeps_loaded_and_flush_clears() {
+      let store = Store::with_config(2, usize::MAX);
+      let loaded = store.load_script("return 'kept'");
+      let hot = "return 'hot'";
+      let hot_sha = crate::scripting::compute_sha1_hex(hot.as_bytes());
+      for n in 0..10_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+         store.ensure_script_cached(&hot_sha, hot);
+      }
+      assert!(
+         store.script_exists(&loaded),
+         "SCRIPT LOAD entry was evicted"
+      );
+      assert!(
+         store.script_exists(&hot_sha),
+         "recently used entry was evicted"
+      );
+      assert!(store.script_cache.read().len() <= 4_097);
+      assert!(store.get_script(&loaded).is_some());
+      store.flush_scripts();
+      assert_eq!(store.script_cache.read().len(), 0);
+      assert!(!store.script_exists(&loaded));
+   }
 
    #[test]
    fn embedded_get_pipeline_preserves_replies_with_and_without_a_read_epoch() {
