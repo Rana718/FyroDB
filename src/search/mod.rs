@@ -110,39 +110,56 @@ pub struct SearchState {
    bg_apply_running: AtomicBool,
 }
 
+/// Most live cursors one server keeps; a full table refuses new ones.
+const MAX_CURSORS: usize = 1024;
+/// Idle lifetime of a cursor that does not pass MAXIDLE (ms).
+pub const DEFAULT_CURSOR_IDLE_MS: u64 = 300_000;
+
+struct Cursor {
+   rows: CursorRows,
+   last_access: std::time::Instant,
+   max_idle: std::time::Duration,
+}
+
+impl Cursor {
+   fn expired(&self, now: std::time::Instant) -> bool {
+      now.saturating_duration_since(self.last_access) >= self.max_idle
+   }
+}
+
 #[derive(Default)]
 struct CursorTable {
-   rows: FxHashMap<u64, CursorRows>,
-   last_access: FxHashMap<u64, std::time::Instant>,
+   cursors: FxHashMap<u64, Cursor>,
 }
 
 impl CursorTable {
-   fn put(&mut self, id: u64, rows: CursorRows) {
-      self.rows.insert(id, rows);
-      self.last_access.insert(id, std::time::Instant::now());
-      if self.rows.len() > 128 {
+   fn put(&mut self, id: u64, rows: CursorRows, max_idle: std::time::Duration) -> bool {
+      if self.cursors.len() >= MAX_CURSORS && !self.cursors.contains_key(&id) {
          self.evict_idle();
+         if self.cursors.len() >= MAX_CURSORS {
+            return false;
+         }
       }
+      let last_access = std::time::Instant::now();
+      self.cursors.insert(
+         id,
+         Cursor {
+            rows,
+            last_access,
+            max_idle,
+         },
+      );
+      true
    }
 
    fn take(&mut self, id: u64) -> Option<CursorRows> {
-      self.last_access.remove(&id);
-      self.rows.remove(&id)
+      let cursor = self.cursors.remove(&id)?;
+      (!cursor.expired(std::time::Instant::now())).then_some(cursor.rows)
    }
 
    fn evict_idle(&mut self) {
-      let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(300);
-      let idle: Vec<u64> = self
-         .last_access
-         .iter()
-         .filter(|(_, t)| **t < cutoff)
-         .map(|(id, _)| *id)
-         .collect();
-
-      for id in idle {
-         self.rows.remove(&id);
-         self.last_access.remove(&id);
-      }
+      let now = std::time::Instant::now();
+      self.cursors.retain(|_, c| !c.expired(now));
    }
 }
 
@@ -295,11 +312,21 @@ impl SearchState {
       self.cursor_seq.fetch_add(1, Ordering::Relaxed)
    }
 
-   pub fn cursor_put(&self, id: u64, rows: CursorRows) {
+   /// False when the table is full of live cursors and `rows` was not kept.
+   pub fn cursor_put(&self, id: u64, rows: CursorRows, max_idle_ms: u64) -> bool {
       if id == 0 {
-         return;
+         return true;
       }
-      self.cursors.lock().put(id, rows);
+      let max_idle = std::time::Duration::from_millis(max_idle_ms);
+      self.cursors.lock().put(id, rows, max_idle)
+   }
+
+   /// Frees cursors whose idle time ran out, so an abandoned one does not wait for the next `put`.
+   pub fn sweep_cursors(&self) {
+      let mut cursors = self.cursors.lock();
+      if !cursors.cursors.is_empty() {
+         cursors.evict_idle();
+      }
    }
 
    pub fn def_arc(&self, name: &str) -> Option<Arc<IndexDef>> {
@@ -309,14 +336,21 @@ impl SearchState {
 
    pub fn cursor_read(&self, id: u64, count: usize) -> Option<(CursorRows, u64)> {
       let mut cursors = self.cursors.lock();
+      let cursor = cursors.cursors.get(&id)?;
+      let max_idle = cursor.max_idle;
       let mut rows = cursors.take(id)?;
       if rows.len() <= count {
          Some((rows, 0))
       } else {
          let tail = rows.split_off(count);
-         cursors.put(id, tail);
+         cursors.put(id, tail, max_idle);
          Some((rows, id))
       }
+   }
+
+   #[cfg(test)]
+   fn cursor_count(&self) -> usize {
+      self.cursors.lock().cursors.len()
    }
 
    pub fn cursor_del(&self, id: u64) -> bool {
@@ -333,6 +367,51 @@ impl Store {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   fn one_row() -> CursorRows {
+      vec![vec![(String::new(), vec![0u8; 64])]; 2]
+   }
+
+   #[test]
+   fn full_table_refuses_new_cursors_and_idle_ones_are_swept() {
+      let state = SearchState::new();
+      for _ in 0..MAX_CURSORS {
+         let id = state.cursor_create();
+         assert!(state.cursor_put(id, one_row(), 1));
+      }
+      let live = state.cursor_create();
+      std::thread::sleep(std::time::Duration::from_millis(5));
+      assert!(
+         state.cursor_put(live, one_row(), 60_000),
+         "idle cursors make room"
+      );
+      assert_eq!(state.cursor_count(), 1);
+      for _ in 1..MAX_CURSORS {
+         assert!(state.cursor_put(state.cursor_create(), one_row(), 60_000));
+      }
+      assert!(!state.cursor_put(state.cursor_create(), one_row(), 60_000));
+      let stale = state.cursor_create();
+      state.cursors.lock().cursors.clear();
+      assert!(state.cursor_put(stale, one_row(), 1));
+      std::thread::sleep(std::time::Duration::from_millis(5));
+      state.sweep_cursors();
+      assert_eq!(state.cursor_count(), 0, "sweep frees without a later put");
+      assert!(state.cursor_read(stale, 1).is_none());
+   }
+
+   #[test]
+   fn cursor_table_is_capped() {
+      let state = SearchState::new();
+      for _ in 0..5_000 {
+         let id = state.cursor_create();
+         let _ = state.cursor_put(id, one_row(), DEFAULT_CURSOR_IDLE_MS);
+      }
+      assert!(
+         state.cursor_count() <= 1024,
+         "cursor table holds {} cursors",
+         state.cursor_count()
+      );
+   }
 
    #[test]
    fn parse_flat_vector_schema() {

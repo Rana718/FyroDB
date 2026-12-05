@@ -123,6 +123,7 @@ struct Plan {
    sort_max: Option<usize>,
    limit: Option<(usize, usize)>,
    cursor: Option<usize>,
+   cursor_max_idle_ms: u64,
 }
 
 fn parse_plan(args: &[&str]) -> Result<Plan, String> {
@@ -134,6 +135,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
       sort_max: None,
       limit: None,
       cursor: None,
+      cursor_max_idle_ms: crate::search::DEFAULT_CURSOR_IDLE_MS,
    };
    let count = |i: usize| -> Result<usize, String> {
       args
@@ -237,6 +239,13 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
          }
          "APPLY" | "FILTER" => {
             return Err(format!("{} is not supported", args[i].to_ascii_uppercase()));
+         }
+         "MAXIDLE" if plan.cursor.is_some() => {
+            plan.cursor_max_idle_ms = match count(i + 1)? as u64 {
+               0 => crate::search::DEFAULT_CURSOR_IDLE_MS,
+               ms => ms,
+            };
+            i += 2;
          }
          "MAXIDLE" | "DIALECT" | "TIMEOUT" => i += 2,
          "PARAMS" => i += 2 + span(i + 1)?,
@@ -467,9 +476,13 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             .collect();
          let next = if rest.is_empty() {
             0
-         } else {
-            store.search_state().cursor_put(id, rest);
+         } else if store
+            .search_state()
+            .cursor_put(id, rest, plan.cursor_max_idle_ms)
+         {
             id
+         } else {
+            return resp::write_store_err(out, "ERR Too many cursors allocated");
          };
          resp::write_array_header(out, 2);
          write_rendered(total, &page, out);
@@ -549,5 +562,21 @@ pub(super) fn ft_cursor(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          }
       }
       _ => resp::write_store_err(out, "ERR unknown cursor action"),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn maxidle_sets_the_cursor_lifetime() {
+      let plan = parse_plan(&["WITHCURSOR", "COUNT", "2", "MAXIDLE", "1500"]).unwrap();
+      assert_eq!((plan.cursor, plan.cursor_max_idle_ms), (Some(2), 1500));
+      let plan = parse_plan(&["WITHCURSOR"]).unwrap();
+      assert_eq!(
+         plan.cursor_max_idle_ms,
+         crate::search::DEFAULT_CURSOR_IDLE_MS
+      );
    }
 }
