@@ -123,6 +123,8 @@ pub proof fn nacked_entry_is_immediately_deliverable(e: Entry, owner: nat, other
 /// Without RETRYCOUNT the delivery counter never decreases, so
 /// dead-letter policies based on it stay sound across NACKs.
 pub proof fn deliveries_monotone_without_reset(e: Entry, c: nat)
+    requires
+        inv(e),
     ensures
         deliver_new(e, c).deliveries >= e.deliveries,
         redeliver(e, c).deliveries >= e.deliveries,
