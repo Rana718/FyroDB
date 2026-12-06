@@ -324,3 +324,59 @@ body {
 
 .page-outline .outline-transition::after { content: ""; position: absolute; top: 0; left: 0; width: .85rem; height: .85rem; border-top: 1px solid var(--border); transform: skewY(45deg); transform-origin: left top; pointer-events: none; }
 .page-outline .outline-level-4.outline-transition::after { left: .85rem; }
+
+/* Site navbar. Height stays 4rem: the docs sidebar sticks at top: 4rem. */
+.site-header { position: sticky; top: 0; z-index: 50; border-bottom: 1px solid color-mix(in srgb, var(--border) 85%, transparent); background: color-mix(in srgb, var(--bg) 86%, transparent); -webkit-backdrop-filter: saturate(1.4) blur(14px); backdrop-filter: saturate(1.4) blur(14px); }
+.site-nav { display: flex; align-items: center; gap: .75rem; height: 4rem; max-width: 1500px; margin-inline: auto; padding-inline: 1rem; }
+@media (min-width: 768px) { .site-nav { padding-inline: 1.5rem; } }
+@media (min-width: 1024px) { .site-nav { gap: 1rem; padding-inline: 2rem; } }
+.site-nav a:focus-visible, .site-nav button:focus-visible, .site-mobile-menu a:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.site-logo { display: inline-flex; flex: none; align-items: center; gap: .55rem; height: 2.5rem; padding-right: .25rem; border-radius: .5rem; color: var(--fg); font-size: 1.05rem; font-weight: 700; letter-spacing: -.02em; }
+.site-logo img { width: 30px; height: 30px; }
+.site-logo-accent { color: var(--primary); }
+
+.site-nav-divider { display: none; width: 1px; height: 1.5rem; background: var(--border); }
+.site-nav-links { display: none; align-items: center; gap: .25rem; min-width: 0; font-size: .875rem; }
+@media (min-width: 768px) { .site-nav-divider, .site-nav-links { display: flex; } }
+.site-nav-link { position: relative; display: inline-flex; align-items: center; gap: .45rem; height: 2.25rem; padding-inline: .7rem; border-radius: .5rem; color: var(--muted); font-weight: 500; white-space: nowrap; transition: background-color .15s, color .15s; }
+.site-nav-link svg { display: none; width: .9rem; height: .9rem; flex: none; }
+@media (min-width: 1024px) { .site-nav-link svg { display: block; } }
+.site-nav-link:hover { background: var(--card); color: var(--fg); }
+.site-nav-link[aria-current="page"] { color: var(--fg); font-weight: 600; }
+.site-nav-link[aria-current="page"] svg { color: var(--primary); }
+/* Active bar sits on the header's bottom border: (4rem - 2.25rem) / 2 below the link. */
+.site-nav-link[aria-current="page"]::after { content: ""; position: absolute; left: .7rem; right: .7rem; bottom: calc(-.875rem - 1px); height: 2px; border-radius: 2px; background: var(--primary); }
+
+.site-nav-actions { display: flex; align-items: center; gap: .25rem; margin-left: auto; }
+@media (min-width: 1024px) { .site-nav-actions { gap: .5rem; } }
+.site-icon-button { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-width: 2.25rem; height: 2.25rem; padding-inline: .5rem; border-radius: .5rem; color: var(--muted); transition: background-color .15s, color .15s; }
+.site-icon-button svg { width: 1.05rem; height: 1.05rem; flex: none; }
+.site-icon-button:hover { background: var(--card); color: var(--fg); }
+
+.site-search { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; min-width: 2.25rem; height: 2.25rem; padding-inline: .5rem; border: 1px solid transparent; border-radius: .5rem; color: var(--muted); font-size: .875rem; transition: border-color .15s, background-color .15s, color .15s; }
+.site-search svg { width: 1.05rem; height: 1.05rem; flex: none; }
+.site-search:hover { background: var(--card); color: var(--fg); }
+.site-search-label, .site-search kbd { display: none; }
+.site-search kbd { margin-left: auto; padding: .1rem .4rem; border: 1px solid var(--border); border-radius: .3rem; background: var(--bg); color: var(--muted); font: 500 .68rem var(--font-mono); }
+@media (min-width: 1024px) {
+   .site-search { justify-content: flex-start; width: 13.5rem; padding-inline: .75rem .4rem; border-color: var(--border); background: var(--card); }
+   .site-search svg { width: .9rem; height: .9rem; }
+   .site-search:hover { border-color: color-mix(in srgb, var(--primary) 50%, var(--border)); }
+   .site-search-label, .site-search kbd { display: inline; }
+}
+
+.site-github-label { display: none; font-size: .8rem; font-weight: 500; }
+.site-github .site-github-arrow { display: none; width: .8rem; height: .8rem; }
+@media (min-width: 1024px) { .site-github-label, .site-github .site-github-arrow { display: inline; } }
+
+.site-menu-button { margin-left: .15rem; }
+@media (min-width: 768px) { .site-menu-button { display: none; } }
+
+.site-mobile-menu { display: grid; gap: .25rem; padding: .5rem 1rem 1rem; border-top: 1px solid var(--border); background: var(--bg); }
+@media (min-width: 768px) { .site-mobile-menu { display: none; } }
+.site-mobile-link { display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; padding-inline: .8rem; border-radius: .5rem; color: var(--muted); font-size: .95rem; font-weight: 500; transition: background-color .15s, color .15s; }
+.site-mobile-link svg { width: 1rem; height: 1rem; flex: none; }
+.site-mobile-link:hover { background: var(--card); color: var(--fg); }
+.site-mobile-link[aria-current="page"] { background: color-mix(in srgb, var(--primary) 10%, transparent); color: var(--fg); font-weight: 600; box-shadow: inset 2px 0 0 var(--primary); }
+.site-mobile-link[aria-current="page"] svg { color: var(--primary); }

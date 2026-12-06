@@ -9,6 +9,7 @@ import {
    FiArrowUpRight,
    FiBarChart2,
    FiBook,
+   FiGift,
    FiMenu,
    FiMoon,
    FiSearch,
@@ -24,12 +25,14 @@ const navLinks = [
    { href: "/docs/getting-started",    label: "Get started", icon: FiZap       },
    { href: "/docs/commands-strings",   label: "Commands",    icon: FiBook      },
    { href: "/docs/benchmarks",         label: "Benchmarks",  icon: FiBarChart2 },
-   { href: latestRelease.href,         label: "What's New",  icon: FiZap       },
+   { href: latestRelease.href,         label: "What's New",  icon: FiGift      },
 ];
 
 function isLinkActive(href: string, pathname: string) {
    if (href === "/docs/commands-strings") return pathname.startsWith("/docs/commands");
-   return pathname === href || pathname.startsWith(href);
+   // Every changelog page counts as "What's New", not only the latest one.
+   if (href === latestRelease.href) return pathname.startsWith("/docs/changelog");
+   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
 export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords: SearchRecord[] }) {
@@ -37,7 +40,7 @@ export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords
    const searchButton = useRef<HTMLButtonElement>(null);
    const [activeResult, setActiveResult] = useState(0);
    const pathname = usePathname();
-   const { theme, setTheme } = useTheme();
+   const { resolvedTheme, setTheme } = useTheme();
    const [mounted, setMounted] = useState(false);
    const [searchOpen, setSearchOpen] = useState(false);
    const [menuOpen, setMenuOpen] = useState(false);
@@ -103,121 +106,95 @@ export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords
 
    return (
       <>
-         <header className="sticky top-0 z-50 border-b border-border/80 bg-bg/85 backdrop-blur-xl">
-            <nav className="mx-auto flex h-16 max-w-[1500px] items-center gap-4 px-5 lg:px-8">
-
-               {/* Logo */}
-               <Link href="/" className="flex items-center gap-2.5 font-semibold text-fg">
-                  <Image src="/logo.png" alt="FyroDB" width={34} height={34} className="object-contain" />
-                  <span>Fyro<span className="text-primary">DB</span></span>
+         <header className="site-header">
+            <nav className="site-nav" aria-label="Main">
+               <Link href="/" className="site-logo" aria-label="FyroDB home">
+                  <Image src="/logo.png" alt="" width={30} height={30} className="object-contain" priority />
+                  <span>Fyro<span className="site-logo-accent">DB</span></span>
                </Link>
 
-               {/* Desktop nav links */}
-               <div className="hidden items-center gap-1 text-sm md:flex">
+               <span className="site-nav-divider" aria-hidden="true" />
+
+               <div className="site-nav-links">
                   {navLinks.map(({ href, label, icon: Icon }) => {
                      const active = isLinkActive(href, pathname);
                      return (
-                        <Link
-                           key={href}
-                           href={href}
-                           className={[
-                              "flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors",
-                              active
-                                 ? "bg-card font-medium text-fg"
-                                 : "text-muted hover:bg-card hover:text-fg",
-                           ].join(" ")}
-                        >
-                           <Icon size={14} />
+                        <Link key={href} href={href} className="site-nav-link" aria-current={active ? "page" : undefined}>
+                           <Icon aria-hidden="true" />
                            {label}
                         </Link>
                      );
                   })}
                </div>
 
-               {/* Right side */}
-               <div className="ml-auto flex items-center gap-2">
-                  {/* Search — desktop */}
+               <div className="site-nav-actions">
                   <button
                      ref={searchButton}
+                     type="button"
                      onClick={() => setSearchOpen(true)}
-                     className="hidden h-9 items-center gap-2 rounded-lg border border-border bg-bg px-3 text-sm text-muted transition-colors hover:border-primary/50 hover:text-fg sm:flex"
+                     className="site-search"
                      aria-label="Search documentation"
                   >
-                     <FiSearch size={14} />
-                     <span>Search docs</span>
-                     <kbd className="ml-3 rounded border border-border px-1.5 py-0.5 text-[10px]">⌘ K</kbd>
+                     <FiSearch aria-hidden="true" />
+                     <span className="site-search-label">Search docs</span>
+                     <kbd>⌘ K</kbd>
                   </button>
 
-                  {/* Search icon — mobile */}
-                  <button
-                     onClick={() => setSearchOpen(true)}
-                     className="rounded-lg p-2 text-muted transition-colors hover:bg-card hover:text-fg sm:hidden"
-                     aria-label="Search documentation"
-                  >
-                     <FiSearch size={17} />
-                  </button>
-
-                  {/* GitHub */}
                   <a
                      href="https://github.com/Rana718/FyroDB"
                      target="_blank"
                      rel="noopener"
-                     className="flex h-9 items-center gap-1.5 rounded-lg px-2 text-muted transition-colors hover:bg-card hover:text-fg"
+                     className="site-icon-button site-github"
                      aria-label="FyroDB on GitHub"
                   >
-                     <FaGithub size={17} />
-                     <span className="hidden text-xs sm:inline">
-                        {stars ? `${stars} stars` : "GitHub"}
-                     </span>
-                     <FiArrowUpRight size={13} />
+                     <FaGithub aria-hidden="true" />
+                     <span className="site-github-label">{stars ? `${stars} stars` : "GitHub"}</span>
+                     <FiArrowUpRight aria-hidden="true" className="site-github-arrow" />
                   </a>
 
-                  {/* Theme toggle */}
-                  {mounted && (
+                  {mounted ? (
                      <button
-                        onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                        className="rounded-lg p-2 text-muted transition-colors hover:bg-card hover:text-fg"
-                        aria-label="Toggle theme"
+                        type="button"
+                        onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
+                        className="site-icon-button"
+                        aria-label={resolvedTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
                      >
-                        {theme === "dark" ? <FiSun size={17} /> : <FiMoon size={17} />}
+                        {resolvedTheme === "dark" ? <FiSun aria-hidden="true" /> : <FiMoon aria-hidden="true" />}
                      </button>
+                  ) : (
+                     <span className="site-icon-button" aria-hidden="true" />
                   )}
 
-                  {/* Hamburger — mobile only */}
                   <button
+                     type="button"
                      onClick={() => setMenuOpen((o) => !o)}
-                     className="rounded-lg p-2 text-muted transition-colors hover:bg-card hover:text-fg md:hidden"
+                     className="site-icon-button site-menu-button"
                      aria-label={menuOpen ? "Close menu" : "Open menu"}
+                     aria-expanded={menuOpen}
+                     aria-controls="site-mobile-menu"
                   >
-                     {menuOpen ? <FiX size={20} /> : <FiMenu size={20} />}
+                     {menuOpen ? <FiX aria-hidden="true" /> : <FiMenu aria-hidden="true" />}
                   </button>
                </div>
             </nav>
 
-            {/* Mobile dropdown menu */}
             {menuOpen && (
-               <div className="border-t border-border bg-bg/95 px-5 pb-4 pt-2 md:hidden">
-                  <div className="flex flex-col gap-1">
-                     {navLinks.map(({ href, label, icon: Icon }) => {
-                        const active = isLinkActive(href, pathname);
-                        return (
-                           <Link
-                              key={href}
-                              href={href}
-                              onClick={() => setMenuOpen(false)}
-                              className={[
-                                 "flex items-center gap-3 rounded-lg px-3 py-3 text-sm transition-colors",
-                                 active
-                                    ? "bg-card font-medium text-fg"
-                                    : "text-muted hover:bg-card hover:text-fg",
-                              ].join(" ")}
-                           >
-                              <Icon size={16} />
-                              {label}
-                           </Link>
-                        );
-                     })}
-                  </div>
+               <div id="site-mobile-menu" className="site-mobile-menu">
+                  {navLinks.map(({ href, label, icon: Icon }) => {
+                     const active = isLinkActive(href, pathname);
+                     return (
+                        <Link
+                           key={href}
+                           href={href}
+                           onClick={() => setMenuOpen(false)}
+                           className="site-mobile-link"
+                           aria-current={active ? "page" : undefined}
+                        >
+                           <Icon aria-hidden="true" />
+                           {label}
+                        </Link>
+                     );
+                  })}
                </div>
             )}
          </header>
