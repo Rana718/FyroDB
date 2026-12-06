@@ -1,8 +1,5 @@
 //! `XNACK key group consumer id [id ...] [RETRYCOUNT count]`
-//!
-//! Negative acknowledgement: releases entries the consumer owns so the next
-//! `XREADGROUP ... >` (by any consumer) receives them immediately, before
-//! new entries. Replies with the number of entries released.
+//! Releases owned PEL entries so `XREADGROUP ... >` redelivers them first.
 
 use super::args;
 use crate::storage::store::Store;

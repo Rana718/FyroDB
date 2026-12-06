@@ -1,14 +1,5 @@
-//! One table for every extension command (Redis 7.4/8 parity, vector sets,
-//! probabilistic structures, `AI.*`). Each entry carries its handler and
-//! the metadata the server needs elsewhere, so adding a command is one
-//! line here instead of edits across dispatch, cluster routing, replica
-//! write protection and replication capture:
-//!
-//! - `keys` — which arguments are keys (cluster slot routing, `CROSSSLOT`)
-//! - `write` — rejected on replicas / under memory pressure
-//! - `capture` — the dispatcher records the key(s) for replication; off for
-//!   commands that touch derived keys and record those themselves
-//! - `atomic` — runs under the exclusive command guard (multi-key steps)
+//! Single registry for extension commands driving dispatch, cluster routing,
+//! replica write protection, replication capture, and exclusive guards.
 
 use super::{ai, batch, counter, hash_ttl, probabilistic as prob, vset, xnack};
 use crate::storage::store::Store;
@@ -41,7 +32,6 @@ pub struct Spec {
 
 #[derive(Clone, Copy)]
 enum Kind {
-   /// Read-only.
    R,
    /// Write; the dispatcher captures the key arguments.
    W,
