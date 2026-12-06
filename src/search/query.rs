@@ -1,4 +1,4 @@
-use super::{DistanceMetric, FieldType, IndexDef};
+use super::{FieldType, IndexDef};
 
 /// Upper bounds for user-supplied KNN parameters preventing excessive
 /// heap allocations on query paths.
@@ -734,12 +734,6 @@ fn text_cond(field: Option<String>, term: &str) -> Cond {
 
 pub fn numeric_match(range: &NumericRange, v: f64) -> bool {
    range.matches(v)
-}
-
-pub fn metric_for(def: &IndexDef, field: &str) -> Option<DistanceMetric> {
-   def.field(field)
-      .and_then(|f| f.vector.as_ref())
-      .map(|v| v.metric)
 }
 
 #[cfg(test)]

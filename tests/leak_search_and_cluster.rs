@@ -195,7 +195,3 @@ fn replica_mutation_churn_leaks_nothing() {
       }
    });
 }
-
-// Keep `common` referenced even if only one test path uses it directly.
-#[allow(unused_imports)]
-use common as _common;

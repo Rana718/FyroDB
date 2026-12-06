@@ -492,10 +492,6 @@ impl Store {
          })
          .unwrap_or_default()
    }
-
-   pub fn map_shard_layout_matches(&self, capacities: &[usize]) -> bool {
-      self.data.shard_layout_matches(capacities)
-   }
 }
 
 #[cfg(test)]

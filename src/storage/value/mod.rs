@@ -193,10 +193,6 @@ impl FyroDB {
       *self = Self::Json(val.to_resp_string().into_boxed_str());
    }
 
-   pub fn set_json_str(&mut self, s: String) {
-      *self = Self::Json(s.into_boxed_str());
-   }
-
    pub fn as_stream(&self) -> Option<&crate::storage::stream::StreamData> {
       match self {
          Self::Stream(s) => Some(s),
@@ -208,20 +204,6 @@ impl FyroDB {
       match self {
          Self::Stream(s) => Some(s),
          _ => None,
-      }
-   }
-
-   pub fn mem_size(&self) -> usize {
-      match self {
-         Self::String(s) => s.len(),
-         Self::Hash(h) => h.iter().map(|(k, v)| k.len() + v.len()).sum(),
-         Self::List(l) => l.memory_bytes(),
-         Self::Set(s) => s.iter().map(|m| m.len() + 24).sum(),
-         Self::ZSet(z) => z.iter().map(|e| e.member.len() + 32).sum(),
-         Self::Json(j) => j.len() + 16,
-         Self::Stream(s) => s.memory_bytes(),
-         Self::VectorSet(v) => v.memory_bytes(),
-         Self::Sketch(s) => s.memory_bytes(),
       }
    }
 }

@@ -29,7 +29,6 @@ pub struct Isolation {
 enum Held<'a> {
    Nested,
    Shared(&'a RawRwLock, Option<GuardNoSend>),
-   AtomicShared(&'a Isolation),
    Exclusive {
       isolation: &'a Isolation,
       _guard: MutexGuard<'a, ()>,
@@ -80,13 +79,6 @@ impl Isolation {
                   _guard: writer,
                }
             }
-            IsolationMode::AtomicShared => {
-               for slot in &self.slots {
-                  slot.lock_shared();
-               }
-               CURRENT.set((self, false));
-               Held::AtomicShared(self)
-            }
             IsolationMode::Shared => {
                // Auxiliary threads (and out-of-range indexes) use the reserved
                // stripes after the worker slots, never a worker's line.
@@ -112,7 +104,6 @@ impl Isolation {
 
 pub enum IsolationMode {
    Shared,
-   AtomicShared,
    Exclusive,
 }
 
@@ -125,11 +116,6 @@ impl Drop for CommandGuard<'_> {
          Held::Shared(slot, guard) => {
             if let Some(g) = guard.take() {
                unsafe { slot.unlock_shared(g) };
-            }
-         }
-         Held::AtomicShared(isolation) => {
-            for slot in isolation.slots.iter().rev() {
-               unsafe { slot.unlock_shared(GuardNoSend::new()) };
             }
          }
          Held::Exclusive { isolation, .. } => {
@@ -163,12 +149,6 @@ impl super::Store {
 
    pub fn atomic_command_guard(&self) -> CommandGuard<'_> {
       self.isolation.enter(usize::MAX, IsolationMode::Exclusive)
-   }
-
-   pub fn atomic_shared_command_guard(&self) -> CommandGuard<'_> {
-      self
-         .isolation
-         .enter(usize::MAX, IsolationMode::AtomicShared)
    }
 }
 

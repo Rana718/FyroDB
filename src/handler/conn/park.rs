@@ -58,20 +58,6 @@ pub fn next_deadline() -> Option<Instant> {
    TIMERS.with(|t| t.borrow().first().map(|(d, ..)| *d))
 }
 
-/// Pop every deadline at or before `now` as (token, uid).
-pub fn take_expired(now: Instant, out: &mut Vec<(usize, u64)>) {
-   TIMERS.with(|t| {
-      let mut t = t.borrow_mut();
-      while let Some((d, token, uid)) = t.first().copied() {
-         if d > now {
-            break;
-         }
-         t.pop_first();
-         out.push((token, uid));
-      }
-   });
-}
-
 /// Pop every expired deadline into `out`. Fast check avoids clock_gettime when
 /// no timers exist or earliest has not fired.
 pub fn take_expired_into(out: &mut Vec<(usize, u64)>) {

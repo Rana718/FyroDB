@@ -1,8 +1,6 @@
 //! dhat + CRC corruption + datatype chaos audit (run standalone with dhat or ASAN/LSAN).
 //! `cargo test --test hard_memory_audit` (report-only findings).
 
-#![allow(dead_code)]
-
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 

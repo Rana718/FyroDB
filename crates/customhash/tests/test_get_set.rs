@@ -95,10 +95,6 @@ impl MemoryInfo {
    pub fn rss_mb(&self) -> f64 {
       self.rss_bytes as f64 / (1024.0 * 1024.0)
    }
-
-   pub fn rss_anon_mb(&self) -> f64 {
-      self.rss_anon_bytes as f64 / (1024.0 * 1024.0)
-   }
 }
 
 fn parse_kb(s: &str) -> Option<usize> {

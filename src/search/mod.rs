@@ -353,12 +353,6 @@ impl SearchState {
       Ok(())
    }
 
-   pub fn with_def<R>(&self, name: &str, f: impl FnOnce(&IndexDef) -> R) -> Option<R> {
-      let reg = self.registry.lock();
-      reg.resolve(name)
-         .and_then(|i| reg.defs[i].as_ref().map(|d| f(d)))
-   }
-
    pub fn exists(&self, name: &str) -> bool {
       let reg = self.registry.lock();
       reg.resolve(name).is_some()
