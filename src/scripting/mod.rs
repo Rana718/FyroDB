@@ -334,7 +334,7 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    )?;
    lua.globals().set("cjson", cjson)?;
 
-   // Setup bit table for bitwise ops compatibility with Redis 5.1/5.2 scripts
+   // Redis Lua 5.1/5.2 bit library compatibility.
    let bit = lua.create_table()?;
    bit.set(
       "band",
@@ -403,7 +403,6 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       }
    }
 
-   // Ultra-fast path: 2 string arguments (covers GET key, INCR key, DEL key, etc.)
    if args_len == 2
       && let (Some(LuaValue::String(s0)), Some(LuaValue::String(s1))) = (args.front(), args.get(1))
    {
@@ -430,7 +429,6 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       });
    }
 
-   // Ultra-fast path: 3 string arguments (covers SET key val, HGET key field, etc.)
    if args_len == 3
       && let (Some(LuaValue::String(s0)), Some(LuaValue::String(s1)), Some(LuaValue::String(s2))) =
          (args.front(), args.get(1), args.get(2))
@@ -460,8 +458,6 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       });
    }
 
-   // Fast path: For up to STACK_ARGS_CAP arguments (covers 99.9% of Redis commands),
-   // format and dispatch entirely on stack arrays without any heap allocation.
    if args_len <= STACK_ARGS_CAP {
       let mut stack_parts: [&str; STACK_ARGS_CAP] = [""; STACK_ARGS_CAP];
       let mut num_bufs = [[0u8; 32]; STACK_ARGS_CAP];
@@ -522,7 +518,6 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
          parse_resp(lua, &mut slice, is_pcall)
       })
    } else {
-      // Fallback path for large commands with > STACK_ARGS_CAP arguments
       let mut borrowed_strs = Vec::with_capacity(args_len);
 
       SCRATCH.with_borrow_mut(|scratch| {
@@ -598,7 +593,6 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
 fn read_crlf_line<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
    let bytes = *input;
    let len = bytes.len();
-   // Fast path for short headers/lines (e.g., "1\r\n", "OK\r\n", "42\r\n")
    if len >= 3 && bytes[1] == b'\r' && bytes[2] == b'\n' {
       let line = &bytes[..1];
       *input = &bytes[3..];
@@ -701,7 +695,6 @@ pub fn parse_resp(lua: &Lua, input: &mut &[u8], is_pcall: bool) -> LuaResult<Lua
       }
       b'$' => {
          let bytes = *input;
-         // Fast path 1: Null bulk string "$-1\r\n"
          if bytes.len() >= 4
             && bytes[0] == b'-'
             && bytes[1] == b'1'
@@ -711,7 +704,6 @@ pub fn parse_resp(lua: &Lua, input: &mut &[u8], is_pcall: bool) -> LuaResult<Lua
             *input = &bytes[4..];
             return Ok(LuaValue::Boolean(false));
          }
-         // Fast path 2: Short bulk string with single-digit length "$<len>\r\n<data>\r\n"
          if bytes.len() >= 3 && bytes[0].is_ascii_digit() && bytes[1] == b'\r' && bytes[2] == b'\n'
          {
             let len = (bytes[0] - b'0') as usize;
@@ -736,7 +728,7 @@ pub fn parse_resp(lua: &Lua, input: &mut &[u8], is_pcall: bool) -> LuaResult<Lua
                ));
             }
             let data = &input[..len];
-            *input = &input[len + 2..]; // skip data and \r\n
+            *input = &input[len + 2..];
             Ok(LuaValue::String(lua.create_string(data)?))
          }
       }
@@ -804,7 +796,6 @@ pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
       LuaValue::Table(t) => {
          let len = t.raw_len();
          if len == 0 {
-            // Check for error reply table: { err = "..." }
             if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("err") {
                let msg = s.to_str();
                let msg_ref = msg.as_deref().unwrap_or("ERR unknown");
@@ -822,7 +813,6 @@ pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
                }
                return;
             }
-            // Check for status reply table: { ok = "..." }
             if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("ok") {
                if let Ok(msg) = s.to_str() {
                   resp::write_simple(out, &msg);
@@ -949,7 +939,6 @@ fn eval_internal(
          LOCAL_SCRIPT_EPOCH.set(store_epoch);
       }
 
-      // 2. Fast path: Fetch precompiled function directly from thread-local registry without cloning
       let cached_func: Option<LuaFunction> =
          SCRIPTS_TABLE.with_borrow(|opt| opt.as_ref().and_then(|t| t.raw_get(sha1).ok()));
       // A compiled hit never reaches the source cache, so refresh its recency here.
@@ -961,7 +950,6 @@ fn eval_internal(
          });
       }
 
-      // 3. Fallback: If not cached in thread-local VM, compile or retrieve from Store
       let func: LuaFunction = match cached_func {
          Some(f) => f,
          None => {
@@ -1036,7 +1024,6 @@ fn eval_internal(
       CURRENT_STORE.set(store as *const Arc<Store>);
       let _guard = ScopeGuard;
 
-      // Populate KEYS table in-place without table cloning or allocations
       let keys_len = keys.len();
       let last_klen = LAST_KEYS_LEN.get();
       if keys_len > 0 || last_klen > 0 {
@@ -1053,7 +1040,6 @@ fn eval_internal(
          LAST_KEYS_LEN.set(keys_len);
       }
 
-      // Populate ARGV table in-place without table cloning or allocations
       let argv_len = argv.len();
       let last_alen = LAST_ARGV_LEN.get();
       if argv_len > 0 || last_alen > 0 {
