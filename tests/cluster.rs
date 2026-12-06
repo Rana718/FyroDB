@@ -299,8 +299,16 @@ fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    let probe = TcpListener::bind("127.0.0.2:0").unwrap();
    let shared_bus_port = probe.local_addr().unwrap().port();
    drop(probe);
-   let local_client_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-   let remote_client_port = TcpListener::bind("127.0.0.2:0").unwrap().local_addr().unwrap().port();
+   let local_client_port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
+   let remote_client_port = TcpListener::bind("127.0.0.2:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
 
    let mut remote_cfg = config();
    remote_cfg.local_id = "remote-peer".into();
@@ -424,7 +432,11 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    let probe = TcpListener::bind("0.0.0.0:0").unwrap();
    let bus_port = probe.local_addr().unwrap().port();
    drop(probe);
-   let client_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+   let client_port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
 
    let mut local_cfg = config();
    local_cfg.local_id = "wild-node".into();
@@ -478,7 +490,11 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    let mut out = Vec::new();
    for ip in local_ips {
       out.clear();
-      cluster_cmd(&["CLUSTER", "MEET", &ip, &cport_s, &bus_port_s], &local_store, &mut out);
+      cluster_cmd(
+         &["CLUSTER", "MEET", &ip, &cport_s, &bus_port_s],
+         &local_store,
+         &mut out,
+      );
       assert_eq!(out, b"+OK\r\n");
       assert_eq!(
          local_store.cluster_topology().nodes.len(),

@@ -449,7 +449,11 @@ impl<V> TaggedSlot<V> {
       let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
       let limit = max_probes.min(mask + 1);
       for j in 0..limit {
-         let word = unsafe { (*slots.add((base_idx + j) & mask)).0.load(Ordering::Relaxed) } as usize;
+         let word = unsafe {
+            (*slots.add((base_idx + j) & mask))
+               .0
+               .load(Ordering::Relaxed)
+         } as usize;
          if (word >> TAG_SHIFT) as u16 == expected_hi {
             std::sync::atomic::fence(Ordering::Acquire);
             return (word & PTR_MASK) as *mut Entry<V>;

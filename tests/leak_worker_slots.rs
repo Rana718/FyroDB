@@ -49,7 +49,9 @@ fn spawn_server() -> Server {
 fn set_and_check(port: u16, key: &str, val: &str) {
    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
    client.set_nodelay(true).unwrap();
-   client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+   client
+      .set_read_timeout(Some(Duration::from_secs(5)))
+      .unwrap();
    let mut r = BufReader::new(client.try_clone().unwrap());
    let cmd = format!(
       "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n{}\r\n",

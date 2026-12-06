@@ -1321,7 +1321,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       epoch: &WriteEpochGuard<'_>,
       pin: &ebr::Guard,
    ) -> bool {
-      unsafe { self.insert_slot_fast_located_pinned_bytes_with(hash, idx, key, || value, epoch, pin) }
+      unsafe {
+         self.insert_slot_fast_located_pinned_bytes_with(hash, idx, key, || value, epoch, pin)
+      }
    }
 
    /// # Safety

@@ -10,15 +10,17 @@ mod leak_common;
 
 mod common;
 
-use leak_common::{assert_no_leak, drain, guard, used};
 use fyro_db::storage::value::SmallStr;
+use leak_common::{assert_no_leak, drain, guard, used};
 
 const TOLERANCE: usize = 4096; // 4 KiB slack for allocator/counter noise
 
 /// Build a SmallStr of exactly `n` bytes, alternating inline (<=23) and
 /// heap (>23) representations.
 fn make_str(n: usize, seed: u8) -> SmallStr {
-   let s: Vec<u8> = (0..n).map(|i| (seed as usize).wrapping_add(i) as u8 | 1).collect();
+   let s: Vec<u8> = (0..n)
+      .map(|i| (seed as usize).wrapping_add(i) as u8 | 1)
+      .collect();
    // ASCII-only so `as_str` stays valid everywhere.
    let s: Vec<u8> = s.iter().map(|b| 33 + (b % 90)).collect();
    SmallStr::from_slice(&s)

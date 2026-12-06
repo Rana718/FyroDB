@@ -43,9 +43,24 @@ fn initial_topology() -> Topology {
    Topology::new(
       1,
       vec![
-         node("p1", NodeRole::Primary, vec![SlotRange::new(Slot(0), Slot(5460)).unwrap()], None),
-         node("p2", NodeRole::Primary, vec![SlotRange::new(Slot(5461), Slot(10922)).unwrap()], None),
-         node("p3", NodeRole::Primary, vec![SlotRange::new(Slot(10923), Slot(16383)).unwrap()], None),
+         node(
+            "p1",
+            NodeRole::Primary,
+            vec![SlotRange::new(Slot(0), Slot(5460)).unwrap()],
+            None,
+         ),
+         node(
+            "p2",
+            NodeRole::Primary,
+            vec![SlotRange::new(Slot(5461), Slot(10922)).unwrap()],
+            None,
+         ),
+         node(
+            "p3",
+            NodeRole::Primary,
+            vec![SlotRange::new(Slot(10923), Slot(16383)).unwrap()],
+            None,
+         ),
          node("r1", NodeRole::Replica, vec![], Some("p1")),
       ],
    )
@@ -66,7 +81,12 @@ async fn gossip_exchange(
    state: &ClusterState,
    report: Option<&FailureReport>,
 ) -> bool {
-   match tokio::time::timeout(Duration::from_millis(50), gossip_exchange_inner(stream, state, report)).await {
+   match tokio::time::timeout(
+      Duration::from_millis(50),
+      gossip_exchange_inner(stream, state, report),
+   )
+   .await
+   {
       Ok(result) => result,
       Err(_) => false,
    }
@@ -123,7 +143,11 @@ fn turmoil_gossip_convergence_and_failover() {
 
    for name in ["p1", "p2", "p3", "r1"] {
       let topology = initial_topology();
-      let state = Arc::new(ClusterState::with_topology(2, Duration::from_secs(300), topology));
+      let state = Arc::new(ClusterState::with_topology(
+         2,
+         Duration::from_secs(300),
+         topology,
+      ));
       let name = name.to_string();
       let peers: Vec<String> = ["p1", "p2", "p3", "r1"]
          .iter()
@@ -150,63 +174,63 @@ fn turmoil_gossip_convergence_and_failover() {
          let name = name_for_host.clone();
          let peers = peers_for_host.clone();
          async move {
-         let listener = turmoil::net::TcpListener::bind("0.0.0.0:9000")
-            .await
-            .expect("bind cluster port");
-         // Inbound gossip is handled by a task that is always polled: in
-         // turmoil a connect resolves only once the peer accepts, so a host
-         // that connects without polling accept deadlocks its peers.
-         let state_in = Arc::clone(&state);
-         let name_in = name.clone();
-         tokio::task::spawn_local(async move {
-            loop {
-               let Ok((mut stream, _)) = listener.accept().await else {
-                  break;
-               };
-               // The failed primary accepts but never answers.
-               if name_in == "p1" {
-                  continue;
+            let listener = turmoil::net::TcpListener::bind("0.0.0.0:9000")
+               .await
+               .expect("bind cluster port");
+            // Inbound gossip is handled by a task that is always polled: in
+            // turmoil a connect resolves only once the peer accepts, so a host
+            // that connects without polling accept deadlocks its peers.
+            let state_in = Arc::clone(&state);
+            let name_in = name.clone();
+            tokio::task::spawn_local(async move {
+               loop {
+                  let Ok((mut stream, _)) = listener.accept().await else {
+                     break;
+                  };
+                  // The failed primary accepts but never answers.
+                  if name_in == "p1" {
+                     continue;
+                  }
+                  let _ = gossip_exchange(&mut stream, &state_in, None).await;
                }
-               let _ = gossip_exchange(&mut stream, &state_in, None).await;
-            }
-         });
+            });
 
-         let mut accept_guard = 0u32;
-         while accept_guard <= 40 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            accept_guard += 1;
-            for peer in &peers {
-               let Ok(mut stream) =
-                  turmoil::net::TcpStream::connect(format!("{}:9000", peer)).await
-               else {
-                  continue;
-               };
-               // While p1 is suspected, the other primaries gossip a failure
-               // report about it to every peer (quorum is built across the
-               // surviving nodes, not on the failed one).
-               let report = if name != "p1" && name != "r1" && accept_guard > 3 {
-                  Some(FailureReport {
-                     target_id: "p1".into(),
-                     reporter_id: name.clone(),
-                     epoch: 1,
-                  })
-               } else {
-                  None
-               };
-               let got = gossip_exchange(&mut stream, &state, report.as_ref()).await;
-               observed
-                  .lock()
-                  .unwrap()
-                  .push(format!("{} gossiped {} -> {}", name, peer, got));
+            let mut accept_guard = 0u32;
+            while accept_guard <= 40 {
+               tokio::time::sleep(Duration::from_millis(20)).await;
+               accept_guard += 1;
+               for peer in &peers {
+                  let Ok(mut stream) =
+                     turmoil::net::TcpStream::connect(format!("{}:9000", peer)).await
+                  else {
+                     continue;
+                  };
+                  // While p1 is suspected, the other primaries gossip a failure
+                  // report about it to every peer (quorum is built across the
+                  // surviving nodes, not on the failed one).
+                  let report = if name != "p1" && name != "r1" && accept_guard > 3 {
+                     Some(FailureReport {
+                        target_id: "p1".into(),
+                        reporter_id: name.clone(),
+                        epoch: 1,
+                     })
+                  } else {
+                     None
+                  };
+                  let got = gossip_exchange(&mut stream, &state, report.as_ref()).await;
+                  observed
+                     .lock()
+                     .unwrap()
+                     .push(format!("{} gossiped {} -> {}", name, peer, got));
+               }
+               // Failover: any node that reaches quorum on p1 runs the
+               // promotion (fencing is implied by the epoch comparison).
+               if state.promote_replica("p1", 1).is_some() {
+                  observed.lock().unwrap().push(format!("{} promoted", name));
+               }
             }
-            // Failover: any node that reaches quorum on p1 runs the
-            // promotion (fencing is implied by the epoch comparison).
-            if state.promote_replica("p1", 1).is_some() {
-               observed.lock().unwrap().push(format!("{} promoted", name));
-            }
-         }
-         observed.lock().unwrap().push(format!("{} done", name));
-         Ok::<(), Box<dyn std::error::Error>>(())
+            observed.lock().unwrap().push(format!("{} done", name));
+            Ok::<(), Box<dyn std::error::Error>>(())
          }
       });
    }
@@ -292,13 +316,9 @@ fn turmoil_replication_stream_resumes_after_partition() {
                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             use tokio::io::AsyncWriteExt;
-            let finish = encode_replication_message(&ReplicationMessage::Finish {
-               offset: 8,
-            })
-            .expect("encode finish");
-            let _ = stream
-               .write_all(&(finish.len() as u32).to_be_bytes())
-               .await;
+            let finish = encode_replication_message(&ReplicationMessage::Finish { offset: 8 })
+               .expect("encode finish");
+            let _ = stream.write_all(&(finish.len() as u32).to_be_bytes()).await;
             let _ = stream.write_all(&finish).await;
             if served >= 2 {
                break;
@@ -317,9 +337,7 @@ fn turmoil_replication_stream_resumes_after_partition() {
          // partition (hold_failures below).
          for _ in 0..2 {
             let mut stream = match turmoil::net::TcpStream::connect("primary:9000").await {
-               Ok(stream) => {
-                  stream
-               }
+               Ok(stream) => stream,
                Err(_) => {
                   tokio::time::sleep(Duration::from_millis(200)).await;
                   continue;
@@ -339,11 +357,9 @@ fn turmoil_replication_stream_resumes_after_partition() {
                let message = match decode_replication_message(&frame) {
                   Ok(message) => message,
                   Err(_) => break,
-                };
+               };
                if let ReplicationMessage::Entry(record) = &message {
-                  let applied = applier
-                     .try_apply(record, |_| Ok(()))
-                     .expect("applier");
+                  let applied = applier.try_apply(record, |_| Ok(())).expect("applier");
                   let _ = applied;
                }
                if matches!(message, ReplicationMessage::Finish { .. }) {
@@ -384,14 +400,9 @@ fn turmoil_replication_stream_resumes_after_partition() {
 #[test]
 fn turmoil_routing_tables_agree_across_nodes() {
    let topology = initial_topology();
-   let tables: Vec<RoutingTable> = (0..4)
-      .map(|_| RoutingTable::build(&topology))
-      .collect();
+   let tables: Vec<RoutingTable> = (0..4).map(|_| RoutingTable::build(&topology)).collect();
    for raw in 0..16384u16 {
-      let owners: Vec<Option<usize>> = tables
-         .iter()
-         .map(|t| t.owner_index(Slot(raw)))
-         .collect();
+      let owners: Vec<Option<usize>> = tables.iter().map(|t| t.owner_index(Slot(raw))).collect();
       assert!(
          owners.windows(2).all(|w| w[0] == w[1]),
          "slot {} owner differs across nodes",

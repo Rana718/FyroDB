@@ -12,8 +12,7 @@ pub use config::{
    ClusterConfig, ClusterConfigError, DEFAULT_PENDING_MEET_TIMEOUT, DEFAULT_TOMBSTONE_MAX_ENTRIES,
    DEFAULT_TOMBSTONE_WINDOW, DEFAULT_TOMBSTONE_WINDOW_LIMIT, NodesConfState, load_nodes_conf,
    load_nodes_conf_state, load_nodes_conf_state_checked, load_nodes_conf_with_pending,
-   save_nodes_conf, save_nodes_conf_state,
-   save_nodes_conf_with_pending,
+   save_nodes_conf, save_nodes_conf_state, save_nodes_conf_with_pending,
 };
 pub use failure::{FailureReport, FailureTracker, decode_failure_report, encode_failure_report};
 pub use hash::{HASH_SLOTS, Slot, SlotRange, hash_slot};

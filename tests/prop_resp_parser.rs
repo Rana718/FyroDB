@@ -193,14 +193,14 @@ fn deleted_body_byte_is_incomplete() {
 #[test]
 fn malformed_inputs_are_rejected() {
    let cases: Vec<Vec<u8>> = vec![
-      b"*\r\n".to_vec(),                        // missing count
-      b"*x\r\n".to_vec(),                       // non-numeric count
-      b"*-1\r\n".to_vec(),                      // negative count
-      b"*99999999999999999999\r\n".to_vec(),    // overflow
-      b"*99999999\r\n".to_vec(),                // beyond MAX_ARRAY_ELEMENTS
-      b"*1\r\n+foo\r\n".to_vec(),               // non-bulk element
+      b"*\r\n".to_vec(),                           // missing count
+      b"*x\r\n".to_vec(),                          // non-numeric count
+      b"*-1\r\n".to_vec(),                         // negative count
+      b"*99999999999999999999\r\n".to_vec(),       // overflow
+      b"*99999999\r\n".to_vec(),                   // beyond MAX_ARRAY_ELEMENTS
+      b"*1\r\n+foo\r\n".to_vec(),                  // non-bulk element
       b"*1\r\n$99999999999999999999\r\n".to_vec(), // bulk length overflow
-      b"*1\r\n$536870913\r\n".to_vec(),         // bulk length beyond MAX_BULK_BYTES
+      b"*1\r\n$536870913\r\n".to_vec(),            // bulk length beyond MAX_BULK_BYTES
    ];
    for wire in cases {
       let mut parser = RespParser::new();
@@ -217,11 +217,17 @@ fn malformed_inputs_are_rejected() {
                saw_error = true;
                break;
             }
-            ParseResult::Complete => panic!("{:?} parsed as Complete", String::from_utf8_lossy(&wire)),
+            ParseResult::Complete => {
+               panic!("{:?} parsed as Complete", String::from_utf8_lossy(&wire))
+            }
             ParseResult::Incomplete => {}
          }
       }
-      assert!(saw_error, "{:?} never reported Error", String::from_utf8_lossy(&wire));
+      assert!(
+         saw_error,
+         "{:?} never reported Error",
+         String::from_utf8_lossy(&wire)
+      );
    }
 }
 
@@ -233,7 +239,6 @@ fn empty_multibulk_is_skipped() {
    let decoded = feed_all(&mut parser, &wire, 2).unwrap();
    assert_eq!(decoded, vec![vec![b"PING".to_vec()]]);
 }
-
 
 /// CHARACTERIZATION (upstream v0.6.0): inline commands are now supported
 /// (Redis-compatible). Non-multibulk lines parse as space-split commands
@@ -263,9 +268,17 @@ fn characterization_inline_commands_parse() {
                   String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, l) }).to_string()
                })
                .collect();
-            assert_eq!(parts, expected, "inline {:?}", String::from_utf8_lossy(wire));
+            assert_eq!(
+               parts,
+               expected,
+               "inline {:?}",
+               String::from_utf8_lossy(wire)
+            );
          }
-         _ => panic!("inline {:?} must parse as Complete", String::from_utf8_lossy(wire)),
+         _ => panic!(
+            "inline {:?} must parse as Complete",
+            String::from_utf8_lossy(wire)
+         ),
       }
    }
 }

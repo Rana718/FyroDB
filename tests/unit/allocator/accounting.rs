@@ -690,7 +690,10 @@ fn negative_slot_total_persists_across_exit_and_is_inherited_on_reuse() {
       assert!(!p1.is_null());
 
       let c_slot = TRACK.with(|c| c.get().slot);
-      assert_eq!(c_slot as usize, b_slot_addr, "expected thread C to reuse S_B");
+      assert_eq!(
+         c_slot as usize, b_slot_addr,
+         "expected thread C to reuse S_B"
+      );
       assert_eq!(
          unsafe { (*c_slot).total.load(Ordering::Relaxed) },
          -(3 * CHUNK as i64),

@@ -313,15 +313,8 @@ fn worker_loop<const BATCH_SEND: bool>(
                      free.push(id);
                      continue;
                   }
-                  let mut conn = Conn::new(
-                     stream,
-                     store,
-                     pubsub,
-                     id,
-                     &notifier,
-                     auth,
-                     worker_index,
-                  );
+                  let mut conn =
+                     Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
                   if let Some((rbuf, wbuf)) = buf_pool.pop() {
                      conn.parser.rbuf = rbuf;
                      conn.parser.wbuf = wbuf;
@@ -777,11 +770,7 @@ fn alloc_slot(
    id
 }
 
-fn trim_conn_arena(
-   conns: &mut Vec<Option<Conn>>,
-   free: &mut Vec<usize>,
-   next_token: &mut usize,
-) {
+fn trim_conn_arena(conns: &mut Vec<Option<Conn>>, free: &mut Vec<usize>, next_token: &mut usize) {
    while conns.last().is_some_and(|s| s.is_none()) {
       conns.pop();
    }

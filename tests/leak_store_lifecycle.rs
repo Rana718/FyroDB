@@ -8,9 +8,9 @@ mod leak_common;
 mod common;
 
 use common::{set_expired, set_str, store};
+use foldhash::{HashMap, HashSet};
 use fyro_db::storage::value::StoreValue;
 use leak_common::assert_no_leak;
-use foldhash::{HashMap, HashSet};
 
 const TOLERANCE: usize = 128 * 1024; // mixed workload across shards; generous but bounded
 
@@ -43,8 +43,7 @@ fn mixed_types_set_delete_cycles() {
          store.set(&format!("{k}:z"), StoreValue::zset(Default::default()));
 
          // set
-         let s: HashSet<String> =
-            (0..4).map(|j| format!("m{j}")).collect();
+         let s: HashSet<String> = (0..4).map(|j| format!("m{j}")).collect();
          store.set(&format!("{k}:s"), StoreValue::set(s));
       }
 

@@ -10,8 +10,10 @@
 #[path = "leak_common.rs"]
 mod leak_common;
 
-use customhash::{force_collect_quiescent, CustomMap};
-use leak_common::{assert_no_leak, assert_stable_across_cycles, guard, intentional_leak, measure, used};
+use customhash::{CustomMap, force_collect_quiescent};
+use leak_common::{
+   assert_no_leak, assert_stable_across_cycles, guard, intentional_leak, measure, used,
+};
 
 const TOLERANCE: usize = 32 * 1024; // shard slot arrays are large; allow rebuild slack
 

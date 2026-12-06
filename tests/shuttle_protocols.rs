@@ -50,7 +50,10 @@ fn shuttle_store_shared_counter_and_roundtrip() {
                   );
                }
                let own2 = format!("own2-{}", worker);
-               store.set(&own2, fyro_db::storage::value::StoreValue::string("hello".into()));
+               store.set(
+                  &own2,
+                  fyro_db::storage::value::StoreValue::string("hello".into()),
+               );
                thread::yield_now();
                assert_eq!(store.get(&own2).as_deref(), Some("hello"));
             })
@@ -216,7 +219,11 @@ fn shuttle_cluster_state_slot_operations_consistent() {
             },
          ],
       );
-      let state = Arc::new(ClusterState::with_topology(2, Duration::from_secs(30), topology));
+      let state = Arc::new(ClusterState::with_topology(
+         2,
+         Duration::from_secs(30),
+         topology,
+      ));
 
       let handles: Vec<_> = (0..2usize)
          .map(|worker| {

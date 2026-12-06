@@ -215,10 +215,7 @@ fn json_get_multi_path_matches_inside_and_outside_multi() {
       s.pipeline(&[&[b"JSON.SET", b"j", b"$", br#"{"a":1,"b":2,"c":3}"#]]),
       "+OK|"
    );
-   assert_eq!(
-      s.pipeline(&[&[b"SET", b"str", b"hello"]]),
-      "+OK|"
-   );
+   assert_eq!(s.pipeline(&[&[b"SET", b"str", b"hello"]]), "+OK|");
 
    let forms: &[&[&[u8]]] = &[
       &[b"JSON.GET", b"j"],

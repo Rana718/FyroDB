@@ -172,7 +172,9 @@ fn test_scan_expired_keys_skipped() {
 fn test_match_character_classes_across_keys_and_scans() {
    let s = store();
    let mut out = Vec::new();
-   for k in ["apple", "banana", "cherry", "date", "-dash", "[bracket", "a-b"] {
+   for k in [
+      "apple", "banana", "cherry", "date", "-dash", "[bracket", "a-b",
+   ] {
       s.set_string(k, "1", 0);
    }
 
@@ -205,13 +207,18 @@ fn test_match_character_classes_across_keys_and_scans() {
    assert_eq!(run_keys("[]a]*"), Vec::<String>::new());
 
    out.clear();
-   fyro_db::commands::execute(&["SCAN", "0", "MATCH", "[ab]*", "COUNT", "100"], &s, &mut out);
+   fyro_db::commands::execute(
+      &["SCAN", "0", "MATCH", "[ab]*", "COUNT", "100"],
+      &s,
+      &mut out,
+   );
    let scan_resp = String::from_utf8_lossy(&out);
    assert!(scan_resp.contains("apple"));
    assert!(scan_resp.contains("banana"));
    assert!(!scan_resp.contains("cherry"));
 
-   s.hset("hm", &[("a1", "1"), ("b2", "2"), ("c3", "3")]).unwrap();
+   s.hset("hm", &[("a1", "1"), ("b2", "2"), ("c3", "3")])
+      .unwrap();
    out.clear();
    fyro_db::commands::execute(&["HSCAN", "hm", "0", "MATCH", "[ab]*"], &s, &mut out);
    let h_resp = String::from_utf8_lossy(&out);
