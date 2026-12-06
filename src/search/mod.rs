@@ -387,11 +387,8 @@ impl SearchState {
       self.cursors.lock().put(id, rows, max_idle)
    }
 
-   /// Reserves one cursor slot before a query builds its rows, sweeping idle cursors when
-   /// full. Live cursors plus outstanding reservations never exceed the cap, so concurrent
-   /// queries cannot all be admitted into the last slot. `None` means the table is full and
-   /// the query must not collect anything. The slot is released when the reservation is
-   /// dropped or turned into a cursor with `CursorReservation::put`.
+   /// Reserves a cursor slot before row collection so concurrent queries cannot
+   /// oversubscribe `MAX_CURSORS`; slot releases on drop or `put`.
    pub fn cursor_reserve(&self) -> Option<CursorReservation<'_>> {
       // Built only after the table lock is released and only when a slot was granted:
       // dropping a reservation takes that lock and returns a slot.

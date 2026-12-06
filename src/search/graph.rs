@@ -102,7 +102,6 @@ impl GraphEntry {
       self.keys.read().by_key.get(key).map(|&i| i as usize)
    }
 
-   /// Indexed documents.
    pub fn len(&self) -> usize {
       self.keys.read().len
    }
@@ -111,7 +110,6 @@ impl GraphEntry {
       self.len() == 0
    }
 
-   /// True when this entry's graph has navigable edges (HNSW).
    pub fn is_linked(&self) -> bool {
       self.linked
    }
@@ -500,7 +498,6 @@ impl SearchState {
          .collect()
    }
 
-   /// Delete the cached graph for one index (used by drop/alter paths).
    pub(super) fn drop_graphs(&self, index: &str) {
       self.graphs.write().retain(|(name, _), _| name != index);
       self.building.lock().retain(|(name, _), _| name != index);
