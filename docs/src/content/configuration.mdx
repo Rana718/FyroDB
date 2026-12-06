@@ -1,12 +1,12 @@
 ---
 title: Configuration
-description: Environment variables to tune FyroDB's KV engine and DB cache proxy.
+description: Environment variables and flags for the KV engine, the DB Cache Proxy and the semantic cache proxy.
 order: 4
 ---
 
-All configuration is via environment variables. Every setting has a production-ready default. No config files required.
+FyroDB is configured with environment variables, and a few common settings also have [command-line flags](#cli-flags). Every setting has a default, so no config file is required. Cluster mode adds a topology file, described in [Cluster](/docs/cluster).
 
-## KV Engine
+## KV engine
 
 | Variable              | Default         | Description                                                                 |
 | --------------------- | --------------- | --------------------------------------------------------------------------- |
@@ -39,7 +39,7 @@ All configuration is via environment variables. Every setting has a production-r
 | `FYRODB_MALLOC_ARENA_RESERVE_MB` | `0` | Allocator arena reservation from startup. Setting `64` caused RSS to plateau under mixed big-value workloads in tests |
 | `FYRODB_MALLOC_ARENA_SWITCH_MB` | `1024` | Heap size at which the allocator switches to arenas (see above). No tuning needed; raise `vm.max_map_count` only if you set this above ~3000 |
 
-### KV Engine Examples
+### KV engine examples
 
 ```bash
 # Default (unlimited keys, auto workers)
@@ -60,7 +60,7 @@ docker run -p 8000:8000 \
   rana718/fyrodb:latest
 ```
 
-### KV Sizing Guide
+### KV sizing guide
 
 - **`FYRODB_WORKERS`** — defaults to allowed CPU cores. Reduce to leave cores for other processes.
 - **`FYRODB_SHARDS`** — defaults to `max(512, workers × 32)` rounded up to a power of 2 (for example, 2 workers on a 12-core host uses 512 shards).
@@ -70,7 +70,7 @@ docker run -p 8000:8000 \
 - **`FYRODB_SOCKET_BUFFER_BYTES`** — the 8 MiB default favours deep pipelines. With many mostly-idle connections, set `0` so the kernel autotunes each socket's buffers and bounds kernel memory per connection.
 - **`FYRODB_BUSY_POLL_US`** — set to 50–200 on latency-sensitive workloads. Keeps the event loop spinning for a window instead of sleeping in epoll, trading CPU for lower tail latency.
 
-### CLI Flags
+### CLI flags
 
 Supported command-line flags are:
 
@@ -111,11 +111,11 @@ The proxy engine speaks the full PostgreSQL wire protocol and caches SELECT resu
 | `FYRODB_PROXY_SYNC_MS`         | (auto)         | External sync polling interval in milliseconds                                       |
 | `FYRODB_PROXY_USERS_FILE`      | (none)         | Path to file with proxy user credentials                                             |
 
-## Semantic Cache Proxy
+## Semantic cache proxy
 
 The OpenAI-compatible HTTP semantic cache proxy is configured via `FYRODB_SEMCACHE*` environment variables (`FYRODB_SEMCACHE=1` or `FYRODB_SEMCACHE_UPSTREAM=...`). See [AI & Semantic Cache](/docs/commands-ai#http-semantic-cache-proxy) for all 19 variables and defaults.
 
-### Proxy Examples
+### Proxy examples
 
 ```bash
 # Proxy in front of an existing Postgres database
@@ -144,7 +144,7 @@ docker run -p 8000:8000 -p 5432:5432 \
   rana718/fyrodb:latest
 ```
 
-### Proxy Sizing Guide
+### Proxy sizing guide
 
 - **`FYRODB_PROXY_MAX_CONNECTIONS`** — each client connection gets its own thread. The default `4096` is far above typical application pool sizes; lower it to bound memory on small hosts.
 - **`FYRODB_PROXY_UPSTREAM_POOL`** — cache hits never touch the upstream pool. Only misses and new connections use it. The default `10` is enough for most workloads; increase only if you see upstream connection wait times.
@@ -155,7 +155,7 @@ docker run -p 8000:8000 -p 5432:5432 \
 
 ---
 
-## Memory Estimate
+## Memory estimate
 
 ```
 KV engine RSS ≈ 4 MB idle + (live keys × entry size) + payload data

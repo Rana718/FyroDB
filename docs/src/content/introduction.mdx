@@ -16,9 +16,9 @@ FyroDB is two things in one binary:
 
 Both engines run in one process with separate event loops while sharing CPU, memory and storage resources.
 
-## Key Features
+## Key features
 
-### KV Engine
+### KV engine
 
 - **Redis-compatible for documented commands** — supports major Redis data types (`COMMAND COUNT` reports 310 command names; see [Compatibility & Known Limitations](/docs/compatibility) for differences and missing commands)
 - **Guarded concurrent reads** — EBR lifetime protection plus entry guards or bounded map read admission
@@ -41,7 +41,7 @@ Both engines run in one process with separate event loops while sharing CPU, mem
 
 ## Performance
 
-### KV Engine
+### KV engine
 
 [Current benchmark evidence](/docs/benchmarks) leads with our normal Go TCP suite. The retained d5a178b runtime measured 20.130M GET/s on one worker and 47.419M GET/s on six workers using three physical cores plus SMT with dedicated clients. A separate twelve-worker shared-client run measured 55.897M GET/s. These are three-run medians under different stated CPU budgets, not latency measurements or a guaranteed deployment rate.
 

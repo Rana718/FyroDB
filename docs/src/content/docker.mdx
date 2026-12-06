@@ -1,6 +1,6 @@
 ---
 title: Docker
-description: Run FyroDB with Docker and Docker Compose — KV engine and DB cache proxy.
+description: Run FyroDB with Docker and Docker Compose, for the KV engine alone or with the DB Cache Proxy.
 order: 3
 ---
 
@@ -69,7 +69,7 @@ docker exec fyrodb-limited redis-cli -p 8000 PING
 
 The `--cpus` quota limits total CPU time. Add `--cpuset-cpus` with a CPU available on your host if you also need to pin execution to a specific core.
 
-## With Persistent Data (RDB & AOF)
+## With persistent data (RDB & AOF)
 
 ```bash
 docker run -d --name fyrodb \
@@ -84,7 +84,7 @@ docker run -d --name fyrodb \
 
 Damaged RDB v5 or AOF files are refused at startup so data is not overwritten. Set `-e FYRODB_RECOVER=1` temporarily if you want FyroDB to copy the damaged file aside and load what is readable.
 
-## Docker Compose (KV Only)
+## Docker Compose (KV only)
 
 ```yaml
 services:
@@ -162,7 +162,7 @@ volumes:
 
 Your app's `DATABASE_URL` changes from `postgres://appuser:secret@postgres:5432/mydb` to `postgres://appuser:secret@fyrodb:5432/mydb`. That is the entire migration — no code changes.
 
-## Cache-Only Mode (no upstream)
+## Cache-only mode (no upstream)
 
 Use this when your application pre-warms the cache at startup and you want cache misses to be explicit errors rather than slow upstream fallbacks:
 
@@ -181,7 +181,7 @@ services:
       FYRODB_PROXY_CACHE_TTL_MS: "0"   # never expire — app controls invalidation
 ```
 
-## Custom Port (Redis-compatible 6379)
+## Custom port (Redis-compatible 6379)
 
 ```bash
 docker run -p 6379:6379 -e FYRODB_PORT=6379 rana718/fyrodb:latest
@@ -195,7 +195,7 @@ redis-cli
 OK
 ```
 
-## Docker Compose with Your App (KV Only)
+## Docker Compose with your app (KV only)
 
 ```yaml
 services:
@@ -219,7 +219,7 @@ volumes:
   fyrodb-data:
 ```
 
-## Health Check
+## Health check
 
 Both engines respond to standard health probes:
 
