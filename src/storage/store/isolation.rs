@@ -1,14 +1,12 @@
 use crossbeam_utils::CachePadded;
-use parking_lot::lock_api::RawRwLock as _;
+use parking_lot::lock_api::{GuardNoSend, RawRwLock as _};
 use parking_lot::{Mutex, MutexGuard, RawRwLock};
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Slots reserved for threads that are not workers (expiry, persistence,
-/// search jobs, dbcache proxy sessions). Striped so that hundreds of proxy
-/// session threads do not all bounce one lock's cache line, while still
-/// never sharing a line with a worker.
+/// Striped auxiliary slots for non-worker threads (expiry, AOF, search,
+/// proxy) to avoid bouncing one lock line or sharing worker lines.
 const AUX_SLOTS: usize = 4;
 
 thread_local! {
@@ -30,8 +28,7 @@ pub struct Isolation {
 
 enum Held<'a> {
    Nested,
-   Shared(&'a RawRwLock),
-   AtomicShared(&'a Isolation),
+   Shared(&'a RawRwLock, Option<GuardNoSend>),
    Exclusive {
       isolation: &'a Isolation,
       _guard: MutexGuard<'a, ()>,
@@ -82,13 +79,6 @@ impl Isolation {
                   _guard: writer,
                }
             }
-            IsolationMode::AtomicShared => {
-               for slot in &self.slots {
-                  slot.lock_shared();
-               }
-               CURRENT.set((self, false));
-               Held::AtomicShared(self)
-            }
             IsolationMode::Shared => {
                // Auxiliary threads (and out-of-range indexes) use the reserved
                // stripes after the worker slots, never a worker's line.
@@ -98,9 +88,9 @@ impl Isolation {
                   self.workers + AUX_STRIPE.with(|stripe| *stripe)
                };
                let slot = &*self.slots[index];
-               slot.lock_shared();
+               let guard = slot.lock_shared();
                CURRENT.set((self, false));
-               Held::Shared(slot)
+               Held::Shared(slot, Some(guard))
             }
          }
       };
@@ -114,7 +104,6 @@ impl Isolation {
 
 pub enum IsolationMode {
    Shared,
-   AtomicShared,
    Exclusive,
 }
 
@@ -122,17 +111,16 @@ impl Drop for CommandGuard<'_> {
    #[inline]
    fn drop(&mut self) {
       CURRENT.set(self.previous);
-      match &self.held {
+      match &mut self.held {
          Held::Nested => {}
-         Held::Shared(slot) => unsafe { slot.unlock_shared() },
-         Held::AtomicShared(isolation) => {
-            for slot in isolation.slots.iter().rev() {
-               unsafe { slot.unlock_shared() };
+         Held::Shared(slot, guard) => {
+            if let Some(g) = guard.take() {
+               unsafe { slot.unlock_shared(g) };
             }
          }
          Held::Exclusive { isolation, .. } => {
             for slot in isolation.slots.iter().rev() {
-               unsafe { slot.unlock_exclusive() };
+               unsafe { slot.unlock_exclusive(GuardNoSend::new()) };
             }
          }
       }
@@ -162,12 +150,6 @@ impl super::Store {
    pub fn atomic_command_guard(&self) -> CommandGuard<'_> {
       self.isolation.enter(usize::MAX, IsolationMode::Exclusive)
    }
-
-   pub fn atomic_shared_command_guard(&self) -> CommandGuard<'_> {
-      self
-         .isolation
-         .enter(usize::MAX, IsolationMode::AtomicShared)
-   }
 }
 
 #[cfg(test)]
@@ -183,7 +165,7 @@ mod aux_slot_tests {
             let isolation = std::sync::Arc::clone(&isolation);
             std::thread::spawn(move || {
                let guard = isolation.enter(usize::MAX, IsolationMode::Shared);
-               let Held::Shared(slot) = &guard.held else {
+               let Held::Shared(slot, _) = &guard.held else {
                   panic!("shared")
                };
                let index = isolation

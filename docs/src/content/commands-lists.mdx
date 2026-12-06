@@ -57,25 +57,34 @@ LPOS queue "task" RANK 2     # second occurrence
 LPOS queue "task" COUNT 0    # all positions
 ```
 
-## LMOVE / RPOPLPUSH
+## LMOVE / LMOVEM / RPOPLPUSH
 
-Atomically move between lists:
+Atomically move elements between lists (`LMOVEM` moves up to `count` elements):
 
 ```bash
 LMOVE src dst LEFT RIGHT     # pop src head, push dst tail
 LMOVE src dst RIGHT LEFT
+LMOVEM src dst LEFT RIGHT 10
 RPOPLPUSH src dst            # alias for LMOVE RIGHT LEFT
 ```
 
-## BLPOP / BRPOP / BLMOVE
+## BLPOP / BRPOP / BLMOVE / BLMOVEM
 
-Blocking pops (returns immediately if data exists, nil if empty):
+Blocking pops (return immediately if data exists, `nil` on timeout):
 
 ```bash
 BLPOP queue 0
 BRPOP queue 0
 BLMOVE src dst LEFT RIGHT 0
+BLMOVEM src dst LEFT RIGHT 10 0
 ```
+
+## Compatibility Notes
+
+- `LINSERT` on a missing key returns `0`.
+- Emptied lists disappear automatically.
+- List elements must be valid UTF-8 (`ERR invalid UTF-8 in request`).
+- Missing commands: `LMPOP`, `BLMPOP`, `LPUSHX`.
 
 ## Use Cases
 

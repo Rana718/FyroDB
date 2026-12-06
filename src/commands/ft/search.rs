@@ -97,12 +97,10 @@ pub(super) fn parse_search_options(
                .and_then(|v| v.parse::<usize>().ok())
                .ok_or("bad INKEYS count")?;
             i += 2;
-            for _ in 0..count {
-               if let Some(k) = args.get(i) {
-                  opts.ids.push(k.to_string());
-               }
-               i += 1;
-            }
+            let keys = &args[i.min(args.len())..];
+            let keys = &keys[..count.min(keys.len())];
+            opts.ids.extend(keys.iter().map(|k| k.to_string()));
+            i += keys.len();
          }
          _ => i += 1,
       }
@@ -186,7 +184,7 @@ where
       total += n;
       merged.extend(heap);
    }
-   merged.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+   merged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
    (merged, total)
 }
 
@@ -274,26 +272,44 @@ fn ft_search_execute(
    };
 
    // Fast path: postings intersection/complement — skips the keyspace scan.
-   // Globs, INKEYS/SORTBY, TTL presence, and stale generation fall through above.
+   // Globs and INKEYS fall through to it.
    if opts.ids.is_empty()
-      && opts.sortby_field.is_none()
       && let Some(fi) = store.search_state().filter_index(store, &def)
    {
       let resolved = match &pq.filter {
          Some(c) => fi.resolve(&def, c),
          None => Some(Resolved::All),
       };
-      if let Some(res) = resolved {
+      if let (Some(field), Some(res)) = (&opts.sortby_field, &resolved) {
+         let ids: Vec<u32> = match res {
+            Resolved::All => fi.live_ids().collect(),
+            Resolved::Ids(ids) => ids.clone(),
+         };
+         let total = ids.len();
+         let end = opts.limit_offset.saturating_add(opts.limit_num).min(total);
+         if let Some(sorted) = fi.sort_by_number(&def, field, opts.sortby_desc, ids, end) {
+            let page = sorted.iter().skip(opts.limit_offset);
+            let hits: Vec<DocHit> = page
+               .filter_map(|&id| fi.key(id))
+               .map(|key| DocHit {
+                  key: key.to_string(),
+                  score: 1.0,
+               })
+               .collect();
+            return emit_search_page(&hits, total, &opts, out, store, &def);
+         }
+      } else if let Some(res) = resolved {
          let (total, page): (usize, Vec<(u32, f64)>) = match &res {
             Resolved::All => {
                let n = fi.doc_count();
                let s = opts.limit_offset.min(n);
-               let e = (s + opts.limit_num).min(n);
-               (n, (s..e).map(|i| (i as u32, 1.0)).collect())
+               let e = s.saturating_add(opts.limit_num).min(n);
+               let page = fi.live_ids().skip(s).take(e - s);
+               (n, page.map(|id| (id, 1.0)).collect())
             }
             Resolved::Ids(ids) => {
                let s = opts.limit_offset.min(ids.len());
-               let e = (s + opts.limit_num).min(ids.len());
+               let e = s.saturating_add(opts.limit_num).min(ids.len());
                let ranked = pq.filter.as_ref().and_then(|c| fi.bm25(&def, c, ids));
                match ranked {
                   Some(scores) => {
@@ -332,20 +348,23 @@ fn ft_search_execute(
 }
 
 fn emit_search_results(
-   hits: &mut [DocHit],
+   hits: &mut Vec<DocHit>,
    opts: &SearchOpts,
    out: &mut Vec<u8>,
    store: &Store,
    def: &IndexDef,
 ) {
    if let Some(sort_field) = &opts.sortby_field {
-      let desc = opts.sortby_desc;
-      hits.sort_by(|a, b| {
-         let av = sort_f64(store, def, &a.key, sort_field);
-         let bv = sort_f64(store, def, &b.key, sort_field);
-         let ord = av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal);
-         if desc { ord.reverse() } else { ord }
+      // Read once: a document may change while the page is being ordered.
+      let mut keyed: Vec<(f64, DocHit)> = std::mem::take(hits)
+         .into_iter()
+         .map(|hit| (sort_f64(store, def, &hit.key, sort_field), hit))
+         .collect();
+      keyed.sort_by(|a, b| match opts.sortby_desc {
+         true => b.0.total_cmp(&a.0),
+         false => a.0.total_cmp(&b.0),
       });
+      hits.extend(keyed.into_iter().map(|(_, hit)| hit));
    }
 
    let total = hits.len();
@@ -522,8 +541,6 @@ fn knn_search(
             }
             Some(vids) if vids.is_empty() => (Vec::new(), 0),
             Some(vids) => {
-               // Cost-based strategy: pick cheaper path between brute-force
-               // and graph traversal based on subset and graph size.
                let n_graph = entry.len().max(1);
                let selectivity = vids.len() as f64 / n_graph as f64;
                let dims = graph.dims();
@@ -582,9 +599,7 @@ fn knn_search(
                if heap.len() < k {
                   heap.push((d, key.to_string()));
                   if heap.len() == k {
-                     heap.sort_unstable_by(|a, b| {
-                        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                     });
+                     heap.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                      cutoff = heap[k - 1].0;
                   }
                } else if d < cutoff {
@@ -603,7 +618,7 @@ fn knn_search(
    };
 
    let (mut heap, total) = parallel_scan(store, scan);
-   heap.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+   heap.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
    heap.truncate(k);
    emit_knn(store, def, &heap, total, knn, opts, out);
 }
@@ -803,7 +818,7 @@ fn finish_range(
    out: &mut Vec<u8>,
    store: &Store,
 ) {
-   heap.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+   heap.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
    let score_alias = range.as_field.as_str();
    let mut field_opts = SearchOpts::default();
@@ -814,7 +829,7 @@ fn finish_range(
 
    let total = heap.len();
    let start = opts.limit_offset.min(total);
-   let end = (start + opts.limit_num).min(total);
+   let end = start.saturating_add(opts.limit_num).min(total);
    let top = &heap[start..end];
 
    let per_doc = 1 + usize::from(opts.with_scores) + usize::from(!opts.no_content);

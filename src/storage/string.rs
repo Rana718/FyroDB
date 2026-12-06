@@ -1,8 +1,8 @@
 use crate::storage::{
    store::Store,
-   value::{SmallStr, StoreValue},
+   value::{FyroDB, SmallStr, StoreValue},
 };
-use customhash::Full;
+use customhash::{Full, Peeked};
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
@@ -187,19 +187,14 @@ impl Store {
          let e = unsafe { &*p };
          let expected = ((h as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
-         if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
-            let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
-               && let crate::storage::value::FyroDB::String(s) = &val.value
-               && s.is_inline()
-            {
-               let s_copy = s.clone();
-               std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-               let state2 = e.state.load(std::sync::atomic::Ordering::Acquire);
-               if state1 == state2 {
-                  return Some(s_copy.as_str().to_string());
-               }
-            }
+         if (state1 & customhash::STATE_MATCH_MASK) == expected
+            && e.key.eq_str(key)
+            && let Some(val) = e.peek(state1)
+            && (val.expires_ms == 0 || !val.is_expired())
+            && let FyroDB::String(s) = &val.value
+            && s.is_inline()
+         {
+            return Some(String::from_utf8_lossy(s.as_bytes()).into_owned());
          }
          if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
             && e.key.eq_str(key)
@@ -213,7 +208,7 @@ impl Store {
                return None;
             }
             if let crate::storage::value::FyroDB::String(s) = &read.value {
-               return Some(s.as_str().to_string());
+               return Some(String::from_utf8_lossy(s.as_bytes()).into_owned());
             }
             return None;
          }
@@ -242,19 +237,14 @@ impl Store {
          let e = unsafe { &*p };
          let expected = ((h as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
-         if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
-            let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
-               && let crate::storage::value::FyroDB::String(s) = &val.value
-               && s.is_inline()
-            {
-               let s_copy = s.clone();
-               std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-               let state2 = e.state.load(std::sync::atomic::Ordering::Acquire);
-               if state1 == state2 {
-                  return Some(s_copy);
-               }
-            }
+         if (state1 & customhash::STATE_MATCH_MASK) == expected
+            && e.key.eq_str(key)
+            && let Some(val) = e.peek(state1)
+            && (val.expires_ms == 0 || !val.is_expired())
+            && let FyroDB::String(s) = &val.value
+            && s.is_inline()
+         {
+            return Some(s.clone());
          }
          if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
             && e.key.eq_str(key)
@@ -340,6 +330,30 @@ impl Store {
       }
    }
 
+   /// The live inline string at `key`, read without touching the entry's lock word.
+   #[inline(always)]
+   pub(crate) fn peek_inline(
+      &self,
+      key: &[u8],
+      hash: u64,
+      idx: usize,
+      _pin: &customhash::Guard,
+   ) -> Option<(std::mem::ManuallyDrop<StoreValue>, u64)> {
+      let e = unsafe { self.data.probe_slot_entry(hash, idx).as_ref()? };
+      let expected = ((hash as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
+      let state = e.state.load(std::sync::atomic::Ordering::Acquire);
+      if (state & customhash::STATE_MATCH_MASK) != expected || !e.key.eq_bytes(key) {
+         return None;
+      }
+      let value = e.peek(state)?;
+      let inline =
+         matches!(&value.value, FyroDB::String(s) if s.is_inline()) && !value.is_expired();
+      inline.then(|| {
+         let expires = value.expires_ms;
+         (value, expires)
+      })
+   }
+
    #[inline]
    pub fn get_to_buf(&self, key: &str, out: &mut Vec<u8>) -> bool {
       self.get_to_buf_hinted(key, None, out)
@@ -404,20 +418,15 @@ impl Store {
          let e = unsafe { &*p };
          let expected = ((hash as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
          let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
-         if (state1 & customhash::STATE_MATCH_MASK) == expected && e.key.eq_bytes(key) {
-            let val = unsafe { (*e.value.get()).assume_init_ref() };
-            if (val.expires_ms == 0 || !val.is_expired())
-               && let crate::storage::value::FyroDB::String(s) = &val.value
-               && s.is_inline()
-            {
-               let s_copy = s.clone();
-               std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-               let state2 = e.state.load(std::sync::atomic::Ordering::Acquire);
-               if state1 == state2 {
-                  s_copy.write_resp(out);
-                  return true;
-               }
-            }
+         if (state1 & customhash::STATE_MATCH_MASK) == expected
+            && e.key.eq_bytes(key)
+            && let Some(val) = e.peek(state1)
+            && (val.expires_ms == 0 || !val.is_expired())
+            && let FyroDB::String(s) = &val.value
+            && s.is_inline()
+         {
+            s.write_resp(out);
+            return true;
          }
          if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
             && e.key.eq_bytes(key)
@@ -635,6 +644,7 @@ impl Store {
                   std::sync::atomic::Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                      self.data.snap_before_write(e);
                      let val = unsafe { (*e.value.get()).assume_init_mut() };
                      old_expires = val.expires_ms;
@@ -899,60 +909,53 @@ impl Store {
       unsafe { self.get_to_buf_fast_entry_bytes(key, hash, entry_hint.cast(), out) }
    }
 
-   #[inline(always)]
-   pub fn get_to_buf_hinted_pinned(&self, key: &str, hash: Option<u64>, out: &mut Vec<u8>) -> bool {
-      let (h, idx) = match hash {
-         Some(h) => (h, self.data.shard_of(h)),
-         None => self.data.locate_key(key),
-      };
-      let mut expired = false;
-      let matched = self.data.with_entry_pinned(key, h, idx, |val| {
-         if val.expires_ms != 0 && val.is_expired() {
-            expired = true;
-            return false;
-         }
-         if let crate::storage::value::FyroDB::String(s) = &val.value {
-            s.write_resp(out);
+   pub fn getdel(&self, key: &str) -> Option<SmallStr> {
+      self.try_getdel(key).ok().flatten()
+   }
+
+   pub fn try_getdel(&self, key: &str) -> Result<Option<SmallStr>, &'static str> {
+      let mut found = Ok(None);
+      self.data.remove_if(key, |v| {
+         if v.is_expired() {
             return true;
          }
-         false
+         found = v.value.as_string().cloned().map(Some).ok_or("WRONGTYPE");
+         found.is_ok()
       });
-      if expired && !self.data.read_epoch_active() {
-         self.data.remove_if(key, |value| value.is_expired());
-         return false;
-      }
-      matched.unwrap_or(false)
+      found
    }
 
-   pub fn getdel(&self, key: &str) -> Option<SmallStr> {
-      let entry = self.data.remove(key)?;
-      if entry.is_expired() {
-         return None;
-      }
-      match entry.value {
-         crate::storage::value::FyroDB::String(s) => Some(s),
-         _ => None,
-      }
+   pub fn getset(&self, key: &str, new_value: impl AsRef<[u8]>) -> Option<SmallStr> {
+      self.try_getset(key, new_value).ok().flatten()
    }
 
-   pub fn getset(&self, key: &str, new_value: &str) -> Option<SmallStr> {
-      let result = self.data.update_with(key, |val| {
-         let old = if val.is_expired() {
-            None
-         } else {
-            val.value.as_string().cloned()
-         };
-         val.value = crate::storage::value::FyroDB::String(SmallStr::new(new_value));
-         val.expires_ms = 0;
-         old
-      });
-      match result {
-         Some(old) => old,
-         None => {
-            self
-               .data
-               .insert_str(key, StoreValue::string_small(SmallStr::new(new_value)));
-            None
+   pub fn try_getset(
+      &self,
+      key: &str,
+      new_value: impl AsRef<[u8]>,
+   ) -> Result<Option<SmallStr>, &'static str> {
+      let new_value = new_value.as_ref();
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |val| {
+            let old = if val.is_expired() {
+               None
+            } else {
+               Some(val.value.as_string().cloned().ok_or("WRONGTYPE")?)
+            };
+            had_ttl = val.expires_ms != 0;
+            *val = StoreValue::string_small(SmallStr::from_slice(new_value));
+            Ok(old)
+         });
+         if let Some(old) = result {
+            if had_ttl {
+               self.sub_ttl();
+            }
+            return old;
+         }
+         let fresh = StoreValue::string_small(SmallStr::from_slice(new_value));
+         if self.data.insert_if_absent_str(key, fresh) {
+            return Ok(None);
          }
       }
    }
@@ -981,94 +984,124 @@ impl Store {
       result
    }
 
-   pub fn setnx(&self, key: &str, value: &str) -> bool {
-      let result = self.data.update_with(key, |current| {
-         if current.is_expired() {
-            current.value = crate::storage::value::FyroDB::String(SmallStr::new(value));
-            current.expires_ms = 0;
-            true
-         } else {
-            false
+   /// Conditional `SET`: stores `value` when `may_set(key exists)` agrees. Returns
+   /// whether it was stored and, with `get`, the previous string.
+   pub fn set_if(
+      &self,
+      key: &str,
+      value: &[u8],
+      expires_ms: u64,
+      get: bool,
+      may_set: impl Fn(bool) -> bool,
+   ) -> Result<(bool, Option<SmallStr>), &'static str> {
+      let fresh = || StoreValue {
+         value: FyroDB::String(SmallStr::from_slice(value)),
+         expires_ms,
+      };
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |current| {
+            let exists = !current.is_expired();
+            let old = if exists && get {
+               Some(current.value.as_string().cloned().ok_or("WRONGTYPE")?)
+            } else {
+               None
+            };
+            if !may_set(exists) {
+               return Ok::<(bool, Option<SmallStr>), &'static str>((false, old));
+            }
+            had_ttl = current.expires_ms != 0;
+            *current = fresh();
+            Ok((true, old))
+         });
+         if let Some(outcome) = result {
+            let (stored, old) = outcome?;
+            match (stored && had_ttl, stored && expires_ms != 0) {
+               (false, true) => self.add_ttl(),
+               (true, false) => self.sub_ttl(),
+               _ => {}
+            }
+            return Ok((stored, old));
          }
-      });
-      match result {
-         Some(did_set) => did_set,
-         None => {
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(value)),
-                  expires_ms: 0,
-               },
-            );
-            true
+         if !may_set(false) {
+            return Ok((false, None));
+         }
+         if self.data.insert_if_absent_str(key, fresh()) {
+            if expires_ms != 0 {
+               self.add_ttl();
+            }
+            return Ok((true, None));
          }
       }
    }
 
-   pub fn append(&self, key: &str, suffix: &str) -> Result<usize, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            val.value = crate::storage::value::FyroDB::String(SmallStr::new(suffix));
-            val.expires_ms = 0;
-            return Ok(suffix.len());
-         }
-         match val.value.as_string_mut() {
-            Some(s) => {
-               s.push_str(suffix);
-               Ok(s.len())
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
+   pub fn setnx(&self, key: &str, value: impl AsRef<[u8]>) -> bool {
+      let outcome = self.set_if(key, value.as_ref(), 0, false, |exists| !exists);
+      outcome.is_ok_and(|(stored, _)| stored)
+   }
 
-      match result {
-         Some(r) => r,
-         None => {
-            let len = suffix.len();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: crate::storage::value::FyroDB::String(SmallStr::new(suffix)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(len)
+   pub fn append(&self, key: &str, suffix: impl AsRef<[u8]>) -> Result<usize, &'static str> {
+      let suffix = suffix.as_ref();
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |val| {
+            if val.is_expired() {
+               had_ttl = val.expires_ms != 0;
+               *val = StoreValue::string_small(SmallStr::from_slice(suffix));
+               return Ok(suffix.len());
+            }
+            match val.value.as_string_mut() {
+               Some(s) => {
+                  s.push_bytes(suffix);
+                  Ok(s.len())
+               }
+               None => Err("WRONGTYPE"),
+            }
+         });
+         if let Some(result) = result {
+            if had_ttl {
+               self.sub_ttl();
+            }
+            return result;
+         }
+         let fresh = StoreValue::string_small(SmallStr::from_slice(suffix));
+         if self.data.insert_if_absent_str(key, fresh) {
+            return Ok(suffix.len());
          }
       }
    }
 
    pub fn strlen(&self, key: &str) -> Result<usize, &'static str> {
-      match self.data.get_ref(key) {
-         None => Ok(0),
-         Some(e) if e.is_expired() => Ok(0),
-         Some(e) => match e.value.as_string() {
-            Some(s) => Ok(s.len()),
-            None => Err("WRONGTYPE"),
-         },
+      match unsafe { self.data.peek_with(key, |e| Some(e.strlen())) } {
+         Peeked::Missing => Ok(0),
+         Peeked::Answer(reply) => reply,
+         Peeked::Unknown => self.data.get_ref(key).map_or(Ok(0), |e| e.strlen()),
       }
    }
 
-   pub fn getrange_to_buf(&self, key: &str, start: i64, end: i64, out: &mut Vec<u8>) -> bool {
+   pub fn getrange_to_buf(
+      &self,
+      key: &str,
+      start: i64,
+      end: i64,
+      out: &mut Vec<u8>,
+   ) -> Result<(), &'static str> {
       let entry = match self.data.get_ref(key) {
          Some(e) if !e.is_expired() => e,
          _ => {
             crate::utils::resp::write_bulk(out, "");
-            return true;
+            return Ok(());
          }
       };
       let s = match entry.value.as_string() {
          Some(s) => s,
-         None => {
-            crate::utils::resp::write_bulk(out, "");
-            return true;
-         }
+         None => return Err("WRONGTYPE"),
       };
 
       let len = s.len() as i64;
-      if len == 0 {
+      if len == 0 || (start < 0 && end < 0 && start > end) {
          crate::utils::resp::write_bulk(out, "");
-         return true;
+         return Ok(());
       }
 
       let start = if start < 0 {
@@ -1084,12 +1117,12 @@ impl Store {
 
       if start > end {
          crate::utils::resp::write_bulk(out, "");
-         return true;
+         return Ok(());
       }
 
       end += 1;
       crate::utils::resp::write_bulk_bytes(out, &s.as_bytes()[start..end]);
-      true
+      Ok(())
    }
 
    pub fn getrange(&self, key: &str, start: i64, end: i64) -> String {
@@ -1103,7 +1136,7 @@ impl Store {
       };
 
       let len = s.len() as i64;
-      if len == 0 {
+      if len == 0 || (start < 0 && end < 0 && start > end) {
          return String::new();
       }
 
@@ -1126,52 +1159,49 @@ impl Store {
       String::from_utf8_lossy(&s.as_bytes()[start..end]).into_owned()
    }
 
-   pub fn setrange(&self, key: &str, offset: usize, value: &str) -> Result<usize, &'static str> {
+   pub fn setrange(
+      &self,
+      key: &str,
+      offset: usize,
+      value: impl AsRef<[u8]>,
+   ) -> Result<usize, &'static str> {
+      let value = value.as_ref();
       let Some(needed) = offset.checked_add(value.len()) else {
          return Err("offset is out of range");
       };
       if needed > MAX_STRING_BYTES {
          return Err("string exceeds maximum allowed size");
       }
-
-      let result = self
-         .data
-         .update_with(key, |val| match val.value.as_string_mut() {
-            Some(s) => {
-               let mut bytes = std::mem::take(s).into_bytes();
-               if bytes.len() < needed {
-                  bytes.resize(needed, 0u8);
-               }
-               bytes[offset..offset + value.len()].copy_from_slice(value.as_bytes());
-               if std::str::from_utf8(&bytes).is_err() {
-                  *s = SmallStr::from_bytes(bytes);
-                  return Err("result would not be valid UTF-8");
-               }
-               let len = bytes.len();
-               *s = SmallStr::from_bytes(bytes);
-               Ok(len)
+      if value.is_empty() {
+         return self.strlen(key);
+      }
+      let overwrite = |s: &mut SmallStr| {
+         s.ensure_len(needed);
+         s.as_bytes_mut()[offset..needed].copy_from_slice(value);
+         s.len()
+      };
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |val| {
+            if val.is_expired() {
+               had_ttl = val.expires_ms != 0;
+               *val = StoreValue::string_small(SmallStr::from_slice(&[]));
             }
-            None => Err("WRONGTYPE"),
+            val.value.as_string_mut().map(overwrite).ok_or("WRONGTYPE")
          });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut bytes = vec![0u8; needed];
-            bytes[offset..].copy_from_slice(value.as_bytes());
-            if std::str::from_utf8(&bytes).is_err() {
-               return Err("result would not be valid UTF-8");
+         if let Some(result) = result {
+            if had_ttl {
+               self.sub_ttl();
             }
-            let len = bytes.len();
-            let new_str = SmallStr::from_bytes(bytes);
-            if self
-               .data
-               .insert_if_absent_str(key, StoreValue::string_small(new_str))
-            {
-               Ok(len)
-            } else {
-               self.setrange(key, offset, value)
-            }
+            return result;
+         }
+         let mut fresh = SmallStr::from_slice(&[]);
+         let len = overwrite(&mut fresh);
+         if self
+            .data
+            .insert_if_absent_str(key, StoreValue::string_small(fresh))
+         {
+            return Ok(len);
          }
       }
    }
@@ -1267,10 +1297,6 @@ impl Store {
    pub fn incr(&self, key: &str) -> Result<i64, &'static str> {
       self.int_op_hinted(key, None, 1)
    }
-   #[inline]
-   pub fn incr_hinted(&self, key: &str, hash: Option<u64>) -> Result<i64, &'static str> {
-      self.int_op_hinted(key, hash, 1)
-   }
    pub fn decr(&self, key: &str) -> Result<i64, &'static str> {
       self.int_op(key, -1)
    }
@@ -1285,33 +1311,41 @@ impl Store {
    }
 
    pub fn incrbyfloat(&self, key: &str, by: f64) -> Result<f64, &'static str> {
-      let result = self
-         .data
-         .update_with(key, |val| match val.value.as_string() {
-            Some(s) => {
-               let n = match s
-                  .try_as_str()
-                  .ok()
-                  .and_then(|s| s.parse::<f64>().ok())
-                  .ok_or(())
-               {
-                  Ok(n) => n,
-                  Err(_) => return Err("value is not a valid float"),
-               };
-               let new = n + by;
-               val.value = crate::storage::value::FyroDB::String(SmallStr::from_float(new));
-               Ok(new)
+      const NOT_FINITE: &str = "increment would produce NaN or Infinity";
+      if !by.is_finite() {
+         return Err(NOT_FINITE);
+      }
+      // `+ 0.0` turns a negative zero into "0", as Redis prints it.
+      let first = by + 0.0;
+      loop {
+         let mut had_ttl = false;
+         let result = self.data.update_with(key, |val| {
+            if val.is_expired() {
+               had_ttl = val.expires_ms != 0;
+               *val = StoreValue::string_small(SmallStr::from_float(first));
+               return Ok(first);
             }
-            None => Err("WRONGTYPE"),
+            let s = val.value.as_string().ok_or("WRONGTYPE")?;
+            let current = match s.try_as_str().ok().and_then(|s| s.parse::<f64>().ok()) {
+               Some(n) if n.is_finite() => n,
+               _ => return Err("value is not a valid float"),
+            };
+            let next = current + by + 0.0;
+            if !next.is_finite() {
+               return Err(NOT_FINITE);
+            }
+            val.value = FyroDB::String(SmallStr::from_float(next));
+            Ok(next)
          });
-
-      match result {
-         Some(r) => r,
-         None => {
-            self
-               .data
-               .insert_str(key, StoreValue::string_small(SmallStr::from_float(by)));
-            Ok(by)
+         if let Some(result) = result {
+            if had_ttl {
+               self.sub_ttl();
+            }
+            return result;
+         }
+         let fresh = StoreValue::string_small(SmallStr::from_float(first));
+         if self.data.insert_if_absent_str(key, fresh) {
+            return Ok(first);
          }
       }
    }

@@ -10,6 +10,10 @@ fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<
       w.write_all(&head_buf)?;
       w.write_all(key.as_bytes())
    };
+   if let Some(ty) = ext_record_type(&val.value) {
+      write_head(w, ty)?;
+      return write_ext_payload(w, &val.value);
+   }
    match &val.value {
       FyroDB::String(s) => {
          write_head(w, TYPE_STRING)?;
@@ -64,6 +68,9 @@ fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<
          write_head(w, TYPE_STREAM2)?;
          write_stream(w, s)
       }
+      FyroDB::VectorSet(_) | FyroDB::Sketch(_) => {
+         unreachable!("extension values are written by write_ext_payload")
+      }
    }
 }
 
@@ -91,11 +98,14 @@ fn write_keyspace(
             let _ = write_record(&mut *sink_buf.lock(), k, v);
          }
       });
+   // A snapshot must not split a multi-key task operation.
+   let boards = store.ai().lock_all_boards();
    if !store.data.begin_snapshot(sink) {
       return Err(io::Error::other("snapshot already in progress"));
    }
    let guard = SnapshotGuard(store);
    *AOF_MARK.lock() = crate::storage::persistence::aof::get().map(|a| a.rotate());
+   drop(boards);
    drop(boundary);
    for shard in 0..store.data.shard_count() {
       let mut result = Ok(());
@@ -114,21 +124,35 @@ fn write_keyspace(
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
-   let boundary = store.command_guard(usize::MAX);
+   save_within(store, path, store.command_guard(usize::MAX))
+}
+
+/// Saves under isolation already held, released once the snapshot has begun.
+pub fn save_within(
+   store: &Store,
+   path: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
    let tmp = format!("{path}.tmp");
    {
       let f = File::create(&tmp)?;
-      let mut w = BufWriter::with_capacity(1 << 20, f);
+      let out = CrcFile {
+         file: f,
+         crc: crc32fast::Hasher::new(),
+      };
+      let mut w = BufWriter::with_capacity(1 << 20, out);
       w.write_all(MAGIC)?;
       w.write_all(&[VERSION])?;
       write_keyspace(&mut w, store, boundary)?;
       write_search_indexes(&mut w, store)?;
       write_vector_graphs(&mut w, store)?;
+      write_semcache_record(&mut w, store)?;
       write_u8(&mut w, TYPE_EOF)?;
       w.flush()?;
-      let inner = w.into_inner().map_err(|e| e.into_error())?;
-      fsync_file(&inner)?;
+      let mut out = w.into_inner().map_err(|e| e.into_error())?;
+      out.file.write_all(&out.crc.finalize().to_le_bytes())?;
+      fsync_file(&out.file)?;
    }
    fs::rename(&tmp, path)?;
    if let Some(parent) = Path::new(path).parent()
@@ -165,6 +189,11 @@ pub fn encode_single_value(value: &StoreValue) -> io::Result<Vec<u8>> {
       _ => Vec::new(),
    };
    write_u64(&mut out, value.expires_ms)?;
+   if let Some(ty) = ext_record_type(&value.value) {
+      write_u8(&mut out, ty)?;
+      write_ext_payload(&mut out, &value.value)?;
+      return Ok(out);
+   }
    match &value.value {
       FyroDB::String(s) => {
          write_u8(&mut out, TYPE_STRING)?;
@@ -207,6 +236,9 @@ pub fn encode_single_value(value: &StoreValue) -> io::Result<Vec<u8>> {
       FyroDB::Stream(stream) => {
          write_u8(&mut out, TYPE_STREAM2)?;
          write_stream(&mut out, stream)?;
+      }
+      FyroDB::VectorSet(_) | FyroDB::Sketch(_) => {
+         unreachable!("extension values are written by write_ext_payload")
       }
    }
    Ok(out)

@@ -9,7 +9,7 @@ impl Store {
       key: &str,
       fields: &[(&str, &str)],
    ) -> Result<Vec<bool>, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut h = HashInner::new();
             let flags: Vec<bool> = fields.iter().map(|(f, v)| h.insert_ref(f, v)).collect();
@@ -63,7 +63,7 @@ impl Store {
          added
       };
 
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut h = HashInner::with_capacity(fields.len());
             let added = insert_and_count(&mut h);
@@ -73,7 +73,12 @@ impl Store {
          }
          match val.value.as_hash_mut() {
             Some(h) => {
+               let had_ttls = h.has_field_ttls();
                let added = insert_and_count(h);
+               if had_ttls {
+                  h.normalize();
+                  self.hash_field_index().track(key, h.next_field_deadline());
+               }
                Ok(added)
             }
             None => Err("WRONGTYPE"),
@@ -107,7 +112,7 @@ impl Store {
          }
          added
       };
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut h = HashInner::with_capacity(fields.len());
             let added = insert_and_count(&mut h);
@@ -117,7 +122,12 @@ impl Store {
          }
          match val.value.as_hash_mut() {
             Some(h) => {
+               let had_ttls = h.has_field_ttls();
                let added = insert_and_count(h);
+               if had_ttls {
+                  h.normalize();
+                  self.hash_field_index().track(key, h.next_field_deadline());
+               }
                Ok(added)
             }
             None => Err("WRONGTYPE"),
@@ -146,17 +156,30 @@ impl Store {
       key: &str,
       fields: &[(&str, &[u8])],
    ) -> Result<smallvec::SmallVec<[bool; 32]>, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
+            if val.expires_ms != 0 {
+               self.sub_ttl();
+            }
             let mut h = HashInner::new();
             let flags: smallvec::SmallVec<[bool; 32]> =
                fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect();
             val.value = FyroDB::Hash(Box::new(h));
             val.expires_ms = 0;
+            self.hash_field_index().track(key, None);
             return Ok(flags);
          }
          match val.value.as_hash_mut() {
-            Some(h) => Ok(fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect()),
+            Some(h) => {
+               let had_ttls = h.has_field_ttls();
+               let flags: smallvec::SmallVec<[bool; 32]> =
+                  fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect();
+               if had_ttls {
+                  h.normalize();
+                  self.hash_field_index().track(key, h.next_field_deadline());
+               }
+               Ok(flags)
+            }
             None => Err("WRONGTYPE"),
          }
       });
@@ -190,7 +213,7 @@ impl Store {
          added
       };
 
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut h = HashInner::with_capacity(chunks.len());
             let added = insert_and_count(&mut h);
@@ -200,7 +223,12 @@ impl Store {
          }
          match val.value.as_hash_mut() {
             Some(h) => {
+               let had_ttls = h.has_field_ttls();
                let added = insert_and_count(h);
+               if had_ttls {
+                  h.normalize();
+                  self.hash_field_index().track(key, h.next_field_deadline());
+               }
                Ok(added)
             }
             None => Err("WRONGTYPE"),
@@ -234,7 +262,7 @@ impl Store {
          }
          added
       };
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let mut h = HashInner::with_capacity(fields.len());
             let added = insert_and_count(&mut h);
@@ -244,7 +272,12 @@ impl Store {
          }
          match val.value.as_hash_mut() {
             Some(h) => {
+               let had_ttls = h.has_field_ttls();
                let added = insert_and_count(h);
+               if had_ttls {
+                  h.normalize();
+                  self.hash_field_index().track(key, h.next_field_deadline());
+               }
                Ok(added)
             }
             None => Err("WRONGTYPE"),
@@ -269,20 +302,29 @@ impl Store {
    }
 
    pub fn hsetnx(&self, key: &str, field: &str, value: &str) -> Result<bool, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
+            if val.expires_ms != 0 {
+               self.sub_ttl();
+            }
             let mut h = HashInner::with_capacity(1);
             h.insert_ref(field, value);
             val.value = FyroDB::Hash(Box::new(h));
             val.expires_ms = 0;
+            self.hash_field_index().track(key, None);
             return Ok(true);
          }
          match val.value.as_hash_mut() {
             Some(h) => {
-               if h.contains_key(field) {
+               if h.get(field).is_some() {
                   Ok(false)
                } else {
+                  let had_ttls = h.has_field_ttls();
                   h.insert_ref(field, value);
+                  if had_ttls {
+                     h.normalize();
+                     self.hash_field_index().track(key, h.next_field_deadline());
+                  }
                   Ok(true)
                }
             }
@@ -422,10 +464,11 @@ impl Store {
          }
          match val.value.as_hash() {
             Some(h) => {
-               let n = h.len();
+               let now = crate::storage::value::approx_now_ms();
+               let n = h.len_at(now);
                out.reserve(n * 32);
                crate::utils::resp::write_array_header(out, n * 2);
-               for (k, v) in h.iter() {
+               for (k, v) in h.iter_at(now) {
                   k.write_resp(out);
                   v.write_resp(out);
                }
@@ -445,22 +488,38 @@ impl Store {
    }
 
    pub fn hdel(&self, key: &str, fields: &[&str]) -> Result<usize, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let mut empty = false;
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Ok(0);
          }
          match val.value.as_hash_mut() {
             Some(h) => {
+               let had_ttls = h.has_field_ttls();
+               if had_ttls {
+                  h.purge_expired(crate::storage::value::now_ms());
+               }
                let count = fields
                   .iter()
                   .filter(|f| h.remove_small(f).is_some())
                   .count();
+               if had_ttls {
+                  h.normalize();
+                  empty = h.is_empty();
+                  self
+                     .hash_field_index()
+                     .track(key, if empty { None } else { h.next_field_deadline() });
+               }
                Ok(count)
             }
             None => Err("WRONGTYPE"),
          }
       });
-
+      if empty {
+         self
+            .data
+            .remove_if(key, |v| v.value.as_hash().is_some_and(|h| h.is_empty()));
+      }
       result.unwrap_or(Ok(0))
    }
 
@@ -495,10 +554,11 @@ impl Store {
          }
          match val.value.as_hash() {
             Some(h) => {
-               let n = h.len();
+               let now = crate::storage::value::approx_now_ms();
+               let n = h.len_at(now);
                out.reserve(n * 20);
                crate::utils::resp::write_array_header(out, n);
-               for (k, _) in h.iter() {
+               for (k, _) in h.iter_at(now) {
                   k.write_resp(out);
                }
                Ok(n)
@@ -542,10 +602,11 @@ impl Store {
          }
          match val.value.as_hash() {
             Some(h) => {
-               let n = h.len();
+               let now = crate::storage::value::approx_now_ms();
+               let n = h.len_at(now);
                out.reserve(n * 20);
                crate::utils::resp::write_array_header(out, n);
-               for (_, v) in h.iter() {
+               for (_, v) in h.iter_at(now) {
                   v.write_resp(out);
                }
                Ok(n)
@@ -561,7 +622,7 @@ impl Store {
    }
 
    pub fn hincrby(&self, key: &str, field: &str, by: i64) -> Result<i64, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             let v = vec![SmallStr::new(field), SmallStr::from_int(by)];
             val.value = FyroDB::Hash(Box::new(HashInner::Compact(v)));
@@ -616,32 +677,34 @@ impl Store {
    }
 
    pub fn hincrbyfloat(&self, key: &str, field: &str, by: f64) -> Result<f64, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      if !by.is_finite() {
+         return Err("increment would produce NaN or Infinity");
+      }
+      let clean_by = if by == 0.0 { 0.0 } else { by };
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
-            let v = vec![SmallStr::new(field), SmallStr::from_float(by)];
+            let v = vec![SmallStr::new(field), SmallStr::from_float(clean_by)];
             val.value = FyroDB::Hash(Box::new(HashInner::Compact(v)));
             val.expires_ms = 0;
-            return Ok(by);
+            return Ok(clean_by);
          }
          match val.value.as_hash_mut() {
             Some(h) => {
                if let Some(v) = h.get_mut(field) {
-                  let n = match v
-                     .try_as_str()
-                     .ok()
-                     .and_then(|s| s.parse::<f64>().ok())
-                     .ok_or(())
-                  {
-                     Ok(n) => n,
-                     Err(_) => return Err("value is not a valid float"),
+                  let n = match v.try_as_str().ok().and_then(|s| s.parse::<f64>().ok()) {
+                     Some(n) if n.is_finite() => n,
+                     _ => return Err("value is not a valid float"),
                   };
-
-                  let new = n + by;
+                  let raw = n + by;
+                  if !raw.is_finite() {
+                     return Err("increment would produce NaN or Infinity");
+                  }
+                  let new = if raw == 0.0 { 0.0 } else { raw };
                   *v = SmallStr::from_float(new);
                   Ok(new)
                } else {
-                  h.insert_field(field, SmallStr::from_float(by));
-                  Ok(by)
+                  h.insert_field(field, SmallStr::from_float(clean_by));
+                  Ok(clean_by)
                }
             }
             None => Err("WRONGTYPE"),
@@ -651,7 +714,7 @@ impl Store {
       match result {
          Some(r) => r,
          None => {
-            let v = vec![SmallStr::new(field), SmallStr::from_float(by)];
+            let v = vec![SmallStr::new(field), SmallStr::from_float(clean_by)];
             if self.data.insert_if_absent_str(
                key,
                StoreValue {
@@ -659,7 +722,7 @@ impl Store {
                   expires_ms: 0,
                },
             ) {
-               Ok(by)
+               Ok(clean_by)
             } else {
                self.hincrbyfloat(key, field, by)
             }

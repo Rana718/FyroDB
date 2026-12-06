@@ -69,15 +69,20 @@ docker exec fyrodb-limited redis-cli -p 8000 PING
 
 The `--cpus` quota limits total CPU time. Add `--cpuset-cpus` with a CPU available on your host if you also need to pin execution to a specific core.
 
-## With Persistent Data
+## With Persistent Data (RDB & AOF)
 
 ```bash
 docker run -d --name fyrodb \
   -p 8000:8000 \
   -v fyrodb-data:/data \
   -e FYRODB_RDB_PATH=/data/fyrodb.rdb \
+  -e FYRODB_AOF=1 \
+  -e FYRODB_AOF_DIR=/data/aof \
+  -e FYRODB_AOF_FSYNC=everysec \
   rana718/fyrodb:latest
 ```
+
+Damaged RDB v5 or AOF files are refused at startup so data is not overwritten. Set `-e FYRODB_RECOVER=1` temporarily if you want FyroDB to copy the damaged file aside and load what is readable.
 
 ## Docker Compose (KV Only)
 

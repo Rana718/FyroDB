@@ -18,7 +18,7 @@ BITFIELD key INCRBY u8 0 10 OVERFLOW SAT
 
 ## HyperLogLog
 
-Approximate cardinality (~0.81% error, fixed 12KB per key):
+Approximate cardinality estimation. `PFADD`, `PFCOUNT`, and `PFMERGE` check the key type and return `WRONGTYPE` on non-HLL strings. HyperLogLogs use FyroDB's own encoding (`GET` shows `HLL...`, not Redis's `HYLL`) and are not exchangeable with Redis:
 
 ```bash
 PFADD unique:visitors "user:1" "user:2"
@@ -41,6 +41,21 @@ GEOSEARCH locations FROMLONLAT 15 37 BYRADIUS 200 km ASC WITHCOORD WITHDIST
 GEOSEARCH locations FROMMEMBER Palermo BYRADIUS 300 km ASC COUNT 5
 GEOSEARCHSTORE dst locations FROMLONLAT 15 37 BYRADIUS 200 km ASC
 ```
+
+## Lua Scripting
+
+FyroDB embeds Lua 5.4 (`EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH`):
+
+- `EVAL` and `EVALSHA` count as writes: replicas return `READONLY` even for `return 1`, and script writes reach AOF and replicas.
+- Scripts exceeding `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000` ms) are stopped; earlier writes are kept. `SCRIPT KILL` answers `NOTBUSY`.
+- `redis.call` and `redis.pcall` format float arguments like Valkey 9 (for example `1e-5` becomes `"0.00001"`, `42.0` becomes `"42"`, and `-0.0` becomes `"0"`), so integer commands like `EXPIRE` accept whole-number floats directly. Lua's global `tostring()` is unchanged (Lua 5.4 still prints whole-number floats with `.0`). Table replies continue past `nil` holes.
+- Available libraries: `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, `sha1hex`. Missing: `cmsgpack`, `struct`, `EVAL_RO`, `FUNCTION`, `FCALL`.
+- The `EVAL` script source cache is capped at `4,096` unpinned entries with LRU eviction (dropping the least-recently-used 25% and keeping `3,072` when exceeded). `SCRIPT LOAD` pins entries so they are never evicted by LRU (including scripts previously inserted by `EVAL`). Both eviction and `SCRIPT FLUSH` bump a shared script epoch so every worker drops its thread-local compiled copy and sees the removal immediately, while compiled-cache hits refresh LRU recency lock-free.
+
+## Compatibility Notes
+
+- Missing commands: `GEORADIUS` (use `GEOSEARCH`), `BITFIELD_RO`, `EVAL_RO`, `FUNCTION`, `FCALL`.
+- `BITPOS ... BIT` past the end differs from Redis.
 
 ## Transactions
 

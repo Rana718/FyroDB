@@ -209,3 +209,98 @@ fn xadd_wrong_type() {
    let fields = vec![("a".to_string(), "1".to_string())];
    assert_eq!(s.xadd("k", "*", &fields, None, false), Err("WRONGTYPE"));
 }
+
+// Streamed replies and trimming against a plain model
+
+fn expected_reply(entries: &[(String, Vec<(String, String)>)]) -> String {
+   let bulk = |s: &str| format!("${}\r\n{s}\r\n", s.len());
+   let mut out = format!("*{}\r\n", entries.len());
+   for (id, fields) in entries {
+      out += &format!("*2\r\n{}*{}\r\n", bulk(id), fields.len() * 2);
+      for (f, v) in fields {
+         out += &bulk(f);
+         out += &bulk(v);
+      }
+   }
+   out
+}
+
+#[test]
+fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
+   let s = std::sync::Arc::new(store());
+   let run = |parts: &[&str]| {
+      let mut out = b"prior".to_vec();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      assert!(out.starts_with(b"prior"));
+      String::from_utf8(out[5..].to_vec()).unwrap()
+   };
+   let mut model: Vec<u64> = Vec::new();
+   for n in 1..=700u64 {
+      let (id, value) = (format!("{n}-0"), "v".repeat((n % 40) as usize));
+      run(&["XADD", "x", &id, "f", &value, "n", &n.to_string()]);
+      model.push(n);
+      if n % 5 == 0 {
+         run(&["XDEL", "x", &format!("{}-0", n - 2)]);
+         model.retain(|&m| m != n - 2);
+      }
+   }
+   for (by, limit) in [
+      ("MAXLEN", 400usize),
+      ("MAXLEN", 399),
+      ("MINID", 333),
+      ("MINID", 333),
+      ("MAXLEN", 7),
+   ] {
+      let before = model.len();
+      if by == "MAXLEN" {
+         model.drain(..before.saturating_sub(limit));
+      } else {
+         model.retain(|&m| m >= limit as u64);
+      }
+      let removed = run(&["XTRIM", "x", by, &limit.to_string()]);
+      assert_eq!(
+         removed,
+         format!(":{}\r\n", before - model.len()),
+         "{by} {limit}"
+      );
+      assert_eq!(run(&["XLEN", "x"]), format!(":{}\r\n", model.len()));
+      for (start, end, count) in [
+         ("-", "+", 0),
+         ("-", "+", 3),
+         ("500", "600", 0),
+         ("(400-0", "+", 10),
+         ("900", "+", 0),
+         ("700", "1", 0),
+      ] {
+         let owned = s.xrange("x", start, end, count).unwrap();
+         let count_text = count.to_string();
+         let mut parts = vec!["XRANGE", "x", start, end];
+         let mut rev = vec!["XREVRANGE", "x", end, start];
+         if count > 0 {
+            parts.extend(["COUNT", &count_text]);
+            rev.extend(["COUNT", &count_text]);
+         }
+         assert_eq!(run(&parts), expected_reply(&owned));
+         assert_eq!(
+            run(&rev),
+            expected_reply(&s.xrevrange("x", end, start, count).unwrap())
+         );
+      }
+      let first: Vec<u64> = s
+         .xrange("x", "-", "+", 0)
+         .unwrap()
+         .iter()
+         .map(|(id, _)| id.split('-').next().unwrap().parse().unwrap())
+         .collect();
+      assert_eq!(first, model);
+   }
+   let one = expected_reply(&s.xrevrange("x", "+", "-", 1).unwrap());
+   assert_eq!(
+      run(&["XREAD", "STREAMS", "x", "none", "+", "0"]),
+      format!("*1\r\n*2\r\n$1\r\nx\r\n{one}")
+   );
+   assert_eq!(run(&["XREAD", "STREAMS", "none", "0"]), "*-1\r\n");
+   run(&["SET", "str", "v"]);
+   assert!(run(&["XREAD", "STREAMS", "x", "str", "0", "0"]).starts_with("-WRONGTYPE"));
+   assert!(run(&["XRANGE", "str", "-", "+"]).starts_with("-WRONGTYPE"));
+}

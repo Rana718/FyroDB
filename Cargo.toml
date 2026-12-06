@@ -1,6 +1,6 @@
 [package]
 name = "fyro_db"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 autobins = false
@@ -12,6 +12,7 @@ members = [
     "crates/rust-zmalloc",
     "crates/fyro-vector",
     "crates/fyro-dbcache",
+    "crates/fyro-semcache",
 ]
 default-members = ["."]
 
@@ -36,6 +37,7 @@ overflow-checks = false
 customhash = { path = "crates/customhash" }
 fyro-vector = { path = "crates/fyro-vector" }
 fyro-dbcache = { path = "crates/fyro-dbcache" }
+fyro-semcache = { path = "crates/fyro-semcache" }
 rust-zmalloc = { path = "crates/rust-zmalloc" }
 
 libc = "0.2"
@@ -48,21 +50,29 @@ smallvec = { version = "1.16", features = ["union"] }
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 foldhash = "0.2"
-parking_lot = "0.12"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+parking_lot = { version = "0.13", features = ["arc_lock"] }
+shuttle = { version = "0.9", optional = true }
+turmoil = { version = "0.7", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "net", "time", "io-util"], optional = true }
 
 bytemuck = "1"
 memchr = "2.8"
 
-mlua = { version = "0.12.2", features = ["lua54", "vendored", "serde"] }
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "serde"] }
 ryu = "1.0.23"
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 
 io-uring = { version = "0.7", optional = true }
 pprof = { version = "0.15", optional = true, default-features = false, features = ["frame-pointer"] }
+crc32fast = "1"
 
 [dev-dependencies]
 loom = "0.7.3"
+ryu = "1.0.23"
+dhat = "0.3"
+proptest = "1.12"
 
 [[test]]
 name = "verus_safety_invariants"
@@ -73,13 +83,17 @@ name = "fyro_db"
 path = "src/main.rs"
 
 [features]
-io-uring = ["dep:io-uring"]
+io-uring = ["dep:io-uring", "fyro-semcache/io-uring"]
 profiling = ["dep:pprof"]
 bench-tools = []
 unix-sockets = []
 unix = ["unix-sockets"]
 unix-socket = ["unix-sockets"]
-
+# Test-harness features (loom dep is a non-optional dev-dependency; the
+# feature only drives the cfg gate in tests/loom_protocols.rs).
+loom = []
+shuttle = ["dep:shuttle"]
+turmoil = ["dep:turmoil", "dep:tokio"]
 
 [[bench]]
 name = "core"
@@ -119,6 +133,16 @@ test = false
 
 [[bench]]
 name = "script_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "ext_ai_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "audit_v2_bench"
 harness = false
 test = false
 

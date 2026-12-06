@@ -1,15 +1,20 @@
 mod collections;
+mod hash_volatile;
+pub mod json_scan;
 mod json_value;
 mod list;
 mod quicklist;
 mod small_str;
+pub(crate) mod table;
 mod zset_data;
 
 pub use collections::{HashInner, HashIter, SetInner, SetIter, SetMemberRef, canonical_i64};
+pub use hash_volatile::{FieldTtl, VolatileHash};
 pub use list::ListValue;
 pub use quicklist::QuickList;
 pub type ListInner = ListValue;
 pub use json_value::JsonValue;
+pub(crate) use json_value::write_json_string;
 pub use small_str::SmallStr;
 pub use zset_data::{ZEntry, ZSetData};
 
@@ -25,15 +30,16 @@ pub enum FyroDB {
    ZSet(Box<ZSetData>),
    Json(Box<str>),
    Stream(Box<crate::storage::stream::StreamData>),
+   /// Native vector set (`VADD` / `VSIM`).
+   VectorSet(Box<crate::storage::vset::VectorSet>),
+   /// Bloom / Cuckoo / Count-Min / Top-K.
+   Sketch(Box<crate::storage::sketch::Sketch>),
 }
 
 impl FyroDB {
    pub fn compact_allocations(&mut self) {
       match self {
-         FyroDB::Hash(inner) => match inner.as_mut() {
-            HashInner::Compact(v) => v.shrink_to_fit(),
-            HashInner::Full(m) => m.shrink_to_fit(),
-         },
+         FyroDB::Hash(inner) => inner.shrink_to_fit(),
          FyroDB::List(inner) => inner.shrink_to_fit(),
          FyroDB::Set(inner) => match inner.as_mut() {
             SetInner::Integers(v) => v.shrink_to_fit(),
@@ -44,8 +50,33 @@ impl FyroDB {
          FyroDB::Stream(s) => {
             s.groups.shrink_to_fit();
          }
+         FyroDB::VectorSet(v) => v.compact(),
+         FyroDB::Sketch(s) => s.shrink_to_fit(),
          FyroDB::String(_) | FyroDB::Json(_) => {}
       }
+   }
+
+   /// Large enough that encoding it for every single write would dominate.
+   pub fn is_bulky(&self) -> bool {
+      match self {
+         Self::String(s) => s.len() > 4096,
+         Self::Json(s) => s.len() > 4096,
+         Self::Hash(h) => h.len() > 16,
+         Self::List(l) => l.len() > 16,
+         Self::Set(s) => s.len() > 16,
+         Self::ZSet(z) => z.len() > 16,
+         Self::Stream(s) => s.len() > 16,
+         Self::VectorSet(_) | Self::Sketch(_) => true,
+      }
+   }
+
+   /// Whether an empty one counts as a missing key.
+   #[inline(always)]
+   pub fn can_drain(&self) -> bool {
+      matches!(
+         self,
+         Self::List(_) | Self::Set(_) | Self::ZSet(_) | Self::Hash(_)
+      )
    }
 
    pub fn type_name(&self) -> &'static str {
@@ -57,6 +88,8 @@ impl FyroDB {
          Self::ZSet(_) => "zset",
          Self::Json(_) => "ReJSON-RL",
          Self::Stream(_) => "stream",
+         Self::VectorSet(_) => "vectorset",
+         Self::Sketch(s) => s.type_name(),
       }
    }
 
@@ -88,11 +121,16 @@ impl FyroDB {
       }
    }
 
-   /// A drained list is kept allocated for queue reuse but is logically
-   /// absent (Redis deletes a list when its last element is popped).
+   /// A collection without elements is logically absent.
    #[inline]
    pub fn is_drained_collection(&self) -> bool {
-      matches!(self, Self::List(l) if l.is_empty())
+      match self {
+         Self::List(l) => l.is_empty(),
+         Self::Set(s) => s.is_empty(),
+         Self::ZSet(z) => z.is_empty(),
+         Self::Hash(h) => h.is_empty(),
+         _ => false,
+      }
    }
 
    pub fn as_list(&self) -> Option<&ListInner> {
@@ -155,10 +193,6 @@ impl FyroDB {
       *self = Self::Json(val.to_resp_string().into_boxed_str());
    }
 
-   pub fn set_json_str(&mut self, s: String) {
-      *self = Self::Json(s.into_boxed_str());
-   }
-
    pub fn as_stream(&self) -> Option<&crate::storage::stream::StreamData> {
       match self {
          Self::Stream(s) => Some(s),
@@ -170,18 +204,6 @@ impl FyroDB {
       match self {
          Self::Stream(s) => Some(s),
          _ => None,
-      }
-   }
-
-   pub fn mem_size(&self) -> usize {
-      match self {
-         Self::String(s) => s.len(),
-         Self::Hash(h) => h.iter().map(|(k, v)| k.len() + v.len()).sum(),
-         Self::List(l) => l.memory_bytes(),
-         Self::Set(s) => s.iter().map(|m| m.len() + 24).sum(),
-         Self::ZSet(z) => z.iter().map(|e| e.member.len() + 32).sum(),
-         Self::Json(j) => j.len() + 16,
-         Self::Stream(s) => s.memory_bytes(),
       }
    }
 }
@@ -255,6 +277,46 @@ pub fn expiry_from_unix_secs(unix_secs: u64) -> Option<u64> {
 pub fn approx_now_ms() -> u64 {
    let cached = UNIX_MS_CACHE.0.load(std::sync::atomic::Ordering::Relaxed);
    if cached == 0 { now_ms() } else { cached }
+}
+
+/// Answers that need only a value's own bytes, so they also work on a peeked copy.
+impl StoreValue {
+   #[inline(always)]
+   pub fn peek_exists(&self) -> Option<bool> {
+      (!self.value.can_drain()).then(|| !self.is_expired_precise())
+   }
+
+   #[inline(always)]
+   pub fn peek_type(&self) -> Option<&'static str> {
+      let by_variant = !self.value.can_drain() && !matches!(self.value, FyroDB::Sketch(_));
+      by_variant.then(|| {
+         if self.is_expired_precise() {
+            "none"
+         } else {
+            self.value.type_name()
+         }
+      })
+   }
+
+   /// -2 when expired, -1 without a deadline.
+   #[inline(always)]
+   pub fn ttl_value_ms(&self) -> i64 {
+      if self.is_expired() {
+         return -2;
+      }
+      self
+         .ttl_ms()
+         .map_or(-1, |ms| ms.min(i64::MAX as u64) as i64)
+   }
+
+   #[inline(always)]
+   pub fn strlen(&self) -> Result<usize, &'static str> {
+      match self.value.as_string() {
+         _ if self.is_expired() => Ok(0),
+         Some(s) => Ok(s.len()),
+         None => Err("WRONGTYPE"),
+      }
+   }
 }
 
 impl StoreValue {

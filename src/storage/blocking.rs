@@ -1,8 +1,8 @@
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 
 /// Delivers a retry to the worker that owns a parked connection.
 pub trait Wake: Send + Sync {
@@ -29,8 +29,8 @@ fn key_shard(key: &str) -> usize {
 }
 
 pub struct BlockRegistry {
-   /// 256 cache-padded shards to eliminate contention during concurrent blocking ops.
-   keys: Box<[WaiterBucket]>,
+   /// 256 cache-padded shards, allocated lazily on first blocking wait.
+   keys: OnceLock<Box<[WaiterBucket]>>,
    /// Queued (key, waiter) registrations. Lets every push skip the shard
    /// lock and lookup while nobody is blocked, which is nearly always.
    queued: CachePadded<AtomicUsize>,
@@ -39,22 +39,28 @@ pub struct BlockRegistry {
 impl Default for BlockRegistry {
    fn default() -> Self {
       Self {
-         keys: (0..KEY_SHARDS)
-            .map(|_| CachePadded::new(Mutex::new(HashMap::new())))
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
+         keys: OnceLock::new(),
          queued: CachePadded::new(AtomicUsize::new(0)),
       }
    }
 }
 
 impl BlockRegistry {
-   /// The caller must re-attempt its operation after this returns: together
-   /// with the check in `signal_many` that closes the race with a push that
-   /// lands while the waiter registers.
+   fn shards(&self) -> &[WaiterBucket] {
+      self.keys.get_or_init(|| {
+         (0..KEY_SHARDS)
+            .map(|_| CachePadded::new(Mutex::new(HashMap::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+      })
+   }
+
+   /// Caller must re-attempt after this returns; paired with `signal_many`'s
+   /// fence, this prevents lost wakeups across concurrent pushes.
    pub fn register(&self, keys: &[String], waiter: &Waiter) {
+      let shards = self.shards();
       for k in keys {
-         let mut shard = self.keys[key_shard(k)].lock();
+         let mut shard = shards[key_shard(k)].lock();
          if let Some(queue) = shard.get_mut(k) {
             if !queue.iter().any(|w| w.uid == waiter.uid) {
                queue.push_back(waiter.clone());
@@ -71,8 +77,11 @@ impl BlockRegistry {
    }
 
    pub fn unregister(&self, keys: &[String], uid: u64) {
+      let Some(shards) = self.keys.get() else {
+         return;
+      };
       for key in keys {
-         let mut shard = self.keys[key_shard(key)].lock();
+         let mut shard = shards[key_shard(key)].lock();
          if let Some(queue) = shard.get_mut(key) {
             let before = queue.len();
             queue.retain(|w| w.uid != uid);
@@ -82,6 +91,9 @@ impl BlockRegistry {
             }
             if queue.is_empty() {
                shard.remove(key);
+               if shard.is_empty() && shard.capacity() > 16 {
+                  shard.shrink_to(8);
+               }
             }
          }
       }
@@ -91,16 +103,18 @@ impl BlockRegistry {
       self.signal_many(key, usize::MAX);
    }
 
-   /// Called after the push is published. Either this sees a registration and
-   /// takes the shard lock (which orders it after the waiter's insert), or the
-   /// waiter's re-attempt after `register` sees the pushed data.
+   /// Must run after the push is published; either sees a waiter under lock
+   /// or the waiter's post-`register` re-attempt sees the push.
    pub(super) fn signal_many(&self, key: &str, count: usize) {
       if self.queued.load(Ordering::Relaxed) == 0 {
          return;
       }
       fence(Ordering::SeqCst);
+      let Some(shards) = self.keys.get() else {
+         return;
+      };
       let waiters: smallvec::SmallVec<[Waiter; 1]> = {
-         let mut shard = self.keys[key_shard(key)].lock();
+         let mut shard = shards[key_shard(key)].lock();
          let Some(queue) = shard.get_mut(key) else {
             return;
          };
@@ -115,8 +129,14 @@ impl BlockRegistry {
    }
 
    pub fn blocked_clients(&self) -> usize {
+      if self.queued.load(Ordering::Relaxed) == 0 {
+         return 0;
+      }
+      let Some(shards) = self.keys.get() else {
+         return 0;
+      };
       let mut uids: Vec<u64> = Vec::new();
-      for shard in &self.keys {
+      for shard in shards.iter() {
          let map = shard.lock();
          for list in map.values() {
             uids.extend(list.iter().map(|w| w.uid));
@@ -185,9 +205,7 @@ mod tests {
       assert!(rec.0.lock().is_empty());
    }
 
-   /// A push that lands while a waiter registers is never lost: either the
-   /// push sees the registration and wakes it, or the waiter's re-check
-   /// after `register` sees the pushed item.
+   /// Verifies no lost wakeup when a push lands concurrently with `register`.
    #[test]
    fn a_push_racing_a_registration_is_never_lost() {
       use std::sync::atomic::AtomicBool;

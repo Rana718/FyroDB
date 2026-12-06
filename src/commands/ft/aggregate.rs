@@ -5,6 +5,7 @@ use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use crate::utils::resp;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::cmp::Ordering;
 
 type Row = Vec<(String, Option<Vec<u8>>)>;
 type ListMap = HashMap<usize, Vec<(String, Vec<Vec<u8>>)>>;
@@ -93,8 +94,8 @@ impl Acc {
 
    fn finish(&self) -> Value {
       let f = |x: f64| {
-         let mut buffer = ryu::Buffer::new();
-         Value::Bulk(buffer.format(x).as_bytes().to_vec())
+         let text = crate::storage::value::SmallStr::from_float(x);
+         Value::Bulk(text.as_bytes().to_vec())
       };
       match self {
          Acc::Count(n) => f(*n as f64),
@@ -122,6 +123,7 @@ struct Plan {
    sort_max: Option<usize>,
    limit: Option<(usize, usize)>,
    cursor: Option<usize>,
+   cursor_max_idle_ms: u64,
 }
 
 fn parse_plan(args: &[&str]) -> Result<Plan, String> {
@@ -133,6 +135,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
       sort_max: None,
       limit: None,
       cursor: None,
+      cursor_max_idle_ms: crate::search::DEFAULT_CURSOR_IDLE_MS,
    };
    let count = |i: usize| -> Result<usize, String> {
       args
@@ -140,6 +143,8 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
          .and_then(|v| v.parse::<usize>().ok())
          .ok_or_else(|| format!("bad count after {}", args[i - 1]))
    };
+   // Argument counts past the end mean "the rest", so indexes cannot wrap.
+   let span = |i: usize| count(i).map(|n| n.min(args.len()));
    let prop = |s: &str| s.trim_start_matches('@').to_string();
    let mut i = 0;
    while i < args.len() {
@@ -149,7 +154,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
                i += 2;
                continue;
             }
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             plan.load_all = n == 0;
             plan
                .load
@@ -157,7 +162,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
             i += 2 + n;
          }
          "GROUPBY" => {
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             let keys: Vec<String> = args.iter().skip(i + 2).take(n).map(|s| prop(s)).collect();
             i += 2 + n;
             let mut reducers = Vec::new();
@@ -179,7 +184,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
                   "TOLIST" => Func::ToList,
                   other => return Err(format!("unsupported reducer {other}")),
                };
-               let nargs = count(i + 2)?;
+               let nargs = span(i + 2)?;
                let arg = (nargs > 0)
                   .then(|| args.get(i + 3).map(|s| prop(s)))
                   .flatten();
@@ -201,7 +206,7 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
             plan.group = Some((keys, reducers));
          }
          "SORTBY" => {
-            let n = count(i + 1)?;
+            let n = span(i + 1)?;
             let mut j = i + 2;
             while j < i + 2 + n {
                let field = prop(args.get(j).ok_or("bad SORTBY")?);
@@ -235,8 +240,15 @@ fn parse_plan(args: &[&str]) -> Result<Plan, String> {
          "APPLY" | "FILTER" => {
             return Err(format!("{} is not supported", args[i].to_ascii_uppercase()));
          }
+         "MAXIDLE" if plan.cursor.is_some() => {
+            plan.cursor_max_idle_ms = match count(i + 1)? as u64 {
+               0 => crate::search::DEFAULT_CURSOR_IDLE_MS,
+               ms => ms,
+            };
+            i += 2;
+         }
          "MAXIDLE" | "DIALECT" | "TIMEOUT" => i += 2,
-         "PARAMS" => i += 2 + count(i + 1)?,
+         "PARAMS" => i += 2 + span(i + 1)?,
          _ => i += 1,
       }
    }
@@ -249,25 +261,32 @@ fn for_each_match(
    cond: Option<&crate::search::query::Cond>,
    mut f: impl FnMut(&str, &StoreValue),
 ) {
-   let resolved = cond.and_then(|c| {
+   // Copied out so no index lock is held while documents are read.
+   let resolved = Some(cond).and_then(|c| {
       let fi = store.search_state().filter_index(store, def)?;
-      let ids = match fi.resolve(def, c)? {
-         Resolved::All => return Some(None),
+      let ids = match c.map_or(Some(Resolved::All), |c| fi.resolve(def, c))? {
+         // Looking every key up pays off once most of the keyspace is foreign.
+         Resolved::All if fi.doc_count() * 2 > store.dbsize() => return Some(None),
+         Resolved::All => fi.live_ids().collect(),
          Resolved::Ids(ids) => ids,
       };
-      Some(Some(
-         ids.into_iter()
-            .filter_map(|d| fi.key(d).map(str::to_string))
-            .collect::<Vec<_>>(),
-      ))
+      let (mut keys, mut ends) = (String::new(), Vec::with_capacity(ids.len()));
+      for key in ids.into_iter().filter_map(|d| fi.key(d)) {
+         keys.push_str(key);
+         ends.push(keys.len());
+      }
+      Some(Some((keys, ends)))
    });
    match resolved {
-      Some(Some(keys)) => {
-         for key in keys {
-            if let Some(val) = store.data.get_ref(&key)
+      Some(Some((keys, ends))) => {
+         let mut start = 0;
+         for end in ends {
+            let key = &keys[start..end];
+            start = end;
+            if let Some(val) = store.data.get_ref(key)
                && !val.is_expired()
             {
-               f(&key, &val);
+               f(key, &val);
             }
          }
       }
@@ -285,21 +304,72 @@ fn for_each_match(
    }
 }
 
-fn cmp_values(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> std::cmp::Ordering {
-   let num = |v: &Vec<u8>| {
-      std::str::from_utf8(v)
-         .ok()
-         .and_then(|s| s.parse::<f64>().ok())
-   };
-   match (a, b) {
-      (None, None) => std::cmp::Ordering::Equal,
-      (None, _) => std::cmp::Ordering::Greater,
-      (_, None) => std::cmp::Ordering::Less,
-      (Some(x), Some(y)) => match (num(x), num(y)) {
-         (Some(p), Some(q)) => p.total_cmp(&q),
-         _ => x.cmp(y),
-      },
+/// A sort value: numbers first, then text, then missing.
+enum SortKey<'a> {
+   Number(f64),
+   Text(&'a [u8]),
+   Missing,
+}
+
+impl<'a> SortKey<'a> {
+   fn of(row: &'a Row, field: &str) -> Self {
+      let value = row.iter().find(|(name, _)| name == field);
+      let Some(bytes) = value.and_then(|(_, v)| v.as_deref()) else {
+         return Self::Missing;
+      };
+      match std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok()) {
+         Some(n) => Self::Number(n),
+         None => Self::Text(bytes),
+      }
    }
+
+   fn rank(&self) -> u8 {
+      match self {
+         Self::Number(_) => 0,
+         Self::Text(_) => 1,
+         Self::Missing => 2,
+      }
+   }
+
+   fn order(&self, other: &Self) -> Ordering {
+      match (self, other) {
+         (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+         (Self::Text(a), Self::Text(b)) => a.cmp(b),
+         _ => self.rank().cmp(&other.rank()),
+      }
+   }
+}
+
+/// Row indexes in `sort` order, ties in row order, cut to the first `keep`.
+fn sorted_order(rows: &[Row], sort: &[(String, bool)], keep: usize) -> Vec<usize> {
+   let width = sort.len();
+   let keys: Vec<SortKey<'_>> = rows
+      .iter()
+      .flat_map(|row| sort.iter().map(move |(field, _)| SortKey::of(row, field)))
+      .collect();
+   let cmp = |&a: &usize, &b: &usize| {
+      for (i, (_, desc)) in sort.iter().enumerate() {
+         let o = keys[a * width + i].order(&keys[b * width + i]);
+         if o != Ordering::Equal {
+            return if *desc { o.reverse() } else { o };
+         }
+      }
+      a.cmp(&b)
+   };
+   let mut order: Vec<usize> = (0..rows.len()).collect();
+   if keep < order.len() {
+      order.select_nth_unstable_by(keep, cmp);
+      order.truncate(keep);
+   }
+   order.sort_unstable_by(cmp);
+   order
+}
+
+#[cfg(test)]
+thread_local! {
+   /// Runs on this thread right after a WITHCURSOR query is admitted, before it collects rows.
+   static ADMITTED_HOOK: std::cell::RefCell<Option<std::sync::Arc<dyn Fn()>>> =
+      const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -317,6 +387,21 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_store_err(out, "ERR syntax error");
    };
 
+   // The slot is held until the cursor is stored or this function returns by any path.
+   let reservation = if plan.cursor.is_some() {
+      match store.search_state().cursor_reserve() {
+         Some(r) => Some(r),
+         None => return resp::write_store_err(out, "ERR Too many cursors allocated"),
+      }
+   } else {
+      None
+   };
+
+   #[cfg(test)]
+   if let Some(hook) = ADMITTED_HOOK.with_borrow(Clone::clone) {
+      hook();
+   }
+
    let mut rows: Vec<Row> = Vec::new();
    let mut lists: ListMap = HashMap::new();
    if let Some((keys, reducers)) = &plan.group {
@@ -328,19 +413,30 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          ..SearchOpts::default()
       };
       let mut groups: HashMap<Vec<Option<Vec<u8>>>, Vec<Acc>> = HashMap::new();
+      let mut group_key: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
       for_each_match(store, &def, pq.filter.as_ref(), |_, val| {
-         let doc: HashMap<String, Vec<u8>> = doc_fields(val, &def, &opts).into_iter().collect();
-         let gk: Vec<Option<Vec<u8>>> = keys.iter().map(|k| doc.get(k).cloned()).collect();
-         let accs = groups
-            .entry(gk)
-            .or_insert_with(|| reducers.iter().map(Reducer::init).collect());
+         let hash = val.value.as_hash();
+         // JSON documents are parsed once; hash fields are read in place.
+         let doc = match hash {
+            Some(_) => Vec::new(),
+            None => doc_fields(val, &def, &opts),
+         };
+         let field = |name: &str| match hash {
+            Some(h) => h.get(name).map(|v| v.as_bytes()),
+            None => {
+               let hit = doc.iter().rev().find(|(k, _)| k == name);
+               hit.map(|(_, v)| v.as_slice())
+            }
+         };
+         group_key.clear();
+         group_key.extend(keys.iter().map(|k| field(k).map(<[u8]>::to_vec)));
+         if !groups.contains_key(&group_key) {
+            let fresh = reducers.iter().map(Reducer::init).collect();
+            groups.insert(group_key.clone(), fresh);
+         }
+         let accs = groups.get_mut(&group_key).expect("inserted above");
          for (acc, r) in accs.iter_mut().zip(reducers) {
-            acc.add(
-               r.arg
-                  .as_ref()
-                  .and_then(|a| doc.get(a))
-                  .map(|v| v.as_slice()),
-            );
+            acc.add(r.arg.as_deref().and_then(field));
          }
       });
       for (gk, accs) in groups {
@@ -376,25 +472,15 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       });
    }
 
-   let mut order: Vec<usize> = (0..rows.len()).collect();
-   if !plan.sort.is_empty() {
-      let get = |r: &Row, f: &str| r.iter().find(|(k, _)| k == f).and_then(|(_, v)| v.clone());
-      order.sort_by(|&a, &b| {
-         for (f, desc) in &plan.sort {
-            let o = cmp_values(get(&rows[a], f).as_ref(), get(&rows[b], f).as_ref());
-            let o = if *desc { o.reverse() } else { o };
-            if o != std::cmp::Ordering::Equal {
-               return o;
-            }
-         }
-         std::cmp::Ordering::Equal
-      });
-      if let Some(m) = plan.sort_max {
-         order.truncate(m);
-      }
-   }
-   if let Some((off, num)) = plan.limit {
-      order = order.into_iter().skip(off).take(num).collect();
+   let (skip, take) = plan.limit.unwrap_or((0, usize::MAX));
+   let mut order: Vec<usize> = if plan.sort.is_empty() {
+      (0..rows.len()).collect()
+   } else {
+      let max = plan.sort_max.unwrap_or(usize::MAX);
+      sorted_order(&rows, &plan.sort, max.min(skip.saturating_add(take)))
+   };
+   if plan.limit.is_some() {
+      order = order.into_iter().skip(skip).take(take).collect();
    }
    let total = order.len();
    let rendered: Vec<Vec<u8>> = order
@@ -410,11 +496,12 @@ pub(super) fn ft_aggregate(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             .iter()
             .map(|r| vec![(String::new(), r.clone())])
             .collect();
-         let next = if rest.is_empty() {
-            0
-         } else {
-            store.search_state().cursor_put(id, rest);
-            id
+         let next = match reservation {
+            Some(slot) if !rest.is_empty() => {
+               slot.put(id, rest, plan.cursor_max_idle_ms);
+               id
+            }
+            _ => 0,
          };
          resp::write_array_header(out, 2);
          write_rendered(total, &page, out);
@@ -494,5 +581,120 @@ pub(super) fn ft_cursor(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          }
       }
       _ => resp::write_store_err(out, "ERR unknown cursor action"),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use std::sync::Arc;
+   use std::time::Duration;
+
+   #[test]
+   fn maxidle_sets_the_cursor_lifetime() {
+      let plan = parse_plan(&["WITHCURSOR", "COUNT", "2", "MAXIDLE", "1500"]).unwrap();
+      assert_eq!((plan.cursor, plan.cursor_max_idle_ms), (Some(2), 1500));
+      let plan = parse_plan(&["WITHCURSOR"]).unwrap();
+      assert_eq!(
+         plan.cursor_max_idle_ms,
+         crate::search::DEFAULT_CURSOR_IDLE_MS
+      );
+   }
+
+   fn run(store: &Arc<Store>, parts: &[&str]) -> String {
+      let mut out = Vec::new();
+      crate::commands::execute(parts, store, &mut out);
+      String::from_utf8(out).unwrap()
+   }
+
+   /// Holds admitted `WITHCURSOR` queries before row collection so concurrent
+   /// contenders cannot all bypass the slot cap.
+   #[test]
+   fn only_the_free_cursor_slots_are_admitted_while_queries_overlap() {
+      use std::sync::{Condvar, Mutex};
+      const FREE: usize = 2;
+      const THREADS: usize = 6;
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      run(
+         &store,
+         &[
+            "FT.CREATE",
+            "i",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "d:",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+         ],
+      );
+      for i in 0..50 {
+         run(&store, &["HSET", &format!("d:{i}"), "n", &i.to_string()]);
+      }
+      let query = [
+         "FT.AGGREGATE",
+         "i",
+         "*",
+         "LOAD",
+         "1",
+         "@n",
+         "WITHCURSOR",
+         "COUNT",
+         "1",
+      ];
+      for _ in 0..(1024 - FREE) {
+         assert!(run(&store, &query).starts_with("*2\r\n"));
+      }
+      // (admitted, refused) counts, and the gate that holds admitted queries.
+      let gate = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+      let start = Arc::new(std::sync::Barrier::new(THREADS));
+      let handles: Vec<_> = (0..THREADS)
+         .map(|_| {
+            let (store, gate, start) = (Arc::clone(&store), Arc::clone(&gate), Arc::clone(&start));
+            std::thread::spawn(move || {
+               let hook_gate = Arc::clone(&gate);
+               ADMITTED_HOOK.with_borrow_mut(|h| {
+                  *h = Some(Arc::new(move || {
+                     let (state, cv) = &*hook_gate;
+                     let mut counts = state.lock().unwrap();
+                     counts.0 += 1;
+                     cv.notify_all();
+                     let deadline = Duration::from_secs(20);
+                     let (counts, timeout) = cv
+                        .wait_timeout_while(counts, deadline, |c| c.0 + c.1 < THREADS)
+                        .unwrap();
+                     assert!(
+                        !timeout.timed_out(),
+                        "queries never all settled: {counts:?}"
+                     );
+                  }));
+               });
+               start.wait();
+               let reply = run(&store, &query);
+               if reply.starts_with("-ERR Too many cursors") {
+                  let (state, cv) = &*gate;
+                  state.lock().unwrap().1 += 1;
+                  cv.notify_all();
+               }
+               reply
+            })
+         })
+         .collect();
+      let replies: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+      let granted = replies.iter().filter(|r| r.starts_with("*2\r\n")).count();
+      let admitted = gate.0.lock().unwrap().0;
+      assert_eq!(
+         admitted, FREE,
+         "queries admitted to collect rows: {replies:?}"
+      );
+      assert_eq!(granted, FREE, "{replies:?}");
+      let refused = replies
+         .iter()
+         .filter(|r| r.starts_with("-ERR Too many cursors"))
+         .count();
+      assert_eq!(refused, THREADS - FREE, "{replies:?}");
+      assert!(run(&store, &query).starts_with("-ERR Too many cursors"));
    }
 }

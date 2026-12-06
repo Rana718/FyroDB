@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- **Hash Field Expiration**: Added per-field TTL commands `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX`, and `HGETDEL`.
+- **Vector Sets & Search**: Added native Vector Set commands (`VADD`, `VREM`, `VSIM`, `VQUERY`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VSETATTR`, `VISMEMBER`, `VRANDMEMBER`, `VINFO`) and extended `FT.*` search with `FT.AGGREGATE`, `FT.ALIASADD`, `FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`, and `|` OR queries.
+- **Probabilistic Data Structures**: Added Bloom filter (`BF.*`), Cuckoo filter (`CF.*`), Count-Min Sketch (`CMS.*`), and Top-K (`TOPK.*`) commands.
+- **AI Commands & Semantic Cache Proxy**: Added `AI.THROTTLE*`, `AI.IDEMPOTENT*`, `AI.SCHEMA*`, `AI.TOOLRESULT.SET`, `AI.MEMORY.*`, `AI.TASK.*`, `AI.CACHE.*`, and the OpenAI-compatible HTTP semantic cache proxy (`FYRODB_SEMCACHE*` with a 1 GiB default `FYRODB_SEMCACHE_MAX_BYTES` budget).
+- **New KV Commands**: Added `INCREX` (atomic bounded counter), `LMOVEM`, `BLMOVEM`, `SUNIONCARD`, `SDIFFCARD`, and `XNACK`.
+- **Configuration & Durability**: Added `FYRODB_SHARD_CAPACITY` (initial shard table size, default `8192`), `FYRODB_RECOVER` (copy damaged RDB/AOF and load readable data), `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000`), and RDB v5 snapshots with trailing CRC-32 checksum.
+- **Dependencies**: Added `crc32fast`, `hashbrown` (without default features), and workspace crate `fyro-semcache`.
+
+### Changed
+- **TTL Rounding**: `TTL` and `HTTL` now round to the nearest second (`(ms + 500) / 1000`), matching Valkey.
+- **Snapshot & AOF Startup Validation**: The server now refuses to start on damaged RDB v5 or AOF files unless `FYRODB_RECOVER=1` is set.
+- **Lua Script Execution & Replication**: Scripts stop after `FYRODB_SCRIPT_TIME_LIMIT_MS` (default 10 s; earlier writes are kept). `EVAL` and `EVALSHA` are classified as write commands: replicas return `READONLY` and writes are recorded in AOF and replication logs. The `EVAL` source cache is capped at 4,096 unpinned entries with LRU eviction (keeping 3,072), `SCRIPT LOAD` pins entries against eviction, and eviction bumps a shared script epoch so every worker drops its cached compiled copy (compiled-cache hits refresh recency lock-free).
+- **FT Search Cursors**: `FT.AGGREGATE ... WITHCURSOR` is capped at 1,024 live/reserved cursors with atomic slot reservation before row collection (`-ERR Too many cursors allocated` when full), honours `MAXIDLE` (default `300,000` ms), and sweeps expired cursors every 1 s on the maintenance tick.
+- **Lua Float Arguments**: `redis.call` and `redis.pcall` format float arguments using Valkey 9 rules (for example `1e-5` → `0.00001`, `42.0` → `42`, `-0.0` → `0`); Lua's global `tostring()` is unchanged.
+- **Set Intset Capacity**: `SADD` keeps ascending integer sets in the compact integer-set encoding up to 65,536 entries (out-of-order inserts still promote past 2,048 entries).
+- **Key & Type Semantics**: Emptied hashes, sets, sorted sets, and lists disappear automatically (streams remain). `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `SETRANGE`, and `SMOVE` preserve existing data and return `WRONGTYPE` on wrong types. `JSON.SET` validates JSON syntax. `PFADD`/`PFCOUNT`/`PFMERGE` check key type. `EXPIRE` with zero or past time deletes the key and returns `1`.
+- **SCAN Cursors**: Replaced cursor encoding with opaque 53-bit cursors guaranteeing full-scan coverage of keys existing from start to finish.
+
+### Fixed
+- **Client-Triggered Server Crashes**: Fixed crashes caused by binary (non-UTF-8) values in indexed `TEXT`/`TAG`/`NUMERIC` fields during `FT.SEARCH`/`FT.AGGREGATE`, `OBJECT ENCODING` on binary values, malformed frames, and extreme command arguments.
+- **SCAN Coverage**: Fixed `SCAN` missing keys during concurrent growth, deletions, and background compaction.
+- **`SPOP` Randomness & Glob Patterns**: `SPOP` now pops random members on integer sets and small text sets; `MATCH` patterns in `KEYS`, `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN` support `[...]`, `[^...]`, character ranges, and `\` escapes matching Valkey.
+- **Command Error & Multi-Path Semantics**: `JSON.GET` supports two or more paths outside `MULTI`; `GETRANGE`/`SUBSTR` return `WRONGTYPE` on non-string keys; `HSCAN` on missing keys ignores invalid `COUNT` and other options like Valkey; `ZRANGE` validates options before checking key type and rejects unsupported options with a syntax error.
+- **Loader & Persistence Safety**: Fixed damaged snapshots aborting the server or allocating excessive memory; fixed acknowledged writes lost on `kill -9`; fixed failed AOF writes corrupting the AOF file. Replication journal opens now read in bounded `64 KiB` chunks with a `16 MiB` per-record cap, sort out-of-order journals by offset on load, and fail open on torn payloads with the original `UnexpectedEof` error without truncating the file.
+- **Cluster Stability**: Fixed a deadlock that could freeze a primary when a replica needed a snapshot, and writes being skipped during snapshot bootstrap. `CLUSTER MEET` now connects and gossips to seed peers with a pending `MEET` deadline (`FYRODB_CLUSTER_MEET_TIMEOUT_MS`, default `30,000` ms), forgotten-node tombstones (`4,096` max) and a persisted sliding admission window (`FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` default `1,024`, `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` default `60,000` ms), atomic `fsync`ed `nodes.conf` writes with completeness markers, persistent `<nodes.conf>.id` node identity with startup conflict checks, wildcard listener (`0.0.0.0` / `::`) self-checks across loopback/host interface IPs, and a 4-slot concurrent DNS resolver pool.
+- **Blocking Command Cleanup**: Served or disconnected blocking-command clients now remove their deadline entries so no stale timers remain behind.
+
+### Optimized
+- **Pipelined Read Paths**: Improved server CPU per operation at pipeline 16 across `EXISTS`, `TTL`, `TYPE`, `STRLEN`, `HGET`, `HEXISTS`, `SISMEMBER`, `ZSCORE`, `BITCOUNT`, `PFCOUNT`, and `GEODIST`.
+- **Hash Field Expiry & Pub/Sub**: Ordered hash field deadlines so expiry ticks scan only the due prefix, and sharded pub/sub subscription maps and channel tables so `SUBSCRIBE` copies only the subscribed slice.
+
 ## [0.6.0] - 2026-11-22
 
 ### Added

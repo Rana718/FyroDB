@@ -38,13 +38,11 @@ fn test_tcp_listener_end_to_end() {
 
    let mut reader = BufReader::new(client.try_clone().unwrap());
 
-   // Test PING
    client.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
    let mut reply = String::new();
    reader.read_line(&mut reply).unwrap();
    assert_eq!(reply, "+PONG\r\n");
 
-   // Test SET
    client
       .write_all(b"*3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n")
       .unwrap();
@@ -52,7 +50,6 @@ fn test_tcp_listener_end_to_end() {
    reader.read_line(&mut set_reply).unwrap();
    assert_eq!(set_reply, "+OK\r\n");
 
-   // Test GET
    client
       .write_all(b"*2\r\n$3\r\nGET\r\n$5\r\nhello\r\n")
       .unwrap();
@@ -106,13 +103,11 @@ fn test_unix_listener_end_to_end() {
 
    let mut reader = BufReader::new(client.try_clone().unwrap());
 
-   // Test PING
    client.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
    let mut reply = String::new();
    reader.read_line(&mut reply).unwrap();
    assert_eq!(reply, "+PONG\r\n");
 
-   // Test SET
    client
       .write_all(b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n")
       .unwrap();
@@ -120,7 +115,6 @@ fn test_unix_listener_end_to_end() {
    reader.read_line(&mut set_reply).unwrap();
    assert_eq!(set_reply, "+OK\r\n");
 
-   // Test GET
    client
       .write_all(b"*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n")
       .unwrap();

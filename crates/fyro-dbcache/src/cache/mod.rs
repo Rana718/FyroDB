@@ -168,8 +168,6 @@ impl DbCacheManager {
       self.parsed.len()
    }
 
-   // ------------------------------------------------------------- catalog
-
    pub fn catalog_generation(&self) -> u64 {
       self.catalog.generation.load(Ordering::Acquire)
    }
@@ -272,8 +270,6 @@ impl DbCacheManager {
       }
    }
 
-   // -------------------------------------------------------------- cache
-
    #[inline(always)]
    fn encoded_shard_from_fp(&self, fingerprint: u64) -> &EncodedShard {
       &self.encoded[(fingerprint as usize) & (ENCODED_SHARDS - 1)]
@@ -368,30 +364,6 @@ impl DbCacheManager {
       table: &str,
       fingerprint: u64,
    ) -> Option<Arc<crate::row::DbResultSet>> {
-      let mgr_id = self as *const _ as usize;
-      let epoch = self.generation.load(Ordering::Relaxed);
-      let idx = (fingerprint as usize) & 255;
-      let is_local = self.storage.is_local();
-      if is_local
-         && let Some(res) = L1_CACHE.with(|c| {
-            let slot = unsafe { &*c.0.get() };
-            if let Some(slot) = &slot[idx]
-               && slot.manager_id == mgr_id
-               && slot.epoch == epoch
-               && slot.fp == fingerprint
-            {
-               let now = coarse_now_ms();
-               if slot.entry.expires_at_ms == 0 || slot.entry.expires_at_ms >= now {
-                  return Some(Arc::clone(&slot.entry.result));
-               }
-            }
-            None
-         })
-      {
-         record_hit(&self.metrics);
-         return Some(res);
-      }
-
       if let Some(encoded) = self.get_encoded(prefix, table, fingerprint) {
          return Some(Arc::clone(&encoded.result));
       }
@@ -443,6 +415,15 @@ impl DbCacheManager {
       let primary_table = tables.first().map(|s| s.as_str()).unwrap_or("default");
       let key = make_cache_key(prefix, primary_table, fingerprint);
       let ttl_ms = util::jittered_ttl(ttl_ms, jitter_pct, fingerprint);
+      if !versions.is_empty() {
+         let tracker = self.tracker.read();
+         for (table, version) in tables.iter().zip(versions) {
+            if tracker.epoch(table) != *version {
+               self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
+               return false;
+            }
+         }
+      }
       let json = result.to_json();
       let encoded = Arc::new(EncodedResult::from_result_set(result, ttl_ms));
 
@@ -457,10 +438,11 @@ impl DbCacheManager {
       }
 
       self.storage.set(&key, &json, ttl_ms);
-      self
+      let replaced = self
          .encoded_shard(&key)
          .write()
-         .insert(key.clone(), encoded);
+         .insert(key.clone(), encoded)
+         .is_some();
 
       for table in tables {
          let marker = index_key(prefix, table, fingerprint);
@@ -470,21 +452,15 @@ impl DbCacheManager {
       drop(tracker);
 
       self.metrics.fills.fetch_add(1, Ordering::Relaxed);
-      self.generation.fetch_add(1, Ordering::Release);
+      if replaced {
+         self.generation.fetch_add(1, Ordering::Release);
+      }
       self.enforce_capacity(prefix);
       true
    }
 
-   /// Serves a result persisted in storage that has no in-memory encoding
-   /// yet (typically right after a restart) and promotes it to the encoded
-   /// cache.
-   ///
-   /// The promotion is checked like a fill: table versions are captured
-   /// before the storage read and re-checked under the tracker lock, and the
-   /// key must still be registered. Without that, an invalidation landing
-   /// between the read and the insert brought the stale result back,
-   /// untracked, so later writes could not remove it either. The encoded copy
-   /// also keeps the stored deadline instead of a fresh full TTL.
+   /// Promotes a persisted result to encoded cache, re-checking table versions
+   /// and tracker under lock so concurrent invalidation cannot resurrect stale data.
    pub fn load_stored(
       &self,
       prefix: &str,
@@ -519,17 +495,22 @@ impl DbCacheManager {
             self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
             return None;
          }
-         self.encoded_shard(&key).write().insert(key, encoded);
+         let replaced = self
+            .encoded_shard(&key)
+            .write()
+            .insert(key, encoded)
+            .is_some();
          drop(tracker);
-         self.generation.fetch_add(1, Ordering::Release);
+         if replaced {
+            self.generation.fetch_add(1, Ordering::Release);
+         }
          return Some(result);
       }
       None
    }
 
-   /// Changes whenever any cached entry is added, replaced or removed. A
-   /// connection-local copy of an entry is only valid while this is equal to
-   /// the value read before the copy was looked up.
+   /// Bumped on every cache change; connection-local copies are valid only while
+   /// `generation` matches what they were looked up under.
    #[inline]
    pub fn generation(&self) -> u64 {
       self.generation.load(Ordering::Acquire)
@@ -546,9 +527,7 @@ impl DbCacheManager {
       {
          let mut tracker = self.tracker.write();
          tracker.bump(tables);
-         // Retire connection-local copies (hot slots, portal entries) before
-         // the deletes below: they validate only against `generation`, so a
-         // bump at the end left them serving invalidated rows meanwhile.
+         // Retire connection-local copies (hot slots, portals) before the deletes, or they serve invalidated rows.
          self.generation.fetch_add(1, Ordering::Release);
          let mut matched: HashSet<String, FixedState> =
             HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
@@ -628,8 +607,6 @@ impl DbCacheManager {
       &self.storage
    }
 
-   // ---------------------------------------------------- capacity / pruning
-
    fn enforce_capacity(&self, prefix: &str) -> usize {
       let max = self.limits.max_keys;
       if max == 0 {
@@ -643,20 +620,15 @@ impl DbCacheManager {
          }
          let excess = total - max;
          let mut keys = Vec::with_capacity(excess);
+         // Detach as we go: the next oldest is then the next live key.
          while keys.len() < excess {
-            match tracker.insert_order.pop_front() {
-               Some(k) if tracker.contains_key(&k) => keys.push(k),
-               Some(_) => {}
-               None => break,
-            }
+            let Some(key) = tracker.oldest_key() else {
+               break;
+            };
+            let markers = tracker.detach_key(prefix, &key);
+            keys.push((key, markers));
          }
          keys
-            .into_iter()
-            .map(|key| {
-               let markers = tracker.detach_key(prefix, &key);
-               (key, markers)
-            })
-            .collect()
       };
 
       for (key, markers) in &evicted {
@@ -722,8 +694,6 @@ impl DbCacheManager {
       removed.len()
    }
 
-   // -------------------------------------------------------- external sync
-
    pub fn external_sync_due(&self) -> bool {
       let interval = self.limits.sync_interval_ms;
       if interval == 0 || self.tracked_key_count() == 0 {
@@ -777,8 +747,6 @@ impl DbCacheManager {
       changed
    }
 
-   // ----------------------------------------------------------- coalescing
-
    pub fn begin_fill(&self, key: &str) -> Option<FillGuard> {
       let idx = inflight_shard_idx(key);
       let mut shard = self.inflight[idx].lock();
@@ -816,8 +784,6 @@ impl DbCacheManager {
       }
       slot.done.load(Ordering::Acquire)
    }
-
-   // --------------------------------------------------------------- stats
 
    pub fn stats(&self) -> Vec<(&'static str, u64)> {
       flush_hit_batches(&self.metrics);

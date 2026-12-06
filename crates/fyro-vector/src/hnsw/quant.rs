@@ -11,12 +11,15 @@ pub enum Quant {
 
 impl Quant {
    pub fn parse(s: &str) -> Option<Self> {
-      Some(match s.to_ascii_uppercase().as_str() {
-         "NONE" | "FLOAT32" => Self::None,
-         "INT8" | "SQ8" => Self::Int8,
-         "RABITQ" => Self::RaBitQ,
-         _ => return None,
-      })
+      if s.eq_ignore_ascii_case("NONE") || s.eq_ignore_ascii_case("FLOAT32") {
+         Some(Self::None)
+      } else if s.eq_ignore_ascii_case("INT8") || s.eq_ignore_ascii_case("SQ8") {
+         Some(Self::Int8)
+      } else if s.eq_ignore_ascii_case("RABITQ") {
+         Some(Self::RaBitQ)
+      } else {
+         None
+      }
    }
 
    pub fn as_str(self) -> &'static str {
@@ -28,16 +31,10 @@ impl Quant {
    }
 }
 
-/// Rotation / code width for RaBitQ: dims padded to a power of two ≥ 64.
-/// Int8 payload words before the codes: scale, quantized norm ‖x̂‖, residual
-/// norm ‖x − x̂‖ and exact norm ‖x‖.
+/// RaBitQ padded code width (power of two >= 64) and Int8 header `[scale, ‖x̂‖, resid, ‖x‖]`.
 const INT8_HEADER: usize = 4;
 
-/// Lower bound on the exact distance (as `crate::distance::distance` reports
-/// it) between the query and an Int8 payload's original vector, or `None`
-/// when there is none (other encodings, non-finite values). The int8 estimate
-/// is off by at most ‖q‖‖x − x̂‖ + ‖q − q̂‖‖x̂‖ (Cauchy–Schwarz); the slack
-/// covers f32 rounding in the exact kernels.
+/// Lower bound on exact metric distance from Int8 codes; `None` if unquantized or non-finite.
 #[inline]
 pub(crate) fn int8_lower_bound<K: Kernel>(
    k: K,
@@ -77,6 +74,14 @@ pub(crate) fn int8_lower_bound<K: Kernel>(
    (lower > f32::NEG_INFINITY).then_some(lower)
 }
 
+/// Reconstructs an approximate float vector from an Int8 payload.
+pub(crate) fn decode_int8(payload: &[u32], dims: usize) -> Vec<f32> {
+   let scale = f32::from_bits(payload[0]);
+   let codes = &bytemuck::cast_slice::<u32, i8>(&payload[INT8_HEADER..])[..dims];
+   codes.iter().map(|&c| c as f32 * scale).collect()
+}
+
+/// Vector dimension rounded up for RaBitQ power-of-two rotation.
 pub(crate) fn rq_dim(dims: usize) -> usize {
    dims.next_power_of_two().max(64)
 }
@@ -84,12 +89,9 @@ pub(crate) fn rq_dim(dims: usize) -> usize {
 /// u32 words of per-node payload (vector encoding + scalars) before links.
 pub(crate) fn payload_words(q: Quant, dims: usize) -> usize {
    match q {
-      // vector, norm
       Quant::None => dims + 1,
-      // scale, norm, codes
       Quant::Int8 => INT8_HEADER + dims.div_ceil(4),
       // ‖r‖, factor, popcount, centroid, ‖x‖, pad, sign bits (u64-aligned
-      // at +24 bytes)
       Quant::RaBitQ => 6 + 2 * (rq_dim(dims) / 64),
    }
 }
@@ -421,6 +423,16 @@ fn take_f32_buf() -> Vec<f32> {
       .unwrap_or_default()
 }
 
+fn return_f32_buf(mut v: Vec<f32>) {
+   v.clear();
+   let _ = F32_FREE.try_with(|f| {
+      let mut f = f.borrow_mut();
+      if f.len() < ENCODE_FREE_CAP {
+         f.push(v);
+      }
+   });
+}
+
 pub(crate) fn encode_query(
    q: Quant,
    rot: Option<&Rotation>,
@@ -456,8 +468,7 @@ pub(crate) fn encode_query(
       Quant::RaBitQ => {
          let rot = rot.expect("RaBitQ graph has a rotation");
          let qnorm = crate::kernels::norm_sq_f32(v).sqrt();
-         // Score metrics through centered residuals: uncentered direction
-         // estimates are noisier, and x·q follows from ‖x−q‖².
+         // Score metrics through centered residuals; x·q follows from ‖x−q‖².
          let _ = metric;
          let mut parts = take_rq_buf();
          parts.clear();
@@ -467,6 +478,7 @@ pub(crate) fn encode_query(
             r.extend(v.iter().zip(c.iter()).map(|(x, c)| x - c));
             parts.push(rq_planes(rot, &r));
          }
+         return_f32_buf(r);
          QEnc::Rq {
             parts,
             qnorm,
@@ -478,7 +490,6 @@ pub(crate) fn encode_query(
 
 impl Drop for QEnc {
    fn drop(&mut self) {
-      // Return encode buffers to thread-local free lists.
       match self {
          QEnc::Int8 { codes, .. } => {
             let mut codes = std::mem::take(codes);

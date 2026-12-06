@@ -1,8 +1,5 @@
-//! script_bench — FyroDB Lua scripting benchmark suite.
-//! Measures single-thread and multi-thread throughput for EVAL and EVALSHA.
-//!
-//! Run with:
-//!   cargo bench --bench script_bench
+//! Lua scripting benchmark for single- and multi-thread EVAL/EVALSHA.
+//! Run: `cargo bench --bench script_bench`.
 
 use fyro_db::commands;
 use fyro_db::storage::store::Store;
@@ -19,7 +16,6 @@ fn run_eval(store: &Arc<Store>, parts: &[&str], out: &mut Vec<u8>) {
 }
 
 fn bench_rate(label: &str, ops: usize, mut f: impl FnMut()) {
-   // Warmup
    for _ in 0..1_000 {
       f();
    }
@@ -45,15 +41,12 @@ fn main() {
    let store = Arc::new(Store::new());
    let mut out = Vec::with_capacity(256);
 
-   // Pre-seed some keys for GET / INCR benchmarks
    commands::execute(&["SET", "bench:key", "100"], &store, &mut out);
 
-   // 1. EVAL basic return (measures overhead of EVAL + compilation + return)
    bench_rate("EVAL 'return 42' (with compilation)", 50_000, || {
       run_eval(&store, &["EVAL", "return 42", "0"], &mut out);
    });
 
-   // 2. Pre-load scripts for EVALSHA
    let mut load_out = Vec::new();
    commands::execute(&["SCRIPT", "LOAD", "return 42"], &store, &mut load_out);
    let sha_basic = String::from_utf8(load_out.clone()).unwrap();
@@ -65,7 +58,6 @@ fn main() {
       run_eval(&store, &["EVALSHA", sha_basic, "0"], &mut out);
    });
 
-   // 3. EVALSHA with KEYS and ARGV
    commands::execute(
       &["SCRIPT", "LOAD", "return {KEYS[1], ARGV[1]}"],
       &store,
@@ -84,7 +76,6 @@ fn main() {
       );
    });
 
-   // 4. EVALSHA with redis.call('GET', KEYS[1])
    commands::execute(
       &["SCRIPT", "LOAD", "return redis.call('GET', KEYS[1])"],
       &store,
@@ -99,7 +90,6 @@ fn main() {
       run_eval(&store, &["EVALSHA", sha_get, "1", "bench:key"], &mut out);
    });
 
-   // 5. EVALSHA with redis.call('INCR', KEYS[1])
    commands::execute(
       &["SCRIPT", "LOAD", "return redis.call('INCR', KEYS[1])"],
       &store,
@@ -118,7 +108,6 @@ fn main() {
       );
    });
 
-   // 6. EVALSHA CAS (Compare-And-Swap) pattern
    let cas_script = r#"
       local current = redis.call('GET', KEYS[1])
       if current == ARGV[1] then
@@ -142,7 +131,6 @@ fn main() {
       );
    });
 
-   // 7. Multi-threaded concurrent EVALSHA
    println!("\n── Multi-threaded Concurrent Throughput (4 threads) ───────");
    let threads = 4;
    let ops_per_thread = 50_000;

@@ -2,8 +2,6 @@ mod common;
 use common::*;
 use std::time::Duration;
 
-// DEL
-
 #[test]
 fn del_existing_key() {
    let s = store();
@@ -17,8 +15,6 @@ fn del_missing_key_returns_false() {
    let s = store();
    assert!(!s.del("nope"));
 }
-
-// EXISTS
 
 #[test]
 fn exists_true_for_live_key() {
@@ -40,8 +36,6 @@ fn exists_false_for_expired_key() {
    std::thread::sleep(Duration::from_millis(5));
    assert!(!s.exists("k"));
 }
-
-// EXPIRE / TTL / PERSIST
 
 #[test]
 fn expire_sets_ttl() {
@@ -90,8 +84,6 @@ fn persist_returns_false_when_no_expiry() {
    assert!(!s.persist("k")); // already persistent
 }
 
-// RENAME / RENAMENX
-
 #[test]
 fn rename_moves_key() {
    let s = store();
@@ -115,8 +107,6 @@ fn renamenx_only_renames_if_dst_absent() {
    assert!(!s.renamenx("src", "dst"));
    assert!(s.renamenx("src", "new"));
 }
-
-// COPY
 
 #[test]
 fn copy_to_new_key() {
@@ -145,8 +135,6 @@ fn copy_with_replace_overwrites() {
    assert_eq!(s.get("dst"), Some("new".into()));
 }
 
-// RANDOMKEY
-
 #[test]
 fn randomkey_returns_some_when_keys_exist() {
    let s = store();
@@ -159,8 +147,6 @@ fn randomkey_returns_none_on_empty_store() {
    let s = store();
    assert_eq!(s.randomkey(), None);
 }
-
-// KEYS_MATCHING
 
 #[test]
 fn keys_matching_wildcard() {

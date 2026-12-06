@@ -33,21 +33,23 @@ pub fn dbcache_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       resp::write_err(out, "dbcache is not enabled");
       return;
    };
-   match parts.get(1).map(|sub| sub.to_ascii_uppercase()).as_deref() {
-      Some("STATS") if parts.len() == 2 => {
-         let stats = manager.stats();
-         resp::write_array_header(out, stats.len() * 2);
-         for (name, value) in stats {
-            resp::write_bulk(out, name);
-            resp::write_integer(out, i64::try_from(value).unwrap_or(i64::MAX));
-         }
+   let Some(sub) = parts.get(1) else {
+      return resp::write_err(out, "unknown DBCACHE subcommand");
+   };
+   if sub.eq_ignore_ascii_case("STATS") && parts.len() == 2 {
+      let stats = manager.stats();
+      resp::write_array_header(out, stats.len() * 2);
+      for (name, value) in stats {
+         resp::write_bulk(out, name);
+         resp::write_integer(out, i64::try_from(value).unwrap_or(i64::MAX));
       }
-      Some("STATS") => resp::write_wrong_args(out, "dbcache stats"),
-      Some("PURGE") | Some("FLUSH") => {
-         let flushed = manager.flush_all("db:");
-         resp::write_integer(out, flushed as i64);
-      }
-      _ => resp::write_err(out, "unknown DBCACHE subcommand"),
+   } else if sub.eq_ignore_ascii_case("STATS") {
+      resp::write_wrong_args(out, "dbcache stats");
+   } else if sub.eq_ignore_ascii_case("PURGE") || sub.eq_ignore_ascii_case("FLUSH") {
+      let flushed = manager.flush_all("db:");
+      resp::write_integer(out, flushed as i64);
+   } else {
+      resp::write_err(out, "unknown DBCACHE subcommand");
    }
 }
 
@@ -154,7 +156,8 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
          resp::write_array_header(out, 0);
       }
       [_, sub] if sub.eq_ignore_ascii_case("COUNT") => {
-         resp::write_integer(out, 120);
+         let total = crate::commands::ComdType::COUNT + crate::commands::registry::command_count();
+         resp::write_integer(out, total as i64);
       }
       [_, sub, ..] if sub.eq_ignore_ascii_case("INFO") => {
          resp::write_array_header(out, 0);
@@ -164,6 +167,112 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
       }
       _ => resp::write_array_header(out, 0),
    }
+}
+
+fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
+   if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
+      return vec![parsed];
+   }
+   use std::net::ToSocketAddrs;
+   address
+      .to_socket_addrs()
+      .map(|iter| iter.collect())
+      .unwrap_or_default()
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+   match ip {
+      std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+         Some(v4) => std::net::IpAddr::V4(v4),
+         None => std::net::IpAddr::V6(v6),
+      },
+      v4 => v4,
+   }
+}
+
+#[allow(unsafe_code)]
+fn local_interface_ips() -> Vec<std::net::IpAddr> {
+   #[cfg(unix)]
+   {
+      let mut ips = Vec::new();
+      let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+      // SAFETY: `getifaddrs` initializes `ifap` on success (0) and `freeifaddrs` frees it.
+      if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+         return ips;
+      }
+      let mut cur = ifap;
+      while !cur.is_null() {
+         // SAFETY: `cur` is a non-null node in the linked list returned by `getifaddrs`.
+         let ifa = unsafe { &*cur };
+         if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr` whose `sa_family` selects its layout.
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+               // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+               let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+               ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                  u32::from_be(addr.sin_addr.s_addr),
+               )));
+            } else if family == libc::AF_INET6 {
+               // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+               let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+               ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                  addr.sin6_addr.s6_addr,
+               )));
+            }
+         }
+         cur = ifa.ifa_next;
+      }
+      // SAFETY: `ifap` was allocated by `getifaddrs`.
+      unsafe { libc::freeifaddrs(ifap) };
+      ips
+   }
+   #[cfg(not(unix))]
+   {
+      vec![
+         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+      ]
+   }
+}
+
+// Wildcard listeners treat all 127.0.0.0/8 (and ::1) plus getifaddrs() IPs
+// as local, matching kernel loopback routing without netlink enumeration.
+fn socket_addrs_match(
+   target: std::net::SocketAddr,
+   existing: std::net::SocketAddr,
+   existing_is_listener: bool,
+   local_ips: &[std::net::IpAddr],
+) -> bool {
+   if target.port() != existing.port() {
+      return false;
+   }
+   let target_ip = canonical_ip(target.ip());
+   let existing_ip = canonical_ip(existing.ip());
+   if target_ip == existing_ip {
+      return true;
+   }
+   if existing_is_listener {
+      match existing.ip() {
+         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            return target_ip.is_ipv4()
+               && (target_ip.is_unspecified()
+                  || target_ip.is_loopback()
+                  || local_ips
+                     .iter()
+                     .any(|&local| canonical_ip(local) == target_ip));
+         }
+         std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            return target_ip.is_unspecified()
+               || target_ip.is_loopback()
+               || local_ips
+                  .iter()
+                  .any(|&local| canonical_ip(local) == target_ip);
+         }
+         _ => {}
+      }
+   }
+   false
 }
 
 pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -211,6 +320,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("NODES") {
       let topology = store.cluster_topology();
+      let has_pm = store.has_peer_manager();
       let mut text = String::new();
       for node in &topology.nodes {
          let flags = match (
@@ -223,6 +333,21 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             (false, false) => "master",
          };
          let master = node.replica_of.as_deref().unwrap_or("-");
+         let link_state = if node.id == cluster.local_id || !has_pm {
+            "connected"
+         } else {
+            match store.peer_health(&node.id) {
+               Some(health)
+                  if matches!(
+                     health.state,
+                     crate::cluster::PeerState::Connected | crate::cluster::PeerState::Healthy
+                  ) =>
+               {
+                  "connected"
+               }
+               _ => "disconnected",
+            }
+         };
          let slots: Vec<String> = node
             .slots
             .iter()
@@ -235,7 +360,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             })
             .collect();
          text.push_str(&format!(
-            "{} {}@{} {} {} {} 0 {} connected {}\n",
+            "{} {}@{} {} {} {} 0 {} {} {}\n",
             node.id,
             node.address,
             node.cluster_address,
@@ -243,6 +368,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             master,
             node.epoch,
             node.epoch,
+            link_state,
             slots.join(" ")
          ));
       }
@@ -259,21 +385,81 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("MEET") {
       // CLUSTER MEET <ip> <port> [cluster-port]
-      let (ip, port) = match parts {
-         [_, _, ip, port, ..] => (*ip, *port),
-         _ => return resp::write_wrong_args(out, "cluster meet"),
-      };
+      if parts.len() < 4 || parts.len() > 5 {
+         return resp::write_wrong_args(out, "cluster meet");
+      }
+      let ip = parts[2];
+      let port = parts[3];
+      if ip.is_empty() || ip.chars().any(char::is_whitespace) || ip.contains('@') {
+         return resp::write_err(out, "invalid ip address");
+      }
       let client_port: u16 = match port.parse() {
-         Ok(p) => p,
-         Err(_) => return resp::write_err(out, "invalid port"),
+         Ok(p) if p > 0 => p,
+         _ => return resp::write_err(out, "invalid port"),
       };
-      let cluster_port: u16 = parts
-         .get(4)
-         .and_then(|p| p.parse().ok())
-         .unwrap_or(client_port + 10000);
-      let address = format!("{ip}:{client_port}");
-      let cluster_address = format!("{ip}:{cluster_port}");
-      let new_id = format!("{ip}:{client_port}");
+      let cluster_port: u16 = match parts.get(4) {
+         Some(p) => match p.parse() {
+            Ok(cp) if cp > 0 => cp,
+            _ => return resp::write_err(out, "invalid cluster port"),
+         },
+         None => client_port.saturating_add(10000),
+      };
+      let format_addr = |port: u16| {
+         if matches!(ip.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))) {
+            format!("[{ip}]:{port}")
+         } else {
+            format!("{ip}:{port}")
+         }
+      };
+      let address = format_addr(client_port);
+      let cluster_address = format_addr(cluster_port);
+      let new_id = address.clone();
+
+      if new_id == cluster.local_id {
+         return resp::write_ok(out);
+      }
+
+      let target_cluster_addrs = resolve_socket_addrs(&cluster_address);
+      let listen_addrs = resolve_socket_addrs(&cluster.listen_address);
+      let has_unspecified_listener = listen_addrs.iter().any(|addr| addr.ip().is_unspecified());
+      let local_ips = if has_unspecified_listener {
+         local_interface_ips()
+      } else {
+         Vec::new()
+      };
+      if !target_cluster_addrs.is_empty()
+         && listen_addrs.iter().any(|&listen_addr| {
+            target_cluster_addrs
+               .iter()
+               .any(|&target_addr| socket_addrs_match(target_addr, listen_addr, true, &local_ips))
+         })
+      {
+         return resp::write_ok(out);
+      }
+
+      if store.cluster_state_ref().expire_pending_meets() {
+         store.persist_cluster_topology();
+         store.sync_cluster_peers();
+      }
+      let topology = store.cluster_topology_arc();
+      if let Some(existing) = topology.nodes.iter().find(|n| {
+         n.id == new_id
+            || n.cluster_address == cluster_address
+            || (!target_cluster_addrs.is_empty()
+               && resolve_socket_addrs(&n.cluster_address)
+                  .into_iter()
+                  .any(|existing_addr| {
+                     target_cluster_addrs.iter().any(|&target_addr| {
+                        socket_addrs_match(target_addr, existing_addr, false, &[])
+                     })
+                  }))
+      }) {
+         if existing.id != cluster.local_id {
+            store.wake_cluster_peer(&existing.id);
+         }
+         return resp::write_ok(out);
+      }
+
       let new_node = crate::cluster::NodeInfo {
          id: new_id.clone(),
          address,
@@ -283,10 +469,15 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          epoch: 1,
          slots: Vec::new(),
       };
-      if store.cluster_state_ref().meet_node(new_node).is_some() {
-         store.persist_cluster_topology();
+      match store.cluster_state_ref().try_meet_node(new_node) {
+         Ok(Some(_)) => {
+            store.persist_cluster_topology();
+            store.sync_cluster_peers();
+            return resp::write_ok(out);
+         }
+         Ok(None) => return resp::write_ok(out),
+         Err(err) => return resp::write_err(out, &err.to_string()),
       }
-      return resp::write_ok(out);
    }
 
    if sub.eq_ignore_ascii_case("ADDSLOTS") {
@@ -414,10 +605,16 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if node_id == cluster.local_id {
          return resp::write_err(out, "Can't forget myself");
       }
-      if store.cluster_state_ref().forget_node(node_id).is_some() {
+      // Atomic FORGET+pin-expiry check so an elapsed pin is never left unpersisted.
+      let (result, persist) = store.cluster_state_ref().try_forget_node_tracked(node_id);
+      if persist {
          store.persist_cluster_topology();
+         store.sync_cluster_peers();
       }
-      return resp::write_ok(out);
+      match result {
+         Ok(_) => return resp::write_ok(out),
+         Err(err) => return resp::write_err(out, &err.to_string()),
+      }
    }
 
    if sub.eq_ignore_ascii_case("RESET") {
@@ -521,9 +718,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             Some(id) => *id,
             None => return resp::write_wrong_args(out, "cluster setslot"),
          };
-         // Non-source nodes still need to record the new owner, otherwise
-         // they keep redirecting the slot to the old one. Peers learn the
-         // change from the bus, which pushes every new topology.
+         // Update non-source nodes with the new owner so routing matches bus topology.
          if store
             .cluster_state_ref()
             .commit_slot_migration(slot)
@@ -544,12 +739,10 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("SAVECONFIG") {
-      let topology = store.cluster_topology();
-      match crate::cluster::save_nodes_conf(
-         &cluster.nodes_config_file,
-         &topology,
-         &cluster.local_id,
-      ) {
+      match store
+         .cluster_state_ref()
+         .persist_nodes_conf(&cluster.nodes_config_file, &cluster.local_id)
+      {
          Ok(()) => return resp::write_ok(out),
          Err(e) => return resp::write_err(out, &format!("save failed: {e}")),
       }
@@ -752,7 +945,7 @@ pub fn object_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          Some(e) => {
             let encoding = match &e.value {
                crate::storage::value::FyroDB::String(s) => {
-                  if s.parse::<i64>().is_ok() {
+                  if s.try_as_str().is_ok_and(|s| s.parse::<i64>().is_ok()) {
                      "int"
                   } else {
                      "embstr"
@@ -788,6 +981,8 @@ pub fn object_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
                }
                crate::storage::value::FyroDB::Json(_) => "raw",
                crate::storage::value::FyroDB::Stream(_) => "stream",
+               crate::storage::value::FyroDB::VectorSet(_) => "hnsw",
+               crate::storage::value::FyroDB::Sketch(s) => s.encoding(),
             };
             resp::write_bulk(out, encoding);
          }
@@ -863,11 +1058,12 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if alpha {
       items.sort();
    } else {
-      items.sort_by(|a, b| {
-         let fa = a.as_str().parse::<f64>().unwrap_or(0.0);
-         let fb = b.as_str().parse::<f64>().unwrap_or(0.0);
-         fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-      });
+      let mut keyed: Vec<(f64, _)> = items
+         .into_iter()
+         .map(|item| (item.as_str().parse().unwrap_or(0.0), item))
+         .collect();
+      keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+      items = keyed.into_iter().map(|(_, item)| item).collect();
    }
 
    if desc {
@@ -891,14 +1087,128 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       let len = items.len();
       let l: std::collections::VecDeque<String> =
          items.into_iter().map(|s| s.into_string()).collect();
-      store
-         .data
-         .insert_str(dst, crate::storage::value::StoreValue::list(l));
+      store.store_collection(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
    } else {
       resp::write_array_header(out, items.len());
       for item in &items {
          item.write_resp(out);
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::cluster::{NodeInfo, NodeRole, Topology};
+   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+   #[test]
+   fn wildcard_self_check_matches_loopback_aliases_and_host_interfaces_only() {
+      let port = 18000;
+      let v4_wild = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+      let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+      let host_ips = local_interface_ips();
+
+      for addr in [
+         "127.0.0.1:18000",
+         "127.0.0.2:18000",
+         "127.255.255.254:18000",
+         "[::ffff:127.0.0.2]:18000",
+      ] {
+         let target: SocketAddr = addr.parse().unwrap();
+         assert!(
+            socket_addrs_match(target, v4_wild, true, &host_ips),
+            "0.0.0.0 must treat loopback alias {addr} as local"
+         );
+         assert!(
+            socket_addrs_match(target, v6_wild, true, &host_ips),
+            ":: must treat loopback alias {addr} as local"
+         );
+      }
+
+      for &ip in &host_ips {
+         let target = SocketAddr::new(ip, port);
+         if canonical_ip(ip).is_ipv4() {
+            assert!(socket_addrs_match(target, v4_wild, true, &host_ips));
+         }
+         assert!(socket_addrs_match(target, v6_wild, true, &host_ips));
+      }
+
+      let remote_v4: SocketAddr = "203.0.113.10:18000".parse().unwrap();
+      let remote_v6: SocketAddr = "[2001:db8::10]:18000".parse().unwrap();
+      assert!(!socket_addrs_match(remote_v4, v4_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v4, v6_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v6, v4_wild, true, &host_ips));
+      assert!(!socket_addrs_match(remote_v6, v6_wild, true, &host_ips));
+   }
+
+   #[test]
+   fn wildcard_cluster_meet_rejects_loopback_alias_and_local_ips_with_real_listener() {
+      let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+      let bus_port = listener.local_addr().unwrap().port();
+      let client_port = bus_port.saturating_sub(10000).max(1);
+
+      let mut store = Store::with_config_workers(2, usize::MAX, 1);
+      store.cluster.enabled = true;
+      store.cluster.local_id = "wild-local".into();
+      store.cluster.listen_address = format!("0.0.0.0:{bus_port}");
+      store.cluster.nodes_config_file = String::new();
+      store.cluster.topology = Topology::new(
+         1,
+         vec![NodeInfo {
+            id: "wild-local".into(),
+            address: format!("0.0.0.0:{client_port}"),
+            cluster_address: format!("0.0.0.0:{bus_port}"),
+            role: NodeRole::Primary,
+            replica_of: None,
+            epoch: 1,
+            slots: vec![],
+         }],
+      );
+      assert!(
+         store
+            .cluster_state()
+            .replace_topology(store.cluster.topology.clone())
+      );
+
+      let bus_s = bus_port.to_string();
+      let cport_s = client_port.to_string();
+      let mut candidates = vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()];
+      for ip in local_interface_ips() {
+         if let IpAddr::V4(v4) = canonical_ip(ip) {
+            candidates.push(v4.to_string());
+         }
+      }
+
+      let mut out = Vec::new();
+      for ip in candidates {
+         out.clear();
+         cluster_cmd(
+            &["CLUSTER", "MEET", &ip, &cport_s, &bus_s],
+            &store,
+            &mut out,
+         );
+         assert_eq!(out, b"+OK\r\n");
+         assert_eq!(
+            store.cluster_topology().nodes.len(),
+            1,
+            "0.0.0.0 listener must reject local address {ip}:{bus_port} as self"
+         );
+      }
+
+      out.clear();
+      cluster_cmd(
+         &["CLUSTER", "MEET", "203.0.113.10", &cport_s, &bus_s],
+         &store,
+         &mut out,
+      );
+      assert_eq!(out, b"+OK\r\n");
+      assert_eq!(
+         store.cluster_topology().nodes.len(),
+         2,
+         "0.0.0.0 listener must allow non-local remote address on same bus port"
+      );
+      drop(listener);
    }
 }

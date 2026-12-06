@@ -62,19 +62,10 @@ impl Topology {
       count == HASH_SLOTS as usize
    }
 
-   /// Reconciles two different topologies that claim the same epoch, which
-   /// happens when two nodes apply a change concurrently. The result does
-   /// not depend on argument order, so every node that sees both versions
-   /// converges on the same table one epoch later.
-   ///
-   /// Per node id the entry with the higher (node epoch, content hash) wins;
-   /// a slot claimed by two primaries goes to the higher-ranked claimant,
-   /// mirroring how Redis settles slot claims by config epoch.
+   /// Order-independent merge of concurrent same-epoch topologies; higher
+   /// `(node_epoch, content_hash)` wins per node and slot (Redis epoch rule).
    pub fn merge_concurrent(a: &Topology, b: &Topology) -> Topology {
-      // A node in only one view either joined there during the concurrent
-      // change (MEET stamps it with that epoch) or predates it and was
-      // removed in the other view (FORGET). Only the former survives, so a
-      // concurrent change elsewhere cannot bring a forgotten node back.
+      // A node in only one view joined during the concurrent change, so keep it; removed nodes stay forgotten.
       let changed_at = a.epoch.min(b.epoch);
       let in_both =
          |id: &str| a.nodes.iter().any(|n| n.id == id) && b.nodes.iter().any(|n| n.id == id);
@@ -142,9 +133,8 @@ impl Topology {
    }
 }
 
-/// Total order used to settle concurrent claims: node epoch first, then a
-/// stable content hash so equal epochs still break the tie identically on
-/// every node (and across builds, unlike `DefaultHasher`).
+/// Tie-breaking rank `(node_epoch, stable_hash)` so concurrent merges
+/// converge deterministically across nodes and builds.
 fn node_rank(node: &NodeInfo) -> (u64, u64) {
    let mut hash = 0xcbf2_9ce4_8422_2325u64;
    let mut feed = |bytes: &[u8]| {
@@ -248,7 +238,6 @@ pub struct RoutingTable {
    owners: Box<[u16]>,
 }
 
-/// Sentinel for a slot no primary claims.
 const UNASSIGNED: u16 = u16::MAX;
 
 impl RoutingTable {
@@ -283,7 +272,6 @@ impl RoutingTable {
       }
    }
 
-   /// Index into `Topology::nodes` for the primary serving `slot`.
    #[inline(always)]
    pub fn owner_index(&self, slot: Slot) -> Option<usize> {
       match self.owners.get(slot.value() as usize).copied() {

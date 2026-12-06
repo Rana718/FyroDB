@@ -71,10 +71,7 @@ pub enum ReplicationMessage {
    /// Shared with the mutation log so fan-out to a replica does not clone the
    /// key/value buffers of a retained entry.
    Entry(Arc<MutationRecord>),
-   /// Consecutive log entries in one frame, acknowledged once. Sending one
-   /// request and one ack per mutation cost the primary ~2 µs of CPU per
-   /// write and capped SET throughput with a replica at about a third of the
-   /// replica-less rate.
+   /// Batched entries reduce per-mutation request/ack CPU overhead (~2 µs/op).
    Entries(Vec<Arc<MutationRecord>>),
    Ack {
       applied_offset: u64,
@@ -180,10 +177,8 @@ impl Default for ReplicationStream {
 
 const MAX_FIELD: usize = 16 * 1024 * 1024;
 
-/// Set by a replica on its reply to `ReplicationBegin` when it accepts
-/// `ReplicationMessage::Entries` batches. Older nodes ignore unknown flag bits
-/// and older replicas never set it, so a new primary falls back to one entry
-/// per frame for them: nodes can be upgraded in any order.
+/// Set in `ReplicationBegin` reply when replica accepts `Entries` batches;
+/// unknown flags are ignored by older nodes for mixed-version upgrades.
 pub const FLAG_REPLICATION_BATCHES: u16 = 1 << 8;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
@@ -422,11 +417,8 @@ struct CoordinatorState {
 struct ReplicationJournal {
    file: std::fs::File,
    identity: [u8; 16],
-   /// Encoded entries not yet written to `file`. Writing each mutation with
-   /// its own syscall, under the log lock every writer shares, cost a write
-   /// path with a replica ~4x the CPU of one without. Entries are written in
-   /// bulk before any of them is handed to a replica (see `record_at`), so a
-   /// replica never holds an entry the journal lacks.
+   /// Buffered entries written in bulk before replica send (avoids per-write
+   /// syscall under log lock while keeping journal ahead of replicas).
    pending: Vec<u8>,
    /// Highest offset whose entry is in `pending`.
    pending_through: u64,
@@ -466,12 +458,32 @@ impl Drop for ReplicationJournal {
 /// Wire length of [`encode_mutation`]'s fixed prefix.
 const MUTATION_HEADER_LEN: usize = 27;
 
+/// Expiry of a journaled delete that stands for a record too large to journal.
+const PLACEHOLDER: u64 = u64::MAX;
+
+/// A record no frame can carry; only a snapshot brings it to a replica.
+pub(crate) fn is_oversized(record: &MutationRecord) -> bool {
+   1 + mutation_wire_len(record) > crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD
+}
+
 /// Appends journal record as `u32 length || mutation || key || value` to the
 /// journal's buffer.
 fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord) {
-   if record.key.len() > MAX_FIELD || record.value.len() > MAX_FIELD {
-      return;
-   }
+   let placeholder;
+   let record = if is_oversized(record) {
+      // Keeps restored offsets aligned; see `open_journal`.
+      placeholder = MutationRecord {
+         offset: record.offset,
+         slot: record.slot,
+         kind: MutationKind::Delete,
+         key: record.key.get(..256).unwrap_or(&record.key).to_vec(),
+         value: Vec::new(),
+         expire_at_ms: Some(PLACEHOLDER),
+      };
+      &placeholder
+   } else {
+      record
+   };
    let encoded_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
    let out = &mut journal.pending;
    out.reserve(4 + encoded_len);
@@ -552,9 +564,7 @@ impl ReplicationCoordinator {
 
    pub fn record_at(&self, offset: u64) -> Result<Option<Arc<MutationRecord>>, LogError> {
       let mut state = self.state.lock();
-      // Entries leave for replicas only once they are in the journal file;
-      // the first read past the written prefix writes the whole buffer, so a
-      // batch costs one syscall instead of one per mutation.
+      // Journal write precedes replica send; the first read past the written prefix flushes the whole buffer in one syscall.
       if let Some(journal) = state.journal.as_mut()
          && offset <= journal.pending_through
          && !journal.pending.is_empty()
@@ -591,10 +601,8 @@ impl ReplicationCoordinator {
       MAX_LOG_BYTES
    }
 
-   /// Writes buffered journal entries to the file (no fsync). Workers call
-   /// this once per event-loop pass, right before the AOF writes its own
-   /// buffers, so the journal never lags the AOF after a process crash and
-   /// costs one syscall per batch of commands instead of one per mutation.
+   /// Flushes buffered journal entries once per worker pass (before AOF writes)
+   /// so the journal never lags the AOF with one syscall per batch.
    pub fn write_journal_buffer(&self) {
       if self.journal_dirty.swap(false, Ordering::AcqRel)
          && let Some(journal) = self.state.lock().journal.as_mut()
@@ -623,7 +631,8 @@ impl ReplicationCoordinator {
 
    pub fn open_journal(&self, path: &str, mut identity: [u8; 16]) -> std::io::Result<()> {
       const MAGIC: &[u8; 4] = b"FLRJ";
-      let mut restored = Vec::new();
+      // The existing file, once every record in it checked out, and whether offsets only rise.
+      let mut existing_file = None;
       if std::path::Path::new(path).exists() {
          let mut file = std::fs::File::open(path)?;
          let mut header = [0u8; 21];
@@ -645,29 +654,13 @@ impl ReplicationCoordinator {
          } else {
             identity
          };
-         loop {
-            let mut length = [0u8; 4];
-            match file.read_exact(&mut length) {
-               Ok(()) => {}
-               Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-               Err(error) => return Err(error),
-            }
-            let length = u32::from_le_bytes(length) as usize;
-            if length > MAX_FIELD.saturating_mul(2).saturating_add(64) {
-               return Err(std::io::Error::new(
-                  std::io::ErrorKind::InvalidData,
-                  "oversized replication journal record",
-               ));
-            }
-            let mut payload = vec![0u8; length];
-            file.read_exact(&mut payload)?;
-            restored.push(decode_mutation(&payload).map_err(|_| {
-               std::io::Error::new(
-                  std::io::ErrorKind::InvalidData,
-                  "invalid replication journal record",
-               )
-            })?);
-         }
+         // Pass 1 checks every record and the offset order without keeping any.
+         let (mut ordered, mut last) = (true, 0u64);
+         read_journal_records(&mut file, |record| {
+            ordered &= record.offset >= last;
+            last = record.offset;
+         })?;
+         existing_file = Some((file, ordered));
       }
       let exists = std::path::Path::new(path).exists();
       let mut file = std::fs::OpenOptions::new()
@@ -680,17 +673,82 @@ impl ReplicationCoordinator {
          file.write_all(&identity)?;
          file.flush()?;
       }
-      restored.sort_by_key(|record| record.offset);
       let mut state = self.state.lock();
-      for mut record in restored {
+      let mut restore = |mut record: MutationRecord| {
          record.offset = 0;
+         if record.kind == MutationKind::Delete && record.expire_at_ms == Some(PLACEHOLDER) {
+            // Stands for a record too large to journal: older offsets need a snapshot.
+            state.log.skip_one();
+            return;
+         }
          state
             .log
             .append(record)
             .expect("restore assigns fresh offsets");
+      };
+      if let Some((mut old, ordered)) = existing_file {
+         if ordered {
+            // Pass 2 feeds the log directly, so the file is never held whole.
+            read_journal_records(&mut old, &mut restore)?;
+         } else {
+            let mut restored = Vec::new();
+            read_journal_records(&mut old, |record| restored.push(record))?;
+            restored.sort_by_key(|record| record.offset);
+            restored.into_iter().for_each(&mut restore);
+         }
       }
       state.journal = Some(ReplicationJournal::new(file, identity));
       Ok(())
+   }
+}
+
+const JOURNAL_HEADER_LEN: u64 = 21;
+
+/// Largest record the journal reader accepts: a frame's payload bound, which every
+/// record the writer journals fits in (larger ones are written as placeholders).
+const JOURNAL_MAX_RECORD: usize = crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD;
+
+/// Rejects oversized records before allocating; truncated payload fails with
+/// `UnexpectedEof`, whereas a truncated length prefix ends the read cleanly.
+fn read_journal_records(
+   file: &mut std::fs::File,
+   mut each: impl FnMut(MutationRecord),
+) -> std::io::Result<()> {
+   std::io::Seek::seek(file, std::io::SeekFrom::Start(JOURNAL_HEADER_LEN))?;
+   let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+   let mut payload = Vec::new();
+   loop {
+      let mut length = [0u8; 4];
+      match reader.read_exact(&mut length) {
+         Ok(()) => {}
+         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+         Err(error) => return Err(error),
+      }
+      let length = u32::from_le_bytes(length) as usize;
+      if length > JOURNAL_MAX_RECORD {
+         return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "oversized replication journal record",
+         ));
+      }
+      // The buffer grows with the bytes actually present, not with the declared size.
+      payload.clear();
+      payload.reserve(length.min(64 * 1024));
+      (&mut reader)
+         .take(length as u64)
+         .read_to_end(&mut payload)?;
+      if payload.len() < length {
+         return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+         ));
+      }
+      each(decode_mutation(&payload).map_err(|_| {
+         std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid replication journal record",
+         )
+      })?);
    }
 }
 
@@ -726,6 +784,12 @@ impl MutationLog {
          }
       }
       Ok(self.next_offset - 1)
+   }
+   /// Consumes one offset and drops everything up to it.
+   fn skip_one(&mut self) {
+      self.records.clear();
+      self.bytes = 0;
+      self.next_offset = self.next_offset.saturating_add(1);
    }
    pub fn replay_from(&self, offset: u64) -> Result<Vec<MutationRecord>, LogError> {
       let first = self
@@ -893,7 +957,6 @@ pub fn decode_mutation(mut input: &[u8]) -> Result<MutationRecord, ReplicationCo
    let key = take(&mut input, key_len)?.to_vec();
    let value = take(&mut input, value_len)?.to_vec();
    if !input.is_empty()
-      || key.is_empty()
       || (matches!(kind, MutationKind::Delete | MutationKind::Expire) && !value.is_empty())
    {
       return Err(ReplicationCodecError::Invalid);
@@ -934,6 +997,119 @@ mod tests {
          let record = log.record_at(i).unwrap().unwrap();
          assert_eq!((record.offset, record.value[0]), (i, i as u8));
       }
+   }
+
+   fn peak_rss_kib() -> u64 {
+      let status = std::fs::read_to_string("/proc/self/status").unwrap();
+      let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+      line.split_whitespace().nth(1).unwrap().parse().unwrap()
+   }
+
+   /// `FYRO_JOURNAL_PEAK=<dir> cargo test -- --ignored journal_reopen_peak --nocapture`
+   #[test]
+   #[ignore]
+   fn journal_reopen_peak() {
+      let dir = std::env::var("FYRO_JOURNAL_PEAK").expect("set FYRO_JOURNAL_PEAK to a directory");
+      let path = format!("{dir}/peak-{}.journal", std::process::id());
+      let writer = ReplicationCoordinator::new(10_000_000);
+      writer.open_journal(&path, [5; 16]).unwrap();
+      for i in 0..300_000u32 {
+         writer
+            .append(MutationRecord::replace(
+               Slot(1),
+               i.to_be_bytes().to_vec(),
+               vec![7; 1024],
+               None,
+            ))
+            .unwrap();
+      }
+      writer.flush_journal();
+      drop(writer);
+      let file_mib = std::fs::metadata(&path).unwrap().len() >> 20;
+      let before = peak_rss_kib();
+      let reopened = ReplicationCoordinator::new(10_000_000);
+      reopened.open_journal(&path, [5; 16]).unwrap();
+      println!(
+         "journal {file_mib} MiB, retained {} MiB, peak RSS before reopen {} MiB, after {} MiB",
+         reopened.retained_bytes() >> 20,
+         before >> 10,
+         peak_rss_kib() >> 10
+      );
+      assert_eq!(reopened.next_offset(), 300_001);
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn journal_with_records_out_of_offset_order_still_restores_sorted() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-order-{}.log", std::process::id()));
+      let path_str = path.to_str().unwrap().to_owned();
+      let mut bytes = b"FLRJ\x01".to_vec();
+      bytes.extend_from_slice(&[4; 16]);
+      let mut journal = ReplicationJournal::new(std::fs::File::open("/dev/null").unwrap(), [4; 16]);
+      for offset in [3u64, 1, 2] {
+         let mut record =
+            MutationRecord::replace(Slot(1), vec![b'k', offset as u8], vec![offset as u8], None);
+         record.offset = offset;
+         write_journal_entry(&mut journal, &record);
+      }
+      bytes.extend_from_slice(&journal.pending);
+      journal.pending.clear();
+      std::fs::write(&path, &bytes).unwrap();
+      let restored = ReplicationCoordinator::new(8);
+      restored.open_journal(&path_str, [4; 16]).unwrap();
+      let values: Vec<u8> = (1..=3)
+         .map(|i| restored.record_at(i).unwrap().unwrap().value[0])
+         .collect();
+      assert_eq!(values, [1, 2, 3]);
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn a_torn_journal_tail_is_not_truncated_and_a_torn_payload_fails_open() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-torn-{}.log", std::process::id()));
+      let path_str = path.to_str().unwrap().to_owned();
+      let record = |tag: u8| MutationRecord::replace(Slot(1), vec![b'k', tag], vec![tag; 8], None);
+      // (bytes left behind by the crash, whether the journal still opens)
+      let cases: [(&[u8], bool); 4] = [
+         (&[0x2a], true),
+         (&[0x2a, 0, 0], true),
+         (b"\x2a\0\0\0\x01\x02", false),
+         (b"\x2a\0\0\0", false),
+      ];
+      for (torn, opens) in cases {
+         let _ = std::fs::remove_file(&path);
+         let first = ReplicationCoordinator::new(16);
+         first.open_journal(&path_str, [6; 16]).unwrap();
+         first.append(record(1)).unwrap();
+         first.flush_journal();
+         drop(first);
+         let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+         file.write_all(torn).unwrap();
+         drop(file);
+         let torn_len = std::fs::metadata(&path).unwrap().len();
+
+         let second = ReplicationCoordinator::new(16);
+         let result = second.open_journal(&path_str, [6; 16]);
+         if opens {
+            result.unwrap();
+            assert_eq!(second.next_offset(), 2, "the torn bytes are not a record");
+         } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(error.to_string(), "failed to fill whole buffer");
+         }
+         assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            torn_len,
+            "the torn tail is left in place"
+         );
+      }
+      let _ = std::fs::remove_file(&path);
    }
 
    #[test]

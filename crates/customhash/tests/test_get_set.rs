@@ -45,15 +45,10 @@ pub fn heap_allocated_bytes() -> usize {
 /// Memory statistics read directly from tracking allocator and Linux `/proc/self/status` / `/proc/self/statm`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemoryInfo {
-   /// Exact heap allocated bytes tracked by allocator
    pub heap_bytes: usize,
-   /// Resident Set Size (physical memory in bytes)
    pub rss_bytes: usize,
-   /// Anonymous Resident Memory (actual heap & stack in bytes, excluding file pages)
    pub rss_anon_bytes: usize,
-   /// Virtual Memory Size in bytes
    pub vm_size_bytes: usize,
-   /// Peak Virtual Memory in bytes
    pub vm_peak_bytes: usize,
 }
 
@@ -99,10 +94,6 @@ impl MemoryInfo {
 
    pub fn rss_mb(&self) -> f64 {
       self.rss_bytes as f64 / (1024.0 * 1024.0)
-   }
-
-   pub fn rss_anon_mb(&self) -> f64 {
-      self.rss_anon_bytes as f64 / (1024.0 * 1024.0)
    }
 }
 
@@ -253,7 +244,6 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       prealloc_rss_delta as f64 / (1024.0 * 1024.0)
    );
 
-   // 1. SET (Insert New Keys)
    let sample_rate = (num_keys / 100_000).max(1);
    let mut latencies = Vec::with_capacity(num_keys / sample_rate + 1);
 
@@ -316,7 +306,6 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
 
    assert_eq!(map.len(), num_keys);
 
-   // 2. GET (Hit 100% - Read Existing Keys)
    let mut get_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -373,7 +362,6 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
    };
    get_bench.display_summary();
 
-   // 3. GET_REF / ZERO-CLONE (Zero-copy read via ValueRef)
    let mut get_ref_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -430,7 +418,6 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
    };
    get_ref_bench.display_summary();
 
-   // 4. SET (Overwrite / Update Existing Keys)
    let mut update_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -444,7 +431,7 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
          let is_new = map.set(&k, v, || k.clone());
          let elapsed_ns = t0.elapsed().as_nanos() as u64;
          update_latencies.push(elapsed_ns);
-         assert!(!is_new); // Existing key, returns false for is_new
+         assert!(!is_new);
       } else {
          let is_new = map.set(&k, v, || k.clone());
          assert!(!is_new);
@@ -488,7 +475,6 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
    };
    update_bench.display_summary();
 
-   // 5. GET (Miss 100% - Non-existent Keys)
    let mut miss_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -564,7 +550,6 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
    let map = Arc::new(CustomMap::<String>::with_capacity(shard_count, total_keys));
    let keys_per_thread = total_keys / threads;
 
-   // 1. Concurrent Multi-Threaded SET
    force_collect();
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -625,7 +610,6 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
 
    assert_eq!(map.len(), total_keys);
 
-   // 2. Concurrent Multi-Threaded GET
    force_collect();
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -682,7 +666,6 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
    };
    concurrent_get_bench.display_summary();
 
-   // 3. Concurrent Mixed Workload (90% GET / 10% SET)
    force_collect();
    let start_mem = MemoryInfo::snapshot();
    let start_time = Instant::now();
@@ -702,11 +685,9 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
                let key_id = start_idx + (i % count);
                let k = format!("ckey:{key_id:08}");
                if i % 10 == 0 {
-                  // 10% SET / Overwrite
                   let v = format!("newval:{i:08}");
                   map.set(&k, v, || k.clone());
                } else {
-                  // 90% GET
                   let _ = map.get(&k);
                }
             }

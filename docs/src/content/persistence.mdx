@@ -1,66 +1,97 @@
 ---
 title: Persistence
-description: RDB snapshots — save, load, and crash recovery.
+description: RDB v5 snapshots, Append-Only File (AOF), and crash recovery.
 order: 16
 ---
 
 ## How It Works
 
-FyroDB uses RDB snapshots — the same persistence model as Redis.
+FyroDB supports two durability mechanisms:
 
-- **On startup** — loads `fyrodb.rdb` from the current directory (if it exists)
-- **Every 5 minutes** — automatic background save (configurable via `FYRODB_RDB_INTERVAL`)
-- **On shutdown** — saves on SIGTERM or Ctrl+C after draining client writes
-- **Manual** — `BGSAVE` command triggers an immediate background save
+1. **RDB snapshots** (`fyrodb.rdb` by default)
+   - **On startup** — loads `FYRODB_RDB_PATH` if it exists
+   - **Periodic** — automatic background save every `FYRODB_RDB_INTERVAL` seconds (default `300`)
+   - **On shutdown** — saves on `SIGTERM` or `Ctrl+C` after draining client writes
+   - **Manual** — `SAVE` or `BGSAVE`
+2. **Append-Only File (AOF)** (`FYRODB_AOF=1`)
+   - Stores CRC-protected records in `FYRODB_AOF_DIR` (default `aof` next to the RDB file)
+   - Merged by sequence number on startup
 
-## Atomic Writes
+## Atomic RDB Writes
 
 Saves are crash-safe:
 
-1. Write to temporary file (`fyrodb.rdb.tmp`)
+1. Write to a temporary file (`fyrodb.rdb.tmp`)
 2. `fsync` the file (flush to disk)
 3. `rename` temp → final (atomic on POSIX)
 4. `fsync` the directory
 
 A crash mid-save never corrupts the existing snapshot.
 
-## Non-Blocking Save
-
-The save iterates slot-by-slot with brief EBR pins. Between each slot, the guard is released — garbage collection proceeds normally. No multi-second GC stalls during saves.
-
-## File Format
+## RDB v5 File Format
 
 ```
-[FLDB magic 4 bytes] [version 1 byte]
-[type 1b] [ttl_ms 8b] [key_len 4b] [key] [value_payload]
+[FLDB magic 4 bytes] [version 1 byte (= 5)]
 [type 1b] [ttl_ms 8b] [key_len 4b] [key] [value_payload]
 ...
-[0xFF EOF marker]
+[0xFF EOF marker] [CRC-32 4 bytes]
 ```
 
-- Strings: `type=0` + length-prefixed string value
-- Hashes: `type=1` + field count + (field + value) pairs
+- **Trailing checksum**: RDB v5 ends with a CRC-32 covering everything before it.
+- **No fixed 512 MB / 10M caps**: long fields are read piecewise and validated against the actual bytes available in the file.
+- **Backward load compatibility**: old snapshots (v4 and earlier) still load, though they have no trailing checksum so some damage in plain values cannot be detected.
 
-## Load Behavior
+## Damaged Files & Recovery (`FYRODB_RECOVER`)
 
-- Expired keys are skipped without allocation
-- String lengths capped at 512MB (rejects corrupted files)
-- Hash field counts capped at 10M
-- If EOF marker is missing, loads available data with a warning
+By default, FyroDB refuses to start if an RDB v5 snapshot or AOF file is damaged (truncated, altered, or has trailing bytes after EOF), exiting with code `1` so live data is not overwritten:
 
-## Configuration
+```text
+fyrodb: cannot load snapshot <path>: bad index vector dimension
+fyrodb: not starting, so the data is not overwritten. Move it away to start empty, or set FYRODB_RECOVER=1 to keep a copy and load what is readable.
+```
+
+- **`FYRODB_RECOVER=1`**: copies the damaged file to `<file>.damaged-<ms>`, loads whatever records can be read, and continues startup. How much data returns depends on where the damage occurred.
+- **AOF trailing partial write**: an unfinished *last* AOF record (which looks like a crash mid-write) is dropped with a warning; damage with whole records after it is refused unless `FYRODB_RECOVER=1` is set.
+
+## Append-Only File (AOF)
+
+Enable AOF persistence alongside or instead of periodic snapshots:
 
 ```bash
-FYRODB_RDB_PATH=fyrodb.rdb       # snapshot file location
-FYRODB_RDB_INTERVAL=300          # auto-save interval (seconds)
+FYRODB_AOF=1
+FYRODB_AOF_DIR=/data/aof        # default: aof next to FYRODB_RDB_PATH
+FYRODB_AOF_FSYNC=everysec       # always | everysec | no
 ```
 
-## Disable Persistence
+- **Value-based records**: AOF stores the whole value of a changed key (not Redis commands), so a small edit to a very large collection writes the entire collection.
+- **One set of files per server**: segment files in `FYRODB_AOF_DIR` are merged by sequence number on startup; each record carries a CRC.
+- **Covered commands**: `EVAL` writes, `BITFIELD`, `JSON.FORGET`, `PSETEX`, `SORT ... STORE`, `SET ... GET`, and `FT.CREATE`/`FT.ALTER`/`FT.DROPINDEX` are all recorded in AOF.
+- **Crash durability**: across all three `FYRODB_AOF_FSYNC` modes (`always`, `everysec`, `no`), acknowledged writes reach the OS before the client reply (`always` also calls `fsync`). In `kill -9` tests (48 runs, 4.80M acknowledged writes, with and without `SAVE`), 0 acknowledged writes were lost. With `everysec`, a power cut can still lose up to about one second of data.
+- **Compaction**: `BGREWRITEAOF` is not supported (unknown command); AOF compaction happens with snapshots.
 
-Set the interval to zero to disable automatic snapshots:
+## Replication Journal (Cluster Mode)
+
+When a cluster primary has configured replicas, mutations are buffered in `1 MiB` chunks and appended to `<FYRODB_RDB_PATH>.repllog` (flushed on worker loop passes and `SAVE`) so restarted primaries can resume replica sync without a full snapshot:
+
+- **Bounded reads & record size cap**: On startup, the journal is read in bounded `64 KiB` chunks rather than buffering the entire file in memory. Each record is capped at `16 MiB` (matching the cluster frame payload limit); declared sizes above `16 MiB` are rejected before allocating, and oversized mutations write a placeholder entry so older replica offsets fall back to a snapshot.
+- **Out-of-order restoration**: Startup validates every record and checks offset order in a first pass. Records in monotonic offset order stream directly into the replication log; out-of-order journals are sorted by offset before restoring.
+- **Torn-tail behavior**: A partial 4-byte length prefix at EOF ends reading cleanly without error, while a torn record payload fails `open_journal` with the original `UnexpectedEof` (`"failed to fill whole buffer"`) without truncating the file (on primary startup, a failed journal open removes and recreates the journal so startup continues).
+
+## Upgrade Note
+
+Files written by this release (RDB v5 snapshots and AOF index records) cannot be read by older FyroDB binaries, and older replicas cannot accept a snapshot from a newer primary. Keep a backup copy of your old files before upgrading if you may need to roll back.
+
+## Known Limits
+
+- **Disk-full AOF behavior**: writes continue to be acknowledged while the AOF disk is full; writes are retried and `aof_failed` in `INFO` switches to `1` and remains `1`.
+- **Large values**: values over 2 GiB are only stored in RDB snapshots; a single field over 4 GiB makes `SAVE` fail.
+- **Search aliases**: full-text aliases (`FT.ALIASADD`) are not persisted.
+- **Expired keys**: expired keys are skipped without allocation during load.
+
+## Disable Automatic Snapshots
+
+Set `FYRODB_RDB_INTERVAL=0` to disable automatic background snapshots (manual `SAVE` / `BGSAVE` still work):
 
 ```bash
 FYRODB_RDB_INTERVAL=0
 ```
-
-Manual saves via `BGSAVE` still work.

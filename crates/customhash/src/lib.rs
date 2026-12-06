@@ -3,6 +3,7 @@ pub use access::{ReadEpochGuard, ReadStamp, WriteEpochGuard, bind_thread_stripe}
 mod ebr;
 mod key;
 mod ops;
+pub use ops::SCAN_END;
 mod shard;
 mod snap;
 pub use snap::SnapSink;
@@ -81,6 +82,48 @@ impl<V: Clone + Send + Sync + 'static> ReadView<'_, V> {
       // The view pins this occupied entry and excludes value mutation for the returned borrow.
       Some(unsafe { (*entry.value.get()).assume_init_ref() })
    }
+
+   #[inline]
+   pub fn prefetch_batch(&self, keys: &[&str], hashes: &mut [u64], entries: &mut [*const ()]) {
+      let n = keys
+         .len()
+         .min(PREFETCH_BATCH)
+         .min(hashes.len())
+         .min(entries.len());
+      if n == 0 {
+         return;
+      }
+      let mut tables: [*const (); PREFETCH_BATCH] = [std::ptr::null(); PREFETCH_BATCH];
+      self
+         .map
+         .prefetch_slots(&keys[..n], &mut hashes[..n], &mut tables[..n]);
+      self
+         .map
+         .probe_and_prefetch_entries(&tables[..n], &hashes[..n], &mut entries[..n]);
+   }
+
+   #[inline]
+   pub fn get_hinted(&self, key: &str, hash: u64, hint: *const ()) -> Option<&V> {
+      if !hint.is_null() {
+         let e = unsafe { &*hint.cast::<Entry<V>>() };
+         let state = e.state.load(Ordering::Acquire);
+         let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
+         if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED)) == expected && e.key.eq_str(key) {
+            return Some(unsafe { (*e.value.get()).assume_init_ref() });
+         }
+      }
+      let idx = self.map.shard_of(hash);
+      let entry = self.map.shards[idx].find(key, hash)?;
+      Some(unsafe { (*entry.value.get()).assume_init_ref() })
+   }
+}
+
+/// What `CustomMap::peek_with` found.
+pub enum Peeked<R> {
+   Missing,
+   Answer(R),
+   /// A writer holds the entry, or the closure declined: take the lock.
+   Unknown,
 }
 
 pub struct ValueRef<'a, V> {
@@ -121,6 +164,16 @@ pub struct CustomMap<V> {
    snap: std::sync::Arc<snap::SnapCtl<V>>,
    /// Net insert/remove count across all shards.
    approx: CachePadded<AtomicUsize>,
+}
+
+#[inline(always)]
+fn safe_probe_slot<V>(slots: *mut TaggedSlot<V>, mask: usize, hash: u64) -> *mut TaggedSlot<V> {
+   let idx = (hash as usize) & mask;
+   if idx + 16 <= mask + 1 {
+      unsafe { slots.add(idx) }
+   } else {
+      std::ptr::null_mut()
+   }
 }
 
 impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
@@ -234,26 +287,51 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Self::build(
          n.next_power_of_two().max(1),
          INITIAL_SHARD_CAPACITY,
+         0,
          usize::MAX,
       )
    }
 
    pub fn with_capacity(shard_count: usize, expected_keys: usize) -> Self {
+      Self::with_initial_capacity(shard_count, expected_keys, None)
+   }
+
+   /// `initial` is the slots of a shard's first table (rounded up to a power of two).
+   /// A smaller one than usual grows straight to the usual size, at most 8,192.
+   pub fn with_initial_capacity(
+      shard_count: usize,
+      expected_keys: usize,
+      initial: Option<usize>,
+   ) -> Self {
       let n = shard_count.next_power_of_two().max(1);
-      let per_shard = if expected_keys == usize::MAX || expected_keys == 0 {
+      let unlimited = expected_keys == usize::MAX || expected_keys == 0;
+      let per_shard = if unlimited {
          INITIAL_SHARD_CAPACITY
       } else {
          let target = expected_keys.saturating_mul(LOAD_DEN) / LOAD_NUM / n;
          target.next_power_of_two().max(8)
       };
-      Self::build(n, per_shard, expected_keys)
+      let Some(initial) = initial else {
+         return Self::build(n, per_shard, 0, expected_keys);
+      };
+      let initial = initial
+         .clamp(8, MAX_INITIAL_SHARD_CAPACITY)
+         .next_power_of_two();
+      // A key limit never needs more slots than it was going to get.
+      let first = if unlimited {
+         initial
+      } else {
+         initial.min(per_shard)
+      };
+      let first_growth = per_shard.min(INITIAL_SHARD_CAPACITY);
+      Self::build(n, first, first_growth, expected_keys)
    }
 
-   fn build(n: usize, per_shard: usize, max_keys: usize) -> Self {
+   fn build(n: usize, per_shard: usize, first_growth: usize, max_keys: usize) -> Self {
       let hasher = RandomState::default();
       let snap = std::sync::Arc::new(snap::SnapCtl::new());
       let shards: Vec<_> = (0..n)
-         .map(|_| Shard::new(per_shard, snap.clone()))
+         .map(|_| Shard::new(per_shard, first_growth, snap.clone()))
          .collect();
       let shard_fast: Box<[ShardFast<V>]> = shards
          .iter()
@@ -316,8 +394,12 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn probe_slot_entry(&self, hash: u64, idx: usize) -> *mut Entry<V> {
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      let base = unsafe { slots.add((hash as usize) & mask) };
-      unsafe { TaggedSlot::probe_from_base(base, hash, 16) }
+      let base_idx = (hash as usize) & mask;
+      if base_idx + 16 <= mask + 1 {
+         unsafe { TaggedSlot::probe_from_base(slots.add(base_idx), hash, 16) }
+      } else {
+         unsafe { TaggedSlot::probe_from_base_wrapped(slots, mask, base_idx, hash, 16) }
+      }
    }
 
    #[inline(always)]
@@ -377,21 +459,21 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let sf7 = &*sf_base.add(idx7);
 
             let (slots0, mask0) = sf0.layout();
-            let s0 = slots0.add((h0 as usize) & mask0);
+            let s0 = safe_probe_slot(slots0, mask0, h0);
             let (slots1, mask1) = sf1.layout();
-            let s1 = slots1.add((h1 as usize) & mask1);
+            let s1 = safe_probe_slot(slots1, mask1, h1);
             let (slots2, mask2) = sf2.layout();
-            let s2 = slots2.add((h2 as usize) & mask2);
+            let s2 = safe_probe_slot(slots2, mask2, h2);
             let (slots3, mask3) = sf3.layout();
-            let s3 = slots3.add((h3 as usize) & mask3);
+            let s3 = safe_probe_slot(slots3, mask3, h3);
             let (slots4, mask4) = sf4.layout();
-            let s4 = slots4.add((h4 as usize) & mask4);
+            let s4 = safe_probe_slot(slots4, mask4, h4);
             let (slots5, mask5) = sf5.layout();
-            let s5 = slots5.add((h5 as usize) & mask5);
+            let s5 = safe_probe_slot(slots5, mask5, h5);
             let (slots6, mask6) = sf6.layout();
-            let s6 = slots6.add((h6 as usize) & mask6);
+            let s6 = safe_probe_slot(slots6, mask6, h6);
             let (slots7, mask7) = sf7.layout();
-            let s7 = slots7.add((h7 as usize) & mask7);
+            let s7 = safe_probe_slot(slots7, mask7, h7);
 
             prefetch_line(s0);
             prefetch_line(s1);
@@ -419,7 +501,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             *h_ptr.add(i) = h;
             let sf = &*sf_base.add(idx);
             let (slots, mask) = sf.layout();
-            let s = slots.add((h as usize) & mask);
+            let s = safe_probe_slot(slots, mask, h);
             prefetch_line(s);
             *t_ptr.add(i) = s.cast();
          }
@@ -470,21 +552,21 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let sf7 = &*sf_base.add(idx7);
 
             let (slots0, mask0) = sf0.layout();
-            let s0 = slots0.add((h0 as usize) & mask0);
+            let s0 = safe_probe_slot(slots0, mask0, h0);
             let (slots1, mask1) = sf1.layout();
-            let s1 = slots1.add((h1 as usize) & mask1);
+            let s1 = safe_probe_slot(slots1, mask1, h1);
             let (slots2, mask2) = sf2.layout();
-            let s2 = slots2.add((h2 as usize) & mask2);
+            let s2 = safe_probe_slot(slots2, mask2, h2);
             let (slots3, mask3) = sf3.layout();
-            let s3 = slots3.add((h3 as usize) & mask3);
+            let s3 = safe_probe_slot(slots3, mask3, h3);
             let (slots4, mask4) = sf4.layout();
-            let s4 = slots4.add((h4 as usize) & mask4);
+            let s4 = safe_probe_slot(slots4, mask4, h4);
             let (slots5, mask5) = sf5.layout();
-            let s5 = slots5.add((h5 as usize) & mask5);
+            let s5 = safe_probe_slot(slots5, mask5, h5);
             let (slots6, mask6) = sf6.layout();
-            let s6 = slots6.add((h6 as usize) & mask6);
+            let s6 = safe_probe_slot(slots6, mask6, h6);
             let (slots7, mask7) = sf7.layout();
-            let s7 = slots7.add((h7 as usize) & mask7);
+            let s7 = safe_probe_slot(slots7, mask7, h7);
 
             prefetch_line_write(s0);
             prefetch_line_write(s1);
@@ -512,7 +594,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             *h_ptr.add(i) = h;
             let sf = &*sf_base.add(idx);
             let (slots, mask) = sf.layout();
-            let s = slots.add((h as usize) & mask);
+            let s = safe_probe_slot(slots, mask, h);
             prefetch_line_write(s);
             *t_ptr.add(i) = s.cast();
          }
@@ -542,6 +624,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
             let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
             let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
+
+            if b0.is_null()
+               || b1.is_null()
+               || b2.is_null()
+               || b3.is_null()
+               || b4.is_null()
+               || b5.is_null()
+               || b6.is_null()
+               || b7.is_null()
+            {
+               break;
+            }
 
             let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
             let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
@@ -575,14 +669,15 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       while i < n {
          unsafe {
             let s_ptr = *t_ptr.add(i);
-            if s_ptr.is_null() {
-               *e_ptr.add(i) = std::ptr::null();
+            let h = *h_ptr.add(i);
+            let p = if s_ptr.is_null() {
+               self.probe_slot_entry(h, self.shard_of(h))
             } else {
                let base = s_ptr.cast::<TaggedSlot<V>>();
-               let p = TaggedSlot::probe_from_base(base, *h_ptr.add(i), 16);
-               *e_ptr.add(i) = p.cast();
-               prefetch_entry(p);
-            }
+               TaggedSlot::probe_from_base(base, h, 16)
+            };
+            *e_ptr.add(i) = p.cast();
+            prefetch_entry(p);
          }
          i += 1;
       }
@@ -610,6 +705,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
             let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
             let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
+
+            if b0.is_null()
+               || b1.is_null()
+               || b2.is_null()
+               || b3.is_null()
+               || b4.is_null()
+               || b5.is_null()
+               || b6.is_null()
+               || b7.is_null()
+            {
+               break;
+            }
 
             let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
             let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
@@ -643,14 +750,15 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       while i < n {
          unsafe {
             let s_ptr = *t_ptr.add(i);
-            if s_ptr.is_null() {
-               *e_ptr.add(i) = std::ptr::null();
+            let h = *h_ptr.add(i);
+            let p = if s_ptr.is_null() {
+               self.probe_slot_entry(h, self.shard_of(h))
             } else {
                let base = s_ptr.cast::<TaggedSlot<V>>();
-               let p = TaggedSlot::probe_from_base(base, *h_ptr.add(i), 16);
-               *e_ptr.add(i) = p.cast();
-               prefetch_entry_write(p);
-            }
+               TaggedSlot::probe_from_base(base, h, 16)
+            };
+            *e_ptr.add(i) = p.cast();
+            prefetch_entry_write(p);
          }
          i += 1;
       }
@@ -854,10 +962,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      ebr::with_pin(|_| {
-         Shard::find_fast(slots, mask, key, h)
-            .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-      })
+      Shard::find_fast(slots, mask, key, h)
+         .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
    }
 
    #[inline(always)]
@@ -897,6 +1003,69 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       })
    }
 
+   /// # Safety
+   /// `f` may read only the value's bytes (targets may be freed concurrently).
+   #[inline]
+   pub unsafe fn peek_with<R>(&self, key: &str, f: impl FnOnce(&V) -> Option<R>) -> Peeked<R> {
+      let (h, idx) = self.locate(key);
+      let _guard = ebr::pin();
+      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
+      let (slots, mask) = sf.layout();
+      let Some(e) = Shard::find_fast(slots, mask, key, h) else {
+         return Peeked::Missing;
+      };
+      let state = e.state.load(Ordering::Acquire);
+      if state & (STATE_OCCUPIED | STATE_LOCK) != STATE_OCCUPIED {
+         return Peeked::Unknown;
+      }
+      match e.peek(state).and_then(|copy| f(&copy)) {
+         Some(answer) => Peeked::Answer(answer),
+         None => Peeked::Unknown,
+      }
+   }
+
+   /// # Safety
+   /// As for `peek_with`, and `entry` was probed under `_pin`.
+   #[inline(always)]
+   pub unsafe fn peek_entry<R>(
+      &self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      _pin: &ebr::Guard,
+      f: impl FnOnce(&V) -> Option<R>,
+   ) -> Option<R> {
+      let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
+      let state = e.state.load(Ordering::Acquire);
+      if state & STATE_MATCH_MASK != (u64::from(hash as u32) << 32) | STATE_OCCUPIED
+         || !e.key.eq_bytes(key)
+      {
+         return None;
+      }
+      f(&*e.peek(state)?)
+   }
+
+   /// # Safety
+   /// `entry` was probed under `_pin`.
+   #[inline(always)]
+   pub unsafe fn read_entry<'g>(
+      &'g self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      _pin: &'g ebr::Guard,
+   ) -> Option<EntryReadGuard<'g, V>> {
+      let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
+      let state = e.state.load(Ordering::Acquire);
+      let matches =
+         state & STATE_MATCH_MASK & !STATE_LOCK == (u64::from(hash as u32) << 32) | STATE_OCCUPIED;
+      if matches && e.key.eq_bytes(key) {
+         e.read()
+      } else {
+         None
+      }
+   }
+
    #[inline]
    pub fn get_ref(&self, key: &str) -> Option<ValueRef<'_, V>> {
       let (h, idx) = self.locate(key);
@@ -916,9 +1085,20 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn read_pinned_bytes<'g>(
       &'g self,
       key: &[u8],
-      _pin: &'g Guard,
+      pin: &'g Guard,
    ) -> Option<EntryReadGuard<'g, V>> {
       let (hash, idx) = self.locate_bytes(key);
+      self.read_pinned_hashed(key, hash, idx, pin)
+   }
+
+   #[inline]
+   pub fn read_pinned_hashed<'g>(
+      &'g self,
+      key: &[u8],
+      hash: u64,
+      idx: usize,
+      _pin: &'g Guard,
+   ) -> Option<EntryReadGuard<'g, V>> {
       let (slots, mask) = self.shard_fast[idx].layout();
       Shard::find_fast_bytes(slots, mask, key, hash)?.read()
    }
@@ -1135,15 +1315,32 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       epoch: &WriteEpochGuard<'_>,
       pin: &ebr::Guard,
    ) -> bool {
+      unsafe {
+         self.insert_slot_fast_located_pinned_bytes_with(hash, idx, key, || value, epoch, pin)
+      }
+   }
+
+   /// # Safety
+   /// `idx` must be valid, with this map's write epoch and an active EBR pin.
+   #[inline(always)]
+   pub unsafe fn insert_slot_fast_located_pinned_bytes_with<F: FnOnce() -> V>(
+      &self,
+      hash: u64,
+      idx: usize,
+      key: &[u8],
+      make_value: F,
+      epoch: &WriteEpochGuard<'_>,
+      pin: &ebr::Guard,
+   ) -> bool {
       debug_assert!(epoch.guards(&self.access));
       let shard = unsafe { self.shards.get_unchecked(idx) };
-      match shard.insert_or_update_slot_fast_bytes(hash, key, value, pin) {
-         InsertFastResult::Inserted => {
+      match shard.insert_or_update_slot_fast_bytes_with(hash, key, make_value, pin) {
+         Some(true) => {
             self.bump(idx, true);
             true
          }
-         InsertFastResult::Updated => true,
-         InsertFastResult::Fallback(_) => false,
+         Some(false) => true,
+         None => false,
       }
    }
 
@@ -1259,6 +1456,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
+               std::sync::atomic::fence(Ordering::Release);
                self.snap_before_write(e);
                unsafe { (*e.value.get()).assume_init_drop() };
                unsafe { (*e.value.get()).write(value) };
@@ -1293,7 +1491,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
-               self.snap.before_write(e);
+               std::sync::atomic::fence(Ordering::Release);
+               self.snap_before_write(e);
                let res = f(unsafe { (*e.value.get()).assume_init_mut() });
                unlock_write(&e.state, locked, true);
                self.touched(key);
@@ -1311,7 +1510,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
                .is_ok()
             {
-               self.snap.before_write(e);
+               std::sync::atomic::fence(Ordering::Release);
+               self.snap_before_write(e);
                let res = f(unsafe { (*e.value.get()).assume_init_mut() });
                unlock_write(&e.state, locked, true);
                self.touched(key);
@@ -1412,7 +1612,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return None;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       let value = unsafe { (*entry.value.get()).assume_init_ref().clone() };
       unsafe { (*entry.value.get()).assume_init_drop() };
@@ -1448,7 +1648,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return false;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       write_end(&entry.state, false);
@@ -1472,7 +1672,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       write_end(&entry.state, false);
@@ -1494,7 +1694,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          return None;
       }
       let (new_val, result) = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       unsafe { (*entry.value.get()).write(new_val) };
@@ -1518,7 +1718,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
       match result {
          Some((new_val, r)) => {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             unsafe { (*entry.value.get()).write(new_val) };
@@ -1558,7 +1758,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          state_unlock(&entry.state);
          return None;
       }
-      self.snap.before_write(entry);
+      self.snap_before_write(entry);
       write_begin(&entry.state);
       let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
       write_end(&entry.state, true);
@@ -1768,10 +1968,23 @@ mod tests {
 
    #[test]
    fn snapshot_is_point_in_time_under_concurrent_writes() {
+      check_snapshot(|| CustomMap::with_capacity(16, 1 << 20), 20_000);
+   }
+
+   /// 625 keys per shard, so the writer's inserts grow the 1,024-slot tables mid-snapshot.
+   #[test]
+   fn snapshot_is_point_in_time_while_small_first_tables_grow() {
+      check_snapshot(
+         || CustomMap::with_initial_capacity(16, usize::MAX, Some(1_024)),
+         10_000,
+      );
+   }
+
+   fn check_snapshot(new: impl Fn() -> CustomMap<i64>, keys: i64) {
       use parking_lot::Mutex;
       for round in 0..3 {
-         let map = Arc::new(CustomMap::<i64>::with_capacity(16, 1 << 20));
-         for i in 0..20_000i64 {
+         let map = Arc::new(new());
+         for i in 0..keys {
             map.insert(format!("k{i}"), i);
          }
          let side: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1783,10 +1996,10 @@ mod tests {
          let writer = {
             let map = Arc::clone(&map);
             std::thread::spawn(move || {
-               for i in 0..20_000i64 {
+               for i in 0..keys {
                   map.update_with(&format!("k{i}"), |v| *v += 1_000_000);
                   if i % 7 == 0 {
-                     map.remove(&format!("k{}", (i * 13) % 20_000));
+                     map.remove(&format!("k{}", (i * 13) % keys));
                   }
                   if i % 5 == 0 {
                      map.insert(format!("n{i}"), -1);
@@ -1802,7 +2015,7 @@ mod tests {
          map.end_snapshot();
          saved.extend(side.lock().drain(..));
          saved.sort();
-         let mut want: Vec<(String, i64)> = (0..20_000i64).map(|i| (format!("k{i}"), i)).collect();
+         let mut want: Vec<(String, i64)> = (0..keys).map(|i| (format!("k{i}"), i)).collect();
          want.sort();
          assert_eq!(saved.len(), want.len(), "round {round}");
          assert_eq!(saved, want, "round {round}");
@@ -1871,7 +2084,16 @@ mod tests {
 
    #[test]
    fn concurrent_readers_survive_repeated_growth() {
-      let map = Arc::new(CustomMap::with_capacity(1, 1));
+      check_readers_during_growth(CustomMap::with_capacity(1, 1));
+   }
+
+   #[test]
+   fn concurrent_readers_survive_growth_from_a_small_first_table() {
+      check_readers_during_growth(CustomMap::with_initial_capacity(1, usize::MAX, Some(1_024)));
+   }
+
+   fn check_readers_during_growth(map: CustomMap<i32>) {
+      let map = Arc::new(map);
       for i in 0..128 {
          map.insert(format!("stable-{i}"), i);
       }
@@ -1959,6 +2181,58 @@ mod tests {
       assert_eq!(map.shard_fast[untouched].layout().0, empty);
       map.set_str("new", 2);
       assert_eq!(map.get("new"), Some(2));
+   }
+
+   #[test]
+   fn the_first_table_size_is_a_setting() {
+      let grow = |map: &CustomMap<u64>| {
+         let first = map.shard_slot_count(0);
+         let mut n = 0;
+         while map.shard_slot_count(0) == first {
+            map.insert_str(&format!("k{n}"), n);
+            n += 1;
+         }
+         assert!((0..n).all(|i| map.get(&format!("k{i}")) == Some(i)));
+         (first, map.shard_slot_count(0))
+      };
+      // Unset, nothing changes: 8,192 slots, and x4 at the first growth.
+      assert_eq!(grow(&CustomMap::with_shards(1)), (8_192, 32_768));
+      assert_eq!(
+         grow(&CustomMap::with_capacity(1, usize::MAX)),
+         (8_192, 32_768)
+      );
+      let sized = |keys, slots| CustomMap::<u64>::with_initial_capacity(1, keys, Some(slots));
+      assert_eq!(grow(&sized(usize::MAX, 1_024)), (1_024, 8_192));
+      assert_eq!(grow(&sized(usize::MAX, 1_000)), (1_024, 8_192));
+      assert_eq!(grow(&sized(usize::MAX, 4_096)), (4_096, 16_384));
+      assert_eq!(sized(usize::MAX, 16_384).shard_slot_count(0), 16_384);
+      assert_eq!(sized(usize::MAX, 1).shard_slot_count(0), 8);
+      // With a key limit the setting only makes the first table smaller.
+      assert_eq!(
+         CustomMap::<u64>::with_capacity(1, 1_500).shard_slot_count(0),
+         4_096
+      );
+      assert_eq!(grow(&sized(1_500, 1_024)), (1_024, 4_096));
+      assert_eq!(sized(100, 1_024).shard_slot_count(0), 256);
+   }
+
+   #[test]
+   fn clear_goes_back_to_the_configured_first_table() {
+      let map = CustomMap::<u64>::with_initial_capacity(2, usize::MAX, Some(1_024));
+      let _pin = crate::pin();
+      let pristine: Vec<_> = map.shard_fast.iter().map(|s| s.layout().0).collect();
+      map.clear();
+      let kept: Vec<_> = map.shard_fast.iter().map(|s| s.layout().0).collect();
+      assert_eq!(kept, pristine, "empty first tables are reused");
+      for round in 0..3 {
+         for i in 0..4_000 {
+            map.insert_str(&format!("{round}:{i}"), i);
+         }
+         assert!(map.shard_layout_matches(&[8_192, 8_192]));
+         map.clear();
+         assert!(map.shard_layout_matches(&[1_024, 1_024]));
+         assert_eq!(map.len(), 0);
+      }
    }
 
    #[test]
@@ -2078,7 +2352,7 @@ mod tests {
    /// Churn rebuilds table in place without expanding capacity.
    #[test]
    fn churn_rebuilds_in_place_instead_of_growing() {
-      let map = CustomMap::<u64>::build(1, 32, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 32, 0, usize::MAX);
       assert_eq!(map.shard_slot_count(0), 32);
       for round in 0..6u64 {
          for i in 0..10u64 {
@@ -2105,7 +2379,7 @@ mod tests {
    /// must not rebuild anything.
    #[test]
    fn compact_shard_reclaims_sparse_shards_only() {
-      let map = CustomMap::<u64>::build(1, 32, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 32, 0, usize::MAX);
       map.set("a", 1, || "a".to_owned());
       map.compact_shard(0);
       assert_eq!(map.shard_slot_count(0), 8);
@@ -2122,7 +2396,7 @@ mod tests {
    #[test]
    fn fused_probe_or_insert_reports_both_outcomes() {
       use crate::FastSet;
-      let map = CustomMap::<u64>::build(1, 1024, usize::MAX);
+      let map = CustomMap::<u64>::build(1, 1024, 0, usize::MAX);
       let (hash, _) = map.locate_key("alpha");
 
       match map.probe_or_insert_fast(hash, "alpha", || 1) {

@@ -28,7 +28,6 @@ fn run_bench_config(num_workers: usize, clients: usize, pipeline: usize, total_o
 
    std::thread::sleep(std::time::Duration::from_millis(500));
 
-   // Warm-up & Pre-populate keys
    let mut warmup = TcpStream::connect(("127.0.0.1", port)).expect("connect warmup");
    warmup.set_nodelay(true).unwrap();
    let mut warmup_r = BufReader::new(warmup.try_clone().unwrap());
@@ -134,23 +133,20 @@ fn run_bench_config(num_workers: usize, clients: usize, pipeline: usize, total_o
    );
 }
 
+// Throughput benchmark targeting 20M QPS; heavy, run manually.
 #[test]
 fn bench_targeting_20m_qps() {
    println!("\n==========================================================================");
    println!("               TARGET: 20,000,000+ QPS BENCHMARK");
    println!("==========================================================================");
 
-   // 1. Can 2 workers reach closer to 20M with pipeline 1024?
    run_bench_config(2, 24, 1024, 1_228_800);
 
-   // 2. 4 Workers (Ultra-low core footprint, utilizing only 4 of 32 cores!)
    run_bench_config(4, 24, 512, 1_536_000);
    run_bench_config(4, 32, 512, 1_536_000);
 
-   // 3. 6 Workers
    run_bench_config(6, 36, 512, 1_843_200);
 
-   // 4. 8 Workers (Peak Throughput to push both GET & SET past 20M+)
    run_bench_config(8, 32, 512, 2_048_000);
    run_bench_config(8, 48, 512, 2_457_600);
 

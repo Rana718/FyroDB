@@ -20,7 +20,7 @@ impl Store {
          l.len()
       };
       loop {
-         let result = self.data.update_with(key, |val| {
+         let result = self.update_collection(key, |val| {
             if val.is_expired() {
                let mut l = ListInner::new();
                let n = push(&mut l);
@@ -71,7 +71,7 @@ impl Store {
       f: impl FnOnce(&mut ListInner) -> R,
    ) -> Result<R, &'static str> {
       let mut f = Some(f);
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Ok(R::default());
          }
@@ -194,20 +194,23 @@ impl Store {
       index: i64,
       out: &mut Vec<u8>,
    ) -> Result<bool, &'static str> {
-      self.list_read(key, |l| {
+      let found = self.list_read(key, |l| {
          if let Some(i) = normalize_index(index, l.len())
             && let Some(s) = l.get(i)
          {
             crate::utils::resp::write_bulk(out, s);
             return true;
          }
-         crate::utils::resp::write_nil(out);
          false
-      })
+      })?;
+      if !found {
+         crate::utils::resp::write_nil(out);
+      }
+      Ok(found)
    }
 
    pub fn lset(&self, key: &str, index: i64, value: &str) -> Result<bool, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
             return Err("no such key");
          }
@@ -305,9 +308,9 @@ impl Store {
       pivot: &str,
       value: &str,
    ) -> Result<i64, &'static str> {
-      let result = self.data.update_with(key, |val| {
+      let result = self.update_collection(key, |val| {
          if val.is_expired() {
-            return Ok(-1i64);
+            return Ok(0i64);
          }
          match val.value.as_list_mut() {
             Some(l) => match l.position(pivot) {

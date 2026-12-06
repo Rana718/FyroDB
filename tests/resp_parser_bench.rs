@@ -1,13 +1,13 @@
 use fyro_db::utils::parser::{ParseResult, RespParser};
 use std::time::Instant;
 
+// Throughput benchmark for the pure RESP parser.
 #[test]
 fn bench_pure_resp_parser_throughput() {
    println!("\n==========================================================================");
    println!("          ⚡ FYRODB REDIS RESP PROTOCOL PARSER BENCHMARK ⚡");
    println!("==========================================================================\n");
 
-   // 1. Prepare raw Redis RESP payloads
    let get_cmd = b"*2\r\n$3\r\nGET\r\n$9\r\nperf:0001\r\n";
    let set_cmd = b"*3\r\n$3\r\nSET\r\n$9\r\nperf:0001\r\n$16\r\n0123456789abcdef\r\n";
    let ping_cmd = b"*1\r\n$4\r\nPING\r\n";
@@ -25,16 +25,7 @@ fn bench_pure_resp_parser_throughput() {
       }
 
       let mut parser = RespParser::new();
-      // Pre-fill the parser buffer with all 10M commands to test raw parsing latency
-      let target = parser.read_buf();
-      // Grow to accommodate
-      let needed = big_buf.len();
-      let current_cap = target.len();
-      if current_cap < needed {
-         // feed in chunks
-      }
 
-      // We can feed all bytes directly
       let mut offset = 0;
       while offset < big_buf.len() {
          let buf = parser.read_buf();

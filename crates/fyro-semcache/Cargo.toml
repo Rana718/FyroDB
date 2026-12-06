@@ -1,0 +1,23 @@
+[package]
+name = "fyro-semcache"
+version = "0.7.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "FyroDB transparent semantic caching proxy for OpenAI-compatible LLM APIs"
+
+[lib]
+name = "fyro_semcache"
+path = "src/lib.rs"
+
+[dependencies]
+fyro-vector = { path = "../fyro-vector" }
+io-uring = { version = "0.7", optional = true }
+libc = "0.2"
+mio = { version = "1.2", features = ["net", "os-poll", "os-ext"] }
+native-tls = "0.2.18"
+parking_lot = "0.13"
+serde_json = "1.0"
+
+[features]
+# io_uring sends for the event-loop proxy (`FYRODB_SEMCACHE_IO=uring`).
+io-uring = ["dep:io-uring"]

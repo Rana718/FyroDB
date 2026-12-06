@@ -3,8 +3,6 @@ use common::*;
 use foldhash::{HashMap, HashMapExt};
 use fyro_db::storage::value::StoreValue;
 
-// SET / GET
-
 #[test]
 fn set_and_get() {
    let s = store();
@@ -35,8 +33,6 @@ fn set_overwrites_existing_key() {
    assert_eq!(s.get("k"), Some("new".into()));
 }
 
-// GETDEL
-
 #[test]
 fn getdel_returns_value_and_removes() {
    let s = store();
@@ -50,8 +46,6 @@ fn getdel_missing_returns_none() {
    let s = store();
    assert_eq!(s.getdel("nope"), None);
 }
-
-// GETSET
 
 #[test]
 fn getset_returns_old_sets_new() {
@@ -67,8 +61,6 @@ fn getset_on_missing_returns_none() {
    assert_eq!(s.getset("k", "v"), None);
    assert_eq!(s.get("k"), Some("v".into()));
 }
-
-// SETNX
 
 #[test]
 fn setnx_sets_when_absent() {
@@ -116,8 +108,6 @@ fn integer_overflow_returns_an_error() {
    assert_eq!(s.get("counter"), Some(i64::MAX.to_string()));
 }
 
-// APPEND
-
 #[test]
 fn append_to_existing() {
    let s = store();
@@ -140,8 +130,6 @@ fn append_wrong_type_errors() {
    assert!(s.append("k", "x").is_err());
 }
 
-// STRLEN
-
 #[test]
 fn strlen_existing() {
    let s = store();
@@ -154,8 +142,6 @@ fn strlen_missing_returns_zero() {
    let s = store();
    assert_eq!(s.strlen("nope"), Ok(0));
 }
-
-// GETRANGE
 
 #[test]
 fn getrange_positive_indices() {
@@ -185,8 +171,6 @@ fn getrange_missing_key_empty() {
    assert_eq!(s.getrange("nope", 0, 5), "");
 }
 
-// SETRANGE
-
 #[test]
 fn setrange_overwrites_in_place() {
    let s = store();
@@ -203,8 +187,6 @@ fn setrange_pads_with_nulls_on_new_key() {
    let v = s.get("k").unwrap();
    assert_eq!(&v[3..], "hi");
 }
-
-// INCR / DECR / INCRBY / DECRBY
 
 #[test]
 fn incr_creates_key_at_one() {
@@ -255,8 +237,6 @@ fn incr_errors_on_wrong_type() {
    assert!(s.incr("k").is_err());
 }
 
-// INCRBYFLOAT
-
 #[test]
 fn incrbyfloat_basic() {
    let s = store();
@@ -277,4 +257,150 @@ fn incrbyfloat_errors_on_non_float() {
    let s = store();
    set_str(&s, "k", "abc");
    assert!(s.incrbyfloat("k", 1.0).is_err());
+}
+
+#[test]
+fn incrbyfloat_rejects_nan_infinity_and_overflow() {
+   let s = store();
+   assert!(s.incrbyfloat("missing", f64::NAN).is_err());
+   assert!(s.incrbyfloat("missing", f64::INFINITY).is_err());
+   assert!(!s.exists("missing"));
+
+   set_str(&s, "k", "1e308");
+   assert!(s.incrbyfloat("k", 1e308).is_err());
+   assert_eq!(s.get("k"), Some("1e308".into()));
+
+   set_expired(&s, "exp", "notfloat");
+   std::thread::sleep(std::time::Duration::from_millis(5));
+   assert_eq!(s.incrbyfloat("exp", 2.5), Ok(2.5));
+
+   set_str(&s, "bad", "nan");
+   assert!(s.incrbyfloat("bad", 1.0).is_err());
+   set_str(&s, "infk", "inf");
+   assert!(s.incrbyfloat("infk", -1.0).is_err());
+
+   let mut out = Vec::new();
+   fyro_db::commands::string::incrbyfloat(&["INCRBYFLOAT", "k2", "nan"], &s, &mut out);
+   assert!(
+      out.starts_with(b"-ERR"),
+      "unexpected: {:?}",
+      String::from_utf8_lossy(&out)
+   );
+   out.clear();
+   fyro_db::commands::string::incrbyfloat(&["INCRBYFLOAT", "k2", "inf"], &s, &mut out);
+   assert!(
+      out.starts_with(b"-ERR"),
+      "unexpected: {:?}",
+      String::from_utf8_lossy(&out)
+   );
+}
+
+// Atomicity of writes to a key that does not exist yet
+
+fn race<R: Send>(threads: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+   let barrier = std::sync::Barrier::new(threads);
+   std::thread::scope(|scope| {
+      let handles: Vec<_> = (0..threads)
+         .map(|i| {
+            let (f, barrier) = (&f, &barrier);
+            scope.spawn(move || {
+               barrier.wait();
+               f(i)
+            })
+         })
+         .collect();
+      handles.into_iter().map(|h| h.join().unwrap()).collect()
+   })
+}
+
+#[test]
+fn set_nx_and_setnx_have_exactly_one_winner() {
+   for round in 0..300 {
+      let s = std::sync::Arc::new(store());
+      let wins = race(4, |i| {
+         if round % 2 == 0 {
+            return s.setnx("lock", i.to_string()) as usize;
+         }
+         let mut out = Vec::new();
+         let owner = i.to_string();
+         fyro_db::commands::execute(&["SET", "lock", &owner, "NX", "PX", "60000"], &s, &mut out);
+         (out == b"+OK\r\n") as usize
+      });
+      assert_eq!(wins.iter().sum::<usize>(), 1, "round {round}");
+   }
+}
+
+#[test]
+fn concurrent_appends_to_a_new_key_lose_nothing() {
+   for _ in 0..300 {
+      let s = std::sync::Arc::new(store());
+      race(4, |_| s.append("k", "ab").unwrap());
+      assert_eq!(s.strlen("k"), Ok(8));
+      race(4, |_| s.incrbyfloat("f", 0.5).unwrap());
+      assert_eq!(s.get("f").as_deref(), Some("2"));
+   }
+}
+
+#[test]
+fn set_options_keep_their_replies_and_count_ttls() {
+   let s = std::sync::Arc::new(store());
+   let run = |parts: &[&str]| {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      String::from_utf8(out).unwrap()
+   };
+   assert_eq!(run(&["SET", "k", "1", "XX"]), "$-1\r\n");
+   assert_eq!(run(&["SET", "k", "1", "NX", "EX", "100"]), "+OK\r\n");
+   assert!(
+      s.has_ttl_keys(),
+      "a conditional SET with a TTL must be expirable"
+   );
+   assert_eq!(run(&["SET", "k", "2", "NX"]), "$-1\r\n");
+   assert_eq!(run(&["SET", "k", "2", "NX", "GET"]), "$1\r\n1\r\n");
+   assert_eq!(run(&["SET", "k", "3", "GET"]), "$1\r\n1\r\n");
+   assert!(!s.has_ttl_keys());
+   assert_eq!(run(&["SET", "k", "4", "XX"]), "+OK\r\n");
+   assert_eq!(run(&["SET", "new", "x", "GET"]), "$-1\r\n");
+   assert_eq!(run(&["SET", "k", "5", "NX", "XX"]), "-ERR syntax error\r\n");
+   assert_eq!(run(&["MSETNX", "a", "1", "k", "2"]), ":0\r\n");
+   assert!(!s.exists("a"));
+   assert_eq!(run(&["MSETNX", "a", "1", "b", "2"]), ":1\r\n");
+}
+
+#[test]
+fn setrange_is_binary_safe_and_never_half_applies() {
+   let s = store();
+   assert_eq!(s.setrange("k", 2, [0xff, 0xfe]), Ok(4));
+   assert_eq!(s.setrange("k", 0, "é"), Ok(4));
+   assert_eq!(s.setrange("k", 1, "x"), Ok(4));
+   assert_eq!(s.setrange("k", 10, ""), Ok(4));
+   assert_eq!(s.setrange("none", 10, ""), Ok(0));
+   assert!(!s.exists("none"));
+   let mut out = Vec::new();
+   s.get_to_buf("k", &mut out);
+   assert_eq!(out, b"$4\r\n\xc3x\xff\xfe\r\n");
+}
+
+#[test]
+fn getrange_wrong_type_returns_wrongtype() {
+   let s = store();
+   let run = |parts: &[&str]| {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      String::from_utf8(out).unwrap()
+   };
+   s.rpush("l", &["a"]).unwrap();
+   assert_eq!(
+      run(&["GETRANGE", "l", "0", "1"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert_eq!(
+      run(&["SUBSTR", "l", "0", "1"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert_eq!(
+      run(&["GETRANGE", "l", "bad", "1"]),
+      "-ERR value is not an integer\r\n"
+   );
+   assert_eq!(run(&["GETRANGE", "missing", "0", "1"]), "$0\r\n\r\n");
 }

@@ -1,0 +1,51 @@
+---
+title: Changelog v0.7.0
+description: Hash field expiration, vector sets, probabilistic sketches, AI commands and semantic cache proxy, cluster MEET gossip and tombstone hardening, memory reductions, and audit fixes.
+order: 87
+---
+
+# v0.7.0
+
+## New Data Models, Commands & Semantic Cache
+
+- **Hash Field Expiration**: Added per-field TTL commands `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX`, and `HGETDEL`.
+- **Vector Sets & Extended Full-Text Search**: Added native Vector Set commands (`VADD`, `VREM`, `VSIM`, `VQUERY`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VSETATTR`, `VISMEMBER`, `VRANDMEMBER`, `VINFO`) and extended `FT.*` search with `FT.AGGREGATE`, `FT.ALIASADD`, `FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`/`DEL`, and `|` OR queries.
+- **Probabilistic Data Structures**: Added Bloom filter (`BF.*`), Cuckoo filter (`CF.*`), Count-Min Sketch (`CMS.*`), and Top-K (`TOPK.*`) commands.
+- **AI Commands & Semantic Cache Proxy (`fyro-semcache`)**: Added `AI.THROTTLE*`, `AI.IDEMPOTENT*`, `AI.SCHEMA*`, `AI.TOOLRESULT.SET`, `AI.MEMORY.*`, `AI.TASK.*`, `AI.CACHE.*`, and the OpenAI-compatible HTTP semantic cache proxy (`FYRODB_SEMCACHE*` with a 1 GiB default `FYRODB_SEMCACHE_MAX_BYTES` budget).
+- **New KV Commands & Dependencies**: Added `INCREX`, `LMOVEM`, `BLMOVEM`, `SUNIONCARD`, `SDIFFCARD`, and `XNACK`; added `crc32fast`, `hashbrown` (without default features), and `fyro-semcache`, and updated `parking_lot` (`0.13`), `mlua` (`0.12.3`), `sha2` (`0.11.3`), `ahash` (`0.8.15`), and `scc` (`3.9.3`).
+
+## Cluster, Gossip & Replication
+
+- **Dynamic `CLUSTER MEET` Gossip**: Converted `PeerManager` to an `ArcSwap`-backed dynamic peer table with cold-path `sync_peers()`, `mark_meet_peer()`, and `wake_peer()`, reconciled seed topologies via `apply_meet_handshake` without overwriting seed slots or epochs, and wired `CLUSTER NODES` link states (`connected` / `disconnected`) to real peer health.
+- **Forgotten-Node Tombstones & Sliding Admission Window**: Added forgotten-node tombstones (`4,096` max) with pending `MEET` deadline expiry (`FYRODB_CLUSTER_MEET_TIMEOUT_MS`, default `30,000` ms, `100 ms`–`5 s` seed retries) and a persisted sliding admission window (`FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` default `1,024`, `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` default `60,000` ms, `100,000` persisted event cap).
+- **Durable `nodes.conf` & Node Identity Hardening**: Serialized `nodes.conf` saves atomically (`temp -> fsync -> rename -> dir fsync`) with `# fyrodb-file-format 1` / `# fyrodb-file-meta` completeness markers (while continuing to accept markerless legacy files), consolidated startup into a single `load_startup` read, persisted `<nodes.conf>.id` (`4,096`-byte cap enforced on both write and read) with `FYRODB_NODE_ID` conflict detection, and validated wildcard listeners (`0.0.0.0` / `::`) against loopback aliases and local host interfaces.
+- **Bounded DNS Resolver Pool**: Added a 4-slot concurrent DNS resolver pool with a `3 s` lookup deadline, dedicated collector channel off the handle lock, and non-blocking `250 ms` shutdown grace.
+- **Snapshot Bootstrap & Deadlock Fix**: Fixed a primary deadlock when a replica requested a snapshot and prevented writes from being skipped during snapshot bootstrap.
+- **Replication Journal Bounded Reads**: Updated `open_journal` to read `<FYRODB_RDB_PATH>.repllog` in bounded `64 KiB` chunks with a `16 MiB` per-record cap before allocation, reducing peak RSS on a 302 MiB / 300k-record journal reopen from 348 MiB to 80 MiB (writer-phase baseline). Earlier experimental changes that rejected out-of-order journals and truncated torn journal tails on open were reverted before release; `open_journal` continues to sort out-of-order journals by offset on load and fail open on torn payloads with `UnexpectedEof` (`"failed to fill whole buffer"`) without truncating the file.
+
+## Audit Fixes: Leaks, Bounds & Resource Cleanup
+
+- **Blocking Client Timer Removal**: Switched `TIMERS` to a `BTreeSet` and updated `unblock()` so deadline entries are removed when a blocked client is served, times out, or disconnects.
+- **FT Cursor Admission & Paging**: Capped `FT.AGGREGATE ... WITHCURSOR` at `1,024` live/reserved cursors using an RAII `CursorReservation` acquired before row collection (`-ERR Too many cursors allocated` when full), added `MAXIDLE` support (default `300,000` ms) with `1 s` maintenance sweeps, and replaced tail-split paging with a front-draining `VecDeque` (200,000 rows in pages of 10 reduced from 2.43 s to 9 ms).
+- **Lua Script Cache Bounds & Cross-Worker Invalidation**: Added `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10,000` ms), marked `EVAL`/`EVALSHA` as write commands for `READONLY` replicas and replication/AOF, capped the `EVAL` source cache at `4,096` unpinned entries with LRU eviction (keeping `3,072`), pinned `SCRIPT LOAD` entries under the write lock even when `EVAL` inserted first, bumped `script_epoch` on eviction so all workers drop compiled copies, and added lock-free `Arc<AtomicU64>` recency updates on compiled-cache hits.
+- **DBCache Insertion-Order Bounding (`fyro-dbcache`)**: Replaced `insert_order` with a `BTreeMap<u64, String>` keyed by insertion sequence so invalidation and refills retain one entry per live key in O(log n) without unbounded stale-entry growth.
+- **Per-Thread Allocation Accounting (`rust-zmalloc`)**: Replaced 64 KiB buffered thread-local deltas with lock-free cache-line-aligned per-thread `ThreadSlot` counters and `pthread_key_create` exit handoff, eliminating the exit handoff race and phantom ~64 KiB leak in worker-slot cycle tests.
+
+## Persistence, Protocol & Command Correctness
+
+- **RDB v5 & AOF Safety**: Added RDB v5 snapshots with trailing CRC-32 checksums, `FYRODB_RECOVER=1` recovery, startup refusal on damaged RDB v5 or AOF files, and AOF write durability fixes (`kill -9` acknowledged-write preservation and failure isolation).
+- **SCAN & Glob Patterns**: Replaced `SCAN` cursors with opaque 53-bit cursors preserving full coverage across shard rebuilds, growth, deletions, and compaction, and added Valkey-compatible `[...]`, `[^...]`, character range, and `\` escape support to `MATCH` across `KEYS`, `SCAN`, `HSCAN`, `SSCAN`, and `ZSCAN`.
+- **Command & Type Semantics**: Matched Valkey nearest-second `TTL`/`HTTL` rounding and `redis.call`/`redis.pcall` float formatting; randomized `SPOP` on integer and compact sets; added multi-path `JSON.GET` outside `MULTI`, `JSON.SET` syntax validation, `PFADD`/`PFCOUNT`/`PFMERGE` type checks, `GETRANGE`/`SUBSTR` `WRONGTYPE`, `HSCAN` missing-key option handling, `ZRANGE` option validation before type checks, and `EXPIRE` `<= 0` key deletion; auto-deleted emptied hashes, sets, zsets, and lists; fixed crashes on binary values in search/`OBJECT ENCODING`, malformed frames, and extreme arguments.
+
+## Performance & Memory Optimizations
+
+- **Pipelined Read Fast Paths**: Added lock-free peeks, lazy slot initialization, hoisted checks, and pipeline-16 read fast paths across `EXISTS`, `TTL`, `TYPE`, `STRLEN`, `HGET`, `HEXISTS`, `SISMEMBER`, `ZSCORE`, `BITCOUNT`, `PFCOUNT`, and `GEODIST`, plus `FYRODB_SHARD_CAPACITY` (default `8,192`).
+- **Pub/Sub Sharding**: Sharded per-worker subscription maps into 64 `Arc<HashMap>` shards and expanded `CHANNEL_SHARDS` from 64 to 1,024 with shared empty snapshots, reducing 100,000-channel subscribe/unsubscribe across 4 workers from 50.6 s / 55.2 s to 1.23 s / 1.29 s.
+- **Ordered Hash Field Expiry Index**: Added a per-shard `BTreeSet<(deadline, key)>` beside the hash-TTL key map so expiry ticks scan only the due prefix (1M tracked keys with nothing due reduced from 4.76 ms to 0.83 µs per tick).
+- **Intset Capacity**: Kept ascending integer sets in compact integer-set encoding up to `65,536` entries on `SADD`.
+- **Memory Footprint Reduction**: Tuned idle connection buffer shrinking with 2-slot per-worker buffer reuse, shrank worker slot arenas and boxed `ConnMode` / lazy-initialized `BlockRegistry`, and dropped 16-slot trailing padding from `customhash::SlotTable`—cutting 1M-key (32B value) `used_memory` from `132,242,079 B` to `129,937,310 B` (peak `VmHWM` `141,312 KiB` to `139,488 KiB`) and 10M-key `used_memory` by `2.33 MiB` (`1,097,060,800 B` to `1,094,619,787 B`).
+
+## Verification & Codebase Cleanup
+
+- **Verification Suites**: Added `proptest` suites, `loom` and `shuttle` concurrency models, `turmoil` simulated cluster tests, `tests/leak_*.rs` leak suites, `dhat` + ASAN/LSAN memory audit suites, and Verus safety invariant proofs (`hash_field_expiry.rs`, `semcache_event_loop.rs`).
+- **Workspace Formatting & Cleanup**: Formatted the workspace with `rustfmt`, condensed verbose/restating comments across 345 `.rs` files, and pruned provably unused functions, enum variants, and redundant `#[allow(...)]` attributes.

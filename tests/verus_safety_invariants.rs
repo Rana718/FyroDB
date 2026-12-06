@@ -17,13 +17,8 @@ use std::thread;
 
 #[test]
 fn verus_rule_resp_bulk_header_soundness_exhaustive() {
-   // Invariant 1: For any len in 0..=2048 and key powers of 2 / decimal thresholds,
-   // format_bulk_header(len, &mut out) MUST:
-   // 1. Return written byte count >= 4 and <= 24.
-   // 2. out[0] == b'$'.
-   // 3. out[written - 2..written] == b"\r\n".
-   // 4. out[1..written - 2] parsed as ASCII decimal == len.
-   // 5. Bytes out[written..24] must remain untouched.
+   // Invariant 1: format_bulk_header(len, &mut out) for len 0..=2048 must write 4..=24 bytes,
+   // start with '$', end with CRLF, encode len in ASCII, and leave bytes past written untouched.
 
    let mut test_lengths: Vec<usize> = (0..=2048).collect();
    test_lengths.extend_from_slice(&[
@@ -121,9 +116,7 @@ fn verus_rule_streaming_large_payload_preservation() {
 
 #[test]
 fn verus_rule_ebr_read_epoch_isolation_under_concurrent_writes() {
-   // Invariant 5: When an EBR ReadEpoch is held, readers observe point-in-time
-   // consistent data without use-after-free or torn reads, even while
-   // concurrent writer threads perform high-frequency overwrites and deletes.
+   // Invariant 5: Holding an EBR ReadEpoch gives point-in-time reads without use-after-free or torn reads under concurrent writers.
 
    let map = Arc::new(CustomMap::<SmallStr>::new());
    let key = "isolated_epoch_key";
@@ -205,18 +198,15 @@ fn verus_rule_pipelined_wire_framing_consistency() {
       let mut out = Vec::new();
       assert!(store.get_to_buf(k, &mut out));
 
-      // Verify header matches format_bulk_header
       let mut expected_hdr = [0u8; 24];
       let hdr_len = format_bulk_header(expected_v.len(), &mut expected_hdr);
       assert_eq!(&out[..hdr_len], &expected_hdr[..hdr_len]);
 
-      // Verify payload
       assert_eq!(
          &out[hdr_len..hdr_len + expected_v.len()],
          expected_v.as_slice()
       );
 
-      // Verify trailing CRLF
       assert_eq!(&out[hdr_len + expected_v.len()..], b"\r\n");
    }
 }
@@ -333,7 +323,6 @@ fn verus_rule_striped_admission_dekker_mutual_exclusion() {
             start.wait();
             for iter in 0..1000 {
                if worker % 2 == 0 {
-                  // Reader path
                   let Some(guard) = map.try_read_epoch() else {
                      std::thread::yield_now();
                      continue;
@@ -356,7 +345,6 @@ fn verus_rule_striped_admission_dekker_mutual_exclusion() {
                   readers.fetch_sub(1, Ordering::SeqCst);
                   drop(guard);
                } else {
-                  // Writer path
                   let guard = map.write_epoch();
                   writers.fetch_add(1, Ordering::SeqCst);
                   // Soundness invariant: 0 readers can be in critical section
@@ -423,7 +411,6 @@ fn verus_rule_block_registry_wait_signal_no_lost_wakeup() {
    registry.signal(&key);
    assert_eq!(wake.count.load(Ordering::SeqCst), 100);
 
-   // Unregister 40 waiters
    for w in &waiters[0..40] {
       registry.unregister(std::slice::from_ref(&key), w.uid);
    }
@@ -433,7 +420,6 @@ fn verus_rule_block_registry_wait_signal_no_lost_wakeup() {
    registry.signal(&key);
    assert_eq!(wake.count.load(Ordering::SeqCst), 160);
 
-   // Unregister remaining 60
    for w in &waiters[40..100] {
       registry.unregister(std::slice::from_ref(&key), w.uid);
    }
@@ -475,7 +461,6 @@ fn verus_rule_spin_mutex_and_write_fence_mutual_exclusion() {
       "Worker proceeded while fence was held!"
    );
 
-   // Drop fence guard: worker now unblocks and proceeds
    drop(fence_guard);
    worker.join().unwrap();
    assert!(
@@ -530,7 +515,6 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
    }
    assert_eq!(q.len(), 10_000);
 
-   // Pop 5,000 items from front: must match FIFO order exactly
    for i in 0..5_000 {
       let expected = format!("val_{i:06}");
       let popped = q.pop_front_with(|val| val.to_string());
@@ -538,7 +522,6 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
    }
    assert_eq!(q.len(), 5_000);
 
-   // Pop remaining 5,000 from back: must match LIFO order exactly
    for i in (5_000..10_000).rev() {
       let expected = format!("val_{i:06}");
       let popped = q.pop_back();
@@ -550,9 +533,7 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
 
 #[test]
 fn verus_rule_dbcache_inflight_stampede_coalescing() {
-   // Invariant 18: Inflight cache fills must guarantee exactly one leader thread
-   // acquires the fill guard, and all concurrent waiting threads coalesce and wake
-   // upon completion without stampeding upstream storage.
+   // Invariant 18: Inflight fills elect exactly one leader; waiters coalesce and wake without stampeding upstream.
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store));
    let key = "dbcache:stampede:test";
@@ -606,9 +587,9 @@ fn verus_rule_storage_shard_partitioning_disjointness() {
 
 #[test]
 fn verus_rule_ttl_expiration_monotonicity() {
-   let ttl = 1000; // expires at 1000
-   assert!(1000 >= ttl); // expired
-   assert!(!(999 >= ttl)); // not expired
+   let ttl = 1000;
+   assert!(1000 >= ttl);
+   assert!(!(999 >= ttl));
 }
 
 #[test]

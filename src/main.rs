@@ -66,6 +66,7 @@ fn write_profile() {
 }
 
 fn main() {
+   #[cfg(feature = "bench-tools")]
    if env::var("FYRODB_NULL_STORE").is_ok_and(|v| v == "1" || v == "true" || v == "yes") {
       fyro_db::handler::conn::set_null_store(true);
       println!("  NULL_STORE=enabled (TCP network & parser benchmark mode)");
@@ -92,18 +93,18 @@ fn main() {
    let affinity = fyro_db::utils::affinity::from_env(workers);
    let search_cores = affinity.search.clone().or_else(|| affinity.workers.clone());
    fyro_db::search::configure_pool(Some(workers), search_cores);
-   let store = Arc::new(Store::with_config_workers(
+   let store = Arc::new(Store::with_shard_capacity(
       config.shards,
       config.max_keys,
       config.workers,
+      config.shard_capacity,
    ));
    let pubsub = PubSub::new();
 
    set_max_clients(config.max_clients);
+   raise_file_limit(config.max_clients);
 
-   if let Err(e) = rdb::load(&store, &config.rdb_path) {
-      eprintln!("fyrodb: failed to load snapshot: {e}");
-   }
+   load_snapshot(&store, &config.rdb_path);
    open_aof(&store, &config.rdb_path);
    // Vector fields without a persisted graph (or from a v2 snapshot)
    // rebuild in the background; FT.INFO reports progress meanwhile.
@@ -127,6 +128,7 @@ fn main() {
                &store.cluster,
                cluster_state.clone(),
             ));
+            store.install_peer_manager(Arc::clone(&manager));
             fyro_db::cluster::start_health_monitor(
                (*store.cluster).clone(),
                Arc::clone(&manager),
@@ -218,6 +220,8 @@ fn main() {
       }
    }
 
+   start_semantic_cache(&store);
+
    std::thread::scope(|scope| {
       let store_ref: &Arc<Store> = &store;
       let pubsub_ref: &PubSub = &pubsub;
@@ -284,10 +288,39 @@ fn main() {
    });
 }
 
+/// Starts the OpenAI-compatible HTTP semcache proxy only when configured;
+/// `AI.CACHE.*` commands initialize the in-process cache lazily on first use.
+fn start_semantic_cache(store: &Arc<Store>) {
+   let config = fyro_semcache::SemCacheConfig::from_env();
+   if !config.enabled {
+      return;
+   }
+   match fyro_semcache::start(config.clone()) {
+      Ok(cache) => {
+         store.ai().install_semcache(cache);
+         println!(
+            "  semcache=enabled io={:?} loops={} upstream_workers={} listen={} upstream={}://{}{} threshold={} ttl={}s embedder={:?}",
+            config.io_mode,
+            config.event_loops,
+            config.upstream_workers,
+            config.listen_addr,
+            if config.upstream.tls { "https" } else { "http" },
+            config.upstream.authority(),
+            config.upstream.base_path,
+            config.threshold,
+            config.ttl.as_secs(),
+            config.embedder,
+         );
+      }
+      Err(e) => eprintln!("fyrodb: failed to start semantic cache proxy: {e}"),
+   }
+}
+
 struct Config {
    port: u16,
    workers: usize,
    shards: usize,
+   shard_capacity: Option<usize>,
    max_keys: usize,
    max_clients: usize,
    rdb_path: String,
@@ -389,6 +422,7 @@ impl Config {
          port,
          workers,
          shards,
+         shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),
@@ -421,6 +455,63 @@ fn env_u64(key: &str, default: u64) -> u64 {
       .unwrap_or(default)
 }
 
+/// Every client needs a descriptor, and files, pollers and peers some more.
+fn raise_file_limit(max_clients: usize) {
+   let wanted = max_clients as u64 + 1024;
+   let mut limit = libc::rlimit {
+      rlim_cur: 0,
+      rlim_max: 0,
+   };
+   // SAFETY: plain calls on a local struct.
+   unsafe {
+      if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < wanted as _ {
+         limit.rlim_cur = limit.rlim_max.min(wanted as _);
+         libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+      }
+   }
+}
+
+fn recover_requested() -> bool {
+   env::var("FYRODB_RECOVER").is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"))
+}
+
+/// A server that started without its data would overwrite the damaged file.
+fn refuse_to_start(what: &str, path: &str, error: &std::io::Error) -> ! {
+   eprintln!("fyrodb: cannot load {what} {path}: {error}");
+   eprintln!(
+      "fyrodb: not starting, so the data is not overwritten. Move it away to start empty, \
+       or set FYRODB_RECOVER=1 to keep a copy and load what is readable."
+   );
+   std::process::exit(1);
+}
+
+fn keep_copy(what: &str, path: &str) {
+   let stamp = fyro_db::storage::value::now_ms();
+   if let Err(e) = std::fs::copy(path, format!("{path}.damaged-{stamp}")) {
+      refuse_to_start(what, path, &e);
+   }
+}
+
+fn load_snapshot(store: &Store, path: &str) {
+   let Err(e) = rdb::load(store, path) else {
+      return;
+   };
+   if !recover_requested() {
+      refuse_to_start("snapshot", path, &e);
+   }
+   keep_copy("snapshot", path);
+   store.flush();
+   let read = rdb::salvage(store, path);
+   eprintln!(
+      "fyrodb: snapshot {path} is damaged ({e}); {} keys recovered, {}",
+      store.dbsize(),
+      match read {
+         Ok(_) => "read to the end".to_string(),
+         Err(e) => format!("stopped at: {e}"),
+      }
+   );
+}
+
 fn open_aof(store: &Store, rdb_path: &str) {
    use fyro_db::storage::persistence::aof;
    let on = env::var("FYRODB_AOF").is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"));
@@ -441,24 +532,27 @@ fn open_aof(store: &Store, rdb_path: &str) {
       Ok("no") => aof::Fsync::No,
       _ => aof::Fsync::EverySec,
    };
-   match aof::open(store, &dir, fsync) {
+   let recover = recover_requested();
+   if recover && let Ok(files) = std::fs::read_dir(&dir) {
+      for path in files.flatten().map(|f| f.path()) {
+         if path.extension().is_some_and(|x| x == "log") {
+            keep_copy("aof", &path.to_string_lossy());
+         }
+      }
+   }
+   match aof::open(store, &dir, fsync, recover) {
       Ok(n) => eprintln!(
          "fyrodb: aof enabled at {} ({fsync:?}), replayed {n} records",
          dir.display()
       ),
-      Err(e) => {
-         eprintln!("fyrodb: failed to open aof at {}: {e}", dir.display());
-         std::process::exit(1);
-      }
+      Err(e) => refuse_to_start("aof", &dir.to_string_lossy(), &e),
    }
 }
 
 fn expiry_loop(store: &Arc<Store>) {
    const TICK: Duration = Duration::from_millis(100);
    const TICK_BUDGET: Duration = Duration::from_millis(25);
-   // Slots per call. Each call holds the map write epoch (which blocks MGET's
-   // read epoch) only for its own chunk, so chunks stay small; a tick still
-   // covers TICK_SLOTS when nothing is expiring.
+   // Small chunks keep map write-epoch blocking short during reads.
    const CHUNK_SLOTS: usize = 1_024;
    const TICK_SLOTS: usize = 32_768;
    const DEFRAG_BUDGET: usize = 512;
@@ -492,6 +586,7 @@ fn expiry_loop(store: &Arc<Store>) {
       std::thread::sleep(TICK);
       tick += 1;
       rust_zmalloc::maybe_reserve_arenas();
+      store.background_maintenance(tick);
       if tick.is_multiple_of(10) {
          customhash::force_collect();
          rust_zmalloc::purge();
@@ -533,9 +628,7 @@ fn expiry_loop(store: &Arc<Store>) {
       }
       let started = Instant::now();
       let mut tick_slots = 0usize;
-      // At most one full pass per tick: on a small map 32 K slots cover the
-      // keyspace more than once, and continuing past the end repeated the
-      // end-of-cycle work and ignored the rest period it had just set.
+      // Cap to one full keyspace pass per tick so rest cooldowns take effect.
       let mut wrapped = false;
       loop {
          tick_slots += CHUNK_SLOTS;

@@ -52,6 +52,27 @@ HRANDFIELD key -5          # 5 fields (may repeat)
 HRANDFIELD key 3 WITHVALUES
 ```
 
+## Field Expiration
+
+Per-field TTLs are supported across hashes (`HTTL` rounds to the nearest second like `TTL`, and returns `-1` for fields without a deadline):
+
+```bash
+HEXPIRE key 60 FIELDS 2 f1 f2          # supports [NX|XX|GT|LT]
+HPEXPIRE key 5000 FIELDS 1 f1          # supports [NX|XX|GT|LT]
+HEXPIREAT key 1700000000 FIELDS 1 f1   # supports [NX|XX|GT|LT]
+HPEXPIREAT key 1700000000000 FIELDS 1 f1
+HTTL key FIELDS 2 f1 f2
+HPTTL key FIELDS 2 f1 f2
+HEXPIRETIME key FIELDS 1 f1
+HPEXPIRETIME key FIELDS 1 f1
+HPERSIST key FIELDS 1 f1
+HGETEX key EX 60 FIELDS 1 f1           # supports [EX|PX|EXAT|PXAT|PERSIST]
+HSETEX key EX 60 FIELDS 1 f1 "val"     # supports [FNX|FXX] [EX|PX|EXAT|PXAT|KEEPTTL]; short: HSETEX key f v [EX|PX n]
+HGETDEL key FIELDS 1 f1                # short: HGETDEL key f...
+```
+
+When all fields in a hash expire, the hash key disappears (`EXISTS` returns `0`, `TYPE` returns `none`); `TTL` on the key returns `-1` until swept.
+
 ## HSCAN
 
 Cursor-based iteration over hash fields:
@@ -60,3 +81,10 @@ Cursor-based iteration over hash fields:
 HSCAN key 0
 HSCAN key 0 MATCH "prefix:*" COUNT 100
 ```
+
+## Compatibility Notes
+
+- `HSCAN ... NOVALUES` is not supported.
+- `HSCAN` on a missing or expired key validates the cursor and returns an empty `"0"` cursor without validating `COUNT` or other options (matching Valkey); on a non-hash key it returns `WRONGTYPE` before checking options.
+- `HSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
+- Binary values work in hash values; a binary hash *field* returns a `WRONGTYPE` error.

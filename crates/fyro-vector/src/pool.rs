@@ -24,7 +24,6 @@ pub struct Pool {
 static CONFIG: ArcSwapOption<(usize, Option<Vec<usize>>)> = ArcSwapOption::const_empty();
 static GLOBAL: OnceLock<Arc<Pool>> = OnceLock::new();
 
-// Configures search thread pool size and CPU core affinity.
 pub fn configure(threads: usize, cores: Option<Vec<usize>>) {
    CONFIG.store(Some(Arc::new((
       threads.max(1),
@@ -32,7 +31,6 @@ pub fn configure(threads: usize, cores: Option<Vec<usize>>) {
    ))));
 }
 
-// Queries process CPU affinity mask on Linux.
 pub fn allowed_cores() -> Vec<usize> {
    #[cfg(target_os = "linux")]
    unsafe {

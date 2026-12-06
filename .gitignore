@@ -4,6 +4,8 @@ temp/
 **/target/
 .claude/
 fyrodb_*
+.qoder/
+.zcode/
 bench/fyrodb-test
 
 **/__pycache__/
@@ -16,7 +18,34 @@ booksprotection.json
 dev_protection.json
 audit_peromfnces_books.md
 BENCHMARKS.md
+/PERFORMANCE_AUDIT.md
+/FEATURES.md
 
 /books/
 
 *.log
+
+# Runtime/test output (AOF, snapshots, temp files)
+*.aof
+*.tmp
+
+# Profiling, coverage and mutation output
+*.profraw
+perf.data*
+flamegraph*
+mutants.out*
+*_coverage/
+*.mcdc
+
+# Local scratch and benchmark output
+scratch/
+/bench/results/
+/bench/*.out
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

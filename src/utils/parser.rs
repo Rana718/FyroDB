@@ -8,7 +8,7 @@ pub struct RespParser {
    pub parts_raw: Vec<RawSlice>,
    /// Progress through multi-read commands with offsets relative to command start,
    /// surviving buffer compaction.
-   partial: Option<Partial>,
+   partial: Option<Box<Partial>>,
    /// Set when the last parse consumed an empty inline line (Redis skips
    /// bare CRLF lines instead of erroring).
    inline_skipped: bool,
@@ -45,8 +45,6 @@ const MAX_PREALLOC_PARTS: usize = 1024;
 /// instead of re-parsing from the start on every read.
 const RESUME_THRESHOLD: usize = 64;
 
-/// Parse a 1–8 digit length at `p`, returning the value and consumed byte width.
-///
 /// # Safety
 /// `p` must point to at least `avail` readable bytes.
 #[inline(always)]
@@ -166,6 +164,7 @@ impl Default for RespParser {
 impl RespParser {
    /// Idle size of the read buffer, and the size it is reclaimed to.
    const IDLE_READ_BUFFER: usize = 32 * 1024;
+   const READ_SPARE_MIN: usize = 16 * 1024;
    const LARGE_READ: usize = 256 * 1024;
    const MAX_REUSED_READ_BUFFER: usize = 1280 * 1024;
 
@@ -186,7 +185,7 @@ impl RespParser {
 
    pub fn read_buf(&mut self) -> &mut [u8] {
       self.make_room();
-      if self.rbuf.len() - self.filled < 16 * 1024 {
+      if self.rbuf.len() - self.filled < Self::READ_SPARE_MIN {
          let grown = (self.rbuf.len() * 2).max(Self::IDLE_READ_BUFFER);
          self.rbuf.resize(grown, 0);
       }
@@ -201,14 +200,14 @@ impl RespParser {
          self.pos = 0;
          self.filled = 0;
          self.min_needed = 0;
-      } else if self.rbuf.capacity() - self.filled < 16 * 1024 && self.pos > 0 {
+      } else if self.rbuf.capacity() - self.filled < Self::READ_SPARE_MIN && self.pos > 0 {
          self.rbuf.copy_within(self.pos..self.filled, 0);
          self.min_needed = self.min_needed.saturating_sub(self.pos);
          self.filled -= self.pos;
          self.pos = 0;
       }
       let frame_fits = self.min_needed > self.filled && self.min_needed <= self.rbuf.capacity();
-      if self.rbuf.capacity() - self.filled < 16 * 1024 && !frame_fits {
+      if self.rbuf.capacity() - self.filled < Self::READ_SPARE_MIN && !frame_fits {
          self.rbuf.truncate(self.filled);
          let target = self.min_needed.min(Self::MAX_REUSED_READ_BUFFER);
          let grow = if self.filled >= Self::IDLE_READ_BUFFER {
@@ -1001,7 +1000,8 @@ impl RespParser {
          e2_len = e2_len * 10 + (b - b'0') as usize;
          idx += 1;
       }
-      if (c1_total + idx + 1) >= avail
+      if idx == 1
+         || (c1_total + idx + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p2.add(idx) as *const u16) } != CRLF
       {
          return None;
@@ -1033,7 +1033,8 @@ impl RespParser {
          e3_len = e3_len * 10 + (b - b'0') as usize;
          idx3 += 1;
       }
-      if (e2_total + idx3 + 1) >= avail
+      if idx3 == 1
+         || (e2_total + idx3 + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p3.add(idx3) as *const u16) } != CRLF
       {
          return None;
@@ -1065,7 +1066,8 @@ impl RespParser {
          e4_len = e4_len * 10 + (b - b'0') as usize;
          idx4 += 1;
       }
-      if (e3_total + idx4 + 1) >= avail
+      if idx4 == 1
+         || (e3_total + idx4 + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p4.add(idx4) as *const u16) } != CRLF
       {
          return None;
@@ -1137,7 +1139,8 @@ impl RespParser {
          e2_len = e2_len * 10 + (b - b'0') as usize;
          idx += 1;
       }
-      if (c1_total + idx + 1) >= avail
+      if idx == 1
+         || (c1_total + idx + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p2.add(idx) as *const u16) } != CRLF
       {
          return None;
@@ -1169,7 +1172,8 @@ impl RespParser {
          e3_len = e3_len * 10 + (b - b'0') as usize;
          idx3 += 1;
       }
-      if (e2_total + idx3 + 1) >= avail
+      if idx3 == 1
+         || (e2_total + idx3 + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p3.add(idx3) as *const u16) } != CRLF
       {
          return None;
@@ -1201,7 +1205,8 @@ impl RespParser {
          e4_len = e4_len * 10 + (b - b'0') as usize;
          idx4 += 1;
       }
-      if (e3_total + idx4 + 1) >= avail
+      if idx4 == 1
+         || (e3_total + idx4 + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p4.add(idx4) as *const u16) } != CRLF
       {
          return None;
@@ -1233,7 +1238,8 @@ impl RespParser {
          e5_len = e5_len * 10 + (b - b'0') as usize;
          idx5 += 1;
       }
-      if (e4_total + idx5 + 1) >= avail
+      if idx5 == 1
+         || (e4_total + idx5 + 1) >= avail
          || unsafe { std::ptr::read_unaligned(p5.add(idx5) as *const u16) } != CRLF
       {
          return None;
@@ -1302,6 +1308,7 @@ impl RespParser {
       } else {
          let k2 = unsafe { *p2.add(2) };
          if k2.is_ascii_digit()
+            && c1_total + 4 < avail
             && unsafe { std::ptr::read_unaligned(p2.add(3) as *const u16) } == CRLF
          {
             (((k1 - b'0') as usize) * 10 + (k2 - b'0') as usize, 3)
@@ -1319,7 +1326,8 @@ impl RespParser {
                kl = kl * 10 + (b - b'0') as usize;
                i += 1;
             }
-            if (c1_total + i + 1) >= avail
+            if i == 1
+               || (c1_total + i + 1) >= avail
                || unsafe { *p2.add(i) } != b'\r'
                || unsafe { *p2.add(i + 1) } != b'\n'
             {
@@ -1394,7 +1402,8 @@ impl RespParser {
          key_len = key_len * 10 + (b - b'0') as usize;
          idx += 1;
       }
-      if (c1_total + idx + 1) >= avail
+      if idx == 1
+         || (c1_total + idx + 1) >= avail
          || unsafe { *p2.add(idx) } != b'\r'
          || unsafe { *p2.add(idx + 1) } != b'\n'
       {
@@ -1427,7 +1436,8 @@ impl RespParser {
          val_len = val_len * 10 + (b - b'0') as usize;
          idx3 += 1;
       }
-      if (e2_total + idx3 + 1) >= avail
+      if idx3 == 1
+         || (e2_total + idx3 + 1) >= avail
          || unsafe { *p3.add(idx3) } != b'\r'
          || unsafe { *p3.add(idx3 + 1) } != b'\n'
       {
@@ -1472,8 +1482,8 @@ impl RespParser {
          if matches!(parsed, ParseResult::Complete) {
             self.min_needed = 0;
          }
-         // Empty inline lines (bare \r\n) are consumed and skipped, so the
-         // loop re-enters the parser for the following command.
+         // Empty commands (bare \r\n or *0) are consumed and skipped, so every
+         // complete command has a name.
          if self.inline_skipped {
             self.inline_skipped = false;
             if matches!(parsed, ParseResult::Complete) {
@@ -1580,8 +1590,8 @@ impl RespParser {
                i += 1;
             }
          }
+         // `scan_line` has moved past the line ending, which may be a bare LF.
          if tokens == 0 {
-            self.pos = e + 2;
             self.parts_raw.clear();
             self.inline_skipped = true;
             return ParseResult::Complete;
@@ -1609,7 +1619,6 @@ impl RespParser {
                .parts_raw
                .push((unsafe { base.add(tok_start - s) }, i - tok_start));
          }
-         self.pos = e + 2;
          return ParseResult::Complete;
       }
       let count = match parse_usize(&self.rbuf[s + 1..e], MAX_ARRAY_ELEMENTS) {
@@ -1617,6 +1626,10 @@ impl RespParser {
          None => return ParseResult::Error,
       };
 
+      if count == 0 {
+         self.inline_skipped = true;
+         return ParseResult::Complete;
+      }
       if self.parts_raw.capacity() < count {
          self.parts_raw.reserve(count.min(MAX_PREALLOC_PARTS));
       }
@@ -1673,7 +1686,7 @@ impl RespParser {
       }
       parts.push((resume_at - start, usize::MAX));
       self.parts_raw.clear();
-      self.partial = Some(Partial { count, next, parts });
+      self.partial = Some(Box::new(Partial { count, next, parts }));
    }
 
    /// Continue a large command from its saved element index. `self.pos`
@@ -1709,7 +1722,6 @@ impl RespParser {
       ParseResult::Complete
    }
 
-   /// Return an oversized read buffer to its idle size.
    #[inline(always)]
    pub fn in_partial(&self) -> bool {
       self.partial.is_some()
@@ -1718,6 +1730,9 @@ impl RespParser {
    pub fn release_read_buffer(&mut self) {
       if self.pos == self.filled && self.partial.is_none() {
          self.parts_raw.clear();
+         if self.parts_raw.capacity() > 256 {
+            self.parts_raw.shrink_to(64);
+         }
          if self.filled != 0 {
             let large = self.filled > Self::LARGE_READ;
             let retained = if large && self.last_read_was_large {
@@ -1726,18 +1741,59 @@ impl RespParser {
                Self::IDLE_READ_BUFFER
             };
             self.last_read_was_large = large;
-            self.rbuf.truncate(Self::IDLE_READ_BUFFER);
-            if self.rbuf.capacity() > Self::LARGE_READ {
-               self.rbuf.shrink_to(retained);
+            let target = if self.rbuf.capacity() <= 128 * 1024 && retained < 64 * 1024 {
+               64 * 1024
+            } else {
+               retained
+            };
+            if self.rbuf.capacity() > target {
+               self.rbuf.clear();
+               self.rbuf.shrink_to(target);
+               self.rbuf.resize(Self::IDLE_READ_BUFFER.min(target), 0);
+            } else {
+               self.rbuf.truncate(Self::IDLE_READ_BUFFER);
             }
          }
          self.filled = 0;
          self.pos = 0;
          self.min_needed = 0;
       }
-      if self.wbuf.is_empty() && self.wbuf.capacity() > 1280 * 1024 {
-         self.wbuf.shrink_to(64 * 1024);
+      if self.wbuf.is_empty() && self.wbuf.capacity() > 48 * 1024 {
+         self.wbuf.shrink_to(18 * 1024);
       }
+   }
+
+   pub fn shrink_idle(&mut self) {
+      if self.pos == self.filled && self.partial.is_none() {
+         self.filled = 0;
+         self.pos = 0;
+         self.min_needed = 0;
+         self.parts_raw.clear();
+         if self.parts_raw.capacity() > 64 {
+            self.parts_raw.shrink_to(64);
+         }
+         if self.rbuf.capacity() > 8 * 1024 {
+            self.rbuf.clear();
+            self.rbuf.shrink_to(8 * 1024);
+         }
+      }
+      if self.wbuf.is_empty() && self.wbuf.capacity() > 8 * 1024 {
+         self.wbuf.shrink_to(8 * 1024);
+      }
+   }
+
+   pub fn take_reusable_buffers(&mut self) -> (Vec<u8>, Vec<u8>) {
+      let mut rbuf = std::mem::take(&mut self.rbuf);
+      rbuf.clear();
+      if rbuf.capacity() > Self::IDLE_READ_BUFFER {
+         rbuf.shrink_to(Self::IDLE_READ_BUFFER);
+      }
+      let mut wbuf = std::mem::take(&mut self.wbuf);
+      wbuf.clear();
+      if wbuf.capacity() > 18 * 1024 {
+         wbuf.shrink_to(18 * 1024);
+      }
+      (rbuf, wbuf)
    }
 
    #[inline(always)]
@@ -1819,8 +1875,7 @@ mod tests {
       }
    }
 
-   /// Regression: `parts_raw` pointers must remain valid after `parse_one`
-   /// returns `Complete` — `rbuf` must not be reallocated until dispatch is
+   /// Regression: `parts_raw` pointers must outlive `parse_one` until dispatch.
    #[test]
    fn large_command_parts_stay_inside_the_live_read_buffer() {
       let mut parser = RespParser::new();
@@ -2095,6 +2150,186 @@ mod tests {
             unsafe { parse_len_le4(input.as_ptr(), input.len()) },
             expected
          );
+      }
+   }
+
+   /// The same frame rules, written plainly: arguments and bytes used, or
+   /// `None` while it is incomplete, or an error.
+   type Plain = Result<Option<(Vec<Vec<u8>>, usize)>, ()>;
+
+   fn plain(buf: &[u8]) -> Plain {
+      let line = |at: usize| -> Option<(usize, usize)> {
+         let nl = at + buf.get(at..)?.iter().position(|&b| b == b'\n')?;
+         let end = if nl > at && buf[nl - 1] == b'\r' {
+            nl - 1
+         } else {
+            nl
+         };
+         Some((end, nl + 1))
+      };
+      let number = |text: &[u8], max: u64| -> Result<usize, ()> {
+         let text = std::str::from_utf8(text).map_err(|_| ())?;
+         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+         }
+         text
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n <= max)
+            .map(|n| n as usize)
+            .ok_or(())
+      };
+      let mut at = 0;
+      loop {
+         let Some((end, next)) = line(at) else {
+            return Ok(None);
+         };
+         if buf[at] != b'*' {
+            let words = buf[at..end].split(|&b| b == b' ' || b == b'\t');
+            let words: Vec<_> = words
+               .filter(|w| !w.is_empty())
+               .map(<[u8]>::to_vec)
+               .collect();
+            if words.is_empty() {
+               at = next;
+               continue;
+            }
+            return Ok(Some((words, next)));
+         }
+         let count = number(&buf[at + 1..end], 1 << 24)?;
+         if count == 0 {
+            at = next;
+            continue;
+         }
+         let mut args = Vec::new();
+         let mut pos = next;
+         for _ in 0..count {
+            let Some((end, body)) = line(pos) else {
+               return Ok(None);
+            };
+            if buf[pos] != b'$' {
+               return Err(());
+            }
+            let len = number(&buf[pos + 1..end], 512 << 20)?;
+            if buf.len() - body < len + 2 {
+               return Ok(None);
+            }
+            if &buf[body + len..body + len + 2] != b"\r\n" {
+               return Err(());
+            }
+            args.push(buf[body..body + len].to_vec());
+            pos = body + len + 2;
+         }
+         return Ok(Some((args, pos)));
+      }
+   }
+
+   #[test]
+   fn damaged_frames_agree_with_a_plain_parser_and_stay_in_bounds() {
+      let mut seed = 0x2026_1129_u64;
+      let mut next = |n: usize| {
+         seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+         (seed >> 33) as usize % n
+      };
+      let commands: &[&[&[u8]]] = &[
+         &[b"PING"],
+         &[b"GET", b"k"],
+         &[b"get", b"longer:key:name"],
+         &[b"SET", b"k", b"v"],
+         &[b"DEL", b"key12"],
+         &[b"HGET", b"h", b"field"],
+         &[b"HSET", b"h", b"f", b""],
+         &[b"ZADD", b"z", b"1.5", b"m"],
+         &[b"LPUSH", b"l", b"x"],
+         &[b"SET", b"k", b"v", b"EX", b"10"],
+         &[b"EXPIRE", b"k", b"100"],
+         &[b"JSON.SET", b"j", b".", b"{}"],
+         &[b"JSON.GET", b"j", b"."],
+         &[b"PUBLISH", b"c", b"m"],
+         &[b"MGET", b"a", b"b", b"c", b"d", b"e", b"f"],
+         &[b""],
+         &[],
+      ];
+      for round in 0..60_000 {
+         let mut wire = Vec::new();
+         for _ in 0..1 + next(3) {
+            let command = commands[next(commands.len())];
+            if next(8) == 0 {
+               wire.extend(command.join(&b' '));
+               wire.extend([&b"\r\n"[..], b"\n"][next(2)]);
+               continue;
+            }
+            wire.extend(format!("*{}\r\n", command.len()).bytes());
+            for arg in command {
+               wire.extend(format!("${}\r\n", arg.len()).bytes());
+               wire.extend(*arg);
+               wire.extend(b"\r\n");
+            }
+         }
+         for _ in 0..next(4) {
+            let at = next(wire.len());
+            match next(5) {
+               0 => wire[at] = next(256) as u8,
+               1 => drop(wire.drain(at..(at + 1 + next(4)).min(wire.len()))),
+               2 => wire.insert(at, b"\r\n*$0159 -"[next(10)]),
+               3 => wire.truncate(at.max(1)),
+               _ => wire[at] = b"\r\n*$0159 -"[next(10)],
+            }
+            if wire.is_empty() {
+               wire.push(b'\n');
+            }
+         }
+         let mut parser = RespParser::new();
+         feed(&mut parser, &wire);
+         let mut at = 0;
+         loop {
+            let want = plain(&wire[at..]);
+            let got = parser.parse_one();
+            assert!(
+               parser.pos <= parser.filled,
+               "round {round} {:?}",
+               String::from_utf8_lossy(&wire)
+            );
+            let live = parser.rbuf.as_ptr_range();
+            let live = live.start..unsafe { live.start.add(parser.filled) };
+            match (got, want) {
+               (ParseResult::Complete, Ok(Some((args, used)))) => {
+                  let parts: Vec<&[u8]> = parser
+                     .parts_raw
+                     .iter()
+                     .map(|&(p, len)| {
+                        assert!(p >= live.start && unsafe { p.add(len) } <= live.end);
+                        unsafe { std::slice::from_raw_parts(p, len) }
+                     })
+                     .collect();
+                  assert_eq!(
+                     parts,
+                     args,
+                     "round {round} {:?}",
+                     String::from_utf8_lossy(&wire[at..])
+                  );
+                  at += used;
+                  assert_eq!(parser.pos, at, "round {round}");
+               }
+               (ParseResult::Incomplete, Ok(None)) | (ParseResult::Error, Err(())) => break,
+               // A frame cut short may be known broken before its end arrives.
+               (ParseResult::Incomplete, Err(())) | (ParseResult::Error, Ok(None)) => break,
+               // Headers ending in a bare LF are only understood on some paths.
+               (ParseResult::Incomplete | ParseResult::Error, _)
+                  if wire[at..]
+                     .windows(2)
+                     .any(|w| w[1] == b'\n' && w[0] != b'\r') =>
+               {
+                  break;
+               }
+               (_, want) => panic!(
+                  "round {round} {want:?} {:?}",
+                  String::from_utf8_lossy(&wire[at..])
+               ),
+            }
+         }
       }
    }
 }

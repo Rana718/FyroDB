@@ -1,6 +1,6 @@
 [package]
 name = "customhash"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 [lib]
@@ -12,10 +12,10 @@ arc-swap = "1.9"
 crossbeam-epoch = "0.9"
 crossbeam-utils = "0.8"
 foldhash = "0.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rust-zmalloc = { path = "../rust-zmalloc" }
 
 [dev-dependencies]
 dashmap = "6.2"
-scc = "3.8"
-ahash = "0.8"
+scc = "3.9.3"
+ahash = "0.8.15"

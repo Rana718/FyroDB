@@ -250,7 +250,7 @@ fn zadd_bad_score_fails_only_that_command() {
    wire.extend_from_slice(&cmd(&["ZADD", "zk3", "2.0", "good2"]));
    s.write_all(&wire).unwrap();
    assert_eq!(read_ints(&mut r, 1), vec![1]);
-   assert_eq!(read_reply(&mut r), b"-ERR value is not a float\r\n");
+   assert_eq!(read_reply(&mut r), b"-ERR value is not a valid float\r\n");
    assert_eq!(read_ints(&mut r, 1), vec![1]);
 
    // Both good members landed.

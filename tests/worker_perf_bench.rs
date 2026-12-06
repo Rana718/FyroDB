@@ -12,6 +12,7 @@ const NUM_CLIENTS: usize = 24;
 const REQUESTS_PER_CLIENT: usize = 64_000;
 const PIPELINE_DEPTH: usize = 64;
 
+// Throughput and slot-latency benchmark with 12 workers; heavy.
 #[test]
 fn bench_worker_network_throughput_and_slot_latency() {
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -45,7 +46,6 @@ fn bench_worker_network_throughput_and_slot_latency() {
    );
    println!("==========================================================================\n");
 
-   // Warm-up & Pre-populate 5,000 keys
    let mut warmup = TcpStream::connect(("127.0.0.1", port)).expect("connect warmup");
    warmup.set_nodelay(true).unwrap();
    let mut warmup_r = BufReader::new(warmup.try_clone().unwrap());

@@ -7,16 +7,25 @@ pub fn save_cluster_metadata(path: &str, node_id: &str, epoch: u64) -> io::Resul
          "invalid node id",
       ));
    }
-   let tmp = format!("{path}.tmp");
-   let mut file = File::create(&tmp)?;
-   file.write_all(CLUSTER_MAGIC)?;
-   file.write_all(&[CLUSTER_VERSION])?;
-   file.write_all(&(node_id.len() as u16).to_le_bytes())?;
-   file.write_all(node_id.as_bytes())?;
-   file.write_all(&epoch.to_le_bytes())?;
-   file.flush()?;
-   fsync_file(&file)?;
-   fs::rename(tmp, path)
+   static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+   let tmp_id = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+   let tmp = format!("{path}.{}.{tmp_id}.tmp", std::process::id());
+   let write_result = (|| -> io::Result<()> {
+      let mut file = File::create(&tmp)?;
+      file.write_all(CLUSTER_MAGIC)?;
+      file.write_all(&[CLUSTER_VERSION])?;
+      file.write_all(&(node_id.len() as u16).to_le_bytes())?;
+      file.write_all(node_id.as_bytes())?;
+      file.write_all(&epoch.to_le_bytes())?;
+      file.flush()?;
+      fsync_file(&file)?;
+      fs::rename(&tmp, path)?;
+      sync_parent_dir(path)
+   })();
+   if write_result.is_err() {
+      let _ = fs::remove_file(&tmp);
+   }
+   write_result
 }
 
 pub fn load_cluster_metadata(path: &str) -> io::Result<Option<(String, u64)>> {
@@ -54,6 +63,20 @@ pub fn save_replication_metadata(path: &str, epoch: u64, offset: u64) -> io::Res
       fsync_file(&file)?;
    }
    fs::rename(tmp, path)?;
+   sync_parent_dir(path)?;
+   Ok(())
+}
+
+fn sync_parent_dir(path: &str) -> io::Result<()> {
+   let parent = match Path::new(path).parent() {
+      Some(p) if !p.as_os_str().is_empty() => p,
+      _ => Path::new("."),
+   };
+   let dir = File::open(parent)?;
+   #[cfg(unix)]
+   fsync_file(&dir)?;
+   #[cfg(not(unix))]
+   let _ = dir.sync_all();
    Ok(())
 }
 

@@ -1,6 +1,7 @@
 use crate::storage::store::Store;
-use crate::storage::value::now_ms;
+use crate::storage::value::{FyroDB, StoreValue, now_ms};
 use crate::utils::util::glob_match;
+use customhash::Peeked;
 use std::time::Duration;
 
 impl Store {
@@ -11,27 +12,82 @@ impl Store {
    /// Bytes-key twin of `del` (audit S-2). Non-UTF-8 keys skip the
    /// PG-proxy invalidation (that cache's key domain is UTF-8).
    pub fn del_bytes(&self, key: &[u8]) -> bool {
-      let removed = self.data.remove_no_clone_bytes(key);
+      let mut live = false;
+      let removed = self.data.remove_if_bytes(key, |v| {
+         live = !v.is_expired_precise() && !v.value.is_drained_collection();
+         true
+      });
       if removed {
          // Logs the post-removal state (a delete unless a concurrent writer
          // re-created the key, in which case that value is what survives).
          self.record_current_value_bytes(key);
-         if let Ok(key_str) = std::str::from_utf8(key)
-            && let Some(mgr) = self.dbcache_manager()
-         {
-            mgr.invalidate_key(key_str);
+         if let Ok(key_str) = std::str::from_utf8(key) {
+            if !self.hash_field_index().is_empty() {
+               self.hash_field_index().track(key_str, None);
+            }
+            if let Some(mgr) = self.dbcache_manager() {
+               mgr.invalidate_key(key_str);
+            }
          }
       }
-      removed
+      removed && live
+   }
+
+   /// Runs `f` on the value of `key`, and deletes the key if that emptied it.
+   #[inline]
+   pub(crate) fn update_collection<R>(
+      &self,
+      key: &str,
+      mut f: impl FnMut(&mut StoreValue) -> R,
+   ) -> Option<R> {
+      let mut emptied = false;
+      let result = self.data.update_with(key, |val| {
+         let result = f(val);
+         emptied = val.value.is_drained_collection();
+         result
+      });
+      if emptied {
+         self.drop_if_empty(key);
+      }
+      result
+   }
+
+   pub(crate) fn drop_if_empty(&self, key: &str) {
+      let (mut had_ttl, mut is_hash) = (false, false);
+      let dropped = self.data.remove_if(key, |v| {
+         had_ttl = v.expires_ms != 0;
+         is_hash = matches!(v.value, FyroDB::Hash(_));
+         v.value.is_drained_collection()
+      });
+      if dropped && had_ttl {
+         self.sub_ttl();
+      }
+      if dropped && is_hash && !self.hash_field_index().is_empty() {
+         self.hash_field_index().track(key, None);
+      }
+   }
+
+   /// Replaces `key` by a computed collection; an empty one deletes it.
+   pub(crate) fn store_collection(&self, key: &str, value: StoreValue) {
+      if value.value.is_drained_collection() {
+         self.del(key);
+      } else {
+         self.data.insert_str(key, value);
+      }
    }
 
    pub fn exists(&self, key: &str) -> bool {
+      match unsafe { self.data.peek_with(key, StoreValue::peek_exists) } {
+         Peeked::Missing => return false,
+         Peeked::Answer(live) => return live,
+         Peeked::Unknown => {}
+      }
       matches!(self.data.get_ref(key), Some(e) if !e.is_expired_precise() && !e.value.is_drained_collection())
    }
 
    pub fn expire(&self, key: &str, duration: Duration) -> bool {
       let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
+         if val.is_expired() || val.value.is_drained_collection() {
             return None;
          }
          let was_persistent = val.expires_ms == 0;
@@ -46,7 +102,7 @@ impl Store {
       }
       // The logged value carries the new deadline.
       self.record_current_value(key);
-      was_persistent
+      true
    }
 
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
@@ -55,23 +111,26 @@ impl Store {
 
    /// Bytes-key twin of `expire_ms` (audit S-2).
    pub fn expire_ms_bytes(&self, key: &[u8], abs_ms: u64) -> bool {
-      let ok = self
-         .data
-         .update_with_hinted_bytes(key, None, |val| {
-            if val.is_expired() {
-               return false;
-            }
-            let was_persistent = val.expires_ms == 0;
-            val.expires_ms = abs_ms;
-            was_persistent
-         })
-         .unwrap_or(false);
-      if ok {
-         self.add_ttl();
-         // The logged value carries the new deadline.
-         self.record_current_value_bytes(key);
+      if abs_ms <= now_ms() {
+         return self.del_bytes(key);
       }
-      ok
+      let found = self.data.update_with_hinted_bytes(key, None, |val| {
+         if val.is_expired() {
+            return None;
+         }
+         let was_persistent = val.expires_ms == 0;
+         val.expires_ms = abs_ms;
+         Some(was_persistent)
+      });
+      let Some(was_persistent) = found.flatten() else {
+         return false;
+      };
+      if was_persistent {
+         self.add_ttl();
+      }
+      // The logged value carries the new deadline.
+      self.record_current_value_bytes(key);
+      true
    }
 
    pub fn persist(&self, key: &str) -> bool {
@@ -104,16 +163,11 @@ impl Store {
    }
 
    pub fn ttl_value_ms(&self, key: &str) -> i64 {
-      let data = match self.data.get_ref(key) {
-         Some(data) => data,
-         None => return -2,
-      };
-      if data.is_expired() {
-         return -2;
+      match unsafe { self.data.peek_with(key, |e| Some(e.ttl_value_ms())) } {
+         Peeked::Missing => -2,
+         Peeked::Answer(ms) => ms,
+         Peeked::Unknown => self.data.get_ref(key).map_or(-2, |e| e.ttl_value_ms()),
       }
-      data
-         .ttl_ms()
-         .map_or(-1, |ms| ms.min(i64::MAX as u64) as i64)
    }
 
    pub fn rename(&self, old_key: &str, new_key: &str) -> bool {
@@ -122,20 +176,36 @@ impl Store {
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
+            let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
             self.data.insert_str(new_key, entry);
+            if !self.hash_field_index().is_empty() || dl.is_some() {
+               self.hash_field_index().track(old_key, None);
+               self.hash_field_index().track(new_key, dl);
+            }
             true
          }
-         _ => false,
+         _ => {
+            if !self.hash_field_index().is_empty() {
+               self.hash_field_index().track(old_key, None);
+            }
+            false
+         }
       }
    }
 
    pub fn renamenx(&self, old_key: &str, new_key: &str) -> bool {
       if old_key == new_key {
-         return self.exists(old_key);
+         return false;
       }
       match self.data.remove(old_key) {
          Some(entry) if !entry.is_expired() => {
+            let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
+            self.data.remove_if(new_key, |v| v.is_expired_precise());
             if self.data.insert_if_absent_str(new_key, entry.clone()) {
+               if !self.hash_field_index().is_empty() || dl.is_some() {
+                  self.hash_field_index().track(old_key, None);
+                  self.hash_field_index().track(new_key, dl);
+               }
                true
             } else {
                self.data.insert_str(old_key, entry);
@@ -153,12 +223,18 @@ impl Store {
       };
       let entry: crate::storage::value::StoreValue = (*vref).clone();
       drop(vref);
-      if replace {
+      let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
+      let copied = if replace {
          self.data.insert_str(dst, entry);
          true
       } else {
+         self.data.remove_if(dst, |v| v.is_expired_precise());
          self.data.insert_if_absent_str(dst, entry)
+      };
+      if copied && (!self.hash_field_index().is_empty() || dl.is_some()) {
+         self.hash_field_index().track(dst, dl);
       }
+      copied
    }
 
    pub fn randomkey(&self) -> Option<String> {

@@ -28,9 +28,7 @@ fn spawn_server(auth: Option<&'static str>) -> u16 {
    port
 }
 
-// Reads one complete RESP value (recursively consuming array/map members) and
-// returns its header line, so bulk payload lines are never mistaken for the
-// next reply.
+// Read one complete RESP value recursively and return its header, so bulk payload lines aren't taken as replies.
 fn read_value(reader: &mut BufReader<TcpStream>) -> String {
    let mut line = String::new();
    reader.read_line(&mut line).expect("read response");
@@ -72,7 +70,6 @@ fn test_auth_not_required() {
    conn.set_nodelay(true).unwrap();
    let mut reader = BufReader::new(conn.try_clone().unwrap());
 
-   // Can run commands directly
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -80,7 +77,6 @@ fn test_auth_not_required() {
    );
    assert_eq!(reply, "+OK");
 
-   // Calling AUTH when not required returns +OK
    let reply = send_cmd(&mut conn, &mut reader, "*2\r\n$4\r\nAUTH\r\n$3\r\nfoo\r\n");
    assert_eq!(reply, "+OK");
 }
@@ -92,7 +88,6 @@ fn test_auth_single_password() {
    conn.set_nodelay(true).unwrap();
    let mut reader = BufReader::new(conn.try_clone().unwrap());
 
-   // Data command before auth rejected
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -103,7 +98,6 @@ fn test_auth_single_password() {
       "expected NOAUTH, got: {reply}"
    );
 
-   // Wrong password rejected
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -114,14 +108,12 @@ fn test_auth_single_password() {
       "expected WRONGPASS, got: {reply}"
    );
 
-   // Still unauthenticated
    let reply = send_cmd(&mut conn, &mut reader, "*2\r\n$3\r\nGET\r\n$1\r\na\r\n");
    assert!(
       reply.starts_with("-NOAUTH"),
       "expected NOAUTH, got: {reply}"
    );
 
-   // Correct password authenticates
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -129,7 +121,6 @@ fn test_auth_single_password() {
    );
    assert_eq!(reply, "+OK");
 
-   // Now data commands work
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -145,7 +136,6 @@ fn test_auth_username_password_redis6() {
    conn.set_nodelay(true).unwrap();
    let mut reader = BufReader::new(conn.try_clone().unwrap());
 
-   // AUTH default wrongpass -> rejected
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -156,7 +146,6 @@ fn test_auth_username_password_redis6() {
       "expected WRONGPASS, got: {reply}"
    );
 
-   // AUTH default mypass123 -> OK
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -164,7 +153,6 @@ fn test_auth_username_password_redis6() {
    );
    assert_eq!(reply, "+OK");
 
-   // Commands succeed
    let reply = send_cmd(&mut conn, &mut reader, "*2\r\n$4\r\nPING\r\n$4\r\ntest\r\n");
    assert_eq!(reply, "$4");
 }
@@ -176,11 +164,9 @@ fn test_auth_hello_inline_and_unauth() {
    conn.set_nodelay(true).unwrap();
    let mut reader = BufReader::new(conn.try_clone().unwrap());
 
-   // HELLO without auth succeeds, returning array header
    let reply = send_cmd(&mut conn, &mut reader, "*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n");
    assert!(reply.starts_with('*'), "expected array, got: {reply}");
 
-   // Still unauthenticated
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -188,7 +174,6 @@ fn test_auth_hello_inline_and_unauth() {
    );
    assert!(reply.starts_with("-NOAUTH"));
 
-   // HELLO 3 with wrong inline AUTH -> WRONGPASS
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -196,7 +181,6 @@ fn test_auth_hello_inline_and_unauth() {
    );
    assert!(reply.starts_with("-WRONGPASS"));
 
-   // HELLO 3 with correct inline AUTH -> succeeds and authenticates
    let reply = send_cmd(
       &mut conn,
       &mut reader,
@@ -204,7 +188,6 @@ fn test_auth_hello_inline_and_unauth() {
    );
    assert!(reply.starts_with('%'), "expected RESP3 map, got: {reply}");
 
-   // Now authenticated
    let reply = send_cmd(
       &mut conn,
       &mut reader,

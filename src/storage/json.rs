@@ -1,7 +1,38 @@
 use crate::storage::store::Store;
-use crate::storage::value::{JsonValue, StoreValue};
+use crate::storage::value::{FyroDB, JsonValue, StoreValue, json_scan};
+
+const ERR_INVALID: &str = "ERR invalid JSON";
+const ERR_CORRUPT: &str = "ERR stored value is not valid JSON";
+const ERR_NO_PATH: &str = "ERR path does not exist";
+const ERR_NOT_FINITE: &str = "ERR result is not a finite number";
+const ERR_NOT_ARRAY: &str = "ERR path value is not an array";
+const ERR_NO_KEY: &str = "ERR no such key";
+
+/// Parses only the part of `raw` at `path`; `Ok(None)` when the path is absent.
+fn parse_at(
+   raw: &str,
+   path: &str,
+) -> Result<Option<(std::ops::Range<usize>, JsonValue)>, &'static str> {
+   match json_scan::locate(raw, path) {
+      Some(range) => {
+         let value = JsonValue::parse(&raw[range.clone()]).ok_or(ERR_CORRUPT)?;
+         Ok(Some((range, value)))
+      }
+      None if json_scan::is_valid(raw) => Ok(None),
+      None => Err(ERR_CORRUPT),
+   }
+}
+
+fn splice(raw: &str, range: std::ops::Range<usize>, with: &str) -> FyroDB {
+   let mut doc = String::with_capacity(raw.len() - range.len() + with.len());
+   doc.push_str(&raw[..range.start]);
+   doc.push_str(with);
+   doc.push_str(&raw[range.end..]);
+   FyroDB::Json(doc.into_boxed_str())
+}
 
 impl Store {
+   /// Stores a whole document; false (and no change) when it isn't valid JSON.
    #[inline]
    pub fn set_json_auto(
       &self,
@@ -9,13 +40,60 @@ impl Store {
       hash_hint: Option<u64>,
       _entry_hint: *const (),
       value: &str,
-   ) {
+   ) -> bool {
+      if !json_scan::is_valid(value) {
+         return false;
+      }
       let store_val = StoreValue::json_str(value);
       let (hash, idx) = match hash_hint {
          Some(h) => (h, self.data.shard_of(h)),
          None => self.data.locate_key(key),
       };
       self.data.insert_str_hashed(key, store_val, hash, idx);
+      true
+   }
+
+   fn json_set_root(
+      &self,
+      key: &str,
+      value: &str,
+      nx: bool,
+      xx: bool,
+   ) -> Result<bool, &'static str> {
+      if !json_scan::is_valid(value) {
+         return Err(ERR_INVALID);
+      }
+      if !nx && !xx {
+         self.data.insert_str(key, StoreValue::json_str(value));
+         return Ok(true);
+      }
+      loop {
+         let mut had_ttl = false;
+         let existing = self.data.update_with(key, |val| {
+            let live = !val.is_expired();
+            if (live && nx) || (!live && xx) {
+               return false;
+            }
+            had_ttl = val.expires_ms != 0;
+            *val = StoreValue::json_str(value);
+            true
+         });
+         if let Some(written) = existing {
+            if written && had_ttl {
+               self.sub_ttl();
+            }
+            return Ok(written);
+         }
+         if xx {
+            return Ok(false);
+         }
+         if self
+            .data
+            .insert_if_absent_str(key, StoreValue::json_str(value))
+         {
+            return Ok(true);
+         }
+      }
    }
 
    pub fn json_set(
@@ -26,73 +104,62 @@ impl Store {
       nx: bool,
       xx: bool,
    ) -> Result<bool, &'static str> {
-      if path == "." || path == "$" || path.is_empty() {
-         if nx && self.data.get_ref(key).is_some_and(|e| !e.is_expired()) {
-            return Ok(false);
+      if json_scan::is_root(path) {
+         return self.json_set_root(key, value, nx, xx);
+      }
+      let text = JsonValue::parse(value).ok_or(ERR_INVALID)?.to_resp_string();
+      let (parent, last) = json_scan::split_last(path).ok_or(ERR_NO_PATH)?;
+      loop {
+         let fresh = || {
+            if json_scan::is_root(parent) && json_scan::index_part(last).is_none() {
+               let mut doc = JsonValue::Object(Vec::new());
+               doc.set_path(path, JsonValue::parse(&text)?);
+               return Some(doc);
+            }
+            None
+         };
+         let result = self.data.update_with(key, |val| {
+            if val.is_expired() {
+               if xx {
+                  return Ok(false);
+               }
+               val.value.set_json(fresh().ok_or(ERR_NO_PATH)?);
+               val.expires_ms = 0;
+               return Ok(true);
+            }
+            let raw = val.value.as_json_str().ok_or("WRONGTYPE")?;
+            if let Some(range) = json_scan::locate(raw, path) {
+               if nx {
+                  return Ok(false);
+               }
+               val.value = splice(raw, range, &text);
+               return Ok(true);
+            }
+            if xx {
+               return if json_scan::is_valid(raw) {
+                  Ok(false)
+               } else {
+                  Err(ERR_CORRUPT)
+               };
+            }
+            let (range, mut target) = parse_at(raw, parent)?.ok_or(ERR_NO_PATH)?;
+            if json_scan::index_part(last).is_some() || !matches!(target, JsonValue::Object(_)) {
+               return Err(ERR_NO_PATH);
+            }
+            let member = JsonValue::parse(&text).ok_or(ERR_INVALID)?;
+            target.insert_member(last, member);
+            val.value = splice(raw, range, &target.to_resp_string());
+            Ok(true)
+         });
+         if let Some(result) = result {
+            return result;
          }
          if xx {
-            let exists = self.data.get_ref(key).is_some_and(|e| !e.is_expired());
-            if !exists {
-               return Ok(false);
-            }
+            return Ok(false);
          }
-         self.data.insert_str(key, StoreValue::json_str(value));
-         return Ok(true);
-      }
-
-      let parsed = JsonValue::parse(value).ok_or("ERR invalid JSON")?;
-
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            if xx {
-               return Ok(false);
-            }
-            let mut root = JsonValue::Object(Vec::new());
-            if root.set_path(path, parsed.clone()) {
-               val.value.set_json(root);
-               val.expires_ms = 0;
-               Ok(true)
-            } else {
-               Err("ERR path does not exist")
-            }
-         } else {
-            if val.value.as_json_str().is_none() {
-               return Err("WRONGTYPE");
-            }
-            let mut json = val.value.parse_json().unwrap();
-            if nx && json.get_path(path).is_some() {
-               return Ok(false);
-            }
-            if xx && json.get_path(path).is_none() {
-               return Ok(false);
-            }
-            if json.set_path(path, parsed.clone()) {
-               val.value.set_json(json);
-               Ok(true)
-            } else {
-               Err("ERR path does not exist")
-            }
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            if xx {
-               return Ok(false);
-            }
-            if path == "." || path == "$" || path.is_empty() {
-               self.data.insert_str(key, StoreValue::json(parsed));
-               Ok(true)
-            } else {
-               let mut root = JsonValue::Object(Vec::new());
-               if root.set_path(path, parsed) {
-                  self.data.insert_str(key, StoreValue::json(root));
-                  Ok(true)
-               } else {
-                  Err("ERR path does not exist")
-               }
-            }
+         let doc = StoreValue::json(fresh().ok_or(ERR_NO_PATH)?);
+         if self.data.insert_if_absent_str(key, doc) {
+            return Ok(true);
          }
       }
    }
@@ -166,36 +233,30 @@ impl Store {
                crate::utils::resp::write_bulk(out, raw);
                return Ok(true);
             }
-            let json = match e.value.parse_json() {
-               Some(j) => j,
-               None => return Ok(false),
-            };
-            if paths.len() == 1 {
-               match json.get_path(paths[0]) {
-                  Some(v) => {
+            if let [path] = paths {
+               return Ok(match parse_at(raw, path)? {
+                  Some((_, v)) => {
                      crate::utils::resp::write_bulk(out, &v.to_resp_string());
-                     Ok(true)
+                     true
                   }
-                  None => Ok(false),
-               }
-            } else {
-               let mut result = String::from("{");
-               for (i, &p) in paths.iter().enumerate() {
-                  if i > 0 {
-                     result.push(',');
-                  }
-                  result.push('"');
-                  result.push_str(p);
-                  result.push_str("\":");
-                  match json.get_path(p) {
-                     Some(v) => result.push_str(&v.to_resp_string()),
-                     None => result.push_str("null"),
-                  }
-               }
-               result.push('}');
-               crate::utils::resp::write_bulk(out, &result);
-               Ok(true)
+                  None => false,
+               });
             }
+            let mut result = String::from("{");
+            for (i, &p) in paths.iter().enumerate() {
+               if i > 0 {
+                  result.push(',');
+               }
+               crate::storage::value::write_json_string(&mut result, p);
+               result.push(':');
+               match parse_at(raw, p)? {
+                  Some((_, v)) => result.push_str(&v.to_resp_string()),
+                  None => result.push_str("null"),
+               }
+            }
+            result.push('}');
+            crate::utils::resp::write_bulk(out, &result);
+            Ok(true)
          }
       }
    }
@@ -216,7 +277,7 @@ impl Store {
          if val.value.as_json_str().is_none() {
             return Err("WRONGTYPE");
          }
-         let mut json = val.value.parse_json().unwrap();
+         let mut json = val.value.parse_json().ok_or(ERR_CORRUPT)?;
          if json.del_path(path) {
             val.value.set_json(json);
             Ok(1)
@@ -245,19 +306,11 @@ impl Store {
          None => Ok(None),
          Some(e) if e.is_expired() => Ok(None),
          Some(e) => {
-            if e.value.as_json_str().is_none() {
-               return Err("WRONGTYPE");
+            let raw = e.value.as_json_str().ok_or("WRONGTYPE")?;
+            match parse_at(raw, path)? {
+               Some((_, target)) => f(&target).map(Some),
+               None => Ok(None),
             }
-            let json = e.value.parse_json().unwrap();
-            let target = if path.is_empty() || path == "." || path == "$" {
-               &json
-            } else {
-               match json.get_path(path) {
-                  Some(v) => v,
-                  None => return Ok(None),
-               }
-            };
-            f(target).map(Some)
          }
       }
    }
@@ -274,21 +327,18 @@ impl Store {
    {
       let result = self.data.update_with(key, |val| {
          if val.is_expired() {
-            return Err("ERR no such key");
+            return Err(ERR_NO_KEY);
          }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = json.get_path_mut(path).ok_or("ERR path does not exist")?;
-         let ret = f(target)?;
-         val.value.set_json(json);
+         let raw = val.value.as_json_str().ok_or("WRONGTYPE")?;
+         let (range, mut target) = parse_at(raw, path)?.ok_or(ERR_NO_PATH)?;
+         let ret = f(&mut target)?;
+         val.value = splice(raw, range, &target.to_resp_string());
          Ok(Some(ret))
       });
 
       match result {
          Some(r) => r,
-         None => Err("ERR no such key"),
+         None => Err(ERR_NO_KEY),
       }
    }
 
@@ -304,8 +354,12 @@ impl Store {
    ) -> Result<Option<f64>, &'static str> {
       self.mutate_json_target(key, path, |target| match target {
          JsonValue::Number(n) => {
-            *n += by;
-            Ok(*n)
+            let next = *n + by;
+            if !next.is_finite() {
+               return Err(ERR_NOT_FINITE);
+            }
+            *n = next;
+            Ok(next)
          }
          _ => Err("ERR path value is not a number"),
       })
@@ -333,31 +387,66 @@ impl Store {
       })
    }
 
+   /// Runs `f` on the text of the array at `path`; its result replaces it.
+   fn edit_json_array<R>(
+      &self,
+      key: &str,
+      path: &str,
+      mut f: impl FnMut(&str) -> Result<(R, Option<String>), &'static str>,
+   ) -> Result<R, &'static str> {
+      let edited = self.data.update_with(key, |val| {
+         if val.is_expired() {
+            return Err(ERR_NO_KEY);
+         }
+         let raw = val.value.as_json_str().ok_or("WRONGTYPE")?;
+         let range = match json_scan::locate(raw, path) {
+            Some(range) => range,
+            None if json_scan::is_valid(raw) => return Err(ERR_NO_PATH),
+            None => return Err(ERR_CORRUPT),
+         };
+         let (result, text) = f(&raw[range.clone()])?;
+         if let Some(text) = text {
+            val.value = splice(raw, range, &text);
+         }
+         Ok(result)
+      });
+      edited.unwrap_or(Err(ERR_NO_KEY))
+   }
+
    pub fn json_arrappend(
       &self,
       key: &str,
       path: &str,
       values: &[&str],
    ) -> Result<Option<usize>, &'static str> {
-      let parsed: Vec<JsonValue> = values
-         .iter()
-         .map(|v| JsonValue::parse(v).ok_or("ERR invalid JSON"))
-         .collect::<Result<Vec<_>, _>>()?;
-
-      self.mutate_json_target(key, path, |target| match target {
-         JsonValue::Array(arr) => {
-            arr.extend(parsed.iter().cloned());
-            Ok(arr.len())
-         }
-         _ => Err("ERR path value is not an array"),
-      })
+      let mut added = String::new();
+      for value in values {
+         added.push(',');
+         added.push_str(&JsonValue::parse(value).ok_or(ERR_INVALID)?.to_resp_string());
+      }
+      let appended = self.edit_json_array(key, path, |array| {
+         let len = json_scan::array_len(array).ok_or(ERR_NOT_ARRAY)?;
+         let body = array.strip_suffix(']').ok_or(ERR_CORRUPT)?;
+         let added = if len == 0 { &added[1..] } else { &added };
+         let text = [body.trim_end(), added, "]"].concat();
+         Ok((len + values.len(), Some(text)))
+      });
+      appended.map(Some)
    }
 
    pub fn json_arrlen(&self, key: &str, path: &str) -> Result<Option<usize>, &'static str> {
-      self.with_json_target(key, path, |target| match target {
-         JsonValue::Array(arr) => Ok(arr.len()),
-         _ => Err("ERR path value is not an array"),
-      })
+      let Some(e) = self.data.get_ref(key).filter(|e| !e.is_expired()) else {
+         return Ok(None);
+      };
+      let raw = e.value.as_json_str().ok_or("WRONGTYPE")?;
+      match json_scan::locate(raw, path) {
+         Some(range) => {
+            let len = json_scan::array_len(&raw[range]);
+            len.map(Some).ok_or(ERR_NOT_ARRAY)
+         }
+         None if json_scan::is_valid(raw) => Ok(None),
+         None => Err(ERR_CORRUPT),
+      }
    }
 
    pub fn json_arrpop(
@@ -366,38 +455,21 @@ impl Store {
       path: &str,
       index: i64,
    ) -> Result<Option<String>, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return Ok(None);
+      let popped = self.edit_json_array(key, path, |array| {
+         let len = json_scan::array_len(array).ok_or(ERR_NOT_ARRAY)?;
+         if len == 0 {
+            return Ok((None, None));
          }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = json.get_path_mut(path).ok_or("ERR path does not exist")?;
-         match target {
-            JsonValue::Array(arr) => {
-               if arr.is_empty() {
-                  return Ok(None);
-               }
-               let idx = if index < 0 {
-                  let adj = arr.len() as i64 + index;
-                  if adj < 0 { 0 } else { adj as usize }
-               } else {
-                  (index as usize).min(arr.len() - 1)
-               };
-               let removed = arr.remove(idx);
-               let s = removed.to_resp_string();
-               val.value.set_json(json);
-               Ok(Some(s))
-            }
-            _ => Err("ERR path value is not an array"),
-         }
+         let index = clamp_index(index, len).min(len - 1);
+         let (element, cut) = json_scan::array_element(array, index).ok_or(ERR_CORRUPT)?;
+         let value = JsonValue::parse(&array[element]).ok_or(ERR_CORRUPT)?;
+         let mut text = array.to_owned();
+         text.replace_range(cut, "");
+         Ok((Some(value.to_resp_string()), Some(text)))
       });
-
-      match result {
-         Some(r) => r,
-         None => Ok(None),
+      match popped {
+         Err(ERR_NO_KEY) => Ok(None),
+         other => other,
       }
    }
 
@@ -426,45 +498,18 @@ impl Store {
    }
 
    pub fn json_clear(&self, key: &str, path: &str) -> Result<usize, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return Ok(0);
-         }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = if path.is_empty() || path == "." || path == "$" {
-            &mut json
-         } else {
-            match json.get_path_mut(path) {
-               Some(v) => v,
-               None => return Ok(0),
-            }
-         };
+      let cleared = self.mutate_json_target(key, path, |target| {
          match target {
-            JsonValue::Array(arr) => {
-               arr.clear();
-               val.value.set_json(json);
-               Ok(1)
-            }
-            JsonValue::Object(obj) => {
-               obj.clear();
-               val.value.set_json(json);
-               Ok(1)
-            }
-            JsonValue::Number(n) => {
-               *n = 0.0;
-               val.value.set_json(json);
-               Ok(1)
-            }
-            _ => Ok(0),
+            JsonValue::Array(arr) => arr.clear(),
+            JsonValue::Object(obj) => obj.clear(),
+            JsonValue::Number(n) => *n = 0.0,
+            _ => return Ok(0),
          }
+         Ok(1)
       });
-
-      match result {
-         Some(r) => r,
-         None => Ok(0),
+      match cleared {
+         Err(ERR_NO_KEY | ERR_NO_PATH) => Ok(0),
+         other => other.map(Option::unwrap_or_default),
       }
    }
 
@@ -476,51 +521,23 @@ impl Store {
       start: i64,
       stop: i64,
    ) -> Result<i64, &'static str> {
-      let search = JsonValue::parse(value).ok_or("ERR invalid JSON")?;
-
-      match self.data.get_ref(key) {
-         None => Ok(-1),
-         Some(e) if e.is_expired() => Ok(-1),
-         Some(e) => {
-            if e.value.as_json_str().is_none() {
-               return Err("WRONGTYPE");
-            }
-            let json = e.value.parse_json().unwrap();
-            let target = if path.is_empty() || path == "." || path == "$" {
-               &json
+      let search = JsonValue::parse(value).ok_or(ERR_INVALID)?;
+      let found = self.with_json_target(key, path, |target| match target {
+         JsonValue::Array(arr) => {
+            let from = clamp_index(start, arr.len());
+            let to = if stop == 0 {
+               arr.len()
             } else {
-               match json.get_path(path) {
-                  Some(v) => v,
-                  None => return Ok(-1),
-               }
+               clamp_index(stop, arr.len())
             };
-            match target {
-               JsonValue::Array(arr) => {
-                  let len = arr.len() as i64;
-                  let s = if start < 0 {
-                     (len + start).max(0)
-                  } else {
-                     start
-                  } as usize;
-                  let e_idx = if stop == 0 {
-                     arr.len()
-                  } else if stop < 0 {
-                     (len + stop).max(0) as usize
-                  } else {
-                     (stop as usize).min(arr.len())
-                  };
-                  if let Some(i) = arr[s..e_idx]
-                     .iter()
-                     .position(|v| json_values_equal(v, &search))
-                  {
-                     return Ok((s + i) as i64);
-                  }
-                  Ok(-1)
-               }
-               _ => Err("ERR path value is not an array"),
-            }
+            let hit = arr
+               .get(from..to)
+               .and_then(|items| items.iter().position(|v| json_values_equal(v, &search)));
+            Ok(hit.map_or(-1, |i| (from + i) as i64))
          }
-      }
+         _ => Err("ERR path value is not an array"),
+      })?;
+      Ok(found.unwrap_or(-1))
    }
 
    pub fn json_arrinsert(
@@ -532,41 +549,16 @@ impl Store {
    ) -> Result<Option<usize>, &'static str> {
       let parsed: Vec<JsonValue> = values
          .iter()
-         .map(|v| JsonValue::parse(v).ok_or("ERR invalid JSON"))
+         .map(|v| JsonValue::parse(v).ok_or(ERR_INVALID))
          .collect::<Result<Vec<_>, _>>()?;
-
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return Err("ERR no such key");
+      self.mutate_json_target(key, path, |target| match target {
+         JsonValue::Array(arr) => {
+            let idx = clamp_index(index, arr.len());
+            arr.splice(idx..idx, parsed.iter().cloned());
+            Ok(arr.len())
          }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = json.get_path_mut(path).ok_or("ERR path does not exist")?;
-         match target {
-            JsonValue::Array(arr) => {
-               let idx = if index < 0 {
-                  let adj = arr.len() as i64 + index;
-                  if adj < 0 { 0 } else { adj as usize }
-               } else {
-                  (index as usize).min(arr.len())
-               };
-               for (i, v) in parsed.iter().cloned().enumerate() {
-                  arr.insert(idx + i, v);
-               }
-               let len = arr.len();
-               val.value.set_json(json);
-               Ok(Some(len))
-            }
-            _ => Err("ERR path value is not an array"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+         _ => Err("ERR path value is not an array"),
+      })
    }
 
    pub fn json_arrtrim(
@@ -576,46 +568,23 @@ impl Store {
       start: i64,
       stop: i64,
    ) -> Result<Option<usize>, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return Err("ERR no such key");
+      self.mutate_json_target(key, path, |target| match target {
+         JsonValue::Array(arr) => {
+            let from = clamp_index(start, arr.len());
+            let past = if stop < 0 {
+               (arr.len() as i64)
+                  .saturating_add(stop)
+                  .saturating_add(1)
+                  .max(0) as usize
+            } else {
+               (stop as usize).saturating_add(1).min(arr.len())
+            };
+            arr.truncate(past);
+            arr.drain(..from.min(arr.len()));
+            Ok(arr.len())
          }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = json.get_path_mut(path).ok_or("ERR path does not exist")?;
-         match target {
-            JsonValue::Array(arr) => {
-               let len = arr.len() as i64;
-               let s = if start < 0 {
-                  (len + start).max(0)
-               } else {
-                  start.min(len)
-               } as usize;
-               let e = if stop < 0 {
-                  (len + stop).max(0)
-               } else {
-                  stop.min(len - 1)
-               } as usize;
-               if s > e || s >= arr.len() {
-                  arr.clear();
-               } else {
-                  let keep: Vec<JsonValue> = arr.drain(s..=e.min(arr.len() - 1)).collect();
-                  *arr = keep;
-               }
-               let len = arr.len();
-               val.value.set_json(json);
-               Ok(Some(len))
-            }
-            _ => Err("ERR path value is not an array"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+         _ => Err("ERR path value is not an array"),
+      })
    }
 
    pub fn json_nummultby(
@@ -624,30 +593,26 @@ impl Store {
       path: &str,
       by: f64,
    ) -> Result<Option<f64>, &'static str> {
-      let result = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return Err("ERR no such key");
-         }
-         if val.value.as_json_str().is_none() {
-            return Err("WRONGTYPE");
-         }
-         let mut json = val.value.parse_json().unwrap();
-         let target = json.get_path_mut(path).ok_or("ERR path does not exist")?;
-         match target {
-            JsonValue::Number(n) => {
-               *n *= by;
-               let result = *n;
-               val.value.set_json(json);
-               Ok(Some(result))
+      self.mutate_json_target(key, path, |target| match target {
+         JsonValue::Number(n) => {
+            let next = *n * by;
+            if !next.is_finite() {
+               return Err(ERR_NOT_FINITE);
             }
-            _ => Err("ERR path value is not a number"),
+            *n = next;
+            Ok(next)
          }
-      });
+         _ => Err("ERR path value is not a number"),
+      })
+   }
+}
 
-      match result {
-         Some(r) => r,
-         None => Err("ERR no such key"),
-      }
+/// Redis-style index (negative counts from the end), clamped to `0..=len`.
+fn clamp_index(index: i64, len: usize) -> usize {
+   if index < 0 {
+      (len as i64).saturating_add(index).max(0) as usize
+   } else {
+      (index as usize).min(len)
    }
 }
 
@@ -658,5 +623,46 @@ fn json_values_equal(a: &JsonValue, b: &JsonValue) -> bool {
       (JsonValue::Number(a), JsonValue::Number(b)) => (a - b).abs() < f64::EPSILON,
       (JsonValue::String(a), JsonValue::String(b)) => a == b,
       _ => false,
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_corrupt_stored_document_is_an_error_for_every_command() {
+      let s = std::sync::Arc::new(Store::new());
+      let corrupt = StoreValue::json_str("{broken");
+      let commands: &[&[&str]] = &[
+         &["JSON.SET", "k", "$.a", "1"],
+         &["JSON.GET", "k", "$.a"],
+         &["JSON.DEL", "k", "$.a"],
+         &["JSON.TYPE", "k", "$.a"],
+         &["JSON.NUMINCRBY", "k", "$.a", "1"],
+         &["JSON.NUMMULTBY", "k", "$.a", "2"],
+         &["JSON.STRAPPEND", "k", "$.a", "x"],
+         &["JSON.STRLEN", "k", "$.a"],
+         &["JSON.ARRAPPEND", "k", "$.a", "1"],
+         &["JSON.ARRINDEX", "k", "$.a", "1"],
+         &["JSON.ARRINSERT", "k", "$.a", "0", "1"],
+         &["JSON.ARRLEN", "k", "$.a"],
+         &["JSON.ARRPOP", "k", "$.a"],
+         &["JSON.ARRTRIM", "k", "$.a", "0", "1"],
+         &["JSON.OBJKEYS", "k", "$.a"],
+         &["JSON.OBJLEN", "k", "$.a"],
+         &["JSON.TOGGLE", "k", "$.a"],
+         &["JSON.CLEAR", "k", "$.a"],
+      ];
+      for parts in commands {
+         s.data.insert_str("k", corrupt.clone());
+         let mut out = Vec::new();
+         crate::commands::execute(parts, &s, &mut out);
+         let reply = String::from_utf8_lossy(&out);
+         assert!(
+            reply.starts_with("-ERR stored value is not valid JSON"),
+            "{parts:?} -> {reply}"
+         );
+      }
    }
 }

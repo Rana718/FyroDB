@@ -29,19 +29,14 @@ fn test_dashmap_vs_scc_vs_fyrodb_custommap() {
          .collect(),
    );
 
-   // 1. DashMap Default
    let (d_def_r, d_def_mix, d_def_w) = bench_dashmap_default(&keys);
 
-   // 2. DashMap AHash
    let (d_ah_r, d_ah_mix, d_ah_w) = bench_dashmap_ahash(&keys);
 
-   // 3. scc::HashMap Default
    let (s_def_r, s_def_mix, s_def_w) = bench_scc_default(&keys);
 
-   // 4. scc::HashMap AHash
    let (s_ah_r, s_ah_mix, s_ah_w) = bench_scc_ahash(&keys);
 
-   // 5. FyroDB CustomMap
    let (f_r, f_mix, f_w) = bench_fyro_custommap(&keys);
 
    println!(

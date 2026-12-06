@@ -68,10 +68,12 @@ fn worker_loop<const BATCH_SEND: bool>(
 ) {
    // One map-admission writer stripe per worker; see customhash::access.
    customhash::bind_thread_stripe(worker_index);
+   crate::storage::persistence::aof::commit_with_replies();
+   Store::defer_bulky_records(true);
    let mut listener = make_listener(port, bind, worker_index);
 
    let mut poll = Poll::new().unwrap();
-   let mut events = Events::with_capacity(1024);
+   let mut events = Events::with_capacity(256);
 
    poll
       .registry()
@@ -91,25 +93,25 @@ fn worker_loop<const BATCH_SEND: bool>(
    let mut fanout_gen: u32 = 0;
    let mut completions: Vec<crate::pubsub::Completion> = Vec::new();
    let mut expired: Vec<(usize, u64)> = Vec::new();
+   let mut buf_pool: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(8);
    let busy_window = std::env::var("FYRODB_BUSY_POLL_US")
       .ok()
       .and_then(|v| v.parse::<u64>().ok())
       .filter(|&us| us > 0)
       .map(std::time::Duration::from_micros);
    let mut last_active = std::time::Instant::now();
-   // Memory a worker frees stays in its allocator heap until the worker
-   // allocates again, and an idle worker sleeps in epoll indefinitely. After
-   // IDLE_COLLECT with no events, collect the heap once so freed buffers
-   // (closed connections, drained pipelines) return to the OS. Busy workers
-   // never pay for it.
+   // After IDLE_COLLECT with no events, return freed heap pages to the OS; busy workers skip this.
    const IDLE_COLLECT_MS: u64 = 1_000;
    // Millisecond deadline (process clock), pushed back on every busy pass.
    let mut collect_due_ms: Option<u64> = None;
+   // Connections wait to be accepted; kept set while accepting fails.
+   let mut accept_due = false;
    #[cfg(feature = "io-uring")]
    let mut sent: Vec<(u64, i32)> = Vec::new();
 
    loop {
       if SHUTDOWN.load(Ordering::Acquire) {
+         store.settle_records();
          for conn in conns.iter_mut().flatten() {
             let _ = conn.do_write();
          }
@@ -129,7 +131,6 @@ fn worker_loop<const BATCH_SEND: bool>(
          Some(std::time::Duration::ZERO)
       } else {
          let mut timeout = (!sub_dirty.is_empty()).then_some(std::time::Duration::from_micros(50));
-         // Wake for the earliest blocked-command deadline.
          if let Some(deadline) = crate::handler::conn::park::next_deadline() {
             let until = deadline.saturating_duration_since(std::time::Instant::now());
             timeout = Some(timeout.map_or(until, |t| t.min(until)));
@@ -146,6 +147,10 @@ fn worker_loop<const BATCH_SEND: bool>(
          );
          timeout = Some(timeout.map_or(until, |t| t.min(until)));
       }
+      if accept_due {
+         const RETRY_ACCEPT: std::time::Duration = std::time::Duration::from_millis(50);
+         timeout = Some(timeout.map_or(RETRY_ACCEPT, |t| t.min(RETRY_ACCEPT)));
+      }
       let poll_res = poll.poll(&mut events, timeout);
 
       match poll_res {
@@ -160,6 +165,21 @@ fn worker_loop<const BATCH_SEND: bool>(
          collect_due_ms = Some(now_ms + IDLE_COLLECT_MS);
       } else if collect_due_ms.is_some_and(|due| now_ms >= due) {
          collect_due_ms = None;
+         buf_pool.clear();
+         for conn in conns.iter_mut().flatten() {
+            conn.parser.shrink_idle();
+         }
+         shrink_worker_arenas(
+            &mut conns,
+            &mut free,
+            &mut next_token,
+            &mut dirty,
+            &mut sub_dirty,
+            &mut fanout_scratch,
+            &mut fanout_seen,
+            &mut completions,
+            &mut expired,
+         );
          rust_zmalloc::purge();
       }
       if busy_window.is_some() && !events.is_empty() {
@@ -168,53 +188,7 @@ fn worker_loop<const BATCH_SEND: bool>(
 
       for event in events.iter() {
          match event.token() {
-            // Edge-triggered accept loop must drain until WouldBlock.
-            LISTENER_TOKEN => loop {
-               match listener.accept() {
-                  Ok(mut stream) => {
-                     let current = store.connected_clients();
-                     let max = MAX_CLIENTS.load(Ordering::Relaxed);
-                     if current >= max {
-                        let _ = std::io::Write::write_all(
-                           &mut stream,
-                           b"-ERR max number of clients reached\r\n",
-                        );
-                        drop(stream);
-                        continue;
-                     }
-
-                     match stream {
-                        Stream::Tcp(ref tcp) => {
-                           let sock_ref = socket2::SockRef::from(tcp);
-                           let _ = sock_ref.set_tcp_nodelay(true);
-                           // See `socket_buffer_bytes` for the default and override.
-                           if let Some(bytes) = socket_buffer_bytes() {
-                              let _ = sock_ref.set_send_buffer_size(bytes);
-                              let _ = sock_ref.set_recv_buffer_size(bytes);
-                           }
-                        }
-                        #[cfg(feature = "unix-sockets")]
-                        Stream::Unix(_) => {}
-                     }
-                     let id = alloc_slot(&mut free, &mut next_token, &mut conns);
-                     poll
-                        .registry()
-                        .register(&mut stream, Token(id), Interest::READABLE)
-                        .unwrap();
-                     conns[id] = Some(Conn::new(
-                        stream,
-                        store,
-                        pubsub,
-                        id,
-                        &notifier,
-                        auth,
-                        worker_index,
-                     ));
-                  }
-                  Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                  Err(_) => break,
-               }
-            },
+            LISTENER_TOKEN => accept_due = true,
 
             WAKER_TOKEN => {
                if notifier.take_fanout_overflow() {
@@ -223,7 +197,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                         .as_ref()
                         .is_some_and(|conn| matches!(conn.mode, ConnMode::Subscribed { .. }))
                      {
-                        close_conn(&mut conns, &mut poll, &mut free, id);
+                        close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                      }
                   }
                }
@@ -240,7 +214,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                   if keep {
                      dirty.push(token);
                   } else {
-                     close_conn(&mut conns, &mut poll, &mut free, token);
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
                   }
                }
                fanout_gen = fanout_gen.wrapping_add(1);
@@ -281,8 +255,11 @@ fn worker_loop<const BATCH_SEND: bool>(
             token => {
                let id = token.0;
                if let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) {
+                  // The last bytes may carry the close, which is not signalled again.
+                  conn.peer_closed |= event.is_read_closed();
                   let close = (event.is_readable() && !conn.do_read_with::<BATCH_SEND>())
-                     || (event.is_writable() && !conn.do_write());
+                     || (event.is_writable() && !conn.do_write())
+                     || !conn.in_use();
                   if !close {
                      let wants_writable = conn.has_pending_write();
                      if wants_writable {
@@ -291,8 +268,71 @@ fn worker_loop<const BATCH_SEND: bool>(
                         sync_write_interest(&mut conns, &mut poll, id);
                      }
                   } else {
-                     close_conn(&mut conns, &mut poll, &mut free, id);
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                   }
+               }
+            }
+         }
+      }
+
+      if std::mem::take(&mut accept_due) {
+         loop {
+            match listener.accept() {
+               Ok(mut stream) => {
+                  let current = store.connected_clients();
+                  let max = MAX_CLIENTS.load(Ordering::Relaxed);
+                  if current >= max {
+                     let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"-ERR max number of clients reached\r\n",
+                     );
+                     drop(stream);
+                     continue;
+                  }
+
+                  match stream {
+                     Stream::Tcp(ref tcp) => {
+                        let sock_ref = socket2::SockRef::from(tcp);
+                        let _ = sock_ref.set_tcp_nodelay(true);
+                        if let Some(bytes) = socket_buffer_bytes() {
+                           let _ = sock_ref.set_send_buffer_size(bytes);
+                           let _ = sock_ref.set_recv_buffer_size(bytes);
+                        }
+                     }
+                     #[cfg(feature = "unix-sockets")]
+                     Stream::Unix(_) => {}
+                  }
+                  let id = alloc_slot(&mut free, &mut next_token, &mut conns);
+                  let registered =
+                     poll
+                        .registry()
+                        .register(&mut stream, Token(id), Interest::READABLE);
+                  if registered.is_err() {
+                     free.push(id);
+                     continue;
+                  }
+                  let mut conn =
+                     Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
+                  if let Some((rbuf, wbuf)) = buf_pool.pop() {
+                     conn.parser.rbuf = rbuf;
+                     conn.parser.wbuf = wbuf;
+                  }
+                  conns[id] = Some(conn);
+               }
+               Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+               // The client gave up, or a signal came: the queue may hold more.
+               Err(ref e)
+                  if matches!(
+                     e.kind(),
+                     std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                  ) =>
+               {
+                  continue;
+               }
+               // Out of descriptors or memory; a full queue signals nothing more.
+               Err(_) => {
+                  accept_due = true;
+                  break;
                }
             }
          }
@@ -309,11 +349,12 @@ fn worker_loop<const BATCH_SEND: bool>(
             if keep {
                dirty.push(token);
             } else {
-               close_conn(&mut conns, &mut poll, &mut free, token);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
             }
          }
       }
 
+      store.settle_records();
       store.write_replication_journal();
       crate::storage::persistence::aof::flush_local();
       if dirty.len() == 2 {
@@ -327,7 +368,7 @@ fn worker_loop<const BATCH_SEND: bool>(
          dirty.dedup();
       }
       #[cfg(feature = "io-uring")]
-      if BATCH_SEND && let Some(ring) = send_ring.as_mut() {
+      let used_ring = if BATCH_SEND && let Some(ring) = send_ring.as_mut() {
          sent.clear();
          sub_dirty.sort_unstable();
          sub_dirty.dedup();
@@ -337,7 +378,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                .and_then(|c| c.as_ref())
                .is_some_and(is_slow_subscriber)
             {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                false
             } else {
                true
@@ -362,35 +403,32 @@ fn worker_loop<const BATCH_SEND: bool>(
             let keep = conns
                .get_mut(id)
                .and_then(|s| s.as_mut())
-               .is_some_and(|conn| conn.finish_send(res));
+               .is_some_and(|conn| conn.finish_send(res) && conn.in_use());
             if !keep {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
             } else {
                sync_write_interest(&mut conns, &mut poll, id);
             }
          }
-         dirty.retain(|&id| {
-            conns
-               .get(id)
-               .and_then(|s| s.as_ref())
-               .is_some_and(|c| c.has_pending_write())
-         });
-         sub_dirty.retain(|&id| {
-            conns
-               .get(id)
-               .and_then(|s| s.as_ref())
-               .is_some_and(|c| c.has_pending_write())
-         });
-      }
-      for id in dirty.drain(..) {
-         let close = match conns.get_mut(id).and_then(|s| s.as_mut()) {
-            Some(conn) => !conn.do_write(),
-            None => continue,
-         };
-         if close {
-            close_conn(&mut conns, &mut poll, &mut free, id);
-         } else {
-            sync_write_interest(&mut conns, &mut poll, id);
+         dirty.clear();
+         sub_dirty.clear();
+         true
+      } else {
+         false
+      };
+      #[cfg(not(feature = "io-uring"))]
+      let used_ring = false;
+      if !used_ring {
+         for id in dirty.drain(..) {
+            let close = match conns.get_mut(id).and_then(|s| s.as_mut()) {
+               Some(conn) => !conn.do_write() || !conn.in_use(),
+               None => continue,
+            };
+            if close {
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+            } else {
+               sync_write_interest(&mut conns, &mut poll, id);
+            }
          }
       }
 
@@ -408,12 +446,12 @@ fn worker_loop<const BATCH_SEND: bool>(
          let id = sub_dirty[i];
          if let Some(Some(conn)) = conns.get_mut(id) {
             if is_slow_subscriber(conn) {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                sub_dirty.swap_remove(i);
                continue;
             }
             if !conn.do_write() {
-               close_conn(&mut conns, &mut poll, &mut free, id);
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                sub_dirty.swap_remove(i);
                continue;
             }
@@ -429,13 +467,8 @@ fn worker_loop<const BATCH_SEND: bool>(
          }
       }
 
-      if free.len() > conns.len() / 2 && conns.len() > 1024 {
-         while conns.last().is_some_and(|s| s.is_none()) {
-            conns.pop();
-         }
-         free.retain(|&id| id < conns.len());
-         next_token = conns.len();
-         conns.shrink_to_fit();
+      if free.len() > conns.len() / 2 && conns.len() > 64 {
+         trim_conn_arena(&mut conns, &mut free, &mut next_token);
       }
    }
 }
@@ -519,16 +552,11 @@ fn deliver_fanout(
             let Some(Some(conn)) = conns.get_mut(token) else {
                continue;
             };
-            let ConnMode::Subscribed {
-               slot,
-               channels,
-               patterns,
-            } = &conn.mode
-            else {
+            let ConnMode::Subscribed { slot, channels } = &conn.mode else {
                continue;
             };
             if !(if first.is_pattern() {
-               patterns.contains(first.channel.as_ref())
+               channels.patterns.contains(first.channel.as_ref())
             } else {
                channels.contains(first.channel.as_ref())
             }) {
@@ -581,16 +609,11 @@ fn deliver_fanout(
                let Some(Some(conn)) = conns.get_mut(token) else {
                   continue;
                };
-               let ConnMode::Subscribed {
-                  slot,
-                  channels,
-                  patterns,
-               } = &conn.mode
-               else {
+               let ConnMode::Subscribed { slot, channels } = &conn.mode else {
                   continue;
                };
                if !(if entry.is_pattern() {
-                  patterns.contains(entry.channel.as_ref())
+                  channels.patterns.contains(entry.channel.as_ref())
                } else {
                   channels.contains(entry.channel.as_ref())
                }) {
@@ -707,16 +730,12 @@ fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
    TcpListener::from_std(std::net::TcpListener::from(socket))
 }
 
-/// Default SO_SNDBUF/SO_RCVBUF for client sockets. Measured on deep
-/// pipelines (2026-11-21): leaving sizing to kernel autotuning cost ~3-6% on
-/// pipelined GET/SET and raised peak RSS by ~22 MiB, because unsent work
-/// backed up into user-space buffers instead.
+/// Kernel autotuning caused user-space backpressure (~22 MiB RSS, 3-6% slower
+/// pipelines); fixed buffers avoid that unless overridden.
 const DEFAULT_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// `FYRODB_SOCKET_BUFFER_BYTES` overrides the default; `0` leaves sizing to
-/// the kernel's autotuning, which bounds kernel memory per socket and suits
-/// many mostly-idle connections. A fixed size turns autotuning off, and the
-/// kernel doubles the value.
+/// `FYRODB_SOCKET_BUFFER_BYTES` override (`0` re-enables kernel autotuning for
+/// many idle connections; fixed values disable autotuning and are kernel-doubled).
 fn socket_buffer_bytes() -> Option<usize> {
    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
    let bytes = *BYTES.get_or_init(|| {
@@ -739,19 +758,78 @@ fn alloc_slot(
    let id = *next_token;
    *next_token += 1;
    if id >= conns.len() {
-      // No allocator purge here: `mi_collect(true)` walks this worker's heap
-      // and stalls every connection on it; mimalloc's purge delay returns
-      // the retired array's pages on its own.
+      // No purge here: mi_collect(true) stalls every connection; mimalloc's purge delay reclaims pages.
       conns.resize_with(id + 1, || None);
    }
    id
 }
 
-fn close_conn(conns: &mut [Option<Conn>], poll: &mut Poll, free: &mut Vec<usize>, id: usize) {
+fn trim_conn_arena(conns: &mut Vec<Option<Conn>>, free: &mut Vec<usize>, next_token: &mut usize) {
+   while conns.last().is_some_and(|s| s.is_none()) {
+      conns.pop();
+   }
+   free.retain(|&id| id < conns.len());
+   if free.capacity() > 128 && free.len() <= 32 {
+      free.shrink_to(64);
+   }
+   // Token 0 is the listener's.
+   *next_token = conns.len().max(1);
+   conns.shrink_to_fit();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_worker_arenas(
+   conns: &mut Vec<Option<Conn>>,
+   free: &mut Vec<usize>,
+   next_token: &mut usize,
+   dirty: &mut Vec<usize>,
+   sub_dirty: &mut Vec<usize>,
+   fanout_scratch: &mut Vec<crate::pubsub::FanEntry>,
+   fanout_seen: &mut Vec<u32>,
+   completions: &mut Vec<crate::pubsub::Completion>,
+   expired: &mut Vec<(usize, u64)>,
+) {
+   if free.len() > conns.len() / 2 && conns.len() > 64 {
+      trim_conn_arena(conns, free, next_token);
+   }
+   if fanout_seen.len() > conns.len() && conns.len() <= 64 {
+      fanout_seen.truncate(conns.len());
+      fanout_seen.shrink_to_fit();
+   }
+   for v in [dirty, sub_dirty] {
+      if v.is_empty() && v.capacity() > 128 {
+         v.shrink_to(32);
+      }
+   }
+   if fanout_scratch.is_empty() && fanout_scratch.capacity() > 64 {
+      fanout_scratch.shrink_to(0);
+   }
+   if completions.is_empty() && completions.capacity() > 64 {
+      completions.shrink_to(0);
+   }
+   if expired.is_empty() && expired.capacity() > 64 {
+      expired.shrink_to(0);
+   }
+}
+
+const MAX_POOLED_CONN_BUFFERS: usize = 2;
+
+fn close_conn(
+   conns: &mut [Option<Conn>],
+   poll: &mut Poll,
+   free: &mut Vec<usize>,
+   buf_pool: &mut Vec<(Vec<u8>, Vec<u8>)>,
+   id: usize,
+) {
    if let Some(slot) = conns.get_mut(id)
       && let Some(mut conn) = slot.take()
    {
       let _ = poll.registry().deregister(&mut conn.stream);
+      if buf_pool.len() < MAX_POOLED_CONN_BUFFERS
+         && (conn.parser.rbuf.capacity() > 0 || conn.parser.wbuf.capacity() > 0)
+      {
+         buf_pool.push(conn.parser.take_reusable_buffers());
+      }
       free.push(id);
    }
 }
@@ -805,9 +883,9 @@ mod pubsub_regressions {
             keys: [Arc::<str>::from("a"), Arc::<str>::from("b")]
                .into_iter()
                .collect(),
+            patterns: Default::default(),
             transaction: None,
          }),
-         patterns: Default::default(),
       };
       for channel in ["a", "b"] {
          pubsub.subscribe(channel, Arc::clone(&slot));
@@ -864,9 +942,9 @@ mod pubsub_regressions {
             slot: Arc::clone(&slot),
             channels: Box::new(crate::handler::conn::Channels {
                keys: [Arc::<str>::from("a")].into_iter().collect(),
+               patterns: Default::default(),
                transaction: None,
             }),
-            patterns: Default::default(),
          };
          let mut conns = [Some(conn)];
          deliver(notifier, &mut conns);
@@ -909,10 +987,10 @@ mod pubsub_regressions {
       for pattern in ["a", "a*"] {
          with_subscriber(|mut conn, pubsub, notifier, slot| {
             let name = pubsub.psubscribe_shared(pattern, Arc::clone(slot));
-            let ConnMode::Subscribed { patterns, .. } = &mut conn.mode else {
+            let ConnMode::Subscribed { channels, .. } = &mut conn.mode else {
                unreachable!()
             };
-            patterns.insert(name);
+            channels.patterns.insert(name);
             assert_eq!(pubsub.publish_batch("a", &["one", "two"]), 2);
             let mut conns = [Some(conn)];
             deliver(notifier, &mut conns);

@@ -1,6 +1,5 @@
-/// Inline key bytes. 23 bytes plus the tag make the key 24 bytes, which fills
-/// the 8 bytes `Entry`'s 64-byte alignment used to leave as padding, so keys of
-/// 16-23 bytes no longer need a separate heap allocation.
+/// 23 inline bytes + tag = 24 bytes, filling `Entry`'s 8-byte alignment
+/// padding so 16-23B keys avoid heap allocation.
 pub(crate) const INLINE_CAP: usize = 23;
 /// Width of a full-width inline key (its last byte doubles as the tag).
 const FULL_WIDTH: usize = INLINE_CAP + 1;
@@ -326,7 +325,7 @@ mod tests {
 
    #[test]
    fn full_width_keys_survive_growth_updates_scans_and_deletions() {
-      let map = std::sync::Arc::new(crate::CustomMap::build(2, 8, usize::MAX));
+      let map = std::sync::Arc::new(crate::CustomMap::build(2, 8, 0, usize::MAX));
       std::thread::scope(|scope| {
          for worker in 0..4u64 {
             let map = std::sync::Arc::clone(&map);

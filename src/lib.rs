@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod cluster;
 pub mod commands;
 pub use fyro_dbcache as dbcache;

@@ -1,59 +1,61 @@
 use crate::storage::store::Store;
 use crate::utils::util::glob_match;
 
+/// Slots one call may visit, so a pattern that matches little cannot walk
+/// the whole keyspace on a worker.
+const MIN_VISITS: usize = 1 << 18;
+/// Marks a cursor whose low half is a position of `CustomMap::scan_group`.
+const POSITION: usize = 1 << 52;
+
 impl Store {
    pub fn scan(&self, cursor: usize, pattern: Option<&str>, count: usize) -> (usize, Vec<String>) {
-      let mut keys = Vec::with_capacity(count);
-      let total_shards = self.shard_count();
+      let mut keys = Vec::new();
+      let next = self.scan_with(cursor, pattern, count, |k| keys.push(k.to_string()));
+      (next, keys)
+   }
 
-      if total_shards == 0 {
-         return (0, keys);
-      }
-
-      let (mut shard_idx, mut slot_idx) = if cursor == 0 {
-         (0usize, 0usize)
-      } else {
-         (cursor >> 32, cursor & 0xFFFF_FFFF)
+   /// Calls `emit` for up to `count` live keys and returns the next cursor. A key present
+   /// from the first call to the last is emitted, however its shard is rebuilt meanwhile.
+   pub fn scan_with(
+      &self,
+      cursor: usize,
+      pattern: Option<&str>,
+      count: usize,
+      mut emit: impl FnMut(&str),
+   ) -> usize {
+      let shards = self.data.shard_count();
+      // Older servers put a slot number here; such a cursor starts its shard over.
+      let (mut shard, mut position) = match cursor & POSITION {
+         0 => (cursor >> 32, 0),
+         _ => ((cursor & (POSITION - 1)) >> 32, cursor as u64 & 0xFFFF_FFFF),
       };
-
-      while shard_idx < total_shards {
-         let shard_len = self.shard_slot_count(shard_idx);
-
-         while slot_idx < shard_len {
-            if let Some(Some(key)) = self.data.peek_slot_with(shard_idx, slot_idx, |k, v| {
-               (!v.is_expired() && pattern.is_none_or(|p| glob_match(p, k))).then(|| k.to_string())
-            }) {
-               keys.push(key);
+      let count = count.max(1);
+      let mut visits = count.saturating_mul(10).max(MIN_VISITS);
+      let mut found = 0;
+      let mut group = Vec::new();
+      let _pin = customhash::pin();
+      while shard < shards {
+         while position < customhash::SCAN_END {
+            if found >= count || visits == 0 {
+               return POSITION | (shard << 32) | position as usize;
             }
-            slot_idx += 1;
-
-            if keys.len() >= count {
-               if slot_idx >= shard_len {
-                  shard_idx += 1;
-                  slot_idx = 0;
-               }
-               if shard_idx >= total_shards {
-                  return (0, keys);
-               }
-               let next_cursor = (shard_idx << 32) | (slot_idx & 0xFFFF_FFFF);
-               return (next_cursor, keys);
-            }
+            let left = count - found;
+            let (next, slots) = self
+               .data
+               .scan_group(shard, position, left, &mut group, |k, v| {
+                  let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
+                  if live {
+                     emit(k);
+                     found += 1;
+                  }
+                  live
+               });
+            visits = visits.saturating_sub(slots);
+            position = next;
          }
-
-         shard_idx += 1;
-         slot_idx = 0;
+         shard += 1;
+         position = 0;
       }
-
-      (0, keys)
-   }
-
-   #[inline]
-   fn shard_count(&self) -> usize {
-      self.data.shard_count()
-   }
-
-   #[inline]
-   fn shard_slot_count(&self, shard: usize) -> usize {
-      self.data.shard_slot_count(shard)
+      0
    }
 }

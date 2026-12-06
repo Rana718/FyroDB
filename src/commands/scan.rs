@@ -39,10 +39,16 @@ pub fn scan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
-   let (next_cursor, keys) = store.scan(cursor, pattern, count);
-   out.extend_from_slice(b"*2\r\n");
-   let mut c_buf = [0u8; 20];
-   let cursor_str = crate::utils::int_format::write_i64_to(&mut c_buf, next_cursor as i64);
-   resp::write_bulk(out, cursor_str);
-   resp::write_array(out, &keys);
+   let at = out.len();
+   let mut found = 0;
+   let next = store.scan_with(cursor, pattern, count, |key| {
+      resp::write_bulk(out, key);
+      found += 1;
+   });
+   let body = out.len();
+   let mut digits = [0u8; 20];
+   let next = crate::utils::int_format::write_i64_to(&mut digits, next as i64);
+   resp::write_scan_cursor_header(out, next, found);
+   let header = out.len() - body;
+   out[at..].rotate_right(header);
 }

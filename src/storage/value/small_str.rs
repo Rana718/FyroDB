@@ -2,6 +2,7 @@ pub(crate) const SMALL_STR_CAP: usize = 23;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
+// Enum niche (24..=254) keeps SmallStr = 24B, FyroDB = 24B, StoreValue = 32B.
 #[allow(dead_code)]
 pub(crate) enum Tag {
    L0,
@@ -104,6 +105,20 @@ impl SmallStr {
       }
    }
 
+   #[inline]
+   fn store_heap_cap(data: &mut [u8; SMALL_STR_CAP], cap: usize) {
+      let cb = (cap as u64).to_le_bytes();
+      data[15..22].copy_from_slice(&cb[..7]);
+   }
+
+   #[inline(always)]
+   fn read_heap_cap(data: &[u8; SMALL_STR_CAP]) -> usize {
+      unsafe {
+         let word = std::ptr::read_unaligned(data.as_ptr().add(15).cast::<u64>());
+         (word.to_le() & 0x00FF_FFFF_FFFF_FFFF) as usize
+      }
+   }
+
    /// Formats an integer into the inline buffer. i64 never exceeds 20 ASCII
    /// digits, so this allocates only when the digits exceed SMALL_STR_CAP.
    #[inline]
@@ -142,11 +157,13 @@ impl SmallStr {
          let len = Tag::inline(s.len());
          Self { data, len }
       } else {
+         let len = s.len();
          let ptr = Box::into_raw(s.into_boxed_str());
          let mut data = [0u8; SMALL_STR_CAP];
          let bytes = (ptr as *const u8 as usize).to_ne_bytes();
          data[..8].copy_from_slice(&bytes);
-         Self::store_heap_len(&mut data, unsafe { &*ptr }.len());
+         Self::store_heap_len(&mut data, len);
+         Self::store_heap_cap(&mut data, len);
          Self {
             data,
             len: Tag::Heap,
@@ -233,9 +250,8 @@ impl SmallStr {
       }
       if self.len == Tag::Heap && len > SMALL_STR_CAP {
          let capacity = self.heap_capacity();
-         if len <= capacity && capacity - len <= (len / 8).min(u8::MAX as usize) {
+         if len <= capacity && capacity - len <= len / 8 {
             Self::store_heap_len(&mut self.data, len);
-            self.data[16] = (capacity - len) as u8;
             let destination = self.as_bytes_mut();
             if (65..=256).contains(&len) {
                copy_medium_payload(destination, s);
@@ -267,16 +283,23 @@ impl SmallStr {
 
    #[inline]
    pub fn push_str(&mut self, s: &str) {
-      let cur = self.len();
-      if self.len != Tag::Heap && cur + s.len() <= SMALL_STR_CAP {
-         self.data[cur..cur + s.len()].copy_from_slice(s.as_bytes());
-         self.len = Tag::inline(cur + s.len());
+      self.push_bytes(s.as_bytes());
+   }
+
+   pub fn push_bytes(&mut self, s: &[u8]) {
+      let add = s.len();
+      if add == 0 {
          return;
       }
-      let mut owned = Vec::with_capacity(cur + s.len());
-      owned.extend_from_slice(self.as_bytes());
-      owned.extend_from_slice(s.as_bytes());
-      *self = Self::from_bytes(owned);
+      let cur = self.len();
+      let needed = cur + add;
+      if self.len != Tag::Heap && needed <= SMALL_STR_CAP {
+         self.data[cur..needed].copy_from_slice(s);
+         self.len = Tag::inline(needed);
+         return;
+      }
+      self.grow_to_len(needed, false);
+      self.as_bytes_mut()[cur..needed].copy_from_slice(s);
    }
 
    #[inline]
@@ -442,7 +465,7 @@ impl SmallStr {
 
    #[inline]
    fn heap_capacity(&self) -> usize {
-      Self::read_heap_len(&self.data) + usize::from(self.data[16])
+      Self::read_heap_cap(&self.data)
    }
 
    #[inline]
@@ -506,6 +529,7 @@ impl SmallStr {
          let mut data = [0u8; SMALL_STR_CAP];
          data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
          Self::store_heap_len(&mut data, len);
+         Self::store_heap_cap(&mut data, len);
          Self {
             data,
             len: Tag::Heap,
@@ -540,6 +564,7 @@ impl SmallStr {
       let mut data = [0u8; SMALL_STR_CAP];
       data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
       Self::store_heap_len(&mut data, len);
+      Self::store_heap_cap(&mut data, len);
       Self {
          data,
          len: Tag::Heap,
@@ -548,10 +573,17 @@ impl SmallStr {
 
    #[inline]
    pub fn ensure_len(&mut self, min_len: usize) {
+      self.grow_to_len(min_len, true);
+   }
+
+   #[inline]
+   fn grow_to_len(&mut self, min_len: usize, zero_fill: bool) {
       if self.len() < min_len {
          if self.len != Tag::Heap && min_len <= SMALL_STR_CAP {
             let current = self.len();
-            self.data[current..min_len].fill(0);
+            if zero_fill {
+               self.data[current..min_len].fill(0);
+            }
             self.len = Tag::inline(min_len);
             return;
          }
@@ -559,17 +591,24 @@ impl SmallStr {
             let cap = self.heap_capacity();
             if min_len <= cap {
                let current = self.len();
-               let ptr = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
-               unsafe {
-                  std::ptr::write_bytes(ptr.add(current), 0, min_len - current);
+               if zero_fill {
+                  let ptr =
+                     unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
+                  unsafe {
+                     std::ptr::write_bytes(ptr.add(current), 0, min_len - current);
+                  }
                }
                Self::store_heap_len(&mut self.data, min_len);
-               self.data[16] = (cap - min_len) as u8;
                return;
             }
          }
-         let reserve_extra = 255.min(min_len);
-         let alloc_cap = min_len + reserve_extra;
+         let alloc_cap = if self.len == Tag::Heap {
+            self.heap_capacity().saturating_mul(2).max(min_len).max(64)
+         } else if zero_fill {
+            min_len.max(64)
+         } else {
+            min_len.saturating_mul(2).max(64)
+         };
          let mut owned = Vec::with_capacity(alloc_cap);
          owned.extend_from_slice(self.as_bytes());
          owned.resize(alloc_cap, 0);
@@ -577,7 +616,7 @@ impl SmallStr {
          let mut data = [0u8; SMALL_STR_CAP];
          data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
          Self::store_heap_len(&mut data, min_len);
-         data[16] = reserve_extra as u8;
+         Self::store_heap_cap(&mut data, alloc_cap);
          if self.len == Tag::Heap {
             let old_ptr = unsafe { std::ptr::read_unaligned(self.data.as_ptr().cast::<*mut u8>()) };
             let old_cap = self.heap_capacity();
@@ -708,10 +747,17 @@ impl Ord for SmallStr {
 }
 
 impl std::hash::Hash for SmallStr {
+   #[inline]
    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-      match self.try_as_str() {
-         Ok(text) => text.hash(state),
-         Err(_) => self.as_bytes().hash(state),
+      let bytes = self.as_bytes();
+      if bytes.is_ascii() {
+         // SAFETY: all ASCII bytes are valid UTF-8.
+         unsafe { std::str::from_utf8_unchecked(bytes) }.hash(state);
+      } else {
+         match std::str::from_utf8(bytes) {
+            Ok(text) => text.hash(state),
+            Err(_) => bytes.hash(state),
+         }
       }
    }
 }

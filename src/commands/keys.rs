@@ -1,3 +1,4 @@
+use crate::commands::args;
 use crate::parse_int;
 use crate::storage::store::Store;
 use crate::storage::value::{
@@ -27,12 +28,17 @@ pub fn exists_check(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+/// The nearest second, as Redis answers TTL; -1 and -2 pass through.
+#[inline]
+pub fn ttl_seconds(ms: i64) -> i64 {
+   u64::try_from(ms).map_or(ms, args::ms_to_secs_rounded)
+}
+
 pub fn ttl_check(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key] = parts else {
       return resp::write_wrong_args(out, "ttl");
    };
-   let ttl_ms = store.ttl_value_ms(key);
-   resp::write_integer(out, if ttl_ms >= 0 { ttl_ms / 1000 } else { ttl_ms });
+   resp::write_integer(out, ttl_seconds(store.ttl_value_ms(key)));
 }
 
 pub fn pttl_check(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -144,6 +150,7 @@ pub fn rename(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn renamenx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
+      [_, old, _] if !store.exists(old) => resp::write_err(out, "no such key"),
       [_, old, new] => resp::write_boolean(out, store.renamenx(old, new)),
       _ => resp::write_wrong_args(out, "renamenx"),
    }
@@ -152,6 +159,9 @@ pub fn renamenx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 pub fn copy(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let replace = parts.iter().any(|p| p.eq_ignore_ascii_case("REPLACE"));
    match parts {
+      [_, src, dst, ..] if src == dst => {
+         resp::write_err(out, "source and destination objects are the same")
+      }
       [_, src, dst, ..] => resp::write_boolean(out, store.copy(src, dst, replace)),
       _ => resp::write_wrong_args(out, "copy"),
    }
@@ -210,5 +220,32 @@ pub fn touch(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          resp::write_integer(out, count as i64);
       }
       _ => resp::write_wrong_args(out, "touch"),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::ttl_seconds;
+
+   #[test]
+   fn ttl_is_the_nearest_second() {
+      for (ms, secs) in [
+         (-2, -2),
+         (-1, -1),
+         (0, 0),
+         (1, 0),
+         (499, 0),
+         (500, 1),
+         (999, 1),
+         (1000, 1),
+         (1499, 1),
+         (1500, 2),
+         (1999, 2),
+         (199_500, 200),
+         (200_000, 200),
+         (i64::MAX, i64::MAX / 1000 + 1),
+      ] {
+         assert_eq!(ttl_seconds(ms), secs, "{ms} ms");
+      }
    }
 }

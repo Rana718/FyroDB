@@ -20,16 +20,7 @@ pub fn rpush(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
-fn pop_impl<F>(
-   parts: &[&str],
-   store: &Store,
-   out: &mut Vec<u8>,
-   back: bool,
-   cmd_name: &'static str,
-   multi_pop: F,
-) where
-   F: FnOnce(&Store, &str, usize) -> Result<Vec<String>, &'static str>,
-{
+fn pop_impl(parts: &[&str], store: &Store, out: &mut Vec<u8>, back: bool, cmd_name: &'static str) {
    if let [_, key] = parts {
       return match wt!(out, store.pop_one_to_buf(key, back, out)) {
          true => {}
@@ -43,16 +34,21 @@ fn pop_impl<F>(
       }
       _ => return resp::write_wrong_args(out, cmd_name),
    };
-   let items = wt!(out, multi_pop(store, key, count));
-   resp::write_array(out, &items);
+   let at = out.len();
+   let popped = wt!(out, store.pop_many_to_buf(key, count, back, out));
+   if popped == 0 && (count > 0 || !store.exists(key)) {
+      out.extend_from_slice(b"*-1\r\n");
+   } else {
+      resp::insert_array_header(out, at, popped);
+   }
 }
 
 pub fn lpop(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   pop_impl(parts, store, out, false, "lpop", Store::lpop);
+   pop_impl(parts, store, out, false, "lpop");
 }
 
 pub fn rpop(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   pop_impl(parts, store, out, true, "rpop", Store::rpop);
+   pop_impl(parts, store, out, true, "rpop");
 }
 
 pub fn llen(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

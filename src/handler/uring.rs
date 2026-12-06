@@ -93,8 +93,31 @@ impl SendRing {
             self.inflight += 1;
             return;
          }
-         self.complete(out);
+         if !self.reap_one_or_more(out) {
+            self.complete(out);
+         }
       }
+   }
+
+   fn reap_one_or_more(&mut self, out: &mut Vec<(u64, i32)>) -> bool {
+      if self.inflight == 0 {
+         return false;
+      }
+      match self.ring.submit_and_wait(1) {
+         Ok(_) => {}
+         Err(e) if matches!(e.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) => return true,
+         Err(e) => {
+            eprintln!("fyrodb: unrecoverable io_uring submission failure: {e}");
+            std::process::abort();
+         }
+      }
+      let mut drained = false;
+      for cqe in self.ring.completion() {
+         out.push((cqe.user_data(), cqe.result()));
+         self.inflight -= 1;
+         drained = true;
+      }
+      drained
    }
 
    pub fn complete(&mut self, out: &mut Vec<(u64, i32)>) {

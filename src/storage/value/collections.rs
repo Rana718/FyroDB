@@ -1,7 +1,13 @@
+use super::hash_volatile::{FieldTtl, VolatileHash};
 use super::small_str::SmallStr;
-use foldhash::{HashMap, HashSet};
+use super::table::{Table, random_below, shuffle_front};
+use foldhash::HashMap;
 
 pub(crate) const COMPACT_THRESHOLD: usize = 128;
+/// Past this an out-of-order sorted insert moves more memory than a hash insert costs.
+const INTSET_MAX_ENTRIES: usize = 2048;
+/// Ascending appends do not shift; keep the compact i64 array up to this limit.
+const INTSET_APPEND_MAX_ENTRIES: usize = 65_536;
 
 #[cfg(test)]
 mod allocation_tests {
@@ -27,19 +33,54 @@ mod allocation_tests {
          assert_eq!(hash.get("field:1").unwrap().as_bytes(), &[b'a'; 256]);
       }
    }
+
+   #[test]
+   fn intset_conversion_at_both_limits_and_non_int() {
+      let mut asc = SetInner::new();
+      for i in 0..INTSET_APPEND_MAX_ENTRIES {
+         assert!(asc.insert(i.to_string()));
+      }
+      assert!(matches!(asc, SetInner::Integers(_)));
+      // Duplicate out-of-order member must not trigger promotion.
+      assert!(!asc.insert("42".into()));
+      assert!(matches!(asc, SetInner::Integers(_)));
+      assert!(asc.insert(INTSET_APPEND_MAX_ENTRIES.to_string()));
+      assert!(matches!(asc, SetInner::Full(_)));
+      assert_eq!(asc.len(), INTSET_APPEND_MAX_ENTRIES + 1);
+
+      let mut ooo = SetInner::new();
+      for i in 0..INTSET_MAX_ENTRIES {
+         assert!(ooo.insert(i.to_string()));
+      }
+      assert!(matches!(ooo, SetInner::Integers(_)));
+      assert!(ooo.insert("-1".into()));
+      assert!(matches!(ooo, SetInner::Full(_)));
+      assert_eq!(ooo.len(), INTSET_MAX_ENTRIES + 1);
+
+      let mut non_int = SetInner::new();
+      for i in 0..COMPACT_THRESHOLD {
+         assert!(non_int.insert(i.to_string()));
+      }
+      assert!(matches!(non_int, SetInner::Integers(_)));
+      assert!(non_int.insert("alpha".into()));
+      assert!(matches!(non_int, SetInner::Full(_)));
+      assert_eq!(non_int.len(), COMPACT_THRESHOLD + 1);
+   }
 }
 
 #[derive(Clone)]
 pub enum HashInner {
    Compact(Vec<SmallStr>),
-   Full(Box<HashMap<SmallStr, SmallStr>>),
+   Full(Box<Table<SmallStr>>),
+   /// Some fields carry their own deadline (`HEXPIRE`).
+   Volatile(Box<VolatileHash>),
 }
 
 #[derive(Clone)]
 pub enum SetInner {
    Integers(Vec<i64>),
    Compact(Vec<SmallStr>),
-   Full(Box<HashSet<SmallStr>>),
+   Full(Box<Table<()>>),
 }
 
 #[inline]
@@ -125,10 +166,7 @@ impl HashInner {
       if field_count <= COMPACT_THRESHOLD {
          Self::Compact(Vec::with_capacity(field_count * 2))
       } else {
-         Self::Full(Box::new(HashMap::with_capacity_and_hasher(
-            field_count,
-            Default::default(),
-         )))
+         Self::Full(Box::new(Table::with_capacity(field_count)))
       }
    }
 
@@ -137,6 +175,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => compact_find(v, field).ok().map(|i| &v[i * 2 + 1]),
          Self::Full(m) => m.get(field),
+         Self::Volatile(v) => v.get(field),
       }
    }
 
@@ -145,6 +184,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => compact_find(v, field).ok().map(|i| &mut v[i * 2 + 1]),
          Self::Full(m) => m.get_mut(field),
+         Self::Volatile(v) => v.get_mut(field),
       }
    }
 
@@ -175,16 +215,14 @@ impl HashInner {
                true
             }
          },
-         Self::Full(m) => match m.get_mut(field) {
-            Some(slot) => {
+         Self::Full(m) => {
+            let (slot, fresh) = m.get_or_insert_with(field, || SmallStr::from_slice(value));
+            if !fresh {
                slot.overwrite_bytes(value);
-               false
             }
-            None => {
-               m.insert(SmallStr::new(field), SmallStr::from_slice(value));
-               true
-            }
-         },
+            fresh
+         }
+         Self::Volatile(v) => v.insert_bytes(field, value),
       }
    }
 
@@ -213,6 +251,7 @@ impl HashInner {
                true
             }
          },
+         Self::Volatile(v) => v.insert_field(field, value),
       }
    }
 
@@ -232,6 +271,7 @@ impl HashInner {
             }
          },
          Self::Full(m) => m.insert(field, value).is_none(),
+         Self::Volatile(v) => v.insert_small(field, value),
       }
    }
 
@@ -259,6 +299,16 @@ impl HashInner {
             }
             out
          }
+         Self::Volatile(v) => v.remove_small(field),
+      }
+   }
+
+   #[inline]
+   pub fn len_at(&self, now: u64) -> usize {
+      match self {
+         Self::Compact(v) => v.len() / 2,
+         Self::Full(m) => m.len(),
+         Self::Volatile(v) => v.len_at(now),
       }
    }
 
@@ -267,6 +317,7 @@ impl HashInner {
       match self {
          Self::Compact(v) => v.len() / 2,
          Self::Full(m) => m.len(),
+         Self::Volatile(v) => v.len(),
       }
    }
 
@@ -283,14 +334,25 @@ impl HashInner {
    pub fn keys(&self) -> Vec<&SmallStr> {
       match self {
          Self::Compact(v) => v.iter().step_by(2).collect(),
-         Self::Full(m) => m.keys().collect(),
+         Self::Full(m) => m.iter().map(|(k, _)| k).collect(),
+         Self::Volatile(v) => v.iter().map(|(k, _)| k).collect(),
       }
    }
 
    pub fn values(&self) -> Vec<&SmallStr> {
       match self {
          Self::Compact(v) => v.iter().skip(1).step_by(2).collect(),
-         Self::Full(m) => m.values().collect(),
+         Self::Full(m) => m.iter().map(|(_, v)| v).collect(),
+         Self::Volatile(v) => v.iter().map(|(_, val)| val).collect(),
+      }
+   }
+
+   #[inline]
+   pub fn iter_at(&self, now: u64) -> HashIter<'_> {
+      match self {
+         Self::Compact(v) => HashIter::Compact(v, 0),
+         Self::Full(m) => HashIter::Full(m.iter()),
+         Self::Volatile(v) => v.iter_at(now),
       }
    }
 
@@ -298,12 +360,156 @@ impl HashInner {
       match self {
          Self::Compact(v) => HashIter::Compact(v, 0),
          Self::Full(m) => HashIter::Full(m.iter()),
+         Self::Volatile(v) => v.iter(),
       }
+   }
+
+   pub fn shrink_to_fit(&mut self) {
+      match self {
+         Self::Compact(v) => v.shrink_to_fit(),
+         Self::Full(m) => m.shrink_to_fit(),
+         Self::Volatile(v) => v.shrink_to_fit(),
+      }
+   }
+
+   #[inline]
+   pub fn has_field_ttls(&self) -> bool {
+      matches!(self, Self::Volatile(v) if v.has_ttls())
+   }
+
+   pub fn field_ttl(&self, field: &str) -> FieldTtl {
+      match self {
+         Self::Volatile(v) => v.ttl_of(field),
+         _ if self.get(field).is_some() => FieldTtl::Persistent,
+         _ => FieldTtl::Missing,
+      }
+   }
+
+   /// Sets an absolute unix-ms deadline on a live field, switching the
+   /// payload to its volatile representation on first use.
+   pub fn set_field_expiry(&mut self, field: &str, at_ms: u64) -> bool {
+      if self.get(field).is_none() {
+         return false;
+      }
+      if !matches!(self, Self::Volatile(_)) {
+         let plain = std::mem::take(self);
+         *self = Self::Volatile(Box::new(VolatileHash::wrap(plain)));
+      }
+      match self {
+         Self::Volatile(v) => v.set_expiry(field, at_ms),
+         _ => false,
+      }
+   }
+
+   pub fn persist_field(&mut self, field: &str) -> bool {
+      let cleared = match self {
+         Self::Volatile(v) => v.clear_expiry(field),
+         _ => false,
+      };
+      self.normalize();
+      cleared
+   }
+
+   pub fn purge_expired(&mut self, now_ms: u64) -> usize {
+      let purged = match self {
+         Self::Volatile(v) => v.purge(now_ms),
+         _ => 0,
+      };
+      self.normalize();
+      purged
+   }
+
+   pub fn next_field_deadline(&self) -> Option<u64> {
+      match self {
+         Self::Volatile(v) => v.next_deadline(),
+         _ => None,
+      }
+   }
+
+   /// Every `(field, deadline)` pair, expired ones included.
+   pub fn field_deadlines(&self) -> Vec<(&SmallStr, u64)> {
+      match self {
+         Self::Volatile(v) => v.ttl_entries().collect(),
+         _ => Vec::new(),
+      }
+   }
+
+   /// Back to a plain payload once no field carries a deadline.
+   pub(crate) fn normalize(&mut self) {
+      if matches!(self, Self::Volatile(v) if !v.has_ttls()) {
+         let Self::Volatile(v) = std::mem::take(self) else {
+            unreachable!()
+         };
+         *self = v.into_fields();
+      }
+   }
+
+   /// Emits about `count` live fields from `cursor` on, returning the next
+   /// cursor (0 when done). Small hashes come back whole.
+   pub fn scan_at(
+      &self,
+      now: u64,
+      cursor: u64,
+      count: usize,
+      mut emit: impl FnMut(&SmallStr, &SmallStr),
+   ) -> u64 {
+      match self {
+         Self::Full(m) => m.scan(cursor, count, emit),
+         Self::Volatile(v) => match &v.fields {
+            Self::Full(m) => m.scan(cursor, count, |field, value| {
+               if v.ttls.get(field).is_none_or(|&at| now < at) {
+                  emit(field, value);
+               }
+            }),
+            _ => {
+               v.iter_at(now).for_each(|(field, value)| emit(field, value));
+               0
+            }
+         },
+         Self::Compact(_) => {
+            self.iter().for_each(|(field, value)| emit(field, value));
+            0
+         }
+      }
+   }
+
+   pub fn random_at(&self, now: u64) -> Option<(&SmallStr, &SmallStr)> {
+      match self {
+         Self::Compact(v) if v.is_empty() => None,
+         Self::Compact(v) => {
+            let i = random_below(v.len() / 2) * 2;
+            Some((&v[i], &v[i + 1]))
+         }
+         Self::Full(m) => m.random(),
+         Self::Volatile(v) => {
+            let live = |field: &SmallStr| v.ttls.get(field).is_none_or(|&at| now < at);
+            for _ in 0..16 {
+               let hit = v.fields.random_at(now)?;
+               if live(hit.0) {
+                  return Some(hit);
+               }
+            }
+            let live: Vec<_> = v.iter_at(now).collect();
+            (!live.is_empty()).then(|| live[random_below(live.len())])
+         }
+      }
+   }
+
+   /// Up to `count` distinct random live fields.
+   pub fn sample_at(&self, now: u64, count: usize) -> Vec<(&SmallStr, &SmallStr)> {
+      if let Self::Full(m) = self
+         && let Some(picked) = m.sample(count)
+      {
+         return picked;
+      }
+      let mut all: Vec<_> = self.iter_at(now).collect();
+      shuffle_front(&mut all, count);
+      all
    }
 
    fn promote_hash(&mut self) {
       if let Self::Compact(v) = self {
-         let mut map = HashMap::with_capacity_and_hasher(v.len() / 2, Default::default());
+         let mut map = Table::with_capacity(v.len() / 2);
          let old_v = std::mem::take(v);
          let mut it = old_v.into_iter();
          while let (Some(key), Some(val)) = (it.next(), it.next()) {
@@ -318,7 +524,7 @@ impl HashInner {
       if m.len() > COMPACT_THRESHOLD / 2 {
          return;
       }
-      let mut pairs: Vec<(SmallStr, SmallStr)> = std::mem::take(m).into_iter().collect();
+      let mut pairs: Vec<(SmallStr, SmallStr)> = m.drain().collect();
       pairs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
       let mut v = Vec::with_capacity(pairs.len() * 2);
       for (k, val) in pairs {
@@ -331,7 +537,9 @@ impl HashInner {
 
 pub enum HashIter<'a> {
    Compact(&'a Vec<SmallStr>, usize),
-   Full(std::collections::hash_map::Iter<'a, SmallStr, SmallStr>),
+   Full(hashbrown::hash_table::Iter<'a, (SmallStr, SmallStr)>),
+   /// Skips fields whose deadline is at or before the captured clock.
+   Volatile(Box<HashIter<'a>>, &'a HashMap<SmallStr, u64>, u64),
 }
 
 impl<'a> Iterator for HashIter<'a> {
@@ -346,7 +554,14 @@ impl<'a> Iterator for HashIter<'a> {
             *i += 2;
             Some(pair)
          }
-         Self::Full(it) => it.next(),
+         Self::Full(it) => it.next().map(|(k, v)| (k, v)),
+         Self::Volatile(inner, ttls, now) => loop {
+            let (k, v) = inner.next()?;
+            match ttls.get(k.as_str()) {
+               Some(&at) if *now >= at => continue,
+               _ => return Some((k, v)),
+            }
+         },
       }
    }
 }
@@ -403,19 +618,33 @@ impl SetInner {
                if let Some(&last) = v.last() {
                   if n > last {
                      v.push(n);
+                     if v.len() > INTSET_APPEND_MAX_ENTRIES {
+                        self.promote_integers_with(None);
+                     }
                      return true;
                   }
                   if n == last {
                      return false;
                   }
+               } else {
+                  v.push(n);
+                  return true;
                }
                match v.binary_search(&n) {
                   Ok(_) => false,
                   Err(pos) => {
+                     if v.len() >= INTSET_MAX_ENTRIES {
+                        // Promote directly to avoid shifting a large sorted vec before hashing.
+                        self.promote_integers_with(Some(SmallStr::from_int(n)));
+                        return true;
+                     }
                      v.insert(pos, n);
                      true
                   }
                }
+            } else if v.len() >= COMPACT_THRESHOLD {
+               self.promote_integers_with(Some(member));
+               true
             } else {
                let mut strings = Vec::with_capacity(v.len() + 1);
                strings.extend(v.drain(..).map(SmallStr::from_int));
@@ -451,7 +680,7 @@ impl SetInner {
                }
             }
          }
-         Self::Full(s) => s.insert(member),
+         Self::Full(s) => s.insert(member, ()).is_none(),
       }
    }
 
@@ -479,7 +708,7 @@ impl SetInner {
             }
          }
          Self::Full(s) => {
-            let removed = s.remove(member);
+            let removed = s.remove(member).is_some();
             if s.len() <= COMPACT_THRESHOLD / 2 {
                self.demote_set();
             }
@@ -491,11 +720,26 @@ impl SetInner {
    #[inline]
    pub fn pop_small(&mut self) -> Option<SmallStr> {
       match self {
-         Self::Integers(v) => v.pop().map(SmallStr::from_int),
-         Self::Compact(v) => v.pop(),
+         Self::Integers(v) => {
+            if v.is_empty() {
+               return None;
+            }
+            let idx = random_below(v.len());
+            Some(SmallStr::from_int(v.remove(idx)))
+         }
+         Self::Compact(v) => {
+            if v.is_empty() {
+               return None;
+            }
+            let idx = random_below(v.len());
+            let item = v.remove(idx);
+            if v.capacity() > v.len().saturating_mul(2).max(8) {
+               v.shrink_to_fit();
+            }
+            Some(item)
+         }
          Self::Full(s) => {
-            let item = s.iter().next().cloned()?;
-            s.remove(&item);
+            let (item, ()) = s.pop_random()?;
             if s.len() <= COMPACT_THRESHOLD / 2 {
                self.demote_set();
             }
@@ -505,6 +749,17 @@ impl SetInner {
    }
 
    #[inline]
+   pub fn contains_member(&self, member: SetMemberRef<'_>) -> bool {
+      match (self, member) {
+         (Self::Integers(v), SetMemberRef::Integer(n)) => v.binary_search(&n).is_ok(),
+         (_, SetMemberRef::Integer(n)) => {
+            let mut buf = [0u8; 20];
+            self.contains(crate::utils::int_format::write_i64_to(&mut buf, n))
+         }
+         (_, SetMemberRef::String(s)) => self.contains(s.as_str()),
+      }
+   }
+
    pub fn contains(&self, member: &str) -> bool {
       match self {
          Self::Integers(v) => canonical_i64(member).is_some_and(|n| {
@@ -548,12 +803,54 @@ impl SetInner {
       }
    }
 
+   pub fn scan(&self, cursor: u64, count: usize, mut emit: impl FnMut(SetMemberRef<'_>)) -> u64 {
+      if let Self::Full(s) = self {
+         return s.scan(cursor, count, |m, ()| emit(SetMemberRef::String(m)));
+      }
+      self.iter().for_each(emit);
+      0
+   }
+
+   pub fn random(&self) -> Option<SetMemberRef<'_>> {
+      match self {
+         Self::Full(s) => s.random().map(|(m, ())| SetMemberRef::String(m)),
+         Self::Integers(v) if !v.is_empty() => {
+            Some(SetMemberRef::Integer(v[random_below(v.len())]))
+         }
+         Self::Compact(v) if !v.is_empty() => Some(SetMemberRef::String(&v[random_below(v.len())])),
+         _ => None,
+      }
+   }
+
+   pub fn sample(&self, count: usize) -> Vec<SetMemberRef<'_>> {
+      if let Self::Full(s) = self
+         && let Some(picked) = s.sample(count)
+      {
+         return picked
+            .into_iter()
+            .map(|(m, ())| SetMemberRef::String(m))
+            .collect();
+      }
+      let mut all: Vec<_> = self.iter().collect();
+      shuffle_front(&mut all, count);
+      all
+   }
+
    fn promote_set(&mut self) {
       if let Self::Compact(v) = self {
-         let mut set: HashSet<SmallStr> =
-            HashSet::with_capacity_and_hasher(v.len(), Default::default());
-         for item in v.drain(..) {
-            set.insert(item);
+         let set = v.drain(..).map(|item| (item, ())).collect();
+         *self = Self::Full(Box::new(set));
+      }
+   }
+
+   fn promote_integers_with(&mut self, extra: Option<SmallStr>) {
+      if let Self::Integers(v) = self {
+         let mut set = Table::with_capacity(v.len() + usize::from(extra.is_some()));
+         for n in v.drain(..) {
+            set.insert_unique(SmallStr::from_int(n), ());
+         }
+         if let Some(member) = extra {
+            set.insert(member, ());
          }
          *self = Self::Full(Box::new(set));
       }
@@ -564,7 +861,7 @@ impl SetInner {
       if s.len() > COMPACT_THRESHOLD / 2 {
          return;
       }
-      let mut v: Vec<SmallStr> = std::mem::take(s).into_iter().collect();
+      let mut v: Vec<SmallStr> = s.drain().map(|(m, ())| m).collect();
       v.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
       *self = Self::Compact(v);
    }
@@ -573,7 +870,7 @@ impl SetInner {
 pub enum SetIter<'a> {
    Integers(std::slice::Iter<'a, i64>),
    Compact(std::slice::Iter<'a, SmallStr>),
-   Full(std::collections::hash_set::Iter<'a, SmallStr>),
+   Full(hashbrown::hash_table::Iter<'a, (SmallStr, ())>),
 }
 
 impl<'a> Iterator for SetIter<'a> {
@@ -582,7 +879,7 @@ impl<'a> Iterator for SetIter<'a> {
       match self {
          Self::Integers(it) => it.next().copied().map(SetMemberRef::Integer),
          Self::Compact(it) => it.next().map(SetMemberRef::String),
-         Self::Full(it) => it.next().map(SetMemberRef::String),
+         Self::Full(it) => it.next().map(|(m, ())| SetMemberRef::String(m)),
       }
    }
 }

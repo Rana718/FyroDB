@@ -9,7 +9,7 @@ order: 15
 FyroDB combines seven key architectural decisions:
 
 1. **Thread-per-core I/O** — one epoll loop per configured worker via `mio`, with `SO_REUSEPORT` for TCP and `dup` socket cloning for Unix domain sockets
-2. **Guarded concurrent hash map** — sharded open addressing with atomic table publication, EBR lifetime protection, map admission and per-entry read/write guards; shards start at 8,192 slots
+2. **Guarded concurrent hash map** — sharded open addressing with atomic table publication, EBR lifetime protection, map admission and per-entry read/write guards; shard count defaults to `max(512, workers × 32)` (power of 2) and initial table capacity defaults to 8,192 slots (`FYRODB_SHARD_CAPACITY`)
 3. **Borrowed parsing and direct replies** — parse from the read buffer and serialize protected values directly; eligible large replies use bounded scatter/gather
 4. **Batched writes & run coalescing** — all epoll events processed before flushing responses; `try_fast_tail` parses write runs directly into stack arrays
 5. **Compact, adaptive storage** — inline keys and values, right-sized shard memory, compact collection encodings, and background memory reclamation
@@ -68,7 +68,7 @@ Client → TCP (SO_REUSEPORT) → Worker Thread (epoll)
 
 The current 64-bit build has a 24-byte CompactKey, 24-byte SmallStr, 24-byte FyroDB enum, 32-byte StoreValue and a **64-byte, cache-line-aligned `Entry<StoreValue>`** (`#[repr(C, align(64))]`). Compile-time and regression assertions cover these layouts. Payload allocations are additional memory.
 
-CompactKey stores up to twenty-three bytes inline and has a special inline representation for eligible twenty-four-byte keys; the key fills the space the entry's 64-byte alignment would otherwise leave as padding. SmallStr stores up to twenty-three value bytes inline. Longer strings allocate payload storage. Empty shards begin with 8,192 slots and grow as needed.
+CompactKey stores up to twenty-three bytes inline and has a special inline representation for eligible twenty-four-byte keys; the key fills the space the entry's 64-byte alignment would otherwise leave as padding. SmallStr stores up to twenty-three value bytes inline. Longer strings allocate payload storage. Shards start at `FYRODB_SHARD_CAPACITY` slots (default `8,192`) and grow as needed.
 
 CustomMap owns the map-level Access admission state, cache-padded shard metadata, published slot-table addresses, a write-observer hook and snapshot control. A shard has an insertion/growth gate and a parking_lot growth mutex. Entries hold immutable keys, a packed atomic state and mutable values. The packed state carries occupied/lock bits, reader-count information, sequence/hash information and snapshot state.
 
@@ -144,13 +144,13 @@ Memory maintenance runs outside command hot paths:
 
 ## Redis Lua Scripting Engine
 
-FyroDB embeds a full Redis-compatible Lua 5.4 scripting runtime powered by `mlua`:
+FyroDB embeds a Lua 5.4 scripting runtime powered by `mlua`:
 
-- **Commands**: `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, and `SCRIPT FLUSH`
-- **Pre-compiled SHA1 digest caching**: Scripts are compiled once and executed repeatedly via SHA1 digest lookup with zero compile latency
+- **Commands**: `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, and `SCRIPT FLUSH` (`EVAL_RO`, `FUNCTION`, and `FCALL` are not supported)
+- **Pre-compiled SHA1 digest caching**: Scripts are compiled once per worker (up to `4,096` compiled functions per worker) and executed via SHA1 digest lookup. The shared `EVAL` source cache is capped at `4,096` unpinned entries with LRU eviction (dropping the oldest quarter when full); `SCRIPT LOAD` pins entries against eviction. Eviction and `SCRIPT FLUSH` advance a shared script epoch so every worker drops its local copies immediately, and compiled-cache hits refresh recency lock-free.
 - **Re-entrant in-process execution**: `redis.call` and `redis.pcall` invoke the server's command dispatcher directly against local storage without TCP loopback or process hops
-- **Generational GC & memory limits**: Isolated script state with generational garbage collection prevents memory growth across long sessions
-- **Zero-allocation conversions**: Direct streaming between Lua primitives and RESP protocol frames
+- **Write classification & time limit**: `EVAL` and `EVALSHA` are classified as writes (replicas return `READONLY`, and their writes reach AOF and replicas). Scripts exceeding `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000` ms) are stopped; earlier writes are kept. `SCRIPT KILL` answers `NOTBUSY`.
+- **Lua 5.4 semantics**: Libraries include `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, and `sha1hex` (`cmsgpack` and `struct` are absent). `redis.call` and `redis.pcall` format float arguments like Valkey 9 (`1e-5` → `"0.00001"`, `42.0` → `"42"`, `-0.0` → `"0"`), while Lua's global `tostring()` keeps Lua 5.4 formatting (whole-number floats with `.0`), and table replies continue past `nil` holes.
 
 ## DB Cache Proxy & In-Process L1 Routing
 

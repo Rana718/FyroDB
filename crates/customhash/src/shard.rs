@@ -31,10 +31,9 @@ pub(crate) fn stored_hash(state: u64) -> u64 {
 
 pub(crate) const LOAD_NUM: usize = 2;
 pub(crate) const LOAD_DEN: usize = 3;
-// Tables grow as keys arrive. Starting at 1,024 slots was measured (2026-11-21,
-// 10 M-key insert phase): ~10% slower inserts from extra growth pauses and
-// ~150 MiB higher peak RSS from retired tables, so shards start at 8,192.
+// Start shards at 8,192 slots: 1,024 was measured ~10% slower inserts and ~150 MiB higher peak RSS.
 pub(crate) const INITIAL_SHARD_CAPACITY: usize = 8_192;
+pub(crate) const MAX_INITIAL_SHARD_CAPACITY: usize = 1 << 24;
 pub(crate) const GROWING: usize = 1usize << (usize::BITS - 1);
 
 /// Smallest power-of-two capacity holding `live + 1` entries below load factor.
@@ -127,20 +126,28 @@ pub(crate) unsafe fn drop_raw_entry<V>(ptr: *mut u8) {
 }
 
 #[inline(always)]
-pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entry<V> {
+pub(crate) fn alloc_entry_with<V>(
+   key: CompactKey,
+   state: u64,
+   make_value: impl FnOnce() -> V,
+) -> *mut Entry<V> {
    let layout = Layout::new::<Entry<V>>();
    let ptr = unsafe { rust_zmalloc::alloc_raw(layout) }.cast::<Entry<V>>();
    if ptr.is_null() {
       std::alloc::handle_alloc_error(layout);
    }
    unsafe {
-      ptr.write(Entry {
-         key,
-         state: AtomicU64::new(state),
-         value: UnsafeCell::new(std::mem::MaybeUninit::new(value)),
-      });
+      std::ptr::addr_of_mut!((*ptr).key).write(key);
+      std::ptr::addr_of_mut!((*ptr).state).write(AtomicU64::new(state));
+      std::ptr::addr_of_mut!((*ptr).value)
+         .cast::<V>()
+         .write(make_value());
    }
    ptr
+}
+
+pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entry<V> {
+   alloc_entry_with(key, state, || value)
 }
 
 impl<V> Entry<V> {
@@ -177,6 +184,26 @@ impl<V> Entry<V> {
             Err(observed) => current = observed,
          }
       }
+   }
+
+   /// Lock-free copy of the value, `None` if a writer ran since `state` (unlocked)
+   /// was loaded. What it points to may be freed: read only its own bytes.
+   #[inline(always)]
+   pub fn peek(&self, state: u64) -> Option<std::mem::ManuallyDrop<V>> {
+      const {
+         assert!(std::mem::align_of::<V>() >= 8 && std::mem::size_of::<V>().is_multiple_of(8));
+      }
+      let mut copy = std::mem::MaybeUninit::<V>::uninit();
+      let from = self.value.get().cast::<AtomicU64>();
+      let to = copy.as_mut_ptr().cast::<u64>();
+      for i in 0..std::mem::size_of::<V>() / 8 {
+         // SAFETY: both sides span `V`; word-sized loads may race with a writer.
+         unsafe { to.add(i).write((*from.add(i)).load(Ordering::Relaxed)) };
+      }
+      std::sync::atomic::fence(Ordering::Acquire);
+      // SAFETY: an unchanged state means the words form one committed value.
+      (self.state.load(Ordering::Relaxed) == state)
+         .then(|| std::mem::ManuallyDrop::new(unsafe { copy.assume_init() }))
    }
 
    #[cfg(test)]
@@ -411,6 +438,33 @@ impl<V> TaggedSlot<V> {
          .is_ok()
    }
 
+   #[cold]
+   pub(crate) unsafe fn probe_from_base_wrapped(
+      slots: *const TaggedSlot<V>,
+      mask: usize,
+      base_idx: usize,
+      hash: u64,
+      max_probes: usize,
+   ) -> *mut Entry<V> {
+      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
+      let limit = max_probes.min(mask + 1);
+      for j in 0..limit {
+         let word = unsafe {
+            (*slots.add((base_idx + j) & mask))
+               .0
+               .load(Ordering::Relaxed)
+         } as usize;
+         if (word >> TAG_SHIFT) as u16 == expected_hi {
+            std::sync::atomic::fence(Ordering::Acquire);
+            return (word & PTR_MASK) as *mut Entry<V>;
+         }
+         if word == 0 {
+            return ptr::null_mut();
+         }
+      }
+      ptr::null_mut()
+   }
+
    // Probing loads with Relaxed ordering; issues Acquire fence only upon discovering match.
    #[inline(always)]
    pub(crate) unsafe fn probe_from_base(
@@ -545,7 +599,7 @@ impl<V> Drop for SlotTable<V> {
       if self.slots.is_null() {
          return;
       }
-      let layout = Layout::array::<TaggedSlot<V>>(self.capacity + 16)
+      let layout = Layout::array::<TaggedSlot<V>>(self.capacity)
          .and_then(|layout| layout.align_to(64))
          .expect("slot array layout overflow");
       unsafe {
@@ -630,7 +684,7 @@ pub(crate) fn alloc_table<V>(table: SlotTable<V>) -> *mut SlotTable<V> {
 impl<V> SlotTable<V> {
    pub(crate) fn new(cap: usize) -> Self {
       let cap = cap.next_power_of_two().max(8);
-      let layout = Layout::array::<TaggedSlot<V>>(cap + 16)
+      let layout = Layout::array::<TaggedSlot<V>>(cap)
          .and_then(|layout| layout.align_to(64))
          .expect("slot array layout overflow");
       let (slots, paged) = unsafe { rust_zmalloc::alloc_pages_zeroed(layout) };
@@ -650,6 +704,18 @@ impl<V> SlotTable<V> {
    #[inline(always)]
    pub(crate) unsafe fn slot(&self, i: usize) -> &TaggedSlot<V> {
       unsafe { &*self.slots.add(i) }
+   }
+
+   /// Entries in the table that hold a value (tombstones excluded).
+   pub(crate) fn occupied(&self) -> usize {
+      self
+         .slots()
+         .iter()
+         .filter(|slot| {
+            let p = slot.load(Ordering::Acquire);
+            !p.is_null() && state_occupied(&unsafe { &*p }.state, Ordering::Acquire)
+         })
+         .count()
    }
 
    #[inline(always)]
@@ -699,11 +765,8 @@ impl<V> ShardFast<V> {
    }
 }
 
-/// Read-mostly fields come first; the three counters every insert writes
-/// (`insert_gate`, `len`, `live`) share one separate line. They are written by
-/// the same inserting thread in the same operation, so splitting them across
-/// lines bought no false-sharing protection and cost three line transfers per
-/// insert instead of one.
+/// Read-mostly fields first; the three write counters share one 128B line
+/// since they mutate together, avoiding extra line transfers per insert.
 #[repr(C, align(128))]
 pub(crate) struct Shard<V> {
    pub(crate) table: AtomicPtr<SlotTable<V>>,
@@ -713,6 +776,8 @@ pub(crate) struct Shard<V> {
    pub(crate) fast: AtomicPtr<ShardFast<V>>,
    pub(crate) snap: std::sync::Arc<crate::snap::SnapCtl<V>>,
    pub(crate) initial_capacity: usize,
+   /// The first table grows to at least this many slots; 0 for no minimum.
+   pub(crate) first_growth: usize,
    pub(crate) grow_lock: parking_lot::Mutex<()>,
    pub(crate) counters: CachePadded<ShardCounters>,
 }
@@ -744,7 +809,11 @@ impl Drop for InsertGuard<'_> {
 }
 
 impl<V: Clone + Send + Sync + 'static> Shard<V> {
-   pub(crate) fn new(cap: usize, snap: std::sync::Arc<crate::snap::SnapCtl<V>>) -> Self {
+   pub(crate) fn new(
+      cap: usize,
+      first_growth: usize,
+      snap: std::sync::Arc<crate::snap::SnapCtl<V>>,
+   ) -> Self {
       let t = SlotTable::new(cap);
       let slots = t.slots;
       let mask = t.mask;
@@ -758,6 +827,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          fast: AtomicPtr::new(ptr::null_mut()),
          snap,
          initial_capacity: cap,
+         first_growth,
          grow_lock: parking_lot::Mutex::new(()),
          counters: CachePadded::new(ShardCounters::default()),
       }
@@ -1203,6 +1273,8 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     // Optimistic readers must see the lock before any new byte.
+                     std::sync::atomic::fence(Ordering::Release);
                      self.snap.before_write(entry);
                      unsafe { (*entry.value.get()).assume_init_drop() };
                      unsafe { (*entry.value.get()).write(value) };
@@ -1226,17 +1298,17 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       InsertFastResult::Fallback(value)
    }
 
-   /// Bytes-key variant of `insert_or_update_slot_fast`.
+   /// Bytes-key variant of `insert_or_update_slot_fast`, building `V` lazily.
    #[inline(always)]
-   pub(crate) fn insert_or_update_slot_fast_bytes(
+   pub(crate) fn insert_or_update_slot_fast_bytes_with<F: FnOnce() -> V>(
       &self,
       hash: u64,
       key: &[u8],
-      value: V,
+      make_value: F,
       _pin: &ebr::Guard,
-   ) -> InsertFastResult<V> {
+   ) -> Option<bool> {
       if self.insert_gate.load(Ordering::Relaxed) & GROWING != 0 {
-         return InsertFastResult::Fallback(value);
+         return None;
       }
       let table_ptr = self.table.load(Ordering::Acquire);
       let table = unsafe { &*table_ptr };
@@ -1250,12 +1322,12 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if self.table.load(Ordering::Acquire) != table_ptr
                || self.len.load(Ordering::Relaxed) >= table.threshold
             {
-               return InsertFastResult::Fallback(value);
+               return None;
             }
-            let entry = alloc_entry(
+            let entry = alloc_entry_with(
                CompactKey::from_bytes(key),
                self.snap.fresh_state() | hash_bits(hash),
-               value,
+               make_value,
             );
             if slot.claim(entry, hash) {
                let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1263,14 +1335,13 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                if new_len >= table.threshold {
                   self.grow();
                }
-               return InsertFastResult::Inserted;
+               return Some(true);
             }
-            let value = unsafe { (*(*entry).value.get()).assume_init_read() };
             unsafe {
                state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
                drop_raw_entry::<V>(entry.cast());
             }
-            return InsertFastResult::Fallback(value);
+            return None;
          }
          if (word >> TAG_SHIFT) as u16 == expected_hi || (word & TAG_FLAG) == 0 {
             std::sync::atomic::fence(Ordering::Acquire);
@@ -1307,11 +1378,13 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   Ordering::Relaxed,
                ) {
                   Ok(_) => {
+                     // Optimistic readers must see the lock before any new byte.
+                     std::sync::atomic::fence(Ordering::Release);
                      self.snap.before_write(entry);
                      unsafe { (*entry.value.get()).assume_init_drop() };
-                     unsafe { (*entry.value.get()).write(value) };
+                     unsafe { (*entry.value.get()).write(make_value()) };
                      unlock_write(&entry.state, locked, true);
-                     return InsertFastResult::Updated;
+                     return Some(false);
                   }
                   Err(observed) => {
                      current_state = observed;
@@ -1324,10 +1397,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   }
                }
             }
-            return InsertFastResult::Fallback(value);
+            return None;
          }
       }
-      InsertFastResult::Fallback(value)
+      None
    }
 
    /// Single-pass lookup-or-insert: returns existing entry or claims empty slot.
@@ -1838,12 +1911,26 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          let old_ptr = self.table.load(Ordering::Acquire);
          let old_table = unsafe { &*old_ptr };
          let old_cap = old_table.capacity();
-         let live = self.live.load(Ordering::Relaxed);
+         let mut live = self.live.load(Ordering::Relaxed);
+         if live < old_table.threshold {
+            // `live` lags inserts that claimed a slot but have not counted
+            // themselves yet; their thread may be waiting on this lock. Trusting
+            // it here rebuilt a full table at the same size over and over (one
+            // shard did 61,155 rebuilds and the heap reached 4 GiB). The gate is
+            // drained, so the occupied count is exact.
+            live = live.max(old_table.occupied());
+         }
          let mut new_cap = (old_cap * 2).max(capacity_for(live));
          if live < old_table.threshold {
             new_cap = old_cap;
-         } else if old_cap <= 32_768 {
-            new_cap = (old_cap * 4).next_power_of_two();
+         } else if old_cap <= INITIAL_SHARD_CAPACITY * 4 {
+            // Early growth skips a step, up to and including 32,768 slots. Doubling
+            // at 32,768 (2026-12-06, 10 M-key insert) was 31% slower and peaked
+            // 134 MiB higher from the extra rebuild and the retired table it keeps.
+            new_cap = old_cap * 4;
+         }
+         if new_cap > old_cap && old_cap == self.initial_capacity {
+            new_cap = new_cap.max(self.first_growth);
          }
          self.rebuild_to(old_ptr, new_cap);
       }
@@ -1986,6 +2073,24 @@ unsafe impl<V: Send> Send for Shard<V> {}
 #[cfg(test)]
 mod tests {
 
+   /// Inserts that have not reached the map's `live` counter must not stop a
+   /// full table from growing. At shard level nothing bumps `live`, so a grow
+   /// that trusted it rebuilt the full table at the same size forever.
+   #[test]
+   fn a_full_table_grows_even_when_live_lags() {
+      use super::{CompactKey, Shard};
+      let shard = Shard::<u32>::new(64, 0, std::sync::Arc::new(crate::snap::SnapCtl::new()));
+      let _pin = super::ebr::pin();
+      for i in 0..1_000u32 {
+         let key = format!("k{i}");
+         let hash = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+         assert!(shard.set_key(&key, hash, i, || CompactKey::from_str(&key)));
+      }
+      assert_eq!(shard.live.load(std::sync::atomic::Ordering::Relaxed), 0);
+      assert_eq!(shard.table().occupied(), 1_000);
+      assert!(shard.table().capacity() >= 1_024);
+   }
+
    #[test]
    fn packed_layout_publishes_the_slot_address_and_mask_together() {
       for capacity in [8, 16, 32, 1024, 32768] {
@@ -2019,7 +2124,7 @@ mod tests {
    /// cache line, and one hot key would serialize every writer on that shard.
    #[test]
    fn overwrites_leave_the_insert_gate_untouched() {
-      let shard = Shard::<u32>::new(64, std::sync::Arc::new(crate::snap::SnapCtl::new()));
+      let shard = Shard::<u32>::new(64, 0, std::sync::Arc::new(crate::snap::SnapCtl::new()));
       let hash = 0x1234_5678_9abc_def0;
       assert!(matches!(
          shard.probe_or_insert(hash, "hot", || 1),

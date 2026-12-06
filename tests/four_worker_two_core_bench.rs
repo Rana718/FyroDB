@@ -7,6 +7,7 @@ use fyro_db::pubsub::PubSub;
 use fyro_db::storage::store::Store;
 use fyro_db::worker::run_worker;
 
+// Throughput benchmark pinned to two cores; ignored because it is heavy.
 #[test]
 #[ignore]
 fn bench_4_workers_2_cores() {
@@ -17,7 +18,6 @@ fn bench_4_workers_2_cores() {
    let store = Arc::new(Store::with_config(32, 2_000_000));
    let pubsub = Arc::new(PubSub::new());
 
-   // Exactly 4 Workers!
    for idx in 0..4 {
       let store_w = Arc::clone(&store);
       let pubsub_w = Arc::clone(&pubsub);
@@ -31,7 +31,6 @@ fn bench_4_workers_2_cores() {
 
    std::thread::sleep(std::time::Duration::from_millis(500));
 
-   // Warm-up & Pre-populate 50,000 keys so all client keys exist in memory
    let mut warmup = TcpStream::connect(("127.0.0.1", port)).expect("connect warmup");
    warmup.set_nodelay(true).unwrap();
    let mut batch = Vec::with_capacity(1000 * 130);
@@ -71,7 +70,6 @@ fn bench_4_workers_2_cores() {
       let total_ops = 1_536_000;
       let req_per_client = total_ops / clients;
 
-      // 1. GET Benchmark
       let start_get = Instant::now();
       let mut handles_get = Vec::with_capacity(clients);
       for client_id in 0..clients {
@@ -102,7 +100,6 @@ fn bench_4_workers_2_cores() {
       let elapsed_get = start_get.elapsed();
       let qps_get = (total_ops as f64) / elapsed_get.as_secs_f64();
 
-      // 2. SET Benchmark
       let start_set = Instant::now();
       let mut handles_set = Vec::with_capacity(clients);
       for client_id in 0..clients {
@@ -136,7 +133,6 @@ fn bench_4_workers_2_cores() {
       let elapsed_set = start_set.elapsed();
       let qps_set = (total_ops as f64) / elapsed_set.as_secs_f64();
 
-      // 3. HGET Benchmark
       let start_hget = Instant::now();
       let mut handles_hget = Vec::with_capacity(clients);
       for client_id in 0..clients {
@@ -170,7 +166,6 @@ fn bench_4_workers_2_cores() {
       let elapsed_hget = start_hget.elapsed();
       let qps_hget = (total_ops as f64) / elapsed_hget.as_secs_f64();
 
-      // 4. HSET Benchmark
       let start_hset = Instant::now();
       let mut handles_hset = Vec::with_capacity(clients);
       for client_id in 0..clients {

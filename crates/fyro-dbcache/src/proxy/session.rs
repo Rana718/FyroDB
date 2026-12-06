@@ -49,9 +49,7 @@ impl Write for ClientSink<'_> {
    }
 }
 
-/// The client socket, preceded by any bytes an event loop already read from
-/// it before handing the connection to a blocking session (the mio worker
-/// reads the startup message itself, then offloads upstream sessions).
+/// Client socket plus already-read prefix bytes handed off from mio worker.
 pub(super) struct ClientStream {
    prefix: Vec<u8>,
    consumed: usize,
@@ -247,8 +245,6 @@ impl Session {
       }
    }
 
-   // ------------------------------------------------------------- startup
-
    fn startup(&mut self) -> io::Result<bool> {
       loop {
          let msg = match self.reader.read_frontend(true) {
@@ -435,8 +431,6 @@ impl Session {
       }
    }
 
-   // --------------------------------------------------------- simple query
-
    fn handle_query(&mut self, sql: &str) -> io::Result<()> {
       let trimmed = sql.trim();
       if trimmed.is_empty() {
@@ -606,8 +600,6 @@ impl Session {
       self.queue_ready();
       self.flush_out()
    }
-
-   // ----------------------------------------------------- extended protocol
 
    fn handle_parse(&mut self, name: String, sql: String, param_oids: Vec<u32>) -> io::Result<()> {
       if self.cycle_error {
@@ -1277,8 +1269,6 @@ impl Session {
       sent
    }
 
-   // --------------------------------------------------------------- sync
-
    fn handle_sync(&mut self) -> io::Result<()> {
       let forwarded = self.cycle_forwarded;
       self.cycle_error = false;
@@ -1363,8 +1353,6 @@ impl Session {
       Ok(())
    }
 
-   // -------------------------------------------------------------- COPY IN
-
    fn pump_copy_in(&mut self, stop: ReplyStop) -> io::Result<()> {
       loop {
          let tag = match self.reader.read_raw() {
@@ -1405,8 +1393,6 @@ impl Session {
       }
       Ok(())
    }
-
-   // ------------------------------------------------------------ helpers
 
    fn reclaim_upstream(&mut self) {
       let Some(upstream) = self.upstream.take() else {
@@ -1552,8 +1538,6 @@ impl Session {
       }
    }
 
-   // ------------------------------------------------------ session context
-
    fn effective_fingerprint(&self, base: u64) -> Option<u64> {
       if self.context_state != ContextState::Trusted {
          return None;
@@ -1582,9 +1566,7 @@ impl Session {
       )
    }
 
-   /// Context of a session in its startup state: a pooled connection
-   /// remembers it (DISCARD ALL restores that state exactly), saving the probe
-   /// round trip on every reuse; a new connection probes and remembers.
+   /// Probes startup context once; pooled connections restore it via `DISCARD ALL`.
    fn probe_startup_context(&mut self) -> bool {
       if let Some(hash) = self.upstream.as_ref().and_then(|u| u.baseline_context()) {
          self.context_hash = hash;
@@ -1657,8 +1639,6 @@ impl Session {
          }
       }
    }
-
-   // ------------------------------------------------------- upkeep (idle)
 
    fn maintain_idle(&mut self) {
       if self.cycle_forwarded

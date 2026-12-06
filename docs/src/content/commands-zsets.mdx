@@ -34,23 +34,26 @@ ZREVRANK leaderboard "alice"    # rank descending (0 = highest)
 
 ## ZINCRBY
 
+`ZINCRBY` rejects increments that would produce `NaN` with an error.
+
 ```bash
 ZINCRBY leaderboard 50 "alice"
 ```
 
-## ZRANGE / ZREVRANGE
+## ZRANGE / ZREVRANGE / ZRANGESTORE
 
 ```bash
 ZRANGE leaderboard 0 -1                    # all, ascending
 ZRANGE leaderboard 0 9 WITHSCORES
 ZREVRANGE leaderboard 0 9 WITHSCORES       # descending
+ZRANGESTORE dst leaderboard 0 9
 ```
 
 ## ZRANGEBYSCORE / ZREVRANGEBYSCORE
 
 ```bash
 ZRANGEBYSCORE leaderboard 100 200
-ZRANGEBYSCORE leaderboard -inf +inf WITHSCORES LIMIT 0 10
+ZRANGEBYSCORE leaderboard (100 200 WITHSCORES
 ZREVRANGEBYSCORE leaderboard 200 100
 ```
 
@@ -95,6 +98,13 @@ ZDIFF  2 key1 key2
 ZRANDMEMBER leaderboard 5 WITHSCORES
 ZSCAN leaderboard 0 MATCH "user:*" COUNT 100
 ```
+
+## Compatibility Notes
+
+- **`ZRANGE` options**: `ZRANGE` accepts only `WITHSCORES`. Unsupported options such as `REV`, `BYSCORE`, `BYLEX`, and `LIMIT` are rejected with `ERR syntax error` before checking the key type; use `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, and `ZRANGEBYLEX` instead.
+
+- **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, and `ZMPOP` are not supported.
+- **Members & scanning**: Members must be valid UTF-8 (`ERR invalid UTF-8 in request`), emptied sorted sets disappear automatically, and `ZSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 
 ## Use Cases
 

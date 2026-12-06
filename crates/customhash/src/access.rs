@@ -4,9 +4,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 type LocalWrite = (u64, usize);
-/// One stripe per worker (bound with `bind_thread_stripe`) plus room for
-/// auxiliary threads, which take stripes from the top so they do not share a
-/// line with low-numbered workers.
+/// One stripe per worker (`bind_thread_stripe`), plus top stripes for aux threads
+/// so they never share a cache line with low-numbered workers.
 const WRITE_STRIPES: usize = 16;
 static NEXT_AUX_STRIPE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -14,6 +13,8 @@ const UNBOUND: usize = usize::MAX;
 
 struct ReadState {
    count: AtomicUsize,
+   /// Writers held back by readers; opportunistic readers let them go first.
+   waiting: AtomicUsize,
    id: u64,
 }
 
@@ -39,9 +40,8 @@ fn stripe() -> usize {
    })
 }
 
-/// Bind the calling thread to a writer stripe (a worker passes its index).
-/// A thread that already wrote keeps its stripe: changing it while a write
-/// epoch is open would unbalance the stripe's started/finished counters.
+/// Binds calling thread to a stripe; no-op once it has already written so
+/// started/finished counters stay balanced across open write epochs.
 pub fn bind_thread_stripe(index: usize) {
    STRIPE.with(|cell| {
       if cell.get() == UNBOUND {
@@ -93,6 +93,7 @@ impl Access {
       Self {
          readers: CachePadded::new(ReadState {
             count: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             id,
          }),
          writers: Box::new(std::array::from_fn(|_| CachePadded::default())),
@@ -138,6 +139,11 @@ impl Access {
             && !OTHER_WRITES.with_borrow(|others| others.iter().any(|w| w.0 == self.readers.id)),
          "read epoch inside a write epoch"
       );
+      // Bounded, so a stream of blocking readers can't starve writers either.
+      let courtesy = crossbeam_utils::Backoff::new();
+      while self.readers.waiting.load(Ordering::Relaxed) != 0 && !courtesy.is_completed() {
+         courtesy.snooze();
+      }
       self.readers.count.fetch_add(1, Ordering::SeqCst);
       let backoff = crossbeam_utils::Backoff::new();
       for stripe in self.writers.iter() {
@@ -155,6 +161,9 @@ impl Access {
    #[inline]
    pub(crate) fn try_read(&self) -> Option<ReadEpochGuard<'_>> {
       if READING.get() != 0 {
+         return None;
+      }
+      if self.readers.waiting.load(Ordering::Relaxed) != 0 {
          return None;
       }
       // Dekker handshake against writer registration.
@@ -187,6 +196,7 @@ impl Access {
          })
       {
          let stripe = &self.writers[stripe()];
+         let mut announced = false;
          loop {
             if stripe.started.fetch_add(1, Ordering::SeqCst) >= u64::MAX / 2 {
                self.stamps_disabled.store(true, Ordering::SeqCst);
@@ -196,10 +206,17 @@ impl Access {
             }
             // Withdraw before waiting so an admitted snapshot can drain active writers.
             stripe.finished.fetch_add(1, Ordering::SeqCst);
+            if !announced {
+               announced = true;
+               self.readers.waiting.fetch_add(1, Ordering::Relaxed);
+            }
             let backoff = crossbeam_utils::Backoff::new();
             while self.readers.count.load(Ordering::Acquire) != 0 {
                backoff.snooze();
             }
+         }
+         if announced {
+            self.readers.waiting.fetch_sub(1, Ordering::Relaxed);
          }
          WRITING.set((self.readers.id, 1));
       }

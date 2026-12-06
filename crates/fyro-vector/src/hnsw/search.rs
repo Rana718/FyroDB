@@ -1,7 +1,6 @@
 use super::*;
 
-/// Number of exact scans currently in flight, controlling whether a scan
-/// fans out across threadpool threads or stays serial.
+/// In-flight exact scan count gating threadpool fan-out.
 static BRUTE_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Exact scans below this many vectors never fan out.
@@ -14,6 +13,7 @@ pub(crate) struct FlatReq {
    q: Vec<f32>,
    k: usize,
    ready: AtomicBool,
+   waiter: std::thread::Thread,
    result: std::cell::UnsafeCell<Option<Vec<(f32, usize)>>>,
 }
 unsafe impl Sync for FlatReq {}
@@ -47,27 +47,6 @@ impl HnswGraph {
          Quant::Int8 => ef.max(k * 2),
          Quant::RaBitQ => (k * 16).max(ef).max(k),
       }
-   }
-
-   /// Re-scores approximate candidates using exact vectors from `fetch(id)`.
-   pub fn rerank_fast<F>(
-      &self,
-      q: &[f32],
-      cands: Vec<(f32, usize)>,
-      k: usize,
-      mut fetch: F,
-   ) -> Vec<(f32, usize)>
-   where
-      F: FnMut(usize, &mut [f32]) -> bool,
-   {
-      let mut scratch = vec![0.0f32; q.len()];
-      self.rerank_by_fn(cands, k, |id| {
-         if fetch(id, &mut scratch) {
-            Some(crate::distance::distance(self.metric, q, &scratch))
-         } else {
-            None
-         }
-      })
    }
 
    #[inline]
@@ -111,12 +90,7 @@ impl HnswGraph {
       self.rerank_by_fn(cands, k, score)
    }
 
-   /// `rerank_by` that scores as few candidates as it can. Candidates are
-   /// visited in order of a lower bound on their exact distance, and scoring
-   /// stops once the next bound exceeds the k-th exact distance found: no
-   /// remaining candidate can enter the top-`k`. The result equals
-   /// `rerank_by` over every candidate (up to the order of equal distances).
-   /// Graphs without bounds (f32, RaBitQ) score every candidate.
+   /// Visits candidates by distance lower bound, stopping once the next bound exceeds `top[k-1]`.
    pub fn rerank_bounded(
       &self,
       q: &[f32],
@@ -186,20 +160,7 @@ impl HnswGraph {
          .collect()
    }
 
-   /// Filtered graph search: traverses unfiltered graph while collecting only
-   /// allowed candidates, widening `ef` for selective filters.
-   pub fn search_filtered(
-      &self,
-      q: &[f32],
-      k: usize,
-      ef: usize,
-      allow: &(dyn Fn(usize) -> bool + Sync),
-   ) -> Vec<(f32, usize)> {
-      self.search_with(q, k, ef.max(k).max(k * 8), Collect::Filtered(allow))
-   }
-
-   // ACORN-1 (Patel SIGMOD'24): non-members contribute their two-hop members so
-   // the beam walks the predicate subgraph — best for mid selectivity.
+   // ACORN-1 (Patel SIGMOD'24): non-members bridge two-hop to member neighbors.
    pub fn search_in_set(
       &self,
       q: &[f32],
@@ -224,7 +185,7 @@ impl HnswGraph {
             enc: &enc,
          };
          let mut out = Vec::with_capacity(ef);
-         with_scratch(|sc| self.acorn(&g, sc, query, k, ef.max(k), set, &mut out));
+         with_scratch(|sc| self.acorn(&g, sc, (query, k, ef.max(k), set), &mut out));
          if out.len() >= k.min(set.len()) {
             return out
                .into_iter()
@@ -235,21 +196,18 @@ impl HnswGraph {
       self.search_with(q, k, ef.max(k).max(k * 8), Collect::Set(set))
    }
 
-   isa_dispatch!(fn acorn => acorn_gen(g: &Inner, sc: &mut Scratch, q: Query, k: usize, ef: usize, set: &IdSet, out: &mut Vec<(f32, u32)>) -> ());
+   isa_dispatch!(fn acorn => acorn_gen(g: &Inner, sc: &mut Scratch, spec: (Query, usize, usize, &IdSet), out: &mut Vec<(f32, u32)>) -> ());
 
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn acorn_gen<K: Kernel>(
       &self,
       kern: K,
       g: &Inner,
       sc: &mut Scratch,
-      q: Query,
-      k: usize,
-      ef: usize,
-      set: &IdSet,
+      spec: (Query, usize, usize, &IdSet),
       out: &mut Vec<(f32, u32)>,
    ) {
+      let (q, k, ef, set) = spec;
       out.clear();
       let e = self.entry.load(Ordering::Acquire);
       if e == NO_ENTRY {
@@ -261,7 +219,7 @@ impl HnswGraph {
       }
       let mut cur_d = self.dist(kern, g, q, cur);
       for level in (1..=top).rev() {
-         (cur, cur_d) = self.greedy(kern, g, sc, q, cur, cur_d, level);
+         (cur, cur_d) = self.greedy(kern, g, sc, (q, cur, cur_d), level);
       }
       let collect = Collect::Set(set);
       let epoch = sc.begin(g.len);
@@ -388,27 +346,24 @@ impl HnswGraph {
          enc: &enc,
       };
       let mut out = Vec::with_capacity(ef);
-      with_scratch(|sc| self.knn(&g, sc, query, k, ef, collect, &mut out));
+      with_scratch(|sc| self.knn(&g, sc, (query, k, ef, collect), &mut out));
       out.into_iter()
          .map(|(d, id)| (self.report(d), id as usize))
          .collect()
    }
 
-   isa_dispatch!(fn knn => knn_gen(g: &Inner, sc: &mut Scratch, q: Query, k: usize, ef: usize, collect: Collect, out: &mut Vec<(f32, u32)>) -> ());
+   isa_dispatch!(fn knn => knn_gen(g: &Inner, sc: &mut Scratch, spec: (Query, usize, usize, Collect), out: &mut Vec<(f32, u32)>) -> ());
 
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn knn_gen<K: Kernel>(
       &self,
       kern: K,
       g: &Inner,
       sc: &mut Scratch,
-      q: Query,
-      k: usize,
-      ef: usize,
-      collect: Collect,
+      spec: (Query, usize, usize, Collect),
       out: &mut Vec<(f32, u32)>,
    ) {
+      let (q, k, ef, collect) = spec;
       out.clear();
       if g.len < 500 || k >= self.len() {
          let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k.min(g.len));
@@ -438,7 +393,7 @@ impl HnswGraph {
       }
       let mut cur_d = self.dist(kern, g, q, cur);
       for level in (1..=top).rev() {
-         (cur, cur_d) = self.greedy(kern, g, sc, q, cur, cur_d, level);
+         (cur, cur_d) = self.greedy(kern, g, sc, (q, cur, cur_d), level);
       }
       let mut eps_buf: [(f32, u32); 4] = [(0.0, 0); 4];
       let mut eps_len = 1;
@@ -454,7 +409,7 @@ impl HnswGraph {
             }
          }
       }
-      self.search_layer(kern, g, sc, q, &eps_buf[..eps_len], ef, 0, collect, out);
+      self.search_layer(kern, g, sc, (q, &eps_buf[..eps_len]), (ef, 0, collect), out);
       out.truncate(k);
    }
 
@@ -467,6 +422,7 @@ impl HnswGraph {
          q: q.to_vec(),
          k,
          ready: AtomicBool::new(false),
+         waiter: std::thread::current(),
          result: std::cell::UnsafeCell::new(None),
       });
       self.flat.queue.push(Arc::clone(&req));
@@ -505,6 +461,7 @@ impl HnswGraph {
                   *r.result.get() = Some(res);
                }
                r.ready.store(true, Ordering::Release);
+               r.waiter.unpark();
             }
             self.flat.scanning.store(false, Ordering::Release);
          } else {
@@ -516,7 +473,8 @@ impl HnswGraph {
                      return unsafe { (*req.result.get()).take().unwrap_or_default() };
                   }
                }
-               std::thread::yield_now();
+               // The scanner unparks whoever it answers; the timeout covers the rest.
+               std::thread::park_timeout(std::time::Duration::from_micros(50));
             }
          }
       }
@@ -535,7 +493,7 @@ impl HnswGraph {
                   norm: self.norm_of(&r.q),
                   enc: e,
                },
-               r.k,
+               r.k.min(g.len),
             )
          })
          .collect();
@@ -559,7 +517,7 @@ impl HnswGraph {
       pool.parallel(threads, |t| {
          let lo = (t * per).min(n);
          let hi = ((t + 1) * per).min(n);
-         *parts[t].lock() = self.scan_batch(g, &queries, &valid, lo, hi);
+         *parts[t].lock() = self.scan_batch(g, &queries, &valid, lo..hi);
       });
       let mut merged: Vec<Vec<(f32, u32)>> = vec![Vec::new(); reqs.len()];
       for p in parts {
@@ -580,9 +538,8 @@ impl HnswGraph {
          .collect()
    }
 
-   isa_dispatch!(fn scan_batch => scan_batch_gen(g: &Inner, queries: &[(Query, usize)], valid: &[bool], lo: usize, hi: usize) -> Vec<Vec<(f32, u32)>>);
+   isa_dispatch!(fn scan_batch => scan_batch_gen(g: &Inner, queries: &[(Query, usize)], valid: &[bool], range: Range<usize>) -> Vec<Vec<(f32, u32)>>);
 
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn scan_batch_gen<K: Kernel>(
       &self,
@@ -590,9 +547,9 @@ impl HnswGraph {
       g: &Inner,
       queries: &[(Query, usize)],
       valid: &[bool],
-      lo: usize,
-      hi: usize,
+      range: Range<usize>,
    ) -> Vec<Vec<(f32, u32)>> {
+      let (lo, hi) = (range.start, range.end);
       let mut heaps: Vec<BinaryHeap<(Dist, u32)>> = queries
          .iter()
          .map(|(_, k)| BinaryHeap::with_capacity(k + 1))
@@ -631,6 +588,12 @@ impl HnswGraph {
          .collect()
    }
 
+   /// Exact top-`k` over every live node, without batching across callers.
+   pub fn exact_search(&self, q: &[f32], k: usize) -> Vec<(f32, usize)> {
+      let g = self.inner.read();
+      self.exact(&g, q, k, None)
+   }
+
    /// Exact top-`k` over an explicit id subset (postings-resolved filter).
    pub fn brute_search_ids(&self, q: &[f32], k: usize, ids: &[usize]) -> Vec<(f32, usize)> {
       let g = self.inner.read();
@@ -640,6 +603,9 @@ impl HnswGraph {
    /// Shared exact scan over all slots (`ids = None`) or an id subset,
    /// splitting across the pool if idle and the range is sufficiently large.
    fn exact(&self, g: &Inner, q: &[f32], k: usize, ids: Option<&[usize]>) -> Vec<(f32, usize)> {
+      let n = ids.map_or(g.len, |s| s.len());
+      // A caller's k may be far larger than the set.
+      let k = k.min(n);
       let norm = self.norm_of(q);
       if k == 0 || norm == 0.0 || g.dims != q.len() {
          return Vec::new();
@@ -650,7 +616,6 @@ impl HnswGraph {
          norm,
          enc: &enc,
       };
-      let n = ids.map_or(g.len, |s| s.len());
       let pool = pool::global();
       let prev = BRUTE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
       let threads = if prev == 0 && n >= PARALLEL_SCAN_MIN {
@@ -662,12 +627,12 @@ impl HnswGraph {
          .sketch_queries(g, &[(query, k)], &[true], n)
          .map(|mut s| s.pop().flatten())
       {
-         let out = self.exact_sketched(g, query, &sq, k, n, ids, threads);
+         let out = self.exact_sketched(g, query, &sq, k, ids, threads);
          BRUTE_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
          return out;
       }
       let mut out: Vec<(f32, u32)> = if threads <= 1 {
-         self.scan(g, query, k, 0, n, ids)
+         self.scan(g, query, k, 0..n, ids)
       } else {
          let per = n.div_ceil(threads);
          let parts: Vec<Mutex<Vec<(f32, u32)>>> =
@@ -675,7 +640,7 @@ impl HnswGraph {
          pool.parallel(threads, |t| {
             let lo = (t * per).min(n);
             let hi = ((t + 1) * per).min(n);
-            *parts[t].lock() = self.scan(g, query, k, lo, hi, ids);
+            *parts[t].lock() = self.scan(g, query, k, lo..hi, ids);
          });
          parts.into_iter().flat_map(|p| p.into_inner()).collect()
       };
@@ -687,9 +652,8 @@ impl HnswGraph {
          .collect()
    }
 
-   isa_dispatch!(fn scan => scan_gen(g: &Inner, q: Query, k: usize, lo: usize, hi: usize, ids: Option<&[usize]>) -> Vec<(f32, u32)>);
+   isa_dispatch!(fn scan => scan_gen(g: &Inner, q: Query, k: usize, range: Range<usize>, ids: Option<&[usize]>) -> Vec<(f32, u32)>);
 
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn scan_gen<K: Kernel>(
       &self,
@@ -697,10 +661,10 @@ impl HnswGraph {
       g: &Inner,
       q: Query,
       k: usize,
-      lo: usize,
-      hi: usize,
+      range: Range<usize>,
       ids: Option<&[usize]>,
    ) -> Vec<(f32, u32)> {
+      let (lo, hi) = (range.start, range.end);
       // Max-heap capped at k: the top is the current worst.
       let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k + 1);
       let push = |heap: &mut BinaryHeap<(Dist, u32)>, id: u32| {
@@ -744,9 +708,7 @@ impl HnswGraph {
          .collect()
    }
 
-   /// Sketch encodings for a batch of queries, when the graph keeps a sketch
-   /// and every valid query selects few enough rows for pruning to pay
-   /// (`k` at most an eighth of the scan). `None` takes the plain scan.
+   /// Returns sketch queries when valid queries keep `k * 8 <= n`; `None` skips pruning.
    fn sketch_queries(
       &self,
       g: &Inner,
@@ -772,21 +734,19 @@ impl HnswGraph {
          .collect()
    }
 
-   /// Exact top-`k` by pruned scan: bound every row from its sketch, then
-   /// score the survivors exactly. Same results as `scan`.
-   #[allow(clippy::too_many_arguments)]
+   /// Exact top-`k` via pruned scan over sketch bounds then exact refine.
    fn exact_sketched(
       &self,
       g: &Inner,
       query: Query,
       sq: &sketch::SketchQuery,
       k: usize,
-      n: usize,
       ids: Option<&[usize]>,
       threads: usize,
    ) -> Vec<(f32, usize)> {
+      let n = ids.map_or(g.len, <[usize]>::len);
       let parts: Vec<sketch::Partial> = if threads <= 1 {
-         vec![self.prune(g, sq, k, 0, n, ids)]
+         vec![self.prune(g, sq, k, 0..n, ids)]
       } else {
          let per = n.div_ceil(threads);
          let parts: Vec<Mutex<sketch::Partial>> = (0..threads)
@@ -795,7 +755,7 @@ impl HnswGraph {
          pool::global().parallel(threads, |t| {
             let lo = (t * per).min(n);
             let hi = ((t + 1) * per).min(n);
-            *parts[t].lock() = self.prune(g, sq, k, lo, hi, ids);
+            *parts[t].lock() = self.prune(g, sq, k, lo..hi, ids);
          });
          parts.into_iter().map(|p| p.into_inner()).collect()
       };
@@ -886,9 +846,8 @@ impl HnswGraph {
          .collect()
    }
 
-   isa_dispatch!(fn prune => prune_gen(g: &Inner, sq: &sketch::SketchQuery, k: usize, lo: usize, hi: usize, ids: Option<&[usize]>) -> sketch::Partial);
+   isa_dispatch!(fn prune => prune_gen(g: &Inner, sq: &sketch::SketchQuery, k: usize, range: Range<usize>, ids: Option<&[usize]>) -> sketch::Partial);
 
-   #[allow(clippy::too_many_arguments)]
    #[inline(always)]
    fn prune_gen<K: Kernel>(
       &self,
@@ -896,10 +855,10 @@ impl HnswGraph {
       g: &Inner,
       sq: &sketch::SketchQuery,
       k: usize,
-      lo: usize,
-      hi: usize,
+      range: Range<usize>,
       ids: Option<&[usize]>,
    ) -> sketch::Partial {
+      let (lo, hi) = (range.start, range.end);
       let mut pruner = sketch::Pruner::new(k);
       let mut offer = |id: u32| {
          if g.flag(id) & F_DELETED == 0 {

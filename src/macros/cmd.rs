@@ -24,8 +24,21 @@ macro_rules! parse_int {
 macro_rules! parse_float {
    ($out:expr, $s:expr) => {
       match $s.parse::<f64>() {
-         Ok(n) => n,
-         Err(_) => {
+         Ok(n) if n.is_finite() => n,
+         _ => {
+            $crate::utils::resp::write_err($out, "value is not a float");
+            return;
+         }
+      }
+   };
+}
+
+#[macro_export]
+macro_rules! parse_score {
+   ($out:expr, $s:expr) => {
+      match $s.parse::<f64>() {
+         Ok(n) if !n.is_nan() => n,
+         _ => {
             $crate::utils::resp::write_err($out, "value is not a float");
             return;
          }
@@ -52,7 +65,7 @@ macro_rules! store_ok {
       match $expr {
          Ok(v) => v,
          Err(e) => {
-            $crate::utils::resp::write_err($out, e);
+            $crate::utils::resp::write_store_err($out, e);
             return;
          }
       }

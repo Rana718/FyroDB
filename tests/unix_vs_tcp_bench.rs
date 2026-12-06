@@ -63,7 +63,6 @@ fn bench_ping_pong<S: SocketIO>(mut stream: S, iterations: usize) -> LatencyStat
    let mut reply_buf = [0u8; 7]; // +PONG\r\n
    let mut latencies: Vec<f64> = Vec::with_capacity(iterations);
 
-   // Warmup
    for _ in 0..500 {
       stream.write_all(ping_cmd).unwrap();
       stream.read_exact(&mut reply_buf).unwrap();
@@ -156,6 +155,7 @@ fn bench_pipeline<S: SocketIO>(
    (total_ops as f64) / elapsed.as_secs_f64()
 }
 
+// Throughput and latency benchmark comparing TCP and Unix sockets; heavy.
 #[test]
 #[cfg(feature = "unix-sockets")]
 fn test_benchmark_tcp_vs_unix() {
@@ -170,7 +170,6 @@ fn test_benchmark_tcp_vs_unix() {
    let store = Arc::new(Store::with_config(4, usize::MAX));
    let pubsub = Arc::new(PubSub::new());
 
-   // Start TCP worker
    let s_tcp = Arc::clone(&store);
    let p_tcp = Arc::clone(&pubsub);
    std::thread::Builder::new()
@@ -180,7 +179,6 @@ fn test_benchmark_tcp_vs_unix() {
       })
       .unwrap();
 
-   // Start Unix worker
    let s_unix = Arc::clone(&store);
    let p_unix = Arc::clone(&pubsub);
    let b_unix = format!("unix:{}", sock_path);
@@ -191,7 +189,6 @@ fn test_benchmark_tcp_vs_unix() {
       })
       .unwrap();
 
-   // Connect
    let tcp_client = wait_tcp(tcp_port);
    let unix_client = wait_unix(&sock_path);
 
@@ -199,7 +196,6 @@ fn test_benchmark_tcp_vs_unix() {
    println!("                  FYRODB: TCP vs UNIX DOMAIN SOCKET BENCHMARK                   ");
    println!("================================================================================");
 
-   // 1. Latency (Ping-Pong, batch = 1)
    let ping_iters = 30_000;
    println!("\n[1] PING-PONG LATENCY (Batch = 1, {ping_iters} round-trips)");
    println!("--------------------------------------------------------------------------------");
@@ -227,7 +223,6 @@ fn test_benchmark_tcp_vs_unix() {
       qps_speedup, lat_reduction
    );
 
-   // 2. Pipelined SET
    let pipeline_ops = 100_000;
    println!("\n[2] PIPELINED SET THROUGHPUT ({pipeline_ops} ops)");
    println!("--------------------------------------------------------------------------------");
@@ -243,7 +238,6 @@ fn test_benchmark_tcp_vs_unix() {
       );
    }
 
-   // 3. Pipelined GET
    println!("\n[3] PIPELINED GET THROUGHPUT ({pipeline_ops} ops)");
    println!("--------------------------------------------------------------------------------");
    for batch in [8, 16, 64] {

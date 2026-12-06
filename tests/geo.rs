@@ -208,3 +208,86 @@ fn geoadd_wrong_type() {
    let items = vec![(1.0, 1.0, "a")];
    assert_eq!(s.geoadd("k", &items, false, false, false), Err("WRONGTYPE"));
 }
+
+// GEOSEARCH against a plain scan
+
+#[test]
+fn geosearch_agrees_with_a_full_scan_everywhere() {
+   use fyro_db::storage::geo::*;
+   let s = store();
+   let mut seed = 99u64;
+   let mut next = |lo: f64, hi: f64| {
+      seed = seed
+         .wrapping_mul(6364136223846793005)
+         .wrapping_add(1442695040888963407);
+      lo + (seed >> 33) as f64 / (1u64 << 31) as f64 * (hi - lo)
+   };
+   let names: Vec<String> = (0..3000).map(|i| format!("p{i}")).collect();
+   let points: Vec<(f64, f64, &str)> = names
+      .iter()
+      .enumerate()
+      .map(|(i, n)| match i % 4 {
+         0 => (next(179.0, 180.0), next(-85.0, 85.0), n.as_str()),
+         1 => (next(-180.0, -179.0), next(-85.0, 85.0), n.as_str()),
+         2 => (next(-180.0, 180.0), next(80.0, 85.0), n.as_str()),
+         _ => (next(-180.0, 180.0), next(-85.0, 85.0), n.as_str()),
+      })
+      .collect();
+   s.geoadd("geo", &points, false, false, false).unwrap();
+   let names: Vec<&str> = names.iter().map(String::as_str).collect();
+   let stored: Vec<(f64, f64)> = s
+      .geopos("geo", &names)
+      .unwrap()
+      .into_iter()
+      .map(Option::unwrap)
+      .collect();
+   let radians = |d: f64| d.to_radians();
+   let meters = |a: (f64, f64), b: (f64, f64)| {
+      let u = ((radians(b.1) - radians(a.1)) / 2.0).sin();
+      let v = ((radians(b.0) - radians(a.0)) / 2.0).sin();
+      2.0 * 6372797.560856
+         * (u * u + radians(a.1).cos() * radians(b.1).cos() * v * v)
+            .sqrt()
+            .asin()
+   };
+   for round in 0..400 {
+      let center = match round % 4 {
+         0 => (next(179.5, 180.0), next(-85.0, 85.0)),
+         1 => (next(-180.0, 180.0), next(83.0, 85.0)),
+         2 => (next(-180.0, -179.5), next(-85.0, 85.0)),
+         _ => (next(-180.0, 180.0), next(-85.0, 85.0)),
+      };
+      let radius = 10f64.powf(next(3.0, 7.2));
+      let query = GeoSearchQuery {
+         center: GeoCenter::LonLat(center.0, center.1),
+         shape: GeoShape::Radius(radius, GeoUnit::M),
+         asc: true,
+         count: 0,
+      };
+      let mut got: Vec<String> = s
+         .geosearch("geo", query)
+         .unwrap()
+         .into_iter()
+         .map(|r| r.member)
+         .collect();
+      got.sort();
+      let near = |r: f64| {
+         let hits = names
+            .iter()
+            .zip(&stored)
+            .filter(move |(_, p)| meters(center, **p) <= r);
+         let mut hits: Vec<String> = hits.map(|(n, _)| n.to_string()).collect();
+         hits.sort();
+         hits
+      };
+      // Rounding may move points within a millimetre of the edge.
+      for must in near(radius - 0.001) {
+         assert!(
+            got.binary_search(&must).is_ok(),
+            "{must} missing, center {center:?} radius {radius}"
+         );
+      }
+      let may = near(radius + 0.001);
+      assert!(got.iter().all(|g| may.binary_search(g).is_ok()));
+   }
+}

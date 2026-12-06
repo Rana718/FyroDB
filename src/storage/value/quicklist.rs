@@ -1,4 +1,3 @@
-use super::small_str::SmallStr;
 use std::collections::VecDeque;
 
 const CHUNK_ENTRIES: usize = 128;
@@ -302,14 +301,6 @@ impl QuickList {
          }
       }
       Some(r)
-   }
-
-   pub fn pop_front_small(&mut self) -> Option<SmallStr> {
-      self.pop_front_with(SmallStr::new)
-   }
-
-   pub fn pop_back_small(&mut self) -> Option<SmallStr> {
-      self.pop_back_with(SmallStr::new)
    }
 
    pub fn pop_front(&mut self) -> Option<String> {

@@ -165,18 +165,16 @@ impl ChannelSnapshot {
    }
 }
 
-const CHANNEL_SHARDS: usize = 64;
+// Each subscribe copies one shard's channel list, so more shards mean smaller copies.
+const CHANNEL_SHARDS: usize = 1024;
 struct ChannelShard {
    snapshot: ArcSwap<ChannelSnapshot>,
    mu: parking_lot::Mutex<()>,
 }
 impl ChannelShard {
-   fn new() -> Self {
+   fn new(empty: &Arc<ChannelSnapshot>) -> Self {
       Self {
-         snapshot: ArcSwap::from_pointee(ChannelSnapshot {
-            generation: 0,
-            channels: Vec::new(),
-         }),
+         snapshot: ArcSwap::new(Arc::clone(empty)),
          mu: parking_lot::Mutex::new(()),
       }
    }
@@ -414,10 +412,16 @@ impl Default for PubSub {
 impl PubSub {
    pub fn new() -> Self {
       Self {
-         shards: (0..CHANNEL_SHARDS)
-            .map(|_| ChannelShard::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
+         shards: {
+            let empty = Arc::new(ChannelSnapshot {
+               generation: 0,
+               channels: Vec::new(),
+            });
+            (0..CHANNEL_SHARDS)
+               .map(|_| ChannelShard::new(&empty))
+               .collect::<Vec<_>>()
+               .into_boxed_slice()
+         },
          pattern_mu: parking_lot::Mutex::new(()),
          patterns: arc_swap::ArcSwapOption::new(None),
          pattern_count: AtomicUsize::new(0),

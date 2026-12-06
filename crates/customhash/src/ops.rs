@@ -17,6 +17,18 @@ fn prefetch(ptr: *const u8) {
    }
 }
 
+/// Buckets a scan takes at once: one cache line of slots.
+const GROUP_BITS: u32 = 3;
+/// Position of a scan that has finished its shard.
+pub const SCAN_END: u64 = 1 << 32;
+
+/// Where a hash comes in a scan: by its group's number with the bits reversed, so that
+/// every table size cuts the order into whole groups.
+#[inline]
+fn scan_position(hash: u32) -> u32 {
+   (hash >> GROUP_BITS).reverse_bits() & !0x7 | hash & 0x7
+}
+
 /// Sequential walk of one shard with lookahead cacheline prefetching.
 #[inline(always)]
 fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl FnMut(&str, &V)) {
@@ -91,7 +103,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          }
          state_lock(&entry.state);
          if state_occupied(&entry.state, Ordering::Relaxed) {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             rebuild(unsafe { (*entry.value.get()).assume_init_mut() });
             write_end(&entry.state, true);
@@ -132,7 +144,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
                })
             {
                if state_occupied(&entry.state, Ordering::Relaxed) {
-                  self.snap.before_write(entry);
+                  self.snap_before_write(entry);
                   write_begin(&entry.state);
                   unsafe { (*entry.value.get()).assume_init_drop() };
                   write_end(&entry.state, false);
@@ -190,7 +202,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             continue;
          }
          if state_occupied(&entry.state, Ordering::Relaxed) {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
@@ -213,7 +225,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       max_slots: usize,
       expired: impl Fn(&V) -> Option<bool>,
    ) -> Option<(usize, usize, usize, usize)> {
-      let _write_epoch = self.write_epoch();
       let shard = self.shards.get(shard_idx)?;
       let _guard = ebr::pin();
       let t = shard.table();
@@ -221,6 +232,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let start = start_slot.min(capacity);
       let end = start.saturating_add(max_slots).min(capacity);
       let (mut removed, mut live) = (0usize, 0usize);
+      // Acquire write_epoch lazily only when an entry actually expires.
+      let mut write_epoch = None;
       for slot in &t.slots()[start..end] {
          let p = slot.load(Ordering::Acquire);
          if p.is_null() {
@@ -243,11 +256,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             }
             Some(true) => {}
          }
+         if write_epoch.is_none() {
+            write_epoch = Some(self.write_epoch());
+         }
          state_lock(&entry.state);
          let still = state_occupied(&entry.state, Ordering::Relaxed)
             && expired(unsafe { (*entry.value.get()).assume_init_ref() }) == Some(true);
          if still {
-            self.snap.before_write(entry);
+            self.snap_before_write(entry);
             write_begin(&entry.state);
             unsafe { (*entry.value.get()).assume_init_drop() };
             write_end(&entry.state, false);
@@ -402,11 +418,10 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn begin_snapshot(&self, sink: crate::SnapSink<V>) -> bool {
-      let ok = self.snap.begin(sink);
-      if ok {
-         self.snap_active.store(true, Ordering::Release);
-      }
-      ok
+      // Before `begin`, so no write slips between the two flags. A refused
+      // begin means a snapshot is running and the flag is already set.
+      self.snap_active.store(true, Ordering::SeqCst);
+      self.snap.begin(sink)
    }
 
    pub fn end_snapshot(&self) {
@@ -452,7 +467,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if slot >= t.capacity {
          return None;
       }
-      let _guard = ebr::pin();
       let p = t.slots()[slot].load(Ordering::Acquire);
       if p.is_null() {
          return None;
@@ -460,6 +474,82 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let entry = unsafe { &*p };
       let read = entry.read()?;
       Some((entry.key.as_str().to_owned(), read.clone()))
+   }
+
+   /// Visits entries from `position` on, at most one group and `limit` that `visit` counts.
+   /// Returns the next position and the slots the group has; `found` is scratch space.
+   pub fn scan_group(
+      &self,
+      shard: usize,
+      position: u64,
+      limit: usize,
+      found: &mut Vec<(u32, usize)>,
+      mut visit: impl FnMut(&str, &V) -> bool,
+   ) -> (u64, usize) {
+      let _guard = ebr::pin();
+      let t = self.shards[shard].table();
+      let group_slots = 1usize << GROUP_BITS;
+      let bits = (t.mask + 1)
+         .trailing_zeros()
+         .saturating_sub(GROUP_BITS)
+         .min(32 - GROUP_BITS);
+      let width = 32 - bits;
+      let nth = (position >> width) as u32;
+      let end = (u64::from(nth) + 1) << width;
+      let group = if bits == 0 {
+         0
+      } else {
+         nth.reverse_bits() >> width
+      };
+      let start = (group as usize) << GROUP_BITS;
+      let slots = t.slots();
+      let line = &slots[start..(start + group_slots).min(slots.len())];
+      for slot in line {
+         let entry = slot.load(Ordering::Relaxed);
+         if !entry.is_null() {
+            prefetch(entry.cast::<u8>());
+         }
+      }
+      // A slot never empties within a table, so past the group's own slots the first
+      // empty one ends every probe that started in it.
+      found.clear();
+      let mut looked = 0;
+      while looked < slots.len() {
+         let p = slots[(start + looked) & t.mask].load(Ordering::Acquire);
+         looked += 1;
+         if p.is_null() {
+            if looked > group_slots {
+               break;
+            }
+            continue;
+         }
+         let state = unsafe { &*p }.state.load(Ordering::Relaxed);
+         let hash = stored_hash(state) as u32;
+         let at = scan_position(hash);
+         let home = hash as usize & t.mask;
+         if home >> GROUP_BITS == group as usize
+            && state & STATE_OCCUPIED != 0
+            && u64::from(at) >= position
+         {
+            found.push((at, p as usize));
+         }
+      }
+      let all = found.len() <= limit;
+      if !all {
+         found.sort_unstable();
+      }
+      let mut counted = 0;
+      for (i, &(at, p)) in found.iter().enumerate() {
+         // Entries of one position go out together.
+         if !all && counted >= limit && found[i - 1].0 != at {
+            return (u64::from(at), line.len());
+         }
+         let entry = unsafe { &*(p as *const Entry<V>) };
+         if let Some(read) = entry.read() {
+            counted += usize::from(visit(entry.key.as_str(), &read));
+         }
+      }
+      (end, line.len())
    }
 
    pub fn peek_slot_with<R>(
@@ -474,7 +564,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if slot >= t.capacity {
          return None;
       }
-      let _guard = ebr::pin();
       let p = t.slots()[slot].load(Ordering::Acquire);
       if p.is_null() {
          return None;

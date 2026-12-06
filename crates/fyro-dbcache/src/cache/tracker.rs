@@ -1,6 +1,6 @@
 use foldhash::fast::FixedState;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -12,9 +12,16 @@ pub struct TableCounters {
 
 pub(super) struct TableTracker {
    tables: HashMap<String, HashSet<String, FixedState>, FixedState>,
-   markers: HashMap<String, Vec<String>, FixedState>,
+   markers: HashMap<String, Tracked, FixedState>,
    epochs: HashMap<String, u64, FixedState>,
-   pub(super) insert_order: VecDeque<String>,
+   /// Live keys by insertion sequence: one entry per live key, oldest first.
+   pub(super) insert_order: BTreeMap<u64, String>,
+   next_seq: u64,
+}
+
+struct Tracked {
+   seq: u64,
+   markers: Vec<String>,
 }
 
 impl Default for TableTracker {
@@ -23,30 +30,52 @@ impl Default for TableTracker {
          tables: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          markers: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          epochs: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
-         insert_order: VecDeque::new(),
+         insert_order: BTreeMap::new(),
+         next_seq: 0,
       }
    }
 }
 
 impl TableTracker {
    pub(super) fn register(&mut self, table: &str, key: String, marker: String) {
-      let is_new = !self.markers.contains_key(&key);
       self
          .tables
          .entry(table.to_string())
          .or_insert_with(|| HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())))
          .insert(key.clone());
-      let markers = self.markers.entry(key.clone()).or_default();
-      if !markers.contains(&marker) {
-         markers.push(marker);
+      if let Some(tracked) = self.markers.get_mut(&key) {
+         if !tracked.markers.contains(&marker) {
+            tracked.markers.push(marker);
+         }
+         return;
       }
-      if is_new {
-         self.insert_order.push_back(key);
-      }
+      let seq = self.next_seq;
+      self.next_seq += 1;
+      self.insert_order.insert(seq, key.clone());
+      self.markers.insert(
+         key,
+         Tracked {
+            seq,
+            markers: vec![marker],
+         },
+      );
+   }
+
+   /// The oldest live key, left in place for `detach_key`.
+   pub(super) fn oldest_key(&self) -> Option<String> {
+      self.insert_order.values().next().cloned()
+   }
+
+   fn forget(&mut self, key: &str) -> Vec<String> {
+      let Some(tracked) = self.markers.remove(key) else {
+         return Vec::new();
+      };
+      self.insert_order.remove(&tracked.seq);
+      tracked.markers
    }
 
    pub(super) fn remove_markers(&mut self, key: &str) -> Vec<String> {
-      let markers = self.markers.remove(key).unwrap_or_default();
+      let markers = self.forget(key);
       for marker in &markers {
          if let Some(table) = table_from_marker_any(marker)
             && let Some(set) = self.tables.get_mut(table)
@@ -88,11 +117,11 @@ impl TableTracker {
    }
 
    pub(super) fn matching_tables(&self, name: &str) -> Vec<String> {
-      let bare = normalize_table_name(name);
+      let bare = normalized_table_slice(name);
       self
          .tables
          .keys()
-         .filter(|tracked| normalize_table_name(tracked) == bare)
+         .filter(|tracked| normalized_table_slice(tracked).eq_ignore_ascii_case(bare))
          .cloned()
          .collect()
    }
@@ -123,7 +152,7 @@ impl TableTracker {
 
    // Removes a key from the marker map and from every table set it belongs to.
    pub(super) fn detach_key(&mut self, prefix: &str, key: &str) -> Vec<String> {
-      let markers = self.markers.remove(key).unwrap_or_default();
+      let markers = self.forget(key);
       for marker in &markers {
          if let Some(table) = table_from_marker(prefix, marker)
             && let Some(set) = self.tables.get_mut(table)
@@ -187,11 +216,83 @@ pub(super) fn table_from_marker_any(marker: &str) -> Option<&str> {
    idx_part.rsplit_once(':').map(|(table, _)| table)
 }
 
+fn normalized_table_slice(name: &str) -> &str {
+   name.rsplit('.').next().unwrap_or(name).trim_matches('"')
+}
+
 fn normalize_table_name(name: &str) -> String {
-   name
-      .rsplit('.')
-      .next()
-      .unwrap_or(name)
-      .trim_matches('"')
-      .to_ascii_lowercase()
+   normalized_table_slice(name).to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn insert_order_stays_bounded_across_fill_and_invalidate() {
+      let mut tracker = TableTracker::default();
+      for round in 0..50_000u64 {
+         let key = format!("db:t:{}", round % 8);
+         let marker = format!("db:idx:t:{:016x}", round % 8);
+         tracker.register("t", key.clone(), marker);
+         tracker.remove_markers(&key);
+      }
+      assert_eq!(tracker.key_count(), 0);
+      assert!(
+         tracker.insert_order.is_empty(),
+         "insert_order leaked {} stale keys",
+         tracker.insert_order.len()
+      );
+   }
+
+   #[test]
+   fn insert_order_compaction_keeps_live_keys_in_order() {
+      let mut tracker = TableTracker::default();
+      for i in 0..10_000u64 {
+         let key = format!("db:t:{i}");
+         tracker.register("t", key.clone(), format!("db:idx:t:{i:016x}"));
+         if i % 100 != 0 {
+            tracker.remove_markers(&key);
+         }
+      }
+      let live: Vec<&String> = tracker.insert_order.values().collect();
+      assert_eq!(live.len(), 100);
+      assert_eq!(live[0], "db:t:0");
+      assert_eq!(live[99], "db:t:9900");
+      assert_eq!(tracker.insert_order.len(), 100);
+   }
+
+   #[test]
+   fn refilled_key_has_one_entry_at_its_new_position() {
+      let mut tracker = TableTracker::default();
+      let register = |t: &mut TableTracker, k: &str| {
+         t.register("t", k.to_string(), "db:idx:t:0000000000000000".to_string())
+      };
+      register(&mut tracker, "A");
+      register(&mut tracker, "B");
+      tracker.remove_markers("A");
+      register(&mut tracker, "A");
+      assert_eq!(tracker.insert_order.len(), 2, "A is queued once");
+      assert_eq!(tracker.key_count(), 2);
+   }
+
+   #[test]
+   fn refilled_key_is_evicted_after_the_keys_filled_before_it() {
+      let mut tracker = TableTracker::default();
+      for k in ["A", "B", "C"] {
+         tracker.register("t", k.to_string(), "db:idx:t:0000000000000000".to_string());
+      }
+      tracker.remove_markers("A");
+      tracker.register(
+         "t",
+         "A".to_string(),
+         "db:idx:t:0000000000000000".to_string(),
+      );
+      let mut evicted = Vec::new();
+      while let Some(key) = tracker.oldest_key() {
+         tracker.detach_key("db:", &key);
+         evicted.push(key);
+      }
+      assert_eq!(evicted, ["B", "C", "A"]);
+   }
 }

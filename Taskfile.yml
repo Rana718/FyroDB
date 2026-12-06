@@ -87,6 +87,19 @@ tasks:
       cmds:
          - ./scripts/test.sh {{.CLI_ARGS}}
 
+   mutants:
+      desc: "Run mutation testing (safe single-job default, override with JOBS=N, e.g. task mutants -- -f src/storage/geo.rs -- --test geo)"
+      vars:
+         JOBS: '{{.JOBS | default 1}}'
+      cmds:
+         - mkdir -p temp/mutants
+         - TMPDIR="${PWD}/temp/mutants" cargo mutants -j {{.JOBS}} {{.CLI_ARGS}}
+
+   mutants-list:
+      desc: "List mutants without running them (e.g. task mutants-list -- -f src/storage/geo.rs)"
+      cmds:
+         - cargo mutants --list {{.CLI_ARGS}}
+
    # ── Measurement: latency, memory, ANN recall, micro-benchmarks ───────────
    test-e2e:
       desc: Run isolated Python end-to-end suites

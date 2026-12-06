@@ -22,12 +22,27 @@ pub use memory::*;
 use ttl::TtlCounters;
 pub use watch::WatchedKey;
 
-// Per-thread script snapshot: (epoch, normalized sha1, script). Re-entrant
-// callers (nested EVAL) fall back to the shared map.
+/// Store id, script epoch, normalized sha1 and text of the last script.
+type LastScript = Option<(u64, u64, String, Arc<str>)>;
+
+// Re-entrant callers (nested EVAL) fall back to the shared map.
 thread_local! {
-   static SCRIPT_TL: std::cell::RefCell<Option<(u64, String, Arc<str>)>> =
+   static SCRIPT_TL: std::cell::RefCell<LastScript> =
       const { std::cell::RefCell::new(None) };
 }
+
+/// Scripts cached by EVAL (not SCRIPT LOAD) before the least recently used are dropped.
+const MAX_EVAL_SCRIPTS: usize = 4096;
+
+/// A script source; `pinned` ones came from SCRIPT LOAD and are never evicted.
+pub(crate) struct CachedScript {
+   src: Arc<str>,
+   /// Shared with each worker's compiled-function cache so a hit can refresh it lock-free.
+   used: Arc<AtomicU64>,
+   pinned: std::sync::atomic::AtomicBool,
+}
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
    pub(crate) data: CustomMap<StoreValue>,
@@ -48,11 +63,22 @@ pub struct Store {
    replica_identity: ArcSwapOption<[u8; 16]>,
    cluster_meta_path: ArcSwapOption<String>,
    metrics: Box<ClusterMetrics>,
+   peer_manager: OnceLock<Arc<crate::cluster::PeerManager>>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
-   pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, Arc<str>>>,
+   pub(crate) store_id: u64,
+   pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
+   script_clock: AtomicU64,
+   /// Test hook run by SCRIPT LOAD between its read miss and its write-lock acquisition.
+   #[cfg(test)]
+   script_miss_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+   eval_scripts: AtomicUsize,
    pub(crate) script_epoch: std::sync::atomic::AtomicU64,
    isolation: isolation::Isolation,
    watches: Arc<watch::WatchRegistry>,
+   /// Hashes holding per-field deadlines, for active field expiry.
+   pub(crate) hash_field_ttl: crate::storage::hash_ttl::FieldExpiryIndex,
+   /// AI agent infrastructure: throttles, schemas, semantic cache handle.
+   pub(crate) ai: crate::ai::AiState,
 }
 
 impl Default for Store {
@@ -73,8 +99,18 @@ impl Store {
    /// `workers` sizes the per-worker write-fence counters, so it must be at
    /// least the number of workers that will call `begin_write`.
    pub fn with_config_workers(shards: usize, max_keys: usize, workers: usize) -> Self {
+      Self::with_shard_capacity(shards, max_keys, workers, None)
+   }
+
+   /// `shard_capacity`: slots of a shard's first table, `None` for the default.
+   pub fn with_shard_capacity(
+      shards: usize,
+      max_keys: usize,
+      workers: usize,
+      shard_capacity: Option<usize>,
+   ) -> Self {
       rust_zmalloc::configure_allocator();
-      let cluster = crate::cluster::ClusterConfig::from_env()
+      let (cluster, persisted) = crate::cluster::ClusterConfig::from_env_with_state()
          .unwrap_or_else(|error| panic!("invalid cluster configuration: {error}"));
       // An all-primary topology has no replication destination. Avoid
       // allocating and maintaining a mutation log that no peer can consume.
@@ -88,7 +124,24 @@ impl Store {
       let replication_log_capacity = cluster.replication_log_capacity;
       let initial_topology = cluster.topology.clone();
       let failure_quorum = cluster.failure_quorum;
-      let data = CustomMap::with_capacity(shards, max_keys);
+      let cluster_state = crate::cluster::ClusterState::with_topology(
+         failure_quorum,
+         std::time::Duration::from_secs(30),
+         initial_topology,
+      )
+      .with_meet_timeout(cluster.pending_meet_timeout)
+      .with_tombstone_limits(cluster.tombstone_window_limit, cluster.tombstone_window);
+      // The state was read with the topology in `from_env_with_state`, from the
+      // same bytes, so the file is not opened a second time here.
+      if let Some(loaded) = &persisted {
+         cluster_state.restore_persisted_state_with_pins(
+            &loaded.pending_meets,
+            &loaded.pending_pin_remaining_ms,
+            &loaded.forgotten_tombstones,
+         );
+         cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
+      }
+      let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.
       let watches = Arc::new(watch::WatchRegistry::new(data.observing_handle()));
@@ -113,45 +166,132 @@ impl Store {
          replica_meta_path: ArcSwapOption::const_empty(),
          replica_identity: ArcSwapOption::const_empty(),
          cluster_meta_path: ArcSwapOption::const_empty(),
-         cluster_state: crate::cluster::ClusterState::with_topology(
-            failure_quorum,
-            std::time::Duration::from_secs(30),
-            initial_topology,
-         ),
+         cluster_state,
          replica_installing: std::sync::atomic::AtomicBool::new(false),
          search,
          cluster_write_fence: WriteFence::new(workers),
          metrics: Box::new(ClusterMetrics::new()),
          blocking: Default::default(),
+         peer_manager: OnceLock::new(),
          dbcache_manager: OnceLock::new(),
+         store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
          script_cache: Default::default(),
+         script_clock: AtomicU64::new(0),
+         #[cfg(test)]
+         script_miss_hook: parking_lot::Mutex::new(None),
+         eval_scripts: AtomicUsize::new(0),
          script_epoch: std::sync::atomic::AtomicU64::new(0),
          isolation: isolation::Isolation::new(workers),
          watches,
+         hash_field_ttl: Default::default(),
+         ai: Default::default(),
       }
+   }
+
+   #[inline]
+   pub(crate) fn hash_field_index(&self) -> &crate::storage::hash_ttl::FieldExpiryIndex {
+      &self.hash_field_ttl
+   }
+
+   #[inline]
+   pub fn ai(&self) -> &crate::ai::AiState {
+      &self.ai
    }
 
    pub fn load_script(&self, script: &str) -> String {
       let sha1 = crate::scripting::compute_sha1_hex(script.as_bytes());
-      self.ensure_script_cached(&sha1, script);
+      self.cache_script(&sha1, script, true);
       sha1
    }
 
+   /// Caches a script compiled by EVAL; the least recently used are dropped past the cap.
    pub fn ensure_script_cached(&self, sha1: &str, script: &str) {
+      self.cache_script(sha1, script, false);
+   }
+
+   fn cache_script(&self, sha1: &str, script: &str, pin: bool) {
+      use std::sync::atomic::Ordering::Relaxed;
+      let stamp = self.script_clock.fetch_add(1, Relaxed);
       {
          let read = self.script_cache.read();
-         if read.contains_key(sha1) {
+         if let Some(entry) = read.get(sha1) {
+            entry.used.store(stamp, Relaxed);
+            if pin && !entry.pinned.swap(true, Relaxed) {
+               let _ = self
+                  .eval_scripts
+                  .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+            }
             return;
          }
       }
-      // Invalidate per-thread snapshots so the next lookup repopulates.
-      self
-         .script_epoch
-         .fetch_add(1, std::sync::atomic::Ordering::Release);
+      #[cfg(test)]
+      if pin {
+         let hook = self.script_miss_hook.lock().clone();
+         if let Some(hook) = hook {
+            hook();
+         }
+      }
+      let mut write = self.script_cache.write();
+      // An EVAL on another worker may have inserted this SHA after our read missed:
+      // reconcile the entry here so SCRIPT LOAD still pins it.
+      if let Some(entry) = write.get(sha1) {
+         entry.used.store(stamp, Relaxed);
+         if pin && !entry.pinned.swap(true, Relaxed) {
+            let _ = self
+               .eval_scripts
+               .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+         }
+         return;
+      }
+      write.insert(
+         Arc::from(sha1),
+         CachedScript {
+            src: Arc::from(script),
+            used: Arc::new(AtomicU64::new(stamp)),
+            pinned: std::sync::atomic::AtomicBool::new(pin),
+         },
+      );
+      if !pin && self.eval_scripts.fetch_add(1, Relaxed) + 1 > MAX_EVAL_SCRIPTS {
+         let mut loose: Vec<(u64, Arc<str>)> = write
+            .iter()
+            .filter(|(_, e)| !e.pinned.load(Relaxed))
+            .map(|(k, e)| (e.used.load(Relaxed), Arc::clone(k)))
+            .collect();
+         let keep = MAX_EVAL_SCRIPTS / 4 * 3;
+         if let Some(drop_n) = loose.len().checked_sub(keep).filter(|n| *n > 0) {
+            loose.select_nth_unstable(drop_n - 1);
+            for (_, key) in &loose[..drop_n] {
+               write.remove(key);
+            }
+            // Every worker keeps compiled copies and a source snapshot; a new epoch makes
+            // them drop those, so an evicted script is gone for all workers alike.
+            self
+               .script_epoch
+               .fetch_add(1, std::sync::atomic::Ordering::Release);
+         }
+         self.eval_scripts.store(loose.len().min(keep), Relaxed);
+      }
+   }
+
+   /// Recency handle of a cached script, kept by a worker beside its compiled copy.
+   pub fn script_recency(&self, sha1: &str) -> Option<Arc<AtomicU64>> {
+      let mut buf = [0u8; 40];
+      let norm = crate::scripting::normalize_sha1(sha1, &mut buf);
       self
          .script_cache
-         .write()
-         .insert(Arc::from(sha1), Arc::from(script));
+         .read()
+         .get(norm)
+         .map(|e| Arc::clone(&e.used))
+   }
+
+   /// Marks a script as just executed: one relaxed load of the clock and, only when the
+   /// stamp is stale, one store to the script's own counter. No lock, no clock bump.
+   pub fn touch_script(&self, used: &AtomicU64) {
+      use std::sync::atomic::Ordering::Relaxed;
+      let now = self.script_clock.load(Relaxed);
+      if used.load(Relaxed) != now {
+         used.store(now, Relaxed);
+      }
    }
 
    pub fn with_script<R>(&self, sha1: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -162,7 +302,8 @@ impl Store {
       let fast = SCRIPT_TL.try_with(|cell| {
          let mut slot = cell.try_borrow_mut().ok()?;
          let epoch = self.script_epoch.load(std::sync::atomic::Ordering::Acquire);
-         if let Some((cached_epoch, key, script)) = slot.as_ref()
+         if let Some((cached_store, cached_epoch, key, script)) = slot.as_ref()
+            && *cached_store == self.store_id
             && *cached_epoch == epoch
             && key.as_str() == norm
          {
@@ -171,9 +312,16 @@ impl Store {
          }
          let script = {
             let read = self.script_cache.read();
-            read.get(norm).map(Arc::clone)?
+            let entry = read.get(norm)?;
+            let stamp = self
+               .script_clock
+               .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            entry
+               .used
+               .store(stamp, std::sync::atomic::Ordering::Relaxed);
+            Arc::clone(&entry.src)
          };
-         *slot = Some((epoch, norm.to_owned(), Arc::clone(&script)));
+         *slot = Some((self.store_id, epoch, norm.to_owned(), Arc::clone(&script)));
          Some((f.take().unwrap())(script.as_ref()))
       });
       if let Ok(Some(result)) = fast {
@@ -182,7 +330,7 @@ impl Store {
       // Re-entrant (nested EVAL) or miss inside the snapshot path: the
       // shared map. `f` is only consumed when a script was actually found.
       let read = self.script_cache.read();
-      read.get(norm).map(|s| f.take().unwrap()(s.as_ref()))
+      read.get(norm).map(|e| f.take().unwrap()(e.src.as_ref()))
    }
 
    pub fn get_script(&self, sha1: &str) -> Option<String> {
@@ -195,7 +343,8 @@ impl Store {
       SCRIPT_TL.with(|cell| {
          let mut slot = cell.borrow_mut();
          let epoch = self.script_epoch.load(std::sync::atomic::Ordering::Acquire);
-         if let Some((cached_epoch, key, _)) = slot.as_ref()
+         if let Some((cached_store, cached_epoch, key, _)) = slot.as_ref()
+            && *cached_store == self.store_id
             && *cached_epoch == epoch
             && key.as_str() == norm
          {
@@ -203,8 +352,8 @@ impl Store {
          }
          let read = self.script_cache.read();
          let hit = read.contains_key(norm);
-         if hit && let Some(script) = read.get(norm).map(Arc::clone) {
-            *slot = Some((epoch, norm.to_owned(), script));
+         if hit && let Some(script) = read.get(norm).map(|e| Arc::clone(&e.src)) {
+            *slot = Some((self.store_id, epoch, norm.to_owned(), script));
          }
          hit
       })
@@ -212,6 +361,9 @@ impl Store {
 
    pub fn flush_scripts(&self) {
       self.script_cache.write().clear();
+      self
+         .eval_scripts
+         .store(0, std::sync::atomic::Ordering::Relaxed);
       self
          .script_epoch
          .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -340,10 +492,6 @@ impl Store {
          })
          .unwrap_or_default()
    }
-
-   pub fn map_shard_layout_matches(&self, capacities: &[usize]) -> bool {
-      self.data.shard_layout_matches(capacities)
-   }
 }
 
 #[cfg(test)]
@@ -352,6 +500,102 @@ mod tests {
    use crate::storage::value::StoreValue;
    use std::sync::atomic::Ordering;
    use std::time::{Duration, Instant};
+
+   #[test]
+   fn eval_script_sources_are_capped() {
+      let store = Store::with_config(2, usize::MAX);
+      for n in 0..20_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+      }
+      let held = store.script_cache.read().len();
+      assert!(held <= 4_097, "script cache holds {held} sources");
+   }
+
+   #[test]
+   fn eval_cache_evicts_least_recent_keeps_loaded_and_flush_clears() {
+      let store = Store::with_config(2, usize::MAX);
+      let loaded = store.load_script("return 'kept'");
+      let hot = "return 'hot'";
+      let hot_sha = crate::scripting::compute_sha1_hex(hot.as_bytes());
+      for n in 0..10_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+         store.ensure_script_cached(&hot_sha, hot);
+      }
+      assert!(
+         store.script_exists(&loaded),
+         "SCRIPT LOAD entry was evicted"
+      );
+      assert!(
+         store.script_exists(&hot_sha),
+         "recently used entry was evicted"
+      );
+      assert!(store.script_cache.read().len() <= 4_097);
+      assert!(store.get_script(&loaded).is_some());
+      store.flush_scripts();
+      assert_eq!(store.script_cache.read().len(), 0);
+      assert!(!store.script_exists(&loaded));
+   }
+
+   #[test]
+   fn script_run_through_the_compiled_cache_survives_eviction_of_colder_ones() {
+      use std::sync::Arc;
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      let hot = "return 'hot'";
+      let hot_sha = crate::scripting::compute_sha1_hex(hot.as_bytes());
+      let mut out = Vec::new();
+      // The first EVAL compiles and caches the source; every later run is a compiled hit
+      // that never reaches the source cache, yet must count as use.
+      crate::scripting::eval_script(hot, &[], &[], &store, &mut out);
+      for n in 0..10_000 {
+         let body = format!("return {n}");
+         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(body.as_bytes()), &body);
+         out.clear();
+         assert!(crate::scripting::eval_sha(
+            &hot_sha,
+            &[],
+            &[],
+            &store,
+            &mut out
+         ));
+         assert_eq!(out, b"$3\r\nhot\r\n");
+      }
+      assert!(store.script_exists(&hot_sha), "a hot script was evicted");
+      assert!(store.script_cache.read().len() <= 4_097);
+   }
+
+   #[test]
+   fn script_load_pins_even_when_eval_inserts_the_same_sha_first() {
+      use std::sync::Arc;
+      let store = Arc::new(Store::with_config(2, usize::MAX));
+      let body = "return 'race'";
+      let sha = crate::scripting::compute_sha1_hex(body.as_bytes());
+      // SCRIPT LOAD misses the read lookup and holds no lock; an EVAL then inserts the
+      // same SHA unpinned before LOAD takes the write lock. No other order reaches the bug.
+      let hook: Arc<dyn Fn() + Send + Sync> = {
+         let (store, sha) = (Arc::clone(&store), sha.clone());
+         Arc::new(move || store.ensure_script_cached(&sha, body))
+      };
+      *store.script_miss_hook.lock() = Some(hook);
+      assert_eq!(store.load_script(body), sha);
+      *store.script_miss_hook.lock() = None;
+      let pinned = store
+         .script_cache
+         .read()
+         .get(sha.as_str())
+         .map(|e| e.pinned.load(Ordering::Relaxed));
+      assert_eq!(pinned, Some(true), "SCRIPT LOAD left the script unpinned");
+      assert_eq!(store.eval_scripts.load(Ordering::Relaxed), 0);
+      for n in 0..10_000 {
+         let other = format!("return {n}");
+         store.ensure_script_cached(
+            &crate::scripting::compute_sha1_hex(other.as_bytes()),
+            &other,
+         );
+      }
+      assert!(store.script_exists(&sha), "the loaded script was evicted");
+   }
 
    #[test]
    fn embedded_get_pipeline_preserves_replies_with_and_without_a_read_epoch() {
@@ -638,9 +882,8 @@ mod tests {
       assert!(!store.has_ttl_keys());
    }
 
-   /// Writers log after releasing the entry lock, so two writers of one key
-   /// can reach the log in either order. The log must still end on each key's
-   /// live state, or a replica (and AOF replay) diverges.
+   /// Concurrent per-key writers log out of lock order; log must converge on
+   /// each key's live state.
    #[test]
    fn concurrent_same_key_writes_replicate_to_the_live_value() {
       use std::sync::Arc;

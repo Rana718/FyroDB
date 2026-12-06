@@ -48,14 +48,14 @@ impl<'a> Conn<'a> {
          {
             return false;
          }
-         // For large frames or pipelined bursts, continue draining non-blockingly.
+         if n < cap {
+            break;
+         }
+         // For large frames or full-buffer bursts, continue draining non-blockingly.
          if (self.parser.min_needed > 0 && self.parser.filled < self.parser.min_needed)
             || (n >= 8192 && self.parser.pending() < Self::MAX_READ_AHEAD)
          {
             continue;
-         }
-         if n < cap {
-            break;
          }
       }
 
@@ -70,7 +70,8 @@ impl<'a> Conn<'a> {
       if !self.process_buffered_inner::<true>() {
          return false;
       }
-      BATCH_SEND || self.do_write()
+      // Records owed to the AOF are settled once per loop pass, then replies go out.
+      BATCH_SEND || self.store.has_unsettled_records() || self.do_write()
    }
 
    /// Parse and execute commands in read buffer, pausing if parked and
@@ -87,9 +88,7 @@ impl<'a> Conn<'a> {
       let mut read_only = true;
       let mut dispatches = 0u32;
       loop {
-         // Re-take the shared guard every few dispatches: an exclusive command
-         // (EVAL/EXEC/WATCH) on another worker waits for this guard, and
-         // holding it for a whole read buffer made that wait unbounded.
+         // Re-take the shared guard every few dispatches so exclusive EVAL/EXEC/WATCH waits stay bounded.
          dispatches += 1;
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
             drop(batch_guard.take());
@@ -165,9 +164,8 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
-                  if id == CmdId::Hget && raw.len() == 3 {
-                     dispatch_hget_run(self, raw);
-                     prefetched = self.parser.pos;
+                  if id.read_run_arity() == raw.len() && !is_null_store() {
+                     dispatch_read_run(self, id, raw, &pin);
                      continue;
                   }
                   if id == CmdId::JsonGet && dispatch_json_get_run(self, raw, read_only) {
@@ -184,30 +182,23 @@ impl<'a> Conn<'a> {
                      && raw.len() <= 8
                   {
                      dispatch_repeated_read_run(self, raw);
-                     prefetched = self.parser.pos;
                      continue;
                   }
 
                   if id.is_queue() && is_coalescible_queue(raw, id) {
-                     match dispatch_queue_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_queue_run(self, raw);
+                     continue;
                   }
                   if id == CmdId::Publish && is_publish_run(raw) {
-                     match dispatch_publish_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_publish_run(self, raw);
+                     continue;
                   }
                   if id.is_write_run_candidate()
                      && is_write_run(raw)
                      && self.next_is_same_write(raw)
                   {
-                     match dispatch_write_run(self, raw) {
-                        QueueRunOutcome::Done => continue,
-                        QueueRunOutcome::ConnError => return false,
-                     }
+                     dispatch_write_run(self, raw);
+                     continue;
                   }
                }
                if self.store.cluster.enabled
@@ -226,7 +217,7 @@ impl<'a> Conn<'a> {
                      continue;
                   }
                }
-               dispatch_raw(self, raw);
+               dispatch_raw_id(self, raw, id);
             }
             ParseResult::Incomplete => break,
             ParseResult::Error => return false,
@@ -239,7 +230,7 @@ impl<'a> Conn<'a> {
    }
 
    fn retained_write_capacity(&self) -> usize {
-      if self.parser.rbuf.capacity() <= RETAINED_WRITE_BUFFER {
+      if self.parser.rbuf.capacity() <= 32 * 1024 {
          RETAINED_WRITE_BUFFER * 2
       } else {
          RETAINED_WRITE_BUFFER
@@ -264,6 +255,7 @@ impl<'a> Conn<'a> {
          return true;
       }
 
+      self.store.settle_records();
       loop {
          match self.stream.write(&self.parser.wbuf[self.write_offset..]) {
             Ok(0) => return false,
@@ -350,6 +342,13 @@ impl<'a> Conn<'a> {
          self.write_offset = 0;
       }
       true
+   }
+
+   /// False once the client has closed its side and has no reply coming.
+   pub fn in_use(&self) -> bool {
+      !self.peer_closed
+         || matches!(self.park, Some(park::Parked::Job))
+         || self.write_offset < self.parser.wbuf.len()
    }
 
    pub fn has_pending_write(&self) -> bool {
@@ -524,7 +523,6 @@ mod tests {
          0,
       );
 
-      // 1. Prepare pipeline: BLPOP key 0 + EVAL "return 1" 0
       let blpop = b"*3\r\n$5\r\nBLPOP\r\n$3\r\nkey\r\n$1\r\n0\r\n";
       let eval = b"*3\r\n$4\r\nEVAL\r\n$8\r\nreturn 1\r\n$1\r\n0\r\n";
 
@@ -536,30 +534,23 @@ mod tests {
       conn.parser.rbuf = wire;
       conn.authenticated = true;
 
-      // 2. Process: BLPOP should park
       let result = conn.process_buffered();
 
-      // Should be true (successful processing, even though it parked)
       assert!(result, "process_buffered failed");
 
-      // Verify it is parked
       assert!(conn.is_parked(), "Connection should be parked");
 
-      // 3. Verify that EVAL was not processed
-      // Parser position should NOT have advanced past the BLPOP command.
       assert!(
          conn.parser.pos < blpop.len() + eval.len(),
          "Parser pos advanced too far"
       );
 
-      // 4. Simulate wakeup and verify EVAL is processed
       store.lpush("key", &["value"]).unwrap();
       conn.on_completion(crate::pubsub::Completion::Retry {
          token: conn.token,
          uid: conn.uid,
       });
 
-      // Check if EVAL was processed.
       assert!(
          conn.parser.wbuf.windows(4).any(|w| w == b":1\r\n"),
          "EVAL result not found in wbuf: {:?}",

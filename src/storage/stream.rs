@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Fields = Vec<(String, String)>;
 pub type StreamEntry = (String, Fields);
 
+mod nack;
+pub use nack::NackMode;
+
 const NODE_MAX_ENTRIES: u32 = 100;
 const NODE_MAX_BYTES: usize = 4096;
 
@@ -412,6 +415,9 @@ pub struct ConsumerGroup {
    pub entries_read: Option<u64>,
    pub pel: BTreeMap<StreamId, PelEntry>,
    pub consumers: HashMap<SmallStr, ConsumerData>,
+   /// Entries released by `XNACK`, redelivered by the next `XREADGROUP >`
+   /// ahead of new entries; value is the delivery count so far.
+   pub nacked: BTreeMap<StreamId, u64>,
 }
 
 impl ConsumerGroup {
@@ -421,6 +427,7 @@ impl ConsumerGroup {
          entries_read: None,
          pel: BTreeMap::new(),
          consumers: HashMap::new(),
+         nacked: BTreeMap::new(),
       }
    }
 
@@ -449,7 +456,7 @@ impl ConsumerGroup {
             }
             p.delivery_time = now;
             if bump {
-               p.delivery_count += 1;
+               p.delivery_count = p.delivery_count.saturating_add(1);
             }
          }
          None => {
@@ -619,7 +626,7 @@ impl StreamData {
       last.get_mut().push(master, id, fields);
       self.len += 1;
       self.last_id = id;
-      self.entries_added += 1;
+      self.entries_added = self.entries_added.saturating_add(1);
    }
 
    #[inline]
@@ -677,6 +684,34 @@ impl StreamData {
             }
          }
       }
+   }
+
+   /// Writes matching entries as RESP elements (no outer header); returns how many.
+   fn write_entries(
+      &self,
+      start: StreamId,
+      end: StreamId,
+      count: usize,
+      reverse: bool,
+      out: &mut Vec<u8>,
+   ) -> usize {
+      let mut n = 0;
+      let write = |r: Raw<'_>| {
+         n += 1;
+         out.extend_from_slice(b"*2\r\n");
+         r.id.write_to_resp(out);
+         crate::utils::resp::write_array_header(out, r.nfields * 2);
+         for (field, value) in r.fields() {
+            crate::utils::resp::write_bulk(out, field);
+            crate::utils::resp::write_bulk(out, value);
+         }
+      };
+      if reverse {
+         self.scan_rev(start, end, count, write);
+      } else {
+         self.scan(start, end, count, write);
+      }
+      n
    }
 
    pub fn range(&self, start: StreamId, end: StreamId, count: usize) -> Vec<StreamEntry> {
@@ -766,12 +801,31 @@ impl StreamData {
       }
    }
 
-   fn pop_front_live(&mut self) -> Option<StreamId> {
-      let (&key, node) = self.nodes.first_key_value()?;
-      let r = node.iter(key).find(|r| !r.deleted)?;
-      let (id, flag) = (r.id, r.flag);
-      self.mark_deleted(key, flag);
-      Some(id)
+   /// Deletes up to `limit` entries from the front while `wanted` holds.
+   fn drop_front(&mut self, limit: usize, wanted: impl Fn(StreamId) -> bool) -> usize {
+      let mut removed = 0;
+      while removed < limit {
+         let Some((&key, node)) = self.nodes.first_key_value() else {
+            break;
+         };
+         let mut flags = Vec::new();
+         let mut stopped = false;
+         for r in node.iter(key).filter(|r| !r.deleted) {
+            if removed + flags.len() == limit || !wanted(r.id) {
+               stopped = true;
+               break;
+            }
+            flags.push(r.flag);
+         }
+         for &flag in &flags {
+            self.mark_deleted(key, flag);
+         }
+         removed += flags.len();
+         if stopped {
+            break;
+         }
+      }
+      removed
    }
 
    pub fn trim(&mut self, t: Trim) -> usize {
@@ -783,7 +837,6 @@ impl StreamData {
       let mut removed = 0;
       while let Some((&key, node)) = self.nodes.first_key_value() {
          let live = node.live as usize;
-         let node_last = node.iter(key).last().map(|r| r.id).unwrap_or(key);
          let whole = match t.by {
             TrimBy::MaxLen(max) => {
                if self.len <= max {
@@ -795,7 +848,7 @@ impl StreamData {
                if self.first_id().is_none_or(|f| f >= min) {
                   break;
                }
-               node_last < min
+               node.iter(key).last().map_or(key, |r| r.id) < min
             }
          };
          if !whole || removed + live > limit {
@@ -808,14 +861,11 @@ impl StreamData {
       if !t.approx {
          match t.by {
             TrimBy::MaxLen(max) => {
-               while self.len > max && self.pop_front_live().is_some() {
-                  removed += 1;
-               }
+               let excess = self.len.saturating_sub(max);
+               removed += self.drop_front(excess, |_| true);
             }
             TrimBy::MinId(min) => {
-               while self.first_id().is_some_and(|f| f < min) && self.pop_front_live().is_some() {
-                  removed += 1;
-               }
+               removed += self.drop_front(usize::MAX, |id| id < min);
             }
          }
       }
@@ -885,28 +935,44 @@ impl StreamData {
       noack: bool,
    ) -> Result<Claimed, &'static str> {
       let after = self.groups.get(group).ok_or(ERR_NOGROUP)?.last_delivered;
+      // Negatively-acknowledged entries go first, with zero idle lag.
+      let redelivered = self.take_nacked(group, count)?;
       let mut out: Claimed = Vec::new();
-      if let Some(start) = after.next() {
-         self.scan(start, StreamId::MAX, count, |r| {
+      let remaining = count.saturating_sub(redelivered.len());
+      if remaining > 0
+         && let Some(start) = after.next()
+      {
+         self.scan(start, StreamId::MAX, remaining, |r| {
             out.push((r.id, Some(r.owned())))
          });
       }
       let now = now_ms();
       let g = self.group_mut(group)?;
       let c = g.consumer(consumer, now);
-      if !out.is_empty() {
+      if !out.is_empty() || !redelivered.is_empty() {
          c.active_time = now;
       }
       if let Some(&(last, _)) = out.last() {
          g.last_delivered = last;
-         g.entries_read = Some(g.entries_read.unwrap_or(0) + out.len() as u64);
+         g.entries_read = Some(g.entries_read.unwrap_or(0).saturating_add(out.len() as u64));
       }
       if !noack {
+         for (id, _, prior) in &redelivered {
+            g.assign(*id, consumer, now, true);
+            if let Some(p) = g.pel.get_mut(id) {
+               p.delivery_count = prior.saturating_add(1);
+            }
+         }
          for (id, _) in &out {
             g.assign(*id, consumer, now, true);
          }
       }
-      Ok(out)
+      let mut all: Claimed = redelivered
+         .into_iter()
+         .map(|(id, fields, _)| (id, Some(fields)))
+         .collect();
+      all.extend(out);
+      Ok(all)
    }
 
    pub fn read_group_history(
@@ -931,7 +997,10 @@ impl StreamData {
       let Some(g) = self.groups.get_mut(group) else {
          return 0;
       };
-      ids.iter().filter(|id| g.drop_pending(**id)).count()
+      // An acknowledged entry is done even if it was waiting for redelivery.
+      ids.iter()
+         .filter(|id| g.drop_pending(**id) | g.nacked.remove(*id).is_some())
+         .count()
    }
 
    pub fn pending_summary(&self, group: &str) -> Result<PendingSummary, &'static str> {
@@ -1312,6 +1381,61 @@ impl Store {
       Ok(self
          .stream_read(key, |s| s.after(after, limit))?
          .unwrap_or_default())
+   }
+
+   /// Streams a range reply straight from the stored nodes.
+   pub fn xrange_to_buf(
+      &self,
+      key: &str,
+      start: &str,
+      end: &str,
+      count: usize,
+      reverse: bool,
+      out: &mut Vec<u8>,
+   ) -> Result<(), &'static str> {
+      let limit = if count == 0 { usize::MAX } else { count };
+      let bounds = parse_range_start(start)?.zip(parse_range_end(end)?);
+      let at = out.len();
+      let written = match bounds {
+         Some((a, b)) => self
+            .stream_read(key, |s| s.write_entries(a, b, limit, reverse, out))?
+            .unwrap_or(0),
+         None => 0,
+      };
+      crate::utils::resp::insert_array_header(out, at, written);
+      Ok(())
+   }
+
+   /// Writes one `[key, entries]` element of an XREAD reply, or nothing.
+   pub fn xread_to_buf(
+      &self,
+      key: &str,
+      after: Option<StreamId>,
+      count: usize,
+      out: &mut Vec<u8>,
+   ) -> Result<bool, &'static str> {
+      let limit = if count == 0 { usize::MAX } else { count };
+      let at = out.len();
+      out.extend_from_slice(b"*2\r\n");
+      crate::utils::resp::write_bulk(out, key);
+      let entries_at = out.len();
+      let written = self.stream_read(key, |s| match after {
+         // `+`: the last entry only.
+         None => s.write_entries(StreamId::MIN, StreamId::MAX, 1, true, out),
+         Some(id) => id.next().map_or(0, |start| {
+            s.write_entries(start, StreamId::MAX, limit, false, out)
+         }),
+      });
+      match written {
+         Ok(Some(n)) if n > 0 => {
+            crate::utils::resp::insert_array_header(out, entries_at, n);
+            Ok(true)
+         }
+         other => {
+            out.truncate(at);
+            other.map(|_| false)
+         }
+      }
    }
 
    pub fn xlast_id(&self, key: &str) -> Result<StreamId, &'static str> {

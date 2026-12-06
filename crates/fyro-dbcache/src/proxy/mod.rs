@@ -44,9 +44,8 @@ impl Drop for ConnectionPermit {
    }
 }
 
-/// Admits a client under `max` concurrent connections (0 = unlimited). Every
-/// upstream session runs on its own thread, so without a cap a connection
-/// flood meant unbounded threads.
+/// Admits a client under `max` concurrent connections (`0` = unlimited) to
+/// bound per-connection session threads.
 pub(crate) fn try_admit(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnectionPermit> {
    let previous = active.fetch_add(1, Ordering::AcqRel);
    if max != 0 && previous >= max {
@@ -56,12 +55,8 @@ pub(crate) fn try_admit(active: &Arc<AtomicUsize>, max: usize) -> Option<Connect
    Some(ConnectionPermit(Arc::clone(active)))
 }
 
-/// Answers an over-limit client with PostgreSQL's own "too many clients"
-/// error. Like PostgreSQL it first reads the startup packet (answering an SSL
-/// request with 'N'), since closing a socket with unread input resets it and
-/// the client would only see a broken connection. That wait happens on one
-/// small rejecter thread so neither accept loop ever blocks; if it falls
-/// behind during a flood, extra clients are just closed.
+/// Sends PG "too many clients" on a background rejecter after reading startup
+/// (avoiding RST on unread bytes), dropping overflow under floods.
 pub(crate) fn reject_too_many(client: TcpStream) {
    static REJECTER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<TcpStream>>> =
       std::sync::OnceLock::new();

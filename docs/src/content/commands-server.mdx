@@ -14,9 +14,11 @@ ECHO "test"
 
 ## INFO
 
+`INFO` ignores its section argument and always prints all available sections (including `aof_enabled`, `aof_fsync`, `aof_failed`, memory, and client metrics; `# Replication` and `# Keyspace` sections are not present):
+
 ```bash
 INFO
-# fyrodb_version:0.3.0
+# fyrodb_version:...
 # connected_clients:5
 # used_memory:12345678
 # total_keys:50000
@@ -52,16 +54,20 @@ TIME        # [seconds, microseconds] since epoch
 
 ## SELECT / AUTH / QUIT / RESET
 
+Only database `0` is supported (`SELECT 1` returns an error). `HELLO 3` replies with a RESP3 map; all other replies remain RESP2.
+
 ```bash
 SELECT 0
 AUTH password
 QUIT
 RESET
 HELLO 2
-HELLO 3     # upgrade to RESP3
+HELLO 3     # returns a RESP3 map; other replies stay RESP2
 ```
 
-## CLIENT
+## CLIENT (Stubs)
+
+> **Compatibility note:** `CLIENT` subcommands are accepted for client compatibility but several are stubs: `CLIENT ID` always returns `1`, `CLIENT SETNAME` returns `OK` without persisting (so `CLIENT GETNAME` returns `nil`), and `CLIENT TRACKING` returns `OK` without sending invalidations.
 
 ```bash
 CLIENT ID
@@ -73,23 +79,22 @@ CLIENT INFO
 
 ## COMMAND
 
+`COMMAND COUNT` returns the number of registered command names (`310`).
+
 ```bash
 COMMAND
 COMMAND COUNT
 COMMAND INFO get set
 ```
 
-## CONFIG
+## CONFIG / ACL / SLOWLOG (Stubs)
+
+> **Compatibility note:** These administrative commands are stubs: `CONFIG SET` returns `OK` without changing settings, `CONFIG GET` returns an empty result, `ACL SETUSER` returns `OK` while only one full-access user exists (`FYRODB_AUTH` is the only access control), and `SLOWLOG GET` returns empty.
 
 ```bash
 CONFIG GET *
 CONFIG SET parameter value
 CONFIG RESETSTAT
-```
-
-## ACL / SLOWLOG
-
-```bash
 ACL WHOAMI
 ACL LIST
 SLOWLOG LEN

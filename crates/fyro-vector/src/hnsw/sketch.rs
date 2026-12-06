@@ -1,33 +1,12 @@
-//! Int8 sketch of a FLAT graph's f32 vectors, for exact scans that read less
-//! memory.
-//!
-//! An exact scan over f32 vectors is bound by memory bandwidth: every query
-//! streams 4 bytes per dimension of every vector. The sketch keeps a second,
-//! int8 copy of each vector (a quarter of the bytes) together with the norm of
-//! its quantization residual. A scan scores the sketch and bounds the error of
-//! each estimate exactly:
-//!
-//!   q·v − q̂·v̂ = q·(v − v̂) + (q − q̂)·v̂,  so  |q·v − q̂·v̂| ≤ ‖q‖‖v − v̂‖ + ‖q − q̂‖‖v̂‖
-//!
-//! (Cauchy–Schwarz). A vector is dropped only when even its best case cannot
-//! reach the current top-k; the survivors are re-scored with their f32 vectors,
-//! so results equal a full f32 scan. This is the filter-and-refine scheme of
-//! the VA-file (Weber, Schek and Blott, VLDB 1998).
-//!
-//! Row layout, in u32 words: `[scale, norm, residual norm, code norm, codes…]`.
+//! Int8 VA-file sketch of FLAT f32 vectors for bounded filter-and-refine scans.
+//! Row layout (u32): `[scale, norm, residual norm, code norm, codes...]`.
 
 use super::*;
 
-/// Header words before the codes.
 const HEADER: usize = 4;
-
-/// Below this many dimensions an f32 row is a few cache lines and the sketch
-/// saves too little to pay for its refine step.
+/// Skip sketching below 64 dims where f32 rows span too few cache lines to pay for refine.
 pub(crate) const MIN_DIMS: usize = 64;
-
-/// Relative slack added to every bound. It covers f32 rounding in the exact
-/// kernels (blocked sums over at most a few thousand terms) and in the
-/// estimate itself, both orders of magnitude below this.
+/// Relative Cauchy-Schwarz slack covering f32 summation rounding.
 const SLACK: f32 = 1e-4;
 
 pub(crate) fn words(dims: usize) -> usize {

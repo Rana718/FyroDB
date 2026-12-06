@@ -74,6 +74,7 @@ pub enum ProtocolError {
    PayloadTooLarge { length: usize, maximum: usize },
    BadChecksum,
    InvalidHandshake,
+   SelfConnection,
 }
 
 impl std::fmt::Display for ProtocolError {
@@ -90,6 +91,7 @@ impl std::fmt::Display for ProtocolError {
          }
          Self::BadChecksum => f.write_str("cluster frame checksum mismatch"),
          Self::InvalidHandshake => f.write_str("invalid cluster peer handshake"),
+         Self::SelfConnection => f.write_str("cluster peer connected to self"),
       }
    }
 }
@@ -127,7 +129,6 @@ impl FrameCodec {
       Ok(())
    }
 
-   /// Encode a frame's 48-byte length/checksum prefix.
    fn encode_prefix(&self, frame: &Frame) -> Result<[u8; PREFIX_LEN], ProtocolError> {
       if frame.payload.len() > self.max_payload {
          return Err(ProtocolError::PayloadTooLarge {

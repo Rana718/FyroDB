@@ -5,6 +5,7 @@ use fyro_db::storage::store::Store;
 use mio::{Poll, Token, Waker};
 use std::sync::Arc;
 
+// Regression: EVAL LPUSH must wake a BLPOP parked on another connection.
 #[test]
 fn test_deadlock_eval_blpop() {
    let store = Arc::new(Store::with_config_workers(1, usize::MAX, 2));

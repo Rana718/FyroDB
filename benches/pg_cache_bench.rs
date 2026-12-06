@@ -108,7 +108,6 @@ fn main() {
    print_summary_table(&results);
 }
 
-// Microbenchmarks direct in-memory CustomMap lookup and JSON serialization.
 fn bench_in_memory_direct(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -148,9 +147,6 @@ fn bench_in_memory_direct(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Microbenchmarks the proxy hot path: pre-encoded wire response fetched from the
-// sharded cache. SQL analysis is done once per thread (simulating the parse cache
-// that the real session uses), so each iteration measures only the encoded lookup.
 fn bench_encoded_multithread(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -191,7 +187,6 @@ fn bench_encoded_multithread(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Microbenchmarks complex 3-table JOIN queries and AST parsing.
 fn bench_in_memory_complex_joins(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -224,8 +219,6 @@ fn bench_in_memory_complex_joins(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Benchmarks the extended query protocol (Parse once, then Bind/Execute/Sync)
-// served entirely from the wire cache, with pipelined batches of requests.
 fn bench_extended_protocol_tcp(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -329,8 +322,6 @@ fn bench_extended_protocol_tcp(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Benchmarks real PostgreSQL TCP wire protocol round-trip through proxy port.
-// Uses pipelined batches of PIPE requests per write syscall to maximize throughput.
 fn bench_tcp_wire_proxy(scale: Scale, results: &mut Vec<BenchResult>) {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
@@ -416,10 +407,6 @@ fn bench_tcp_wire_proxy(scale: Scale, results: &mut Vec<BenchResult>) {
    });
 }
 
-// Opens a connection, performs the PG startup handshake, and returns the raw
-// TcpStream plus a buffered reader over a cloned socket. Used by the pipelining
-// benchmarks so they can batch writes on the write socket while reading from
-// the buffered reader without per-message heap allocations.
 fn connect_startup_streams(port: u16) -> (TcpStream, BufReader<TcpStream>) {
    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to proxy");
    stream.set_nodelay(true).unwrap();

@@ -259,6 +259,13 @@ mod tests {
          mixed.contains("d:1") && !mixed.contains("d:3"),
          "mixed: {mixed}"
       );
+
+      // Text | tag union must return docs matching either branch.
+      let union = search("(@title:beta | @cat:{x})");
+      assert!(
+         union.contains("d:1") && union.contains("d:2") && !union.contains("d:3"),
+         "union: {union}"
+      );
    }
 
    // VECTOR_RANGE drops documents outside its filter clause — the parser

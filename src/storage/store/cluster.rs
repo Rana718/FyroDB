@@ -26,9 +26,78 @@ impl ClusterMetrics {
    }
 }
 
+thread_local! {
+   static DEFER_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+   static DEFERRED: std::cell::RefCell<foldhash::HashSet<Box<[u8]>>> =
+      std::cell::RefCell::new(Default::default());
+}
+
 impl Store {
+   /// Lets this thread log a bulky value once per reply batch instead of once
+   /// per write; it must call `settle_records` before any reply leaves.
+   pub fn defer_bulky_records(on: bool) {
+      DEFER_RECORDS.set(on);
+   }
+
+   #[inline(always)]
+   pub fn has_unsettled_records(&self) -> bool {
+      self.has_replication()
+         && (crate::storage::persistence::aof::has_uncommitted()
+            || DEFERRED.with_borrow(|keys| !keys.is_empty()))
+   }
+
+   /// Logs and commits everything this thread still owes the AOF and replicas.
+   #[inline]
+   pub fn settle_records(&self) {
+      if self.has_replication() {
+         let keys = DEFERRED.with_borrow_mut(std::mem::take);
+         for key in keys {
+            self.record_now(&key);
+         }
+         crate::storage::persistence::aof::commit_before_reply();
+      }
+   }
+
+   fn defer_record(&self, key: &[u8]) -> bool {
+      DEFERRED.with_borrow_mut(|keys| {
+         keys.contains(key)
+            || (self
+               .data
+               .get_ref_bytes(key)
+               .is_some_and(|v| v.value.is_bulky())
+               && keys.insert(key.into()))
+      })
+   }
+
    pub fn cluster_state(&self) -> crate::cluster::ClusterState {
       self.cluster_state.clone()
+   }
+
+   pub fn install_peer_manager(&self, manager: Arc<crate::cluster::PeerManager>) {
+      let _ = self.peer_manager.set(manager);
+   }
+
+   pub fn has_peer_manager(&self) -> bool {
+      self.peer_manager.get().is_some()
+   }
+
+   pub fn peer_health(&self, peer_id: &str) -> Option<crate::cluster::PeerHealthSnapshot> {
+      self
+         .peer_manager
+         .get()
+         .and_then(|manager| manager.health(peer_id))
+   }
+
+   pub fn sync_cluster_peers(&self) {
+      if let Some(manager) = self.peer_manager.get() {
+         manager.sync_peers();
+      }
+   }
+
+   pub fn wake_cluster_peer(&self, node_id: &str) {
+      if let Some(manager) = self.peer_manager.get() {
+         manager.wake_peer(node_id);
+      }
    }
 
    #[inline(always)]
@@ -41,22 +110,15 @@ impl Store {
       self.replication.is_some() || crate::storage::persistence::aof::enabled()
    }
 
-   /// Log `key`'s current state to the AOF and the replication log.
-   ///
-   /// Writers call this after releasing the entry lock, so two writers of one
-   /// key can reach it in either order. Each call therefore logs the state it
-   /// observes, and takes its AOF sequence number and replication offset at a
-   /// point where that state cannot change:
-   /// - a present key: while holding the entry read guard, which excludes
-   ///   writers until both numbers are assigned;
-   /// - an absent key: after taking both numbers, it re-checks that the key is
-   ///   still absent. An insert after the re-check is logged by its own writer
-   ///   with later numbers; an insert before it fails the re-check and the
-   ///   call starts over.
-   ///
-   /// Per key, log order therefore matches apply order and the last record is
-   /// the key's latest state, so replay and replicas converge on the live value.
+   /// Logs `key`'s live state to AOF and replication under read guard (or
+   /// post-assign absent re-check) so per-key log order matches apply order.
    pub fn record_current_value_bytes(&self, key: &[u8]) {
+      if self.has_replication() && !(DEFER_RECORDS.get() && self.defer_record(key)) {
+         self.record_now(key);
+      }
+   }
+
+   fn record_now(&self, key: &[u8]) {
       let aof = crate::storage::persistence::aof::get();
       let log = self.replication.as_ref();
       if aof.is_none() && log.is_none() {
@@ -183,24 +245,34 @@ impl Store {
    /// Installs a topology learned from a peer (newer, or merged with a
    /// concurrent change) and persists whatever ended up installed.
    pub fn install_cluster_topology(&self, topology: crate::cluster::Topology) -> bool {
-      if !self.cluster_state.replace_topology(topology) {
-         return false;
+      let seq_before = self.cluster_state.persist_seq();
+      let changed = self.cluster_state.replace_topology(topology);
+      if changed || self.cluster_state.persist_seq() != seq_before {
+         self.persist_cluster_topology();
       }
-      self.persist_cluster_topology();
-      true
+      if changed {
+         self.sync_cluster_peers();
+      }
+      changed
    }
 
-   /// Persists the installed topology. Local changes (failover, SETSLOT,
-   /// migration commit) are applied to the cluster state in place, so
-   /// `install_cluster_topology` would reject them as "not newer" and they
-   /// were never written to nodes.conf or the epoch metadata.
+   /// Persists in-place local topology changes (failover, SETSLOT, migration)
+   /// that `install_cluster_topology` would skip as not newer.
    pub fn persist_cluster_topology(&self) {
-      let topology = self.cluster_state.topology_arc();
-      let _ = self.persist_cluster_metadata();
-      let _ = crate::cluster::save_nodes_conf(
+      let meta_path = self.cluster_meta_path.load_full();
+      let _ = self.cluster_state.persist_with_extra(
          &self.cluster.nodes_config_file,
-         &topology,
          &self.cluster.local_id,
+         |topology| {
+            if let Some(path) = meta_path.as_deref() {
+               let _ = crate::storage::rdb::save_cluster_metadata(
+                  path,
+                  &self.cluster.local_id,
+                  topology.epoch,
+               );
+            }
+            Ok(())
+         },
       );
    }
 
@@ -208,11 +280,15 @@ impl Store {
       let Some(path) = self.cluster_meta_path.load_full() else {
          return Ok(());
       };
-      crate::storage::rdb::save_cluster_metadata(
-         &path,
-         &self.cluster.local_id,
-         self.cluster_state.topology().epoch,
-      )
+      self
+         .cluster_state
+         .persist_with_extra("", &self.cluster.local_id, |topology| {
+            crate::storage::rdb::save_cluster_metadata(
+               &path,
+               &self.cluster.local_id,
+               topology.epoch,
+            )
+         })
    }
 
    /// Apply an already-ordered primary mutation without appending it to the
@@ -317,10 +393,6 @@ impl Store {
       self.replication.clone()
    }
 
-   pub fn replication_identity(&self) -> Option<[u8; 16]> {
-      self.replication.as_ref().and_then(|log| log.identity())
-   }
-
    pub fn set_replica_identity(&self, identity: [u8; 16]) {
       if self.replica_identity() != Some(identity) {
          self.replica_applied_offset.store(0, Ordering::Release);
@@ -362,10 +434,6 @@ impl Store {
             ));
          }
       });
-   }
-
-   pub fn remove_migrated_key(&self, key: &str) {
-      let _ = self.data.remove_no_clone(key);
    }
 
    pub fn remove_slot_values(&self, slot: crate::cluster::Slot) -> usize {
@@ -489,7 +557,6 @@ impl Store {
       keys
    }
 
-   /// Updates the replica applied offset in memory.
    #[inline]
    pub fn set_replica_applied_offset(&self, offset: u64) {
       self.replica_applied_offset.store(offset, Ordering::Release);

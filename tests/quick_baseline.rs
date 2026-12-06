@@ -71,6 +71,7 @@ fn parse_len_scalar(buf: &[u8]) -> Option<(usize, usize)> {
    None
 }
 
+// Prints before/after throughput for 35 subsystems; a perf check, not a strict test.
 #[test]
 fn test_all_35_benchmarks_before_and_after() {
    println!(

@@ -76,6 +76,15 @@ SETEX key 60 value
 PSETEX key 5000 value
 ```
 
+## INCREX
+
+Atomic bounded counter with optional expiry, TTL renewal, and saturation:
+
+```bash
+INCREX key delta [MIN n] [MAX n] [EX s|PX ms|EXAT|PXAT] [RENEW] [SATURATE]
+# Reply: [value, applied, pttl]
+```
+
 ## LCS
 
 Longest Common Substring between two keys:
@@ -84,3 +93,9 @@ Longest Common Substring between two keys:
 LCS key1 key2
 LCS key1 key2 LEN          # length only
 ```
+
+## Compatibility Notes
+
+- **Unsupported `SET` options**: `KEEPTTL`, `EXAT`, and `PXAT` are not supported on `SET` (syntax error).
+- **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `GETRANGE`, `SUBSTR`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, and `INCR` returns `ERR WRONGTYPE`.
+- **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Binary keys work for `SET`, and binary values work for strings.

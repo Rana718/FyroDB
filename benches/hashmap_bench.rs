@@ -1,6 +1,5 @@
-//! Standalone benchmark: std HashMap (SipHash) vs foldhash FixedState vs CustomMap
-//! Simulates fyro-dbcache cache-key access patterns: prefixed 32-char hex string keys.
-//! Usage: cargo run --release --features bench-tools --bin hashmap_bench
+//! std HashMap (SipHash) vs foldhash FixedState vs CustomMap on 32-char hex keys.
+//! Run: `cargo run --release --features bench-tools --bin hashmap_bench`.
 
 use customhash::CustomMap;
 use foldhash::fast::FixedState;
@@ -15,7 +14,6 @@ fn make_key(i: usize) -> String {
 }
 
 fn bench<F: Fn() -> u64>(label: &str, f: F) {
-   // warm up
    let _ = f();
    let _ = f();
    let t = Instant::now();
@@ -42,7 +40,6 @@ fn mem_kb<F: FnMut() -> usize>(label: &str, mut f: F) {
 }
 
 fn allocated_kb() -> usize {
-   // Read /proc/self/status VmRSS as a proxy for heap usage
    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
       for line in s.lines() {
          if line.starts_with("VmRSS:") {
@@ -64,7 +61,6 @@ fn main() {
    let keys: Vec<String> = (0..N).map(make_key).collect();
    let miss_keys: Vec<String> = (N..N + N / 10).map(make_key).collect();
 
-   // ── 1. std HashMap (SipHash) ──────────────────────────────────────────────
    let mut std_map: HashMap<String, u64> = HashMap::with_capacity(N);
    for (i, k) in keys.iter().enumerate() {
       std_map.insert(k.clone(), i as u64);
@@ -86,7 +82,6 @@ fn main() {
       sum
    });
 
-   // ── 2. foldhash FixedState ────────────────────────────────────────────────
    let mut fold_map: HashMap<String, u64, FixedState> =
       HashMap::with_capacity_and_hasher(N, FixedState::with_seed(0));
    for (i, k) in keys.iter().enumerate() {
@@ -109,7 +104,6 @@ fn main() {
       sum
    });
 
-   // Build helper so each variant gets its own independent map + warmup.
    let make_custom = || {
       let c: CustomMap<u64> = CustomMap::with_capacity(128, N);
       for (i, k) in keys.iter().enumerate() {
@@ -118,7 +112,6 @@ fn main() {
       c
    };
 
-   // ── 5. CustomMap pinned — server reality ──────────────────────────────────
    // sock.rs holds one pin() per command-dispatch loop; all lookups pay zero
    // EBR atomic ops. Uses table_relaxed() + Relaxed probe loads.
    {
@@ -140,7 +133,6 @@ fn main() {
       });
    }
 
-   // ── 6. CustomMap unpinned — worst case (background/one-shot threads) ──────
    {
       let custom_u = make_custom();
       bench("CustomMap (unpinned)   — hit", || {
@@ -159,7 +151,6 @@ fn main() {
       });
    }
 
-   // ── Memory comparison ─────────────────────────────────────────────────────
    println!("\nMemory footprint ({N} String keys, u64 values):");
    {
       let mut m: HashMap<String, u64> = HashMap::with_capacity(N);

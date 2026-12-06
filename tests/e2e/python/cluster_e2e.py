@@ -235,6 +235,19 @@ def check_returning_primary_learns_it_was_replaced(restart_primary, port, slot, 
     print("ok   a returning primary learns the failover it missed")
 
 
+def _file_checksum(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def complete_config(config):
+    checksum = _file_checksum(config.encode())
+    return config + f"# fyrodb-file-meta 0 {checksum:016x}\n"
+
+
 @contextmanager
 def cluster(binary, root, members, binaries=None, **settings):
     # `binaries` optionally maps a node name to a different server binary,
@@ -253,7 +266,7 @@ def cluster(binary, root, members, binaries=None, **settings):
         envs = []
         for i, (name, _, _) in enumerate(members):
             conf = root / f"{name}.conf"
-            conf.write_text(config)
+            conf.write_text(complete_config(config))
             sockets[i].close()
             sockets[i+count].close()
             lifetime = stack.enter_context(ExitStack())

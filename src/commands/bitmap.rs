@@ -1,4 +1,5 @@
-use crate::storage::bitmap::BitOp;
+use crate::commands::args::{ERR_SYNTAX, eq, int, tri};
+use crate::storage::bitmap::{BitField, BitOp, FieldOp, Overflow};
 use crate::storage::store::Store;
 use crate::utils::resp;
 use crate::{parse_int, store_ok, wt};
@@ -94,218 +95,83 @@ pub fn bitfield(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "bitfield");
    };
-   if rest.is_empty() {
-      return resp::write_array_header(out, 0);
-   }
-
-   let mut results: Vec<Option<i64>> = Vec::new();
-   let mut overflow = Overflow::Wrap;
-   let mut i = 0;
-
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("OVERFLOW") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         if rest[i].eq_ignore_ascii_case("WRAP") {
-            overflow = Overflow::Wrap;
-         } else if rest[i].eq_ignore_ascii_case("SAT") {
-            overflow = Overflow::Sat;
-         } else if rest[i].eq_ignore_ascii_case("FAIL") {
-            overflow = Overflow::Fail;
-         } else {
-            return resp::write_err(out, "syntax error");
-         }
-         i += 1;
-      } else if rest[i].eq_ignore_ascii_case("GET") {
-         if i + 2 >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let Some((signed, bits, offset)) = parse_bf_type_and_offset(rest[i + 1], rest[i + 2], out)
-         else {
-            return;
-         };
-         let val = bf_get(store, key, offset, bits, signed);
-         results.push(Some(val));
-         i += 3;
-      } else if rest[i].eq_ignore_ascii_case("SET") {
-         if i + 3 >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let Some((signed, bits, offset)) = parse_bf_type_and_offset(rest[i + 1], rest[i + 2], out)
-         else {
-            return;
-         };
-         let value = match rest[i + 3].parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => return resp::write_err(out, "value is not an integer"),
-         };
-         let old = bf_get(store, key, offset, bits, signed);
-         bf_set(store, key, offset, bits, value);
-         results.push(Some(old));
-         i += 4;
-      } else if rest[i].eq_ignore_ascii_case("INCRBY") {
-         if i + 3 >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let Some((signed, bits, offset)) = parse_bf_type_and_offset(rest[i + 1], rest[i + 2], out)
-         else {
-            return;
-         };
-         let increment = match rest[i + 3].parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => return resp::write_err(out, "value is not an integer"),
-         };
-         let old = bf_get(store, key, offset, bits, signed);
-         let new_val = old.wrapping_add(increment);
-         let clamped = if signed {
-            clamp_signed(new_val, bits)
-         } else {
-            clamp_unsigned(new_val, bits)
-         };
-         match overflow {
-            Overflow::Wrap => {
-               bf_set(store, key, offset, bits, clamped);
-               results.push(Some(clamped));
-            }
-            Overflow::Sat => {
-               let sat = if signed {
-                  saturate_signed(old, increment, bits)
-               } else {
-                  saturate_unsigned(old, increment, bits)
-               };
-               bf_set(store, key, offset, bits, sat);
-               results.push(Some(sat));
-            }
-            Overflow::Fail => {
-               let check = if signed {
-                  let min = -(1i64 << (bits - 1));
-                  let max = (1i64 << (bits - 1)) - 1;
-                  new_val >= min && new_val <= max
-               } else {
-                  let max = if bits >= 64 {
-                     i64::MAX
-                  } else {
-                     (1i64 << bits) - 1
-                  };
-                  new_val >= 0 && new_val <= max
-               };
-               if check {
-                  bf_set(store, key, offset, bits, new_val);
-                  results.push(Some(new_val));
-               } else {
-                  results.push(None);
-               }
-            }
-         }
-         i += 4;
-      } else {
-         return resp::write_err(out, "syntax error");
-      }
-   }
-
-   resp::write_array_header(out, results.len());
-   for r in results {
-      match r {
+   let ops = tri!(out, parse_bitfield(rest));
+   let replies = store_ok!(out, store.bitfield(key, &ops));
+   resp::write_array_header(out, replies.len());
+   for reply in replies {
+      match reply {
          Some(v) => resp::write_integer(out, v),
          None => resp::write_nil(out),
       }
    }
 }
 
-#[derive(Clone, Copy)]
-enum Overflow {
-   Wrap,
-   Sat,
-   Fail,
+fn parse_bitfield(args: &[&str]) -> Result<Vec<(BitField, FieldOp)>, &'static str> {
+   let mut ops = Vec::new();
+   let mut overflow = Overflow::Wrap;
+   let mut rest = args;
+   while let [name, tail @ ..] = rest {
+      if eq(name, "OVERFLOW") {
+         let [mode, tail @ ..] = tail else {
+            return Err(ERR_SYNTAX);
+         };
+         overflow = if eq(mode, "WRAP") {
+            Overflow::Wrap
+         } else if eq(mode, "SAT") {
+            Overflow::Sat
+         } else if eq(mode, "FAIL") {
+            Overflow::Fail
+         } else {
+            return Err("ERR Invalid OVERFLOW type specified");
+         };
+         rest = tail;
+         continue;
+      }
+      let [kind, offset, tail @ ..] = tail else {
+         return Err(ERR_SYNTAX);
+      };
+      if eq(name, "GET") {
+         ops.push((parse_field(kind, offset)?, FieldOp::Get));
+         rest = tail;
+         continue;
+      }
+      let [value, tail @ ..] = tail else {
+         return Err(ERR_SYNTAX);
+      };
+      let op: fn(i64, Overflow) -> FieldOp = if eq(name, "SET") {
+         FieldOp::Set
+      } else if eq(name, "INCRBY") {
+         FieldOp::IncrBy
+      } else {
+         return Err(ERR_SYNTAX);
+      };
+      let field = parse_field(kind, offset)?;
+      ops.push((field, op(int(value)?, overflow)));
+      rest = tail;
+   }
+   Ok(ops)
 }
 
-fn parse_bitfield_type(s: &str) -> (bool, u32) {
-   let bytes = s.as_bytes();
-   if bytes.is_empty() {
-      return (false, 0);
-   }
-   let signed = bytes[0] == b'i' || bytes[0] == b'I';
-   let bits = s[1..].parse::<u32>().unwrap_or(0);
-   (signed, bits)
-}
-
-fn parse_bitfield_offset(s: &str, bits: u32) -> u64 {
-   if let Some(stripped) = s.strip_prefix('#') {
-      stripped.parse::<u64>().unwrap_or(0) * bits as u64
-   } else {
-      s.parse::<u64>().unwrap_or(0)
-   }
-}
-
-fn parse_bf_type_and_offset(
-   type_str: &str,
-   offset_str: &str,
-   out: &mut Vec<u8>,
-) -> Option<(bool, u32, u64)> {
-   let (signed, bits) = parse_bitfield_type(type_str);
-   if bits == 0 || bits > 64 {
-      resp::write_err(out, "invalid bitfield type");
-      return None;
-   }
-   let offset = parse_bitfield_offset(offset_str, bits);
-   Some((signed, bits, offset))
-}
-
-fn bf_get(store: &Store, key: &str, offset: u64, bits: u32, signed: bool) -> i64 {
-   let mut val: u64 = 0;
-   for i in 0..bits {
-      let bit = store.getbit(key, offset + i as u64).unwrap_or(0);
-      val |= (bit as u64) << (bits - 1 - i);
-   }
-   if signed && bits < 64 && (val >> (bits - 1)) & 1 == 1 {
-      (val | (!0u64 << bits)) as i64
-   } else {
-      val as i64
-   }
-}
-
-fn bf_set(store: &Store, key: &str, offset: u64, bits: u32, value: i64) {
-   let val = value as u64;
-   for i in 0..bits {
-      let bit = (val >> (bits - 1 - i)) & 1 == 1;
-      let _ = store.setbit(key, offset + i as u64, bit);
-   }
-}
-
-fn clamp_signed(val: i64, bits: u32) -> i64 {
-   if bits >= 64 {
-      return val;
-   }
-   let mask = (1i64 << bits) - 1;
-   let mut v = val & mask;
-   if (v >> (bits - 1)) & 1 == 1 {
-      v |= !mask;
-   }
-   v
-}
-
-fn clamp_unsigned(val: i64, bits: u32) -> i64 {
-   if bits >= 64 {
-      return val;
-   }
-   val & ((1i64 << bits) - 1)
-}
-
-fn saturate_signed(old: i64, incr: i64, bits: u32) -> i64 {
-   let min = -(1i64 << (bits - 1));
-   let max = (1i64 << (bits - 1)) - 1;
-   let result = old.saturating_add(incr);
-   result.max(min).min(max)
-}
-
-fn saturate_unsigned(old: i64, incr: i64, bits: u32) -> i64 {
-   let max = if bits >= 64 {
-      i64::MAX
-   } else {
-      (1i64 << bits) - 1
+fn parse_field(kind: &str, offset: &str) -> Result<BitField, &'static str> {
+   const ERR_TYPE: &str = "ERR invalid bitfield type";
+   let signed = match kind.as_bytes().first() {
+      Some(b'i' | b'I') => true,
+      Some(b'u' | b'U') => false,
+      _ => return Err(ERR_TYPE),
    };
-   let result = old.saturating_add(incr);
-   result.max(0).min(max)
+   let bits = match kind[1..].parse::<u32>() {
+      Ok(bits @ 1..=64) => bits,
+      _ => return Err(ERR_TYPE),
+   };
+   let (digits, unit) = match offset.strip_prefix('#') {
+      Some(index) => (index, bits as u64),
+      None => (offset, 1),
+   };
+   let offset = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit));
+   let offset = offset.ok_or("ERR bit offset is not an integer or out of range")?;
+   Ok(BitField {
+      signed,
+      bits,
+      offset,
+   })
 }

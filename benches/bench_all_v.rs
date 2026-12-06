@@ -1,13 +1,5 @@
-//! bench_all_v — FyroDB RESP + dbcache PostgreSQL proxy combined benchmark.
-//!
-//! Benchmarks both subsystems in a single run and prints a unified summary
-//! table. Vector benchmarks are intentionally excluded.
-//!
-//! Usage:
-//!   cargo run --release --features bench-tools --bin bench_all_v [-- --smoke]
-//!
-//! Environment:
-//!   FYRODB_WORKERS=N   override RESP worker count (default: num_cpus)
+//! Combined FyroDB RESP + dbcache PostgreSQL proxy benchmark (excludes vectors).
+//! Run: `cargo run --release --features bench-tools --bin bench_all_v [-- --smoke]`.
 
 use fyro_db::storage::store::Store;
 use fyro_dbcache::protocol::{PROTOCOL_VERSION_3, encode_bind, put_message};
@@ -19,8 +11,6 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-// ── Result collection ─────────────────────────────────────────────────────────
 
 struct Row {
    section: &'static str,
@@ -83,8 +73,6 @@ fn print_summary(rows: &[Row]) {
    }
    println!("══════════════════════════════════════════════════════════════════════════");
 }
-
-// ── RESP (FyroDB) TCP helpers ─────────────────────────────────────────────────
 
 fn resp_connect(port: u16) -> TcpStream {
    let s = TcpStream::connect(("127.0.0.1", port)).expect("resp connect");
@@ -163,8 +151,6 @@ fn bench_resp(
    start.elapsed()
 }
 
-// ── PostgreSQL wire (dbcache) TCP helpers ─────────────────────────────────────
-
 fn pg_connect(port: u16) -> TcpStream {
    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("pg connect");
    s.set_nodelay(true).unwrap();
@@ -226,7 +212,6 @@ fn bench_pg_simple(port: u16, clients: usize, ops: usize, sql: &str) -> Duration
 fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Duration {
    let param: Option<Vec<u8>> = Some(b"42".to_vec());
 
-   // Parse frame: named statement "s1"
    let mut parse_body = Vec::new();
    parse_body.extend_from_slice(b"s1\0");
    parse_body.extend_from_slice(sql.as_bytes());
@@ -235,10 +220,8 @@ fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Durati
    let mut parse_frame = Vec::new();
    put_message(&mut parse_frame, b'P', &parse_body);
 
-   // Bind frame: portal "p1", statement "s1", param = "42"
    let bind_frame = encode_bind("p1", "s1", &[], &[param], &[]);
 
-   // Execute frame: portal "p1", max_rows = 0
    let mut exec_body = b"p1\0".to_vec();
    exec_body.extend_from_slice(&0i32.to_be_bytes());
    let mut exec_frame = Vec::new();
@@ -281,8 +264,6 @@ fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Durati
    start.elapsed()
 }
 
-// ── Shared result set ─────────────────────────────────────────────────────────
-
 fn sample_rs() -> DbResultSet {
    DbResultSet {
       columns: vec![
@@ -310,12 +291,9 @@ fn sample_rs() -> DbResultSet {
    }
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
-
 fn main() {
    let smoke = std::env::args().any(|a| a == "--smoke" || a == "-s");
 
-   // Scale: (pg_clients, pg_ops, resp_clients, resp_ops, batch)
    let (pg_c, pg_ops, resp_c, resp_ops, batch) = if smoke {
       (2usize, 500usize, 4usize, 20_000usize, 500usize)
    } else {
@@ -340,7 +318,6 @@ fn main() {
 
    let mut rows: Vec<Row> = Vec::new();
 
-   // ── FyroDB RESP server ────────────────────────────────────────────────────
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let resp_port = probe.local_addr().unwrap().port();
    drop(probe);
@@ -360,7 +337,6 @@ fn main() {
    }
    std::thread::sleep(Duration::from_millis(100));
 
-   // RESP warmup ping
    {
       let mut w = resp_connect(resp_port);
       w.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
@@ -368,7 +344,6 @@ fn main() {
       w.read_exact(&mut pong).unwrap();
    }
 
-   // ── Section 1: FyroDB RESP ────────────────────────────────────────────────
    let total_resp = (resp_c * resp_ops) as u64;
    println!(
       "── FyroDB RESP  ({resp_c} clients × {resp_ops} ops, batch {batch}) ─────────────────────────────"
@@ -387,7 +362,6 @@ fn main() {
       elapsed: el,
    });
 
-   // GET: keys were populated by the SET run above (same key range)
    let el = bench_resp(resp_port, resp_c, resp_ops, batch, false, 11);
    println!(
       "  GET pipelined    {:>7.0}ms  {}\n",
@@ -401,7 +375,6 @@ fn main() {
       elapsed: el,
    });
 
-   // ── dbcache proxy servers ─────────────────────────────────────────────────
    let pg_store = Arc::new(Store::new());
    let pg_mgr = Arc::new(DbCacheManager::new(pg_store.clone()));
 
@@ -418,7 +391,6 @@ fn main() {
    );
    pg_mgr.store_cached_query("db:", &pe.tables, fp_ext, &sample_rs(), 60_000);
 
-   // Allocate two ports: one per proxy instance (simple vs extended)
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let port_simple = probe.local_addr().unwrap().port();
    drop(probe);
@@ -430,7 +402,7 @@ fn main() {
       enabled: true,
       mode: DbProxyMode::Dual,
       upstream_addr: None,
-      listen_addr: String::new(), // overridden below
+      listen_addr: String::new(),
       default_ttl_ms: 60_000,
       key_prefix: "db:".into(),
       flush_on_start: true,
@@ -460,7 +432,6 @@ fn main() {
 
    std::thread::sleep(Duration::from_millis(50));
 
-   // ── Section 2: dbcache ────────────────────────────────────────────────────
    let total_pg = (pg_c * pg_ops) as u64;
    println!(
       "── dbcache proxy  ({pg_c} clients × {pg_ops} queries, cache-hit only) ─────────────────────"

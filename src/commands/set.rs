@@ -1,4 +1,6 @@
+use crate::commands::args::{ScanArgs, random_count, tri};
 use crate::storage::store::Store;
+use crate::storage::value::SetMemberRef;
 use crate::utils::resp;
 use crate::{parse_int, store_ok, wt};
 
@@ -66,15 +68,16 @@ pub fn spop(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "spop");
    };
    let count = parse_int!(out, cnt, usize);
-   let items = wt!(out, store.spop(key, count));
-   resp::write_array(out, &items);
+   let at = out.len();
+   let popped = wt!(out, store.spop_to_buf(key, count, out));
+   resp::insert_array_header(out, at, popped);
 }
 
 pub fn srandmember(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let (key, count, single) = match parts {
       [_, key] => (*key, 1i64, true),
       [_, key, cnt] => {
-         let c = parse_int!(out, cnt);
+         let c = tri!(out, random_count(cnt));
          (*key, c, false)
       }
       _ => return resp::write_wrong_args(out, "srandmember"),
@@ -169,68 +172,29 @@ pub fn sintercard(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn sscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, key, cursor_str, rest @ ..] = parts else {
+   let [_, key, cursor, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "sscan");
    };
-   let _cursor = parse_int!(out, cursor_str, usize);
-   let mut pattern: Option<&str> = None;
-   let mut i = 0;
-   while i < rest.len() {
-      if rest[i].eq_ignore_ascii_case("MATCH") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         pattern = Some(rest[i]);
-      } else if rest[i].eq_ignore_ascii_case("COUNT") {
-         i += 1;
-         if i >= rest.len() {
-            return resp::write_err(out, "syntax error");
-         }
-         let _ = parse_int!(out, rest[i], usize);
-      } else {
-         return resp::write_err(out, "syntax error");
-      }
-      i += 1;
-   }
-
-   let Some(e) = store.data.get_ref(key) else {
+   let args = tri!(out, ScanArgs::parse(cursor, rest));
+   let Some(e) = store.data.get_ref(key).filter(|e| !e.is_expired()) else {
       return resp::write_scan_cursor_header(out, "0", 0);
    };
-   if e.is_expired() {
-      return resp::write_scan_cursor_header(out, "0", 0);
-   }
-   match e.value.as_set() {
-      Some(s) => {
-         if pattern.is_none() {
-            resp::write_scan_cursor_header(out, "0", s.len());
-            for m in s.iter() {
-               m.write_bulk_to(out);
-            }
-            return;
+   let Some(set) = e.value.as_set() else {
+      return resp::write_wrong_type(out);
+   };
+   ScanArgs::reply(out, |out| {
+      let mut elements = 0;
+      let mut digits = [0u8; 20];
+      let next = set.scan(args.cursor, args.count, |member| {
+         let name = match member {
+            SetMemberRef::String(s) => s.as_str(),
+            SetMemberRef::Integer(n) => crate::utils::int_format::write_i64_to(&mut digits, n),
+         };
+         if args.matches(name) {
+            member.write_bulk_to(out);
+            elements += 1;
          }
-         let pat = pattern.unwrap();
-         let mut matching = Vec::new();
-         for m in s.iter() {
-            let matches = match m {
-               crate::storage::value::SetMemberRef::String(str_ref) => {
-                  crate::utils::util::glob_match(pat, str_ref.as_str())
-               }
-               crate::storage::value::SetMemberRef::Integer(n) => {
-                  let mut buf = [0u8; 20];
-                  let str_n = crate::utils::int_format::write_i64_to(&mut buf, n);
-                  crate::utils::util::glob_match(pat, str_n)
-               }
-            };
-            if matches {
-               matching.push(m);
-            }
-         }
-         resp::write_scan_cursor_header(out, "0", matching.len());
-         for m in matching {
-            m.write_bulk_to(out);
-         }
-      }
-      None => resp::write_wrong_type(out),
-   }
+      });
+      (next, elements)
+   });
 }

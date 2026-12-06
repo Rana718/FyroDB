@@ -1,5 +1,6 @@
 use crate::storage::store::{Store, cgroup_memory_bytes, peak_rss_bytes, rss_bytes};
-use crate::storage::value::{now_ms, tick_clock};
+use crate::storage::value::{StoreValue, now_ms, tick_clock};
+use customhash::Peeked;
 
 /// Peak of requested bytes — a different curve than peak RSS.
 fn record_peak_allocated(current: usize) -> usize {
@@ -196,6 +197,8 @@ impl Store {
       self.data.clear();
       self.search.invalidate_graphs();
       self.reset_ttl_count();
+      self.hash_field_index().clear();
+      self.ai().clear();
       // Give EBR multiple rounds to advance epochs and reclaim retired
       // entries before asking the allocator to return pages to the OS.
       for _ in 0..4 {
@@ -211,6 +214,11 @@ impl Store {
    }
 
    pub fn type_of(&self, key: &str) -> &'static str {
+      match unsafe { self.data.peek_with(key, StoreValue::peek_type) } {
+         Peeked::Missing => return "none",
+         Peeked::Answer(name) => return name,
+         Peeked::Unknown => {}
+      }
       match self.data.get_ref(key) {
          Some(e) if !e.is_expired_precise() && !e.value.is_drained_collection() => {
             e.value.type_name()

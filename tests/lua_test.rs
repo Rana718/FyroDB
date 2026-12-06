@@ -12,28 +12,21 @@ fn run_cmd(store: &Arc<Store>, parts: &[&str]) -> String {
 fn test_lua_eval_basic_returns() {
    let store = Arc::new(Store::new());
 
-   // String
    assert_eq!(
       run_cmd(&store, &["EVAL", "return 'hello world'", "0"]),
       "$11\r\nhello world\r\n"
    );
 
-   // Integer
    assert_eq!(run_cmd(&store, &["EVAL", "return 42", "0"]), ":42\r\n");
 
-   // Float truncated
    assert_eq!(run_cmd(&store, &["EVAL", "return 42.9", "0"]), ":42\r\n");
 
-   // Boolean true -> 1
    assert_eq!(run_cmd(&store, &["EVAL", "return true", "0"]), ":1\r\n");
 
-   // Boolean false -> nil ($-1\r\n)
    assert_eq!(run_cmd(&store, &["EVAL", "return false", "0"]), "$-1\r\n");
 
-   // Nil -> nil ($-1\r\n)
    assert_eq!(run_cmd(&store, &["EVAL", "return nil", "0"]), "$-1\r\n");
 
-   // Array table
    assert_eq!(
       run_cmd(&store, &["EVAL", "return {'first', 100, false}", "0"]),
       "*3\r\n$5\r\nfirst\r\n:100\r\n$-1\r\n"
@@ -66,7 +59,6 @@ fn test_lua_redis_call_set_get_incr() {
       "$5\r\nalice\r\n"
    );
 
-   // INCR
    let script_incr = r#"
       redis.call('SET', KEYS[1], ARGV[1])
       redis.call('INCR', KEYS[1])
@@ -75,6 +67,68 @@ fn test_lua_redis_call_set_get_incr() {
    assert_eq!(
       run_cmd(&store, &["EVAL", script_incr, "1", "counter", "10"]),
       "$2\r\n11\r\n"
+   );
+}
+
+#[test]
+fn test_lua_float_arguments_match_valkey_in_both_paths() {
+   let store = Arc::new(Store::new());
+   let script = r#"
+      local values = {
+         1.25, 42.0, 10/2, 1e100, -0.0, math.huge, -math.huge, 0/0,
+         1e-5, 1e17, 1e-7, 1.23e-5, 4.61e18, 4.62e18, 0.3333333333333333
+      }
+      local fallback = {}
+      local keys = {}
+      for i, value in ipairs(values) do
+         local stack_key = 'stack:' .. i
+         local fallback_key = 'fallback:' .. i
+         redis.call('SET', stack_key, value)
+         keys[#keys + 1] = stack_key
+         keys[#keys + 1] = fallback_key
+         fallback[#fallback + 1] = fallback_key
+         fallback[#fallback + 1] = value
+      end
+      redis.call('MSET', table.unpack(fallback))
+      return redis.call('MGET', table.unpack(keys))
+   "#;
+
+   let expected = [
+      "1.25",
+      "42",
+      "5",
+      "1e+100",
+      "0",
+      "inf",
+      "-inf",
+      "-nan",
+      "0.00001",
+      "100000000000000000",
+      "1e-7",
+      "1.23e-5",
+      "4610000000000000000",
+      "4.62e+18",
+      "0.3333333333333333",
+   ];
+   let mut want = format!("*{}\r\n", expected.len() * 2);
+   for s in expected {
+      want.push_str(&format!("${}\r\n{s}\r\n${}\r\n{s}\r\n", s.len(), s.len()));
+   }
+   assert_eq!(run_cmd(&store, &["EVAL", script, "0"]), want);
+
+   let int_cmd_script = r#"
+      redis.call('SET', 'numk', '1')
+      local exp_ok = redis.call('EXPIRE', 'numk', 100/2)
+      local inc_res = redis.call('INCRBY', 'numk', 10/2)
+      local p_set = redis.pcall('SET', 'pnumk', 10/2)
+      local p_get = redis.pcall('GET', 'pnumk')
+      local p_nan = redis.pcall('SET', 'pnan', -(0/0))
+      local p_nan_get = redis.pcall('GET', 'pnan')
+      return {exp_ok, inc_res, p_get, p_nan_get}
+   "#;
+   assert_eq!(
+      run_cmd(&store, &["EVAL", int_cmd_script, "0"]),
+      "*4\r\n:1\r\n:6\r\n$1\r\n5\r\n$3\r\nnan\r\n"
    );
 }
 
@@ -190,12 +244,10 @@ fn test_script_load_exists_flush_evalsha() {
 
    let script = "return tonumber(ARGV[1]) * 2";
 
-   // 1. SCRIPT LOAD
    let load_res = run_cmd(&store, &["SCRIPT", "LOAD", script]);
    assert!(load_res.starts_with("$40\r\n"));
    let sha1 = load_res.trim().lines().nth(1).unwrap().trim();
 
-   // 2. SCRIPT EXISTS
    let exists_res = run_cmd(
       &store,
       &[
@@ -207,15 +259,12 @@ fn test_script_load_exists_flush_evalsha() {
    );
    assert_eq!(exists_res, "*2\r\n:1\r\n:0\r\n");
 
-   // 3. EVALSHA
    let evalsha_res = run_cmd(&store, &["EVALSHA", sha1, "0", "21"]);
    assert_eq!(evalsha_res, ":42\r\n");
 
-   // 4. SCRIPT FLUSH
    let flush_res = run_cmd(&store, &["SCRIPT", "FLUSH"]);
    assert_eq!(flush_res, "+OK\r\n");
 
-   // 5. EVALSHA after flush returns NOSCRIPT
    let no_script_res = run_cmd(&store, &["EVALSHA", sha1, "0", "21"]);
    assert_eq!(
       no_script_res,
@@ -238,7 +287,6 @@ fn test_lua_nested_eval_rejected() {
 fn test_lua_rate_limiter_and_conditional_cas() {
    let store = Arc::new(Store::new());
 
-   // 1. Rate limiter pattern: INCR + EXPIRE on first hit
    let rate_limiter = r#"
       local current = redis.call('INCR', KEYS[1])
       if current == 1 then
@@ -256,7 +304,6 @@ fn test_lua_rate_limiter_and_conditional_cas() {
       ":2\r\n"
    );
 
-   // 2. Compare-and-swap pattern (CAS)
    let cas = r#"
       local old = redis.call('GET', KEYS[1])
       if old == ARGV[1] then
@@ -350,7 +397,6 @@ fn test_lua_script_flush_epoch_invalidation() {
       "$10\r\nepoch_test\r\n"
    );
 
-   // SCRIPT FLUSH
    assert_eq!(run_cmd(&store, &["SCRIPT", "FLUSH"]), "+OK\r\n");
 
    // EVALSHA must now fail with NOSCRIPT

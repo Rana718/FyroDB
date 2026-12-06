@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// SCAN
-
 #[test]
 fn scan_empty_store() {
    let s = store();
@@ -85,7 +83,6 @@ fn test_hscan_sscan_zscan_framing() {
    fyro_db::commands::execute(&["ZSCAN", "empty_zset", "0"], &s, &mut out);
    assert_eq!(out, b"*2\r\n$1\r\n0\r\n*0\r\n");
 
-   // Populated data
    s.hset("h1", &[("f1", "v1"), ("f2", "v2")]).unwrap();
    out.clear();
    fyro_db::commands::execute(&["HSCAN", "h1", "0"], &s, &mut out);
@@ -169,4 +166,122 @@ fn test_scan_expired_keys_skipped() {
    let (_, keys) = s.scan(0, None, 100);
    assert!(keys.contains(&"live_key".to_string()));
    assert!(!keys.contains(&"expired_key".to_string()));
+}
+
+#[test]
+fn test_match_character_classes_across_keys_and_scans() {
+   let s = store();
+   let mut out = Vec::new();
+   for k in [
+      "apple", "banana", "cherry", "date", "-dash", "[bracket", "a-b",
+   ] {
+      s.set_string(k, "1", 0);
+   }
+
+   let run_keys = |pat: &str| -> Vec<String> {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(&["KEYS", pat], &s, &mut out);
+      let text = String::from_utf8(out).unwrap();
+      let mut items: Vec<String> = text
+         .split("\r\n")
+         .skip(1)
+         .enumerate()
+         .filter(|(i, _)| i % 2 == 1)
+         .map(|(_, v)| v.to_string())
+         .collect();
+      items.sort();
+      items
+   };
+
+   assert_eq!(run_keys("[ab]*"), vec!["a-b", "apple", "banana"]);
+   assert_eq!(
+      run_keys("[^ab]*"),
+      vec!["-dash", "[bracket", "cherry", "date"]
+   );
+   assert_eq!(run_keys("[a-c]*"), vec!["a-b", "apple", "banana", "cherry"]);
+   assert_eq!(run_keys("[c-a]*"), vec!["a-b", "apple", "banana", "cherry"]);
+   assert_eq!(run_keys("[!ab]*"), vec!["a-b", "apple", "banana"]);
+   assert_eq!(run_keys("[-a]*"), vec!["-dash", "a-b", "apple"]);
+   assert_eq!(run_keys(r"\[*"), vec!["[bracket"]);
+   assert_eq!(run_keys("*[ye]"), vec!["apple", "cherry", "date"]);
+   assert_eq!(run_keys("[]a]*"), Vec::<String>::new());
+
+   out.clear();
+   fyro_db::commands::execute(
+      &["SCAN", "0", "MATCH", "[ab]*", "COUNT", "100"],
+      &s,
+      &mut out,
+   );
+   let scan_resp = String::from_utf8_lossy(&out);
+   assert!(scan_resp.contains("apple"));
+   assert!(scan_resp.contains("banana"));
+   assert!(!scan_resp.contains("cherry"));
+
+   s.hset("hm", &[("a1", "1"), ("b2", "2"), ("c3", "3")])
+      .unwrap();
+   out.clear();
+   fyro_db::commands::execute(&["HSCAN", "hm", "0", "MATCH", "[ab]*"], &s, &mut out);
+   let h_resp = String::from_utf8_lossy(&out);
+   assert!(h_resp.contains("a1") && h_resp.contains("b2") && !h_resp.contains("c3"));
+
+   s.sadd("sm", &["alpha", "beta", "gamma"]).unwrap();
+   out.clear();
+   fyro_db::commands::execute(&["SSCAN", "sm", "0", "MATCH", "[^ab]*"], &s, &mut out);
+   let s_resp = String::from_utf8_lossy(&out);
+   assert!(s_resp.contains("gamma") && !s_resp.contains("alpha") && !s_resp.contains("beta"));
+
+   s.sadd("is", &["10", "20", "35"]).unwrap();
+   out.clear();
+   fyro_db::commands::execute(&["SSCAN", "is", "0", "MATCH", "[1-2]*"], &s, &mut out);
+   let is_resp = String::from_utf8_lossy(&out);
+   assert!(is_resp.contains("10") && is_resp.contains("20") && !is_resp.contains("35"));
+
+   fyro_db::commands::execute(
+      &["ZADD", "zm", "1", "a1", "2", "b1", "3", "d1"],
+      &s,
+      &mut out,
+   );
+   out.clear();
+   fyro_db::commands::execute(&["ZSCAN", "zm", "0", "MATCH", "[a-c]*"], &s, &mut out);
+   let z_resp = String::from_utf8_lossy(&out);
+   assert!(z_resp.contains("a1") && z_resp.contains("b1") && !z_resp.contains("d1"));
+}
+
+#[test]
+fn test_hscan_missing_key_ignores_bad_count_like_valkey() {
+   let s = store();
+   let run = |parts: &[&str]| {
+      let mut out = Vec::new();
+      fyro_db::commands::execute(parts, &s, &mut out);
+      String::from_utf8(out).unwrap()
+   };
+
+   assert_eq!(
+      run(&["HSCAN", "missing", "0", "COUNT", "notanint"]),
+      "*2\r\n$1\r\n0\r\n*0\r\n"
+   );
+   assert_eq!(
+      run(&["HSCAN", "missing", "0", "COUNT", "-1"]),
+      "*2\r\n$1\r\n0\r\n*0\r\n"
+   );
+   assert_eq!(
+      run(&["HSCAN", "missing", "0", "BADOPT", "x"]),
+      "*2\r\n$1\r\n0\r\n*0\r\n"
+   );
+
+   s.set_string("expired_h", "v", 1);
+   assert_eq!(
+      run(&["HSCAN", "expired_h", "0", "COUNT", "bad"]),
+      "*2\r\n$1\r\n0\r\n*0\r\n"
+   );
+
+   s.set_string("strk", "v", 0);
+   assert_eq!(
+      run(&["HSCAN", "strk", "0", "COUNT", "bad"]),
+      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   assert!(run(&["HSCAN", "missing", "badcur"]).starts_with("-ERR "));
+
+   s.hset("hk", &[("f", "1")]).unwrap();
+   assert!(run(&["HSCAN", "hk", "0", "COUNT", "bad"]).starts_with("-ERR "));
 }

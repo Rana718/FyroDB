@@ -11,8 +11,10 @@ use crate::utils::parser::{ParseResult, RespParser};
 use super::dispatch::dispatch;
 use super::subscription::do_full_unsubscribe;
 
+#[cfg(feature = "bench-tools")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "bench-tools")]
 static NULL_STORE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "bench-tools")]
 static RAW_ARRIVAL_ONLY: AtomicBool = AtomicBool::new(false);
@@ -21,9 +23,13 @@ static RAW_ARRIVAL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 #[inline(always)]
 pub fn is_null_store() -> bool {
-   NULL_STORE.load(Ordering::Relaxed)
+   #[cfg(feature = "bench-tools")]
+   return NULL_STORE.load(Ordering::Relaxed);
+   #[cfg(not(feature = "bench-tools"))]
+   false
 }
 
+#[cfg(feature = "bench-tools")]
 pub fn set_null_store(val: bool) {
    NULL_STORE.store(val, Ordering::Relaxed);
 }
@@ -57,18 +63,20 @@ pub fn record_raw_arrival(bytes: usize) {
 }
 
 pub(crate) const SUB_WRITE_BATCH_BYTES: usize = 256 * 1024;
-const RETAINED_WRITE_BUFFER: usize = 32 * 1024;
+const RETAINED_WRITE_BUFFER: usize = 18 * 1024;
 
 mod bulk;
 mod coalesce;
 pub(crate) mod fast_path;
 pub mod park;
 mod prefetch;
+mod read_run;
 mod sock;
 mod transaction;
 
 use coalesce::*;
 use fast_path::*;
+use read_run::dispatch_read_run;
 
 pub enum ConnMode {
    Normal,
@@ -76,13 +84,13 @@ pub enum ConnMode {
    Subscribed {
       slot: Arc<SubSlot>,
       channels: Box<Channels>,
-      patterns: HashSet<Arc<str>>,
    },
 }
 
 #[derive(Default)]
 pub struct Channels {
    pub(crate) keys: HashSet<Arc<str>>,
+   pub(crate) patterns: HashSet<Arc<str>>,
    pub(crate) transaction: Option<Box<transaction::Transaction>>,
 }
 
@@ -112,6 +120,8 @@ pub struct Conn<'a> {
    pub authenticated: bool,
    pub asking: bool,
    pub writable_registered: bool,
+   /// The client will send nothing more; its replies may still be due.
+   pub peer_closed: bool,
    pub worker: usize,
    /// Process-unique id (tokens are recycled; this is not).
    pub uid: u64,
@@ -154,6 +164,7 @@ impl<'a> Conn<'a> {
          authenticated,
          asking: false,
          writable_registered: false,
+         peer_closed: false,
          worker,
          uid: park::next_uid(),
          park: None,

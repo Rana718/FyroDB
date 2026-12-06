@@ -22,12 +22,11 @@ use super::{ConnectionPermit, reject_too_many, try_admit};
 const LISTENER_TK: Token = Token(0);
 const CONN_BASE: usize = 1;
 
-const READ_CAP: usize = 32 * 1024;
+const READ_CAP: usize = 4 * 1024;
+const IDLE_RETAIN_CAP: usize = 16 * 1024;
 const FLUSH_THRESH: usize = 32 * 1024;
 const MAX_NAMED: usize = 512;
 const PORTAL_SUSPENDED: [u8; 5] = [b's', 0, 0, 0, 4];
-
-// ────────────────────────────────────── read buffer
 
 struct ReadBuf {
    buf: Vec<u8>,
@@ -53,8 +52,10 @@ impl ReadBuf {
 
       loop {
          let start = self.buf.len();
-         if self.buf.capacity() - start < 65536 {
-            self.buf.reserve(65536);
+         let avail = self.buf.capacity() - start;
+         if avail < READ_CAP {
+            let grow = self.buf.capacity().clamp(READ_CAP, 64 * 1024);
+            self.buf.reserve(grow);
          }
          let spare = self.buf.spare_capacity_mut();
          let slice =
@@ -100,8 +101,6 @@ impl ReadBuf {
    }
 }
 
-// ────────────────────────────────────── write buffer
-
 struct WriteBuf {
    buf: Vec<u8>,
    pos: usize,
@@ -110,7 +109,7 @@ struct WriteBuf {
 impl WriteBuf {
    fn new() -> Self {
       Self {
-         buf: Vec::with_capacity(128 * 1024),
+         buf: Vec::with_capacity(4 * 1024),
          pos: 0,
       }
    }
@@ -138,11 +137,12 @@ impl WriteBuf {
       }
       self.buf.clear();
       self.pos = 0;
+      if self.buf.capacity() > IDLE_RETAIN_CAP * 4 {
+         self.buf.shrink_to(IDLE_RETAIN_CAP);
+      }
       Ok(true)
    }
 }
-
-// ────────────────────────────────────── session state (post-auth)
 
 struct StmtEntry {
    sql: String,
@@ -163,9 +163,8 @@ struct PortalEntry {
    cached_generation: u64,
 }
 
-/// Connection-local shortcut to a cached result. Only valid while the
-/// manager's generation still equals `generation`: before, these copies only
-/// checked the TTL, so they kept serving a result after a write invalidated it.
+/// Connection-local cached shortcut; valid only while manager's `generation`
+/// matches to prevent serving invalidated results before TTL expiry.
 #[derive(Clone)]
 struct HotQuerySlot {
    fp: u64,
@@ -201,8 +200,8 @@ impl ActiveState {
          transaction_writes: Vec::new(),
          unnamed_stmt: None,
          unnamed_portal: None,
-         statements: HashMap::with_hasher(FixedState::with_seed(0)),
-         portals: HashMap::with_hasher(FixedState::with_seed(0)),
+         statements: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
+         portals: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          cycle_error: false,
          hot_slots: [NONE_SLOT; HOT_SLOTS_CAP],
       }
@@ -777,11 +776,7 @@ impl ActiveState {
       let mut pos = 1usize;
       let name = take_cstr(body, &mut pos).unwrap_or("");
 
-      // Describe used to answer NoData for every SELECT and then send rows on
-      // Execute, which clients reject as a protocol violation. Columns come
-      // from the cached result now; with no cached copy there is nothing
-      // truthful to say without an upstream, so it is an error, as in the
-      // blocking session.
+      // Describe must not answer NoData then send rows on Execute; use cached columns, error when no cache exists.
       match kind {
          b'S' => {
             let Some(stmt) = self.get_statement(name) else {
@@ -983,8 +978,6 @@ fn rd_i16(buf: &[u8], pos: usize) -> i16 {
    }
 }
 
-// ────────────────────────────────────── connection state
-
 enum ConnState {
    Startup,
    Active(Box<ActiveState>),
@@ -1029,8 +1022,6 @@ pub(super) struct WorkerShared {
    pub(super) bus: Option<Arc<InvalidationBus>>,
    pub(super) active: Arc<AtomicUsize>,
 }
-
-// ────────────────────────────────────── worker entry point
 
 pub(super) fn run_proxy_worker(mut listener: TcpListener, shared: WorkerShared) {
    let mut poll = Poll::new().unwrap();
@@ -1167,15 +1158,8 @@ fn handle_startup_event(conn: &mut ProxyConn, shared: &WorkerShared) -> Next {
    }
 }
 
-/// Moves a connection out of the event loop into a blocking session thread.
-///
-/// The previous version `dup`ed the fd and left the original registered:
-/// O_NONBLOCK is shared by both descriptors, so switching the copy to
-/// blocking also made the event loop's reads block, and both sides then
-/// raced for the client's bytes. It also dropped the startup message it had
-/// already consumed, and gave up silently when its fixed pool was full. Now
-/// the socket is deregistered and owned by the session alone, and every byte
-/// already read is replayed into it.
+/// Deregisters socket and moves ownership to a blocking session thread (never
+/// `dup`, which shares `O_NONBLOCK`), replaying already-read prefix bytes.
 #[cfg(unix)]
 fn offload_conn(
    conns: &mut [Option<ProxyConn>],
