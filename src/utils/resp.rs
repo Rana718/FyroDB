@@ -149,8 +149,6 @@ pub fn format_usize_digits(mut n: usize, buf: &mut [u8]) -> &[u8] {
    &buf[i..]
 }
 
-/// Formats a RESP bulk string header `$len\r\n` into the provided 24-byte buffer,
-/// returning the number of bytes written.
 #[inline(always)]
 pub fn format_bulk_header(len: usize, out: &mut [u8; 24]) -> usize {
    out[0] = b'$';
@@ -470,7 +468,6 @@ pub fn write_scan_cursor_header(out: &mut Vec<u8>, cursor: &str, count: usize) {
    write_array_header(out, count);
 }
 
-/// Puts an array header in front of elements already written from `at` on.
 pub fn insert_array_header(out: &mut Vec<u8>, at: usize, count: usize) {
    let body_end = out.len();
    write_array_header(out, count);
