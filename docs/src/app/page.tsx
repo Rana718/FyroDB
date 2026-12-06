@@ -1,4 +1,3 @@
-import Image from "next/image";
 import Link from "next/link";
 import {
    FiArrowRight,
@@ -43,6 +42,8 @@ const features = [
    },
 ];
 
+const dataTypes = ["Strings", "Hashes", "Lists", "Sets", "Sorted sets", "JSON", "Streams", "Vector sets", "Search", "Sketches"];
+
 const guides = [
    { href: "/docs/getting-started", title: "Getting started", text: "Install FyroDB and connect your first client.", icon: FiTerminal },
    { href: "/docs/docker", title: "Docker deployment", text: "Run a container and keep your data across restarts.", icon: FiBox },
@@ -53,26 +54,79 @@ const guides = [
 export default function HomePage() {
    return (
       <main className="landing">
-         <div className="landing-mast">
-            <section className="landing-hero landing-wrap" aria-labelledby="hero-title">
-               <div className="landing-lead">
-                  <Link className="landing-version" href={latestRelease.href}>
-                     <i aria-hidden="true" />FyroDB v{latestRelease.version}<span className="landing-version-note">What&apos;s new</span><FiArrowUpRight aria-hidden="true" />
+         <section className="hero" aria-labelledby="hero-title">
+            <div className="hero-inner landing-wrap">
+               <div className="hero-copy">
+                  <Link className="hero-badge" href={latestRelease.href}>
+                     <span className="hero-badge-version">v{latestRelease.version}</span>
+                     <span>What&apos;s new in this release</span>
+                     <FiArrowRight aria-hidden="true" />
                   </Link>
-                  <h1 id="hero-title">In-memory database <span>built in Rust.</span></h1>
-                  <p>
-                     FyroDB speaks the Redis protocol, so the Redis client you already use can store keys, run transactions and search
-                     vectors. One binary runs the key-value engine and an optional PostgreSQL query cache.
+                  <h1 id="hero-title">
+                     <span>Speak Redis.</span> <span>Cache Postgres.</span> <span className="hero-accent">Run one binary.</span>
+                  </h1>
+                  <p className="hero-sub">
+                     FyroDB is an in-memory database written in Rust. Standard Redis clients and redis-cli work with its documented
+                     commands, and the same process can cache PostgreSQL SELECT results and drop them when their tables change.
                   </p>
-                  <div className="landing-actions">
-                     <Link className="landing-primary" href="/docs/getting-started">Get started <FiArrowRight aria-hidden="true" /></Link>
-                     <Link className="landing-secondary" href="#benchmarks">See benchmarks</Link>
-                     <a className="landing-text-link" href="https://github.com/Rana718/FyroDB"><FiGithub aria-hidden="true" /> Source on GitHub</a>
+                  <div className="hero-actions">
+                     <Link className="hero-button hero-button-main" href="/docs/getting-started">Get started <FiArrowRight aria-hidden="true" /></Link>
+                     <Link className="hero-button" href="/docs/commands-strings"><FiCode aria-hidden="true" /> Browse commands</Link>
+                     <a className="hero-button hero-button-quiet" href="https://github.com/Rana718/FyroDB"><FiGithub aria-hidden="true" /> GitHub</a>
                   </div>
                </div>
-               <Image className="landing-illustration" src="/engine-layers.svg" width={560} height={410} alt="" priority />
-            </section>
-         </div>
+
+               <figure className="hero-map" aria-labelledby="hero-map-caption">
+                  <div className="hero-map-grid">
+                     <div className="hero-map-process" aria-hidden="true"><span>fyro_db</span> one process</div>
+
+                     <div className="hero-lane">
+                        <div className="hero-node">
+                           <FiTerminal aria-hidden="true" />
+                           <strong>Redis clients</strong>
+                           <span>redis-cli and standard SDKs</span>
+                           <code>RESP2 · port 8000</code>
+                        </div>
+                        <i className="hero-link" aria-hidden="true" />
+                        <div className="hero-node hero-engine">
+                           <strong>KV engine</strong>
+                           <ul className="hero-types" aria-label="Data types">
+                              {dataTypes.map((type) => <li key={type}>{type}</li>)}
+                           </ul>
+                           <span>Cluster mode with 16,384 hash slots</span>
+                        </div>
+                        <i className="hero-link" aria-hidden="true" />
+                        <div className="hero-node">
+                           <FiHardDrive aria-hidden="true" />
+                           <strong>Disk</strong>
+                           <span>RDB v5 snapshots and an append-only file</span>
+                        </div>
+                     </div>
+
+                     <div className="hero-lane hero-lane-proxy">
+                        <div className="hero-node">
+                           <FiCode aria-hidden="true" />
+                           <strong>PostgreSQL drivers</strong>
+                           <span>Your existing drivers and ORMs</span>
+                           <code>PG wire · port 5432</code>
+                        </div>
+                        <i className="hero-link" aria-hidden="true" />
+                        <div className="hero-node hero-engine">
+                           <strong>DB cache proxy</strong>
+                           <span>Serves cached SELECT results from memory. Writes and DDL drop the results for the tables they touch.</span>
+                        </div>
+                        <i className="hero-link" aria-hidden="true" />
+                        <div className="hero-node">
+                           <FiDatabase aria-hidden="true" />
+                           <strong>PostgreSQL</strong>
+                           <span>Cache misses go upstream, then the result is cached.</span>
+                        </div>
+                     </div>
+                  </div>
+                  <figcaption id="hero-map-caption">Both engines run in one process on separate threads. The proxy is optional.</figcaption>
+               </figure>
+            </div>
+         </section>
 
          <div className="landing-wrap">
             <section className="landing-section" aria-labelledby="features-title">
