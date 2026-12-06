@@ -199,34 +199,6 @@ impl JsonValue {
       Some(current)
    }
 
-   pub fn get_path_mut(&mut self, path: &str) -> Option<&mut JsonValue> {
-      if path == "." || path == "$" || path.is_empty() {
-         return Some(self);
-      }
-      let normalized = path.strip_prefix("$.").or_else(|| path.strip_prefix('.'))?;
-      let mut current = self;
-      for part in normalized.split('.') {
-         if let Some(idx_str) = part.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-               match current {
-                  Self::Array(arr) => current = arr.get_mut(idx)?,
-                  _ => return None,
-               }
-            } else {
-               return None;
-            }
-         } else {
-            match current {
-               Self::Object(obj) => {
-                  current = obj.iter_mut().find(|(k, _)| k == part).map(|(_, v)| v)?;
-               }
-               _ => return None,
-            }
-         }
-      }
-      Some(current)
-   }
-
    pub fn set_path(&mut self, path: &str, value: JsonValue) -> bool {
       if path == "." || path == "$" || path.is_empty() {
          *self = value;

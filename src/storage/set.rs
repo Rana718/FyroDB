@@ -65,40 +65,6 @@ impl Store {
       }
    }
 
-   /// Single-member SADD run under one lock, per-command added flags;
-   /// sadd cannot recover per-command flags from a total.
-   pub fn sadd_added_flags(&self, key: &str, members: &[&str]) -> Result<Vec<bool>, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut set = SetInner::new();
-            let flags: Vec<bool> = members.iter().map(|m| set.insert_str(m)).collect();
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
-            return Ok(flags);
-         }
-         match val.value.as_set_mut() {
-            Some(s) => Ok(members.iter().map(|m| s.insert_str(m)).collect()),
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut set = SetInner::new();
-            let flags: Vec<bool> = members.iter().map(|m| set.insert_str(m)).collect();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(flags)
-         }
-      }
-   }
-
    pub fn sadd(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
       let result = self.update_collection(key, |val| {
          if val.is_expired() {

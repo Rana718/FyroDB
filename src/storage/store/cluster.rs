@@ -393,10 +393,6 @@ impl Store {
       self.replication.clone()
    }
 
-   pub fn replication_identity(&self) -> Option<[u8; 16]> {
-      self.replication.as_ref().and_then(|log| log.identity())
-   }
-
    pub fn set_replica_identity(&self, identity: [u8; 16]) {
       if self.replica_identity() != Some(identity) {
          self.replica_applied_offset.store(0, Ordering::Release);
@@ -438,10 +434,6 @@ impl Store {
             ));
          }
       });
-   }
-
-   pub fn remove_migrated_key(&self, key: &str) {
-      let _ = self.data.remove_no_clone(key);
    }
 
    pub fn remove_slot_values(&self, slot: crate::cluster::Slot) -> usize {

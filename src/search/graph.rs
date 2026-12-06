@@ -504,10 +504,6 @@ impl SearchState {
       self.filters.lock().remove(index);
    }
 
-   pub fn hnsw_key_id(&self, index: &str, field: &str, key: &str) -> Option<usize> {
-      self.hnsw_entry(index, field)?.id_for_key(key)
-   }
-
    pub fn hnsw_entry(&self, index: &str, field: &str) -> Option<Arc<GraphEntry>> {
       self
          .graphs

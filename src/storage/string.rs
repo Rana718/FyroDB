@@ -909,31 +909,6 @@ impl Store {
       unsafe { self.get_to_buf_fast_entry_bytes(key, hash, entry_hint.cast(), out) }
    }
 
-   #[inline(always)]
-   pub fn get_to_buf_hinted_pinned(&self, key: &str, hash: Option<u64>, out: &mut Vec<u8>) -> bool {
-      let (h, idx) = match hash {
-         Some(h) => (h, self.data.shard_of(h)),
-         None => self.data.locate_key(key),
-      };
-      let mut expired = false;
-      let matched = self.data.with_entry_pinned(key, h, idx, |val| {
-         if val.expires_ms != 0 && val.is_expired() {
-            expired = true;
-            return false;
-         }
-         if let crate::storage::value::FyroDB::String(s) = &val.value {
-            s.write_resp(out);
-            return true;
-         }
-         false
-      });
-      if expired && !self.data.read_epoch_active() {
-         self.data.remove_if(key, |value| value.is_expired());
-         return false;
-      }
-      matched.unwrap_or(false)
-   }
-
    pub fn getdel(&self, key: &str) -> Option<SmallStr> {
       self.try_getdel(key).ok().flatten()
    }
@@ -1321,10 +1296,6 @@ impl Store {
    #[inline]
    pub fn incr(&self, key: &str) -> Result<i64, &'static str> {
       self.int_op_hinted(key, None, 1)
-   }
-   #[inline]
-   pub fn incr_hinted(&self, key: &str, hash: Option<u64>) -> Result<i64, &'static str> {
-      self.int_op_hinted(key, hash, 1)
    }
    pub fn decr(&self, key: &str) -> Result<i64, &'static str> {
       self.int_op(key, -1)
