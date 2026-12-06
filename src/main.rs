@@ -471,7 +471,6 @@ fn raise_file_limit(max_clients: usize) {
    }
 }
 
-/// Start despite damaged files, keeping copies of them.
 fn recover_requested() -> bool {
    env::var("FYRODB_RECOVER").is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"))
 }

@@ -131,7 +131,6 @@ fn worker_loop<const BATCH_SEND: bool>(
          Some(std::time::Duration::ZERO)
       } else {
          let mut timeout = (!sub_dirty.is_empty()).then_some(std::time::Duration::from_micros(50));
-         // Wake for the earliest blocked-command deadline.
          if let Some(deadline) = crate::handler::conn::park::next_deadline() {
             let until = deadline.saturating_duration_since(std::time::Instant::now());
             timeout = Some(timeout.map_or(until, |t| t.min(until)));
@@ -295,7 +294,6 @@ fn worker_loop<const BATCH_SEND: bool>(
                      Stream::Tcp(ref tcp) => {
                         let sock_ref = socket2::SockRef::from(tcp);
                         let _ = sock_ref.set_tcp_nodelay(true);
-                        // See `socket_buffer_bytes` for the default and override.
                         if let Some(bytes) = socket_buffer_bytes() {
                            let _ = sock_ref.set_send_buffer_size(bytes);
                            let _ = sock_ref.set_recv_buffer_size(bytes);
@@ -732,16 +730,12 @@ fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
    TcpListener::from_std(std::net::TcpListener::from(socket))
 }
 
-/// Default SO_SNDBUF/SO_RCVBUF for client sockets. Measured on deep
-/// pipelines (2026-11-21): leaving sizing to kernel autotuning cost ~3-6% on
-/// pipelined GET/SET and raised peak RSS by ~22 MiB, because unsent work
-/// backed up into user-space buffers instead.
+/// Kernel autotuning caused user-space backpressure (~22 MiB RSS, 3-6% slower
+/// pipelines); fixed buffers avoid that unless overridden.
 const DEFAULT_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// `FYRODB_SOCKET_BUFFER_BYTES` overrides the default; `0` leaves sizing to
-/// the kernel's autotuning, which bounds kernel memory per socket and suits
-/// many mostly-idle connections. A fixed size turns autotuning off, and the
-/// kernel doubles the value.
+/// `FYRODB_SOCKET_BUFFER_BYTES` override (`0` re-enables kernel autotuning for
+/// many idle connections; fixed values disable autotuning and are kernel-doubled).
 fn socket_buffer_bytes() -> Option<usize> {
    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
    let bytes = *BYTES.get_or_init(|| {
