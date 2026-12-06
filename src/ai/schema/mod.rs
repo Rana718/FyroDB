@@ -17,7 +17,6 @@ pub fn schema_key(name: &str) -> String {
    format!("{PREFIX}{{{name}}}")
 }
 
-/// Outcome of validating a document.
 pub enum Verdict {
    Valid,
    Invalid(Vec<String>),
@@ -144,7 +143,6 @@ impl Store {
       Ok((raw_arc, compiled))
    }
 
-   /// Compiles and stores a schema; replaces any previous one.
    pub fn schema_set(&self, name: &str, raw: &str) -> Result<(), String> {
       let schema: Value =
          serde_json::from_str(raw).map_err(|e| format!("ERR schema is not valid JSON: {e}"))?;

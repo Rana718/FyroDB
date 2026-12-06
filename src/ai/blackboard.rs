@@ -173,7 +173,6 @@ impl Store {
       Ok(true)
    }
 
-   /// Moves tasks whose lease ran out back to `ready`.
    fn requeue_expired(
       &self,
       leased_k: &str,
@@ -234,7 +233,6 @@ impl Store {
       Ok(out)
    }
 
-   /// True when lease is live and matches the recorded owner.
    fn holds_lease(
       &self,
       leased_k: &str,
@@ -258,7 +256,6 @@ impl Store {
       })
    }
 
-   /// Completes a leased task and forgets it.
    pub fn task_ack(
       &self,
       board: &str,
@@ -299,7 +296,6 @@ impl Store {
       Ok(ok)
    }
 
-   /// Extends a lease to `now + lease_ms`.
    pub fn task_extend(
       &self,
       board: &str,
