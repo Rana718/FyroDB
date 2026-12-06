@@ -65,7 +65,7 @@ HELLO 2
 HELLO 3     # returns a RESP3 map; other replies stay RESP2
 ```
 
-## CLIENT (Stubs)
+## CLIENT (stubs)
 
 > **Compatibility note:** `CLIENT` subcommands are accepted for client compatibility but several are stubs: `CLIENT ID` always returns `1`, `CLIENT SETNAME` returns `OK` without persisting (so `CLIENT GETNAME` returns `nil`), and `CLIENT TRACKING` returns `OK` without sending invalidations.
 
@@ -87,7 +87,7 @@ COMMAND COUNT
 COMMAND INFO get set
 ```
 
-## CONFIG / ACL / SLOWLOG (Stubs)
+## CONFIG / ACL / SLOWLOG (stubs)
 
 > **Compatibility note:** These administrative commands are stubs: `CONFIG SET` returns `OK` without changing settings, `CONFIG GET` returns an empty result, `ACL SETUSER` returns `OK` while only one full-access user exists (`FYRODB_AUTH` is the only access control), and `SLOWLOG GET` returns empty.
 

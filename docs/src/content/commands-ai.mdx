@@ -4,7 +4,7 @@ description: AI.THROTTLE, AI.IDEMPOTENT, AI.SCHEMA, AI.MEMORY, AI.TASK, AI.CACHE
 order: 20.8
 ---
 
-## Rate Limiting (`AI.THROTTLE*`)
+## Rate limiting (`AI.THROTTLE*`)
 
 Node-local (not replicated) token and request rate limiter (`-1` means unlimited):
 
@@ -25,7 +25,7 @@ AI.IDEMPOTENT.COMPLETE req:123 "done" TTL 3600        # 1
 AI.IDEMPOTENT.RELEASE req:123 IFEQ "PENDING"          # 1
 ```
 
-## Schema Validation (`AI.SCHEMA*`, `AI.TOOLRESULT.SET`)
+## Schema validation (`AI.SCHEMA*`, `AI.TOOLRESULT.SET`)
 
 ```bash
 AI.SCHEMA.SET user_schema '{"type":"object","required":["a"]}'   # OK
@@ -38,7 +38,7 @@ AI.SCHEMA.DEL user_schema
 AI.TOOLRESULT.SET tool:1 user_schema '{"a":1}' EX 60              # OK or SCHEMAVIOLATION ...
 ```
 
-## Agent Memory (`AI.MEMORY.*`)
+## Agent memory (`AI.MEMORY.*`)
 
 Bounded conversation turns (default window `20`) plus vector/tag fact recall:
 
@@ -52,7 +52,7 @@ AI.MEMORY.FORGET sess1 fact1
 AI.MEMORY.CLEAR sess1
 ```
 
-## Task Boards (`AI.TASK.*`)
+## Task boards (`AI.TASK.*`)
 
 Default lease is `30000` ms:
 
@@ -67,7 +67,7 @@ AI.TASK.STATS jobs
 
 > **Always pass `CONSUMER`:** A claimed task is not released or extended without specifying `CONSUMER <name>` (`ACK` without `CONSUMER` returns `0` and leaves the task leased).
 
-## Semantic Cache (`AI.CACHE.*`)
+## Semantic cache (`AI.CACHE.*`)
 
 ```bash
 AI.CACHE.STORE acme chat "What is Rust?" "A systems language." TTL 3600
@@ -78,7 +78,7 @@ AI.CACHE.FLUSH acme
 AI.CACHE.STATS
 ```
 
-## HTTP Semantic Cache Proxy
+## HTTP semantic cache proxy
 
 FyroDB includes an OpenAI-compatible HTTP proxy (`/v1/chat/completions`, `/v1/completions`), enabled when `FYRODB_SEMCACHE=1` or `FYRODB_SEMCACHE_UPSTREAM` is set.
 

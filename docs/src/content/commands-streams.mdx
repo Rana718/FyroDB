@@ -77,13 +77,13 @@ XINFO GROUPS events
 XINFO CONSUMERS events mygroup
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - Emptied streams remain in the keyspace (unlike hashes, sets, sorted sets, and lists).
 - Stream field names and values must be valid UTF-8 (`ERR invalid UTF-8 in request`).
 - Missing commands: `XSETID`, `XINFO HELP`.
 
-## Use Cases
+## Use cases
 
 ```bash
 # Event log
