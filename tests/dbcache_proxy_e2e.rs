@@ -1456,7 +1456,7 @@ fn concurrent_clients_all_get_correct_cached_response() {
       let b = Arc::clone(&barrier);
       handles.push(thread::spawn(move || {
          let mut client = Client::connect(port);
-         b.wait(); // start simultaneously
+         b.wait();
          let mut errors = 0usize;
          for _ in 0..QUERIES {
             let reply = client.simple(sql);
@@ -1494,8 +1494,7 @@ fn terminate_message_closes_connection_cleanly() {
 
    let mut client = Client::connect(port);
    client.send(b'X', &[]);
-   // The connection should now be closed from the proxy side.
-   // Attempting to read should return EOF.
+   // The connection should now return EOF from the proxy side.
    client
       .stream
       .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -1843,11 +1842,9 @@ fn pipeline_transitions_from_miss_to_hit_correctly() {
    let mut client = Client::connect(port);
    let sql = "select id, username from users where id = 2";
 
-   // Warm the cache with a single query.
    let warm = client.simple(sql);
    assert!(warm.error.is_none());
 
-   // Now send a batch of 64 queries that should all hit the cache.
    let mut body = Vec::from(sql.as_bytes());
    body.push(0);
    let mut frame = Vec::new();

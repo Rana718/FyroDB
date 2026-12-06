@@ -1,11 +1,5 @@
-//! Leak tests for the PubSub registry's copy-on-write snapshot machinery
-//! (`src/pubsub/registry.rs`).
-//!
-//! Every subscribe/unsubscribe rebuilds a channel's `Vec<Arc<SubSlot>>` and
-//! publishes the old snapshot as a raw `Arc` box that is later freed via
-//! `unsafe { drop_snapshot_box }`. Subscriber churn plus publish batches
-//! exercises both the snapshot rebuild and the async free path; any missed
-//! box shows up as a permanent `used_memory` delta.
+//! Leak tests for PubSub copy-on-write snapshot boxes (`src/pubsub/registry.rs`)
+//! under subscribe/unsubscribe churn and publish batches.
 
 #[path = "leak_common.rs"]
 mod leak_common;
@@ -41,9 +35,7 @@ fn subscribe_unsubscribe_cycles_leak_nothing() {
 
 #[test]
 fn many_channels_subscribe_unsubscribe_leak_nothing() {
-   // Registry channel maps retain capacity per channel after the last
-   // subscriber leaves (by design); the warm-up run absorbs that steady
-   // state and subsequent rounds must add nothing.
+   // Channel maps retain capacity after unsubscribe; warm-up absorbs steady state.
    leak_common::assert_stable_across_cycles(TOLERANCE, 4, || {
       let pubsub = PubSub::new();
       let mut subs = Vec::new();
@@ -101,9 +93,7 @@ fn dropped_subscriber_slots_leave_no_reference_counts() {
       for round in 0..256 {
          let (_n, slot) = make_sub(0, round as usize);
          pubsub.subscribe("ghost", Arc::clone(&slot));
-         // No unsubscribe — the Arc count on the registry side is what the
-         // snapshot box holds; dropping our handle leaves the registry to
-         // clean it up on the next rebuild.
+         // Snapshot holds Arc count; registry frees it on the next rebuild.
          pubsub.unsubscribe("ghost", &slot); // registry-side cleanup path
       }
    });

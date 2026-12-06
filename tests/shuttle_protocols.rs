@@ -1,10 +1,5 @@
-//! Shuttle tests for the real FyroDB concurrent structures.
-//!
-//! Shuttle runs every task cooperatively on one OS thread and explores
-//! bounded interleavings deterministically. Product code here runs unmodified
-//! (std atomics, crossbeam queues, CAS spin locks): yields are placed between
-//! protocol steps in the harness, never inside a product operation, so each
-//! operation stays atomic and no lock is held across a yield point.
+//! Deterministic shuttle interleaving tests; yields sit only between atomic
+//! protocol steps so product code runs unmodified without holding locks across yields.
 
 #![cfg(feature = "shuttle")]
 
@@ -21,9 +16,7 @@ fn make_notifier(index: usize) -> Arc<WorkerNotifier> {
    WorkerNotifier::new(Arc::new(waker), index)
 }
 
-/// Store operations driven from three shuttle tasks: per-task keys must
-/// round-trip and the shared counter must equal the total number of
-/// increments under every schedule (per-key operations are atomic).
+/// Verifies per-key atomicity and shared counter totals across shuttle schedules.
 #[test]
 fn shuttle_store_shared_counter_and_roundtrip() {
    let test = || {
@@ -72,10 +65,7 @@ fn shuttle_store_shared_counter_and_roundtrip() {
    shuttle::check_dfs(test, Some(4000));
 }
 
-/// PubSub registry + slots + notifiers under shuttle: subscribe churn on one
-/// task, publishes on another, drains on a third. Every delivered frame must
-/// be one of the published messages and per-subscriber counts must match the
-/// publish return values.
+/// Verifies PubSub subscribe/publish/drain consistency under shuttle schedules.
 #[test]
 fn shuttle_pubsub_subscribe_publish_unsubscribe() {
    let test = || {

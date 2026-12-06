@@ -90,9 +90,8 @@ impl PauseHandle<'_> {
    }
 }
 
-/// Persistent non-allocating reader thread used to deterministically pause
-/// `used_memory()` right after `EXITED_TOTAL.load()` and resume it only after
-/// the exiting worker has finished `on_thread_exit`.
+/// Pauses `used_memory()` right after `EXITED_TOTAL.load()` until `on_thread_exit`
+/// finishes, testing the slot-handoff race deterministically.
 struct PausedReader {
    run: Arc<AtomicBool>,
    done: Arc<AtomicBool>,
@@ -487,9 +486,7 @@ fn exiting_threads_with_live_allocations_counted_once() {
          std::hint::spin_loop();
       }
       let expected = active_base + (i + 1) * CHUNK;
-      // Deterministically pause the reader right after `EXITED_TOTAL.load()`,
-      // run the worker's allocator exit (`on_thread_exit`) to completion, then
-      // resume the reader to walk `SLOTS_HEAD`.
+      // Pause reader after `EXITED_TOTAL.load()` across worker `on_thread_exit`.
       let pause = reader.begin_paused_read();
       start_exit.store(true, Ordering::Release);
       handle.join().unwrap();
@@ -821,9 +818,7 @@ fn pthread_key_exhaustion_does_not_leak_slot_and_counts_in_exited_total() {
    }
 }
 
-// New-code-only test: exercises `record_init_or_fallback_with_ops` (which
-// does not exist on `4a68243`) to inject missing-key and `pthread_setspecific`
-// failures without relying on deleted-key `EINVAL` behavior.
+// Injects missing-key and `pthread_setspecific` failures via `record_init_or_fallback_with_ops`.
 #[cfg(unix)]
 #[test]
 fn new_code_only_pthread_key_or_setspecific_failure_releases_slot_and_counts_in_exited_total() {

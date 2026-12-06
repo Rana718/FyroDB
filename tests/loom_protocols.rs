@@ -1,34 +1,5 @@
-//! Loom models of FyroDB's core concurrency protocols.
-//!
-//! POST-SYNC NOTE (upstream v0.6.0): the product has since replaced the
-//! hand-rolled EBR with `crossbeam_epoch::pin()` (crates/customhash/src/ebr.rs)
-//! and reworked the notifier wake signal into an RMW-based `signal.rs` with its
-//! own loom test (tests/pubsub_wakeup.rs). The EBR and re-arm models below
-//! describe the PRE-0.6.0 protocols and are kept as the historical evidence
-//! that motivated those migrations; the seqlock model still describes
-//! `read_consistent` as-is.
-//!
-//! The production types use concrete `std::sync::atomic` and `thread_local!`,
-//! which loom cannot instrument (see report). These models therefore encode
-//! the exact protocols — same operation order, same memory orderings — with
-//! loom primitives, so loom can exhaustively check the ordering contracts:
-//!
-//! 1. EBR grace period (`crates/customhash/src/ebr.rs`): pin publishes the
-//!    local epoch with Release before the reader enters the critical section;
-//!    collect only advances the global epoch when every participant is
-//!    INACTIVE or current; garbage retires at epoch E is reclaimed only when
-//!    safe >= E + 2. Safety: an object is never reclaimed mid-read. Liveness:
-//!    it is reclaimed once the reader unpins.
-//! 2. Re-arm wakeup protocol (`src/pubsub/slot.rs` notify/complete/drain):
-//!    a push sets a flag with swap(AcqRel) and wakes; the drain clears the
-//!    flag (Release), re-checks the queue, and re-arms via swap(AcqRel).
-//!    Contract: no queued item is left undrained, and the flag is armed
-//!    whenever items remain.
-//! 3. Seqlock read/write protocol (`crates/customhash/src/shard.rs` state
-//!    word): writer bumps the sequence (odd while writing), publishes data,
-//!    unlocks with a single Release store; readers validate the sequence
-//!    before and after and retry. Contract: a reader never observes torn
-//!    data (value always consistent with the sequence it validated).
+//! Loom models of EBR grace period, re-arm wakeup, and shard seqlock protocols
+//! using loom atomics since production code uses `std::sync::atomic` and `thread_local!`.
 
 #![cfg(feature = "loom")]
 
@@ -52,9 +23,7 @@ fn loom_ebr_grace_period_is_safe_and_live() {
       let reader = {
          let (global, local, reading) = (global.clone(), local.clone(), reading.clone());
          thread::spawn(move || {
-            // pin(): publish the local epoch; if the global epoch moved
-            // between the load and the publish, republish a fresh epoch
-            // (pin_slow's retry). Global only advances, so this is bounded.
+            // Bounded retry if global epoch advances between load and local publish.
             for _ in 0..2 {
                let e = global.load(Ordering::Relaxed);
                local.store(e, Ordering::Release);
@@ -195,9 +164,7 @@ fn loom_rearm_drain_never_loses_items() {
          thread::spawn(move || {
             for _ in 0..NOTIFY_COUNT {
                pending.fetch_add(1, Ordering::AcqRel);
-               // notify(): arm the flag and "wake" (the wake itself is a
-               // scheduler event in production; here it just lets the
-               // consumer run).
+               // Arm flag; wake is simulated by letting the consumer run.
                if !flag.swap(true, Ordering::AcqRel) {
                   loom::thread::yield_now();
                }
@@ -223,9 +190,7 @@ fn loom_rearm_drain_never_loses_items() {
       producer.join().unwrap();
       consumer.join().unwrap();
 
-      // The consumer may finish before the last notify; the re-arm contract
-      // guarantees the producer's final swap re-arms the flag, so a second
-      // drain pass (the worker loop's next wakeup) sees the remainder.
+      // Re-arm contract ensures final swap leaves `pending` set for next drain.
       let leftover = pending.load(Ordering::Acquire);
       if leftover > 0 {
          assert!(
@@ -243,11 +208,8 @@ fn loom_rearm_drain_never_loses_items() {
    });
 }
 
-/// Model 3: the seqlock protocol of the customhash shard state word.
-/// Writer: LOCK (bit0) acquire, sequence bump, data write, single Release
-/// unlock that publishes OCCUPIED + new sequence. Reader: acquire-load state,
-/// read data, re-validate state; must never observe a value inconsistent
-/// with the sequence it validated.
+/// Seqlock protocol model (`customhash` shard state word): readers validate
+/// sequence before/after and must never observe torn data.
 #[test]
 fn loom_seqlock_reader_never_sees_torn_data() {
    loom::model(|| {
@@ -272,9 +234,7 @@ fn loom_seqlock_reader_never_sees_torn_data() {
                   break;
                }
             }
-            // write_begin: bump sequence (odd while writing), then the
-            // Release fence that keeps value writes behind the odd sequence
-            // (crates/customhash/src/shard.rs:182-186).
+            // Odd sequence + Release fence orders value writes after sequence bump.
             let s = state.load(Ordering::Relaxed);
             state.store(s + (1 << SEQ_SHIFT), Ordering::Relaxed);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);

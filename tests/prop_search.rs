@@ -157,10 +157,7 @@ proptest! {
 
       let or = format!("{a} | {b}");
       let parsed = parse_query(&def, &or).unwrap();
-      // Redis semantic: top-level `|` is OR. Current implementation drops the
-      // OR flag of the first clause, so `a | b` parses as AND (see
-      // characterization test below). This assertion is intentionally strict;
-      // a failure here is the bug, not a test artifact.
+      // Redis `|` is OR; strict assertion catches the dropped first-clause OR bug.
       prop_assert!(
          matches!(parsed.filter, Some(Cond::Or(_, _))),
          "a | b must be Or, got {:?}",
@@ -297,9 +294,7 @@ proptest! {
    }
 }
 
-/// Numeric NaN currently passes every numeric filter (all comparisons are
-/// false, so both bound checks fall through). Documented as-is for the
-/// report; NaN values would be routed through filters unfiltered.
+/// NaN passes numeric filters since all bound comparisons return false.
 #[test]
 fn numeric_filter_nan_behavior_is_documented() {
    let range = NumericRange {

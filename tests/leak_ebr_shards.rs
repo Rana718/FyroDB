@@ -1,11 +1,5 @@
-//! Leak tests for customhash's epoch-based reclamation (EBR) and shard
-//! lifecycle (`crates/customhash/src/ebr.rs`).
-//!
-//! Shard table rebuilds and removed entries are *retired*, not freed
-//! immediately — `force_collect_quiescent()` must reclaim every retired box.
-//! These tests grow maps, delete everything, compact, and verify the tracked
-//! allocation counter returns to baseline. Also includes a positive control
-//! proving the harness would flag a genuine leak.
+//! Leak tests for customhash EBR reclamation (`crates/customhash/src/ebr.rs`)
+//! across shard growth, deletes, compaction, plus a positive leak control.
 
 #[path = "leak_common.rs"]
 mod leak_common;
@@ -19,18 +13,14 @@ const TOLERANCE: usize = 32 * 1024; // shard slot arrays are large; allow rebuil
 
 #[test]
 fn harness_flags_intentional_leaks() {
-   // Positive control: `mem::forget` a 1 MiB box and confirm the measured
-   // delta exceeds any sane tolerance. If this fails, the harness is broken
-   // (counter not tracking) and every other leak test here is meaningless.
+   // Positive control: `mem::forget` 1 MiB to prove the counter catches real leaks.
    let leaked = measure(|| intentional_leak(1024 * 1024));
    // Concurrent threads may cause minor allocator churn; 512 KiB proves the 1 MiB leak is detected.
    assert!(
       leaked >= 512 * 1024,
       "harness failed to detect a deliberate 1 MiB leak (measured {leaked})"
    );
-   // The forgotten allocation is unrecoverable by design; the counter stays
-   // elevated but later tests snapshot their own baseline after their own
-   // drain, so the offset does not affect them.
+   // Intentionally leaked above; later tests snapshot fresh drained baselines.
 }
 
 #[test]
@@ -53,9 +43,7 @@ fn grow_then_delete_all_reclaims_shard_entries() {
 
 #[test]
 fn fill_empty_cycles_are_stable() {
-   // The map retains shard capacity after deletes (by design, like a Redis
-   // dict), so a single fill/empty cycle "grows" once — but repeating the
-   // cycle on a fresh map must add nothing beyond allocator slack.
+   // Map retains shard capacity after deletes by design; repeated cycles must not grow.
    assert_stable_across_cycles(TOLERANCE, 4, || {
       let map: CustomMap<Vec<u8>> = CustomMap::with_capacity(8, 4096);
       for i in 0..4096u32 {
@@ -104,9 +92,7 @@ fn compact_shard_releases_dead_slots() {
    map.compact_shard(shard);
    force_collect_quiescent();
 
-   // Compaction may retire the old shard table; the live table must be the
-   // only shard memory retained. Allow modest slack, but the dead table
-   // itself (would be tens of KiB) must be gone.
+   // Dead retired shard tables (tens of KiB) must be reclaimed after compaction.
    let after = used();
    assert!(
       after.saturating_sub(before) <= TOLERANCE,

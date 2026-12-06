@@ -1,12 +1,5 @@
-//! HARD memory audit: dhat heap accounting + CRC-stamped corruption
-//! detection + multi-datatype concurrent chaos on the v0.6.0 tree.
-//!
-//! Runs standalone with the `dhat` global allocator (independent of
-//! rust-zmalloc) so every byte is tracked by a second, standard profiler.
-//! The same binary is also designed to run under ASAN/LSAN:
-//!   RUSTFLAGS="-Zsanitizer=address" cargo +nightly test \
-//!     --target x86_64-unknown-linux-gnu --test hard_memory_audit
-//! Report-only: failures here are findings, never fixes.
+//! dhat + CRC corruption + datatype chaos audit (run standalone with dhat or ASAN/LSAN).
+//! `cargo test --test hard_memory_audit` (report-only findings).
 
 #![allow(dead_code)]
 
@@ -146,11 +139,8 @@ fn hard_string_corruption_storm() {
    }
 }
 
-/// 2. Multi-datatype chaos: shared keys hammered across every type (SET
-///    overwrites lists, LPUSH overwrites strings, ...), plus DEL / EXPIRE /
-///    PERSIST / RENAME / COPY. Contract: operations never panic, never
-///    return values of the wrong shape, and per-thread own keys stay
-///    model-exact under concurrent load.
+/// Concurrent multi-datatype chaos; verifies no panics, type errors, or
+/// per-thread key corruption.
 #[test]
 fn hard_multidatatype_chaos() {
    let store = Arc::new(Store::new());
