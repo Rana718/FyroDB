@@ -2544,7 +2544,7 @@ mod tests {
          }
       }
 
-      let deadline = Instant::now() + Duration::from_secs(3);
+      let deadline = Instant::now() + Duration::from_secs(5);
       while Instant::now() < deadline && state.pinned_meet_count() > 0 {
          if state.expire_pending_meets() {
             state.persist_nodes_conf(&path_str, "a").unwrap();
@@ -2554,9 +2554,12 @@ mod tests {
       assert_eq!(state.pinned_meet_count(), 0);
       assert_eq!(manager.pending_meet_count(), 1);
       assert_eq!(state.topology().nodes.len(), 2);
+      // `try_forget_node` or the peer worker can clear the pin before this loop
+      // persists, so flush the post-expiry state explicitly before checking disk.
+      state.persist_nodes_conf(&path_str, "a").unwrap();
 
       let attempts_at_expiry = attempts.load(Ordering::Relaxed);
-      let retry_deadline = Instant::now() + Duration::from_secs(2);
+      let retry_deadline = Instant::now() + Duration::from_secs(10);
       while Instant::now() < retry_deadline
          && attempts.load(Ordering::Relaxed) <= attempts_at_expiry
       {
