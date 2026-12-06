@@ -778,14 +778,8 @@ pub fn start_replication_streams(
    }
 }
 
-/// Consecutive log records starting at `from`, for one replication frame:
-/// at most `max_records`, and a multi-record frame never grows past
-/// `max_bytes` of encoded payload. The size check runs before a record is
-/// added, so one large record after many small ones starts the next frame
-/// instead of pushing this one past the transport's payload limit (which
-/// stalled the replica for good). A record too large for any batch is
-/// returned alone. The flag asks for a snapshot: `from` has left the log, or
-/// its record fits no frame at all.
+/// Returns consecutive records starting at `from` within `max_records` and
+/// `max_bytes`; flags snapshot if evicted or oversized for a frame.
 pub(crate) fn take_replication_batch(
    log: &ReplicationCoordinator,
    from: u64,
@@ -821,9 +815,8 @@ pub(crate) fn take_replication_batch(
    (batch, false)
 }
 
-/// After a short ack: `None` to resend at once (the replica advanced, so a
-/// frame was lost or a batch stopped at a gap), or a pause when it is stuck
-/// on the same offset (a record that fails to apply every time).
+/// Resends immediately (`None`) when replica advanced (lost frame/gap); backs
+/// off when stuck on the same offset (persistently failing record).
 pub(crate) fn short_ack_backoff(next_to_ack: u64, applied_offset: u64) -> Option<Duration> {
    (applied_offset.saturating_add(1) <= next_to_ack).then_some(Duration::from_millis(100))
 }
@@ -1043,9 +1036,8 @@ impl Drop for WorkerLiveGuard {
    }
 }
 
-/// Local-node identity the outbound worker needs: who we are, the live
-/// cluster state (its epoch stamps every frame and its topology is pushed to
-/// the peer), how often to heartbeat, and how to authenticate.
+/// Local-node identity, live cluster state (for frame epochs and topology
+/// pushes), heartbeat interval, and auth credentials for the outbound worker.
 struct PeerWorkerContext<'a> {
    local_id: &'a str,
    nodes_config_file: &'a str,
@@ -1368,11 +1360,8 @@ fn run_peer_worker(
    }
 }
 
-/// Sends our topology to the peer when it has not seen the current version
-/// on this connection. Every new connection and every change is pushed, so
-/// a node that was down (or partitioned) while the topology changed learns
-/// the new one as soon as it is reachable, instead of keeping a stale view
-/// such as still believing it is the primary of slots it lost in a failover.
+/// Pushes unseen topology on every new connection or version change so
+/// partitioned/restarted nodes cannot keep stale primary ownership beliefs.
 fn push_topology(
    connection: &mut PeerConnection,
    ctx: &PeerWorkerContext<'_>,
@@ -1437,18 +1426,14 @@ fn resolve_peer_address(address: &str, node_id: &str) -> Vec<SocketAddr> {
    resolve_peer_address_cancellable(address, node_id, Instant::now() + CONNECT_TIMEOUT, &never)
 }
 
-/// Limits concurrently running DNS lookups. Each lookup runs on its own
-/// short-lived thread so a blocked OS resolver can never occupy a shared
-/// worker forever; the next lookup either starts on a fresh thread or fails
-/// fast when this many are already in flight.
+/// Bounds concurrent OS DNS lookups on disposable threads so hung resolvers
+/// cannot stall workers; new lookups fail fast past the cap.
 struct DnsPool {
    /// Unique per pool so tests can count only the threads this pool spawned.
    thread_name: String,
    shutdown: Arc<AtomicBool>,
-   /// A slot is held by the running resolver thread until it actually returns,
-   /// so a caller deadline can never release it while the OS lookup continues.
-   /// All pools share the process-wide counter, so dropping a pool and making
-   /// a new one cannot add fresh resolver threads while old ones are blocked.
+   /// Held by the resolver thread until OS return so caller deadlines or new
+   /// pools cannot add threads past the process-wide cap while blocked.
    permits: Arc<AtomicUsize>,
    /// Resolver handles are registered by a separate collector thread, so a
    /// lookup never takes this lock; only `Drop` and the collector touch it.
@@ -1540,9 +1525,8 @@ impl DnsPool {
       POOL.get_or_init(DnsPool::new)
    }
 
-   /// Non-blocking admission. `None` means the cap is reached and the caller
-   /// must fail the lookup immediately instead of queueing behind a hung one.
-   /// Uses a CAS loop so no blocking mutex sits on the lookup path.
+   /// Non-blocking CAS admission; `None` fails fast instead of queueing behind
+   /// a hung lookup.
    fn try_acquire(&self) -> Option<DnsPermit> {
       let mut current = self.permits.load(Ordering::Acquire);
       loop {
@@ -1590,10 +1574,8 @@ impl DnsPool {
          });
       match handle {
          Ok(handle) => {
-            // The lookup never takes the handles mutex. The handle goes to the
-            // collector; if there is no collector, or it has gone, the handle is
-            // dropped, which detaches the thread just as `Drop` does for a
-            // resolver it finds still blocked.
+            // Send handle to collector (avoiding mutex on lookup path); detach
+            // if collector is absent/stopped.
             if let Some(sender) = &self.handle_tx {
                let _ = sender.send(handle);
             }
@@ -1738,9 +1720,8 @@ where
          Err(mpsc::RecvTimeoutError::Disconnected) => break,
       }
    }
-   // The resolver thread owns the admission slot and releases it only when it
-   // really returns, so the running-thread cap still holds after this caller
-   // gives up at its deadline.
+   // Resolver owns the permit until return, keeping the running-thread cap
+   // intact after caller deadline.
    resolved
 }
 
@@ -3262,9 +3243,7 @@ mod tests {
       let entered = Arc::new(AtomicUsize::new(0));
       let mut peak = 0usize;
       let mut lookups = 0usize;
-      // 50 waves of 4 probes. The shared permit counter means only the first
-      // four resolvers can ever run while the gate stays closed; later waves
-      // fail fast instead of accumulating detached threads.
+      // 50 waves of 4 probes; shared permits cap blocked resolvers to 4 total.
       for wave in 0..50usize {
          let shutdown = Arc::new(AtomicBool::new(false));
          let mut callers = Vec::new();

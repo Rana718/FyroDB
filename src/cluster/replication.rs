@@ -71,10 +71,7 @@ pub enum ReplicationMessage {
    /// Shared with the mutation log so fan-out to a replica does not clone the
    /// key/value buffers of a retained entry.
    Entry(Arc<MutationRecord>),
-   /// Consecutive log entries in one frame, acknowledged once. Sending one
-   /// request and one ack per mutation cost the primary ~2 µs of CPU per
-   /// write and capped SET throughput with a replica at about a third of the
-   /// replica-less rate.
+   /// Batched entries reduce per-mutation request/ack CPU overhead (~2 µs/op).
    Entries(Vec<Arc<MutationRecord>>),
    Ack {
       applied_offset: u64,
@@ -180,10 +177,8 @@ impl Default for ReplicationStream {
 
 const MAX_FIELD: usize = 16 * 1024 * 1024;
 
-/// Set by a replica on its reply to `ReplicationBegin` when it accepts
-/// `ReplicationMessage::Entries` batches. Older nodes ignore unknown flag bits
-/// and older replicas never set it, so a new primary falls back to one entry
-/// per frame for them: nodes can be upgraded in any order.
+/// Set in `ReplicationBegin` reply when replica accepts `Entries` batches;
+/// unknown flags are ignored by older nodes for mixed-version upgrades.
 pub const FLAG_REPLICATION_BATCHES: u16 = 1 << 8;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
@@ -422,11 +417,8 @@ struct CoordinatorState {
 struct ReplicationJournal {
    file: std::fs::File,
    identity: [u8; 16],
-   /// Encoded entries not yet written to `file`. Writing each mutation with
-   /// its own syscall, under the log lock every writer shares, cost a write
-   /// path with a replica ~4x the CPU of one without. Entries are written in
-   /// bulk before any of them is handed to a replica (see `record_at`), so a
-   /// replica never holds an entry the journal lacks.
+   /// Buffered entries written in bulk before replica send (avoids per-write
+   /// syscall under log lock while keeping journal ahead of replicas).
    pending: Vec<u8>,
    /// Highest offset whose entry is in `pending`.
    pending_through: u64,
@@ -609,10 +601,8 @@ impl ReplicationCoordinator {
       MAX_LOG_BYTES
    }
 
-   /// Writes buffered journal entries to the file (no fsync). Workers call
-   /// this once per event-loop pass, right before the AOF writes its own
-   /// buffers, so the journal never lags the AOF after a process crash and
-   /// costs one syscall per batch of commands instead of one per mutation.
+   /// Flushes buffered journal entries once per worker pass (before AOF writes)
+   /// so the journal never lags the AOF with one syscall per batch.
    pub fn write_journal_buffer(&self) {
       if self.journal_dirty.swap(false, Ordering::AcqRel)
          && let Some(journal) = self.state.lock().journal.as_mut()
@@ -718,10 +708,8 @@ const JOURNAL_HEADER_LEN: u64 = 21;
 /// record the writer journals fits in (larger ones are written as placeholders).
 const JOURNAL_MAX_RECORD: usize = crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD;
 
-/// Decodes the journal records after the header, reading in 64 KiB chunks. A partial
-/// length prefix at the end of the file ends the read; a payload cut short fails with
-/// `UnexpectedEof`. A declared size over the cap is rejected before anything is
-/// allocated for it.
+/// Rejects oversized records before allocating; truncated payload fails with
+/// `UnexpectedEof`, whereas a truncated length prefix ends the read cleanly.
 fn read_journal_records(
    file: &mut std::fs::File,
    mut each: impl FnMut(MutationRecord),

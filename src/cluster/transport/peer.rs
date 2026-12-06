@@ -28,9 +28,8 @@ impl PeerConnection {
       Ok(peer)
    }
 
-   /// Opens a non-blocking TCP connection bounded by an absolute `deadline` and
-   /// cancellable via `shutdown`. Call [`PeerConnection::finish_handshake`]
-   /// once deadline-bounded handshake I/O completes.
+   /// Opens a deadline-bounded, cancellable non-blocking TCP connection; finish
+   /// with [`PeerConnection::finish_handshake`].
    pub fn connect_cancellable(
       address: SocketAddr,
       deadline: Instant,

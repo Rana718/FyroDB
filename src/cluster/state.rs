@@ -240,10 +240,8 @@ impl ClusterState {
       self.persist_seq.fetch_add(1, Ordering::Release);
    }
 
-   /// Restores persisted admission-window event ages so a restart cannot
-   /// replenish MEET/FORGET credit inside the original sliding window. An
-   /// empty list leaves any conservative window filled by
-   /// `restore_persisted_state_with_pins` untouched.
+   /// Restores persisted admission ages to prevent credit replenishment across
+   /// restarts; empty slice preserves any conservative full window.
    pub fn restore_admission_window_events(&self, event_age_ms: &[u64]) {
       if event_age_ms.is_empty() {
          return;
@@ -339,9 +337,8 @@ impl ClusterState {
       self.persist_nodes_conf_with_hooks(path, local_id, || {}, || {})
    }
 
-   /// Serializes snapshot acquisition and disk write under `persist_lock`,
-   /// checking `persist_seq` and renaming under `published.read()` so a
-   /// concurrent `CLUSTER FORGET` cannot be overwritten by a stale snapshot.
+   /// Serializes persistence under `persist_lock`, re-checking `persist_seq`
+   /// under `published.read()` so concurrent `FORGET` cannot be overwritten.
    pub fn persist_nodes_conf_with_hook<F>(
       &self,
       path: &str,
@@ -487,13 +484,11 @@ impl ClusterState {
       )
    }
 
-   /// Epoch of the currently installed topology.
    #[inline]
    pub fn epoch(&self) -> u64 {
       self.epoch.load(Ordering::Acquire)
    }
 
-   /// Version of the currently installed topology.
    #[inline(always)]
    pub fn topology_version(&self) -> u64 {
       self.version.load(Ordering::Acquire)
@@ -624,11 +619,8 @@ impl ClusterState {
       self.imports.load().get(&slot.value()).cloned()
    }
 
-   /// Installs a topology learned from a peer or from disk. A newer epoch
-   /// replaces ours; a different table at the same epoch means two nodes
-   /// changed it concurrently, so both versions are merged (see
-   /// `Topology::merge_concurrent`) instead of leaving the nodes split.
-   /// Returns whether the installed topology changed.
+   /// Installs peer/disk topology; same-epoch conflicts merge concurrently via
+   /// `Topology::merge_concurrent` instead of splitting. Returns true if changed.
    pub fn replace_topology(&self, mut topology: super::Topology) -> bool {
       if !topology.is_valid() {
          return false;
@@ -750,9 +742,8 @@ impl ClusterState {
    ) -> Result<Option<super::Topology>, TombstoneLimitError> {
       let mut snapshot = self.published.write();
       let now = Instant::now();
-      // Pins are released only by `expire_pending_meets`, whose callers persist
-      // the cleared pin. Expiring here as a side effect let a duplicate or
-      // rate-limited MEET clear an elapsed pin and return without persistence.
+      // Only `expire_pending_meets` persists cleared pins, so rate-limited or
+      // duplicate MEETs must not clear an elapsed pin as a side effect.
       if snapshot
          .topology
          .nodes
@@ -810,13 +801,8 @@ impl ClusterState {
       self.try_meet_node(node).ok().flatten()
    }
 
-   /// Reconcile local topology with a seed peer's topology learned during a
-   /// `CLUSTER MEET` handshake. Verifies under the write lock that the pending
-   /// peer still exists at `expected_gen` so a concurrent `CLUSTER FORGET`
-   /// cannot be undone. Adopts the peer's real node ID (replacing any
-   /// provisional `ip:port` placeholder), preserves the peer's existing cluster
-   /// view and slot ownership, keeps local/other nodes not yet known to the
-   /// peer, and bumps the epoch so the subsequent topology push updates the seed.
+   /// Reconciles local topology with seed peer after handshake if pending peer
+   /// still matches `expected_gen`, adopting real ID and bumping epoch.
    pub fn apply_meet_handshake(
       &self,
       local_id: &str,
@@ -951,7 +937,6 @@ impl ClusterState {
       }
    }
 
-   /// Assign slots to a node (CLUSTER ADDSLOTS).
    /// Returns updated topology, or None if node not found or slots already owned.
    pub fn add_slots(&self, node_id: &str, slots: &[super::Slot]) -> Option<super::Topology> {
       let mut snapshot = self.published.write();
@@ -977,7 +962,6 @@ impl ClusterState {
       Some(topology)
    }
 
-   /// Remove slots from a node (CLUSTER DELSLOTS).
    pub fn del_slots(&self, node_id: &str, slots: &[super::Slot]) -> Option<super::Topology> {
       let mut snapshot = self.published.write();
       let mut topology = snapshot.topology.as_ref().clone();
@@ -1027,15 +1011,12 @@ impl ClusterState {
       Ok(Some(topology))
    }
 
-   /// Remove a node from the topology (CLUSTER FORGET).
    pub fn forget_node(&self, node_id: &str) -> Option<super::Topology> {
       self.try_forget_node(node_id).ok().flatten()
    }
 
-   /// FORGET plus the persistence decision, taken around the same locked step.
-   /// Returns whether the command must persist: a successful removal always
-   /// does, and so does a pin expiry released by the locked FORGET even when
-   /// the node is unknown or the request is rejected.
+   /// Atomically runs `FORGET` and decides persistence: both successful removal
+   /// and any elapsed pin released during the locked step require persistence.
    pub fn try_forget_node_tracked(
       &self,
       node_id: &str,
@@ -1118,7 +1099,6 @@ impl ClusterState {
       true
    }
 
-   /// Reset this node's slot assignments (CLUSTER RESET HARD/SOFT).
    pub fn reset_slots(&self, node_id: &str) -> super::Topology {
       let mut snapshot = self.published.write();
       let mut topology = snapshot.topology.as_ref().clone();

@@ -129,7 +129,6 @@ impl FrameCodec {
       Ok(())
    }
 
-   /// Encode a frame's 48-byte length/checksum prefix.
    fn encode_prefix(&self, frame: &Frame) -> Result<[u8; PREFIX_LEN], ProtocolError> {
       if frame.payload.len() > self.max_payload {
          return Err(ProtocolError::PayloadTooLarge {
