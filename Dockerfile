@@ -19,6 +19,7 @@ COPY crates/customhash/Cargo.toml crates/customhash/
 COPY crates/fyro-vector/Cargo.toml crates/fyro-vector/
 COPY crates/rust-zmalloc/Cargo.toml crates/rust-zmalloc/
 COPY crates/fyro-dbcache/Cargo.toml crates/fyro-dbcache/
+COPY crates/fyro-semcache/Cargo.toml crates/fyro-semcache/
 COPY benches ./benches
 
 # Cache registry dependencies separately from workspace source changes.
