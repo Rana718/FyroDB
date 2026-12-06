@@ -4,8 +4,6 @@ description: mio proxy event loop (+32% extended-protocol throughput), zero-allo
 order: 24
 ---
 
-# v0.3.0
-
 Released: October 2026
 
 v0.3.0 is a broad performance and stability release spanning all three layers of FyroDB: the DB cache proxy, the KV storage engine, and the cluster subsystem. The headline changes are a complete rewrite of the proxy's connection model from thread-per-connection to a mio event loop (matching the KV engine's architecture), a wave of zero-allocation improvements across KV hot paths, and accelerated cluster hash slotting contributed by the community.

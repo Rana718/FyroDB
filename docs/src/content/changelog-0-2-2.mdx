@@ -4,8 +4,6 @@ description: Vector search, HNSW arena milestone-shrink, two-pass FLAT scan, loc
 order: 21
 ---
 
-# v0.2.2
-
 Released: October 2026
 
 v0.2.2 ships the **vector search and AI engine** (HNSW, FLAT, BM25 full-text, `FT.HYBRID` RRF/LINEAR fusion) alongside a round of memory and throughput optimizations: arena milestone-shrink, two-pass FLAT Int8 pre-filter, lock-free search pool dispatch, O(bytes) bitmap operations, zero-copy cursor reads, and O(output) complement filters. Zero clippy warnings across all crates.

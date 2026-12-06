@@ -4,8 +4,6 @@ description: Pipelined GET breaks 53.38M ops/sec, Mixed SET/GET sub-45ms, zero-c
 order: 23
 ---
 
-# v0.2.4
-
 Released: October 2026
 
 v0.2.4 introduces major low-level architectural optimizations across the core key-value engine, network pipelining, and parsing layers. Pipelined GET achieves an all-time peak throughput record of **53.38M ops/sec** (187ms for 10M keys), Mixed SET/GET drops to **44ms** (45.87M ops/sec), and Hot Key contention latency drops by over **2.4×** to **265ms** (37.68M ops/sec).
