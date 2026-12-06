@@ -39,12 +39,12 @@ export function SearchDialog({ docs, searchRecords, onClose }: SearchDialogProps
 
    return (
       <div
-         className="fixed inset-0 z-[60] bg-black/50 p-4 pt-[10vh] backdrop-blur-sm"
+         className="fixed inset-0 z-[60] bg-black/55 p-4 pt-[10vh]"
          onMouseDown={onClose}
       >
          <div
             role="dialog" aria-modal="true" aria-label="Search documentation"
-            className="mx-auto max-w-2xl overflow-hidden rounded-xl border border-border bg-bg shadow-2xl"
+            className="mx-auto max-w-2xl overflow-hidden rounded-lg border border-border bg-bg shadow-lg"
             onMouseDown={(e) => e.stopPropagation()}
          >
             <div className="flex items-center gap-3 border-b border-border px-5 py-4">
@@ -72,7 +72,7 @@ export function SearchDialog({ docs, searchRecords, onClose }: SearchDialogProps
                         id={`search-result-${index}`} role="option" aria-selected={index === activeResult}
                         href={`/docs/${doc.slug}`}
                         onClick={onClose}
-                        className={`group flex items-center justify-between gap-6 rounded-lg px-3 py-3 hover:bg-card ${index === activeResult ? "bg-card" : ""}`}
+                        className={`group flex items-center justify-between gap-6 rounded-md px-3 py-3 hover:bg-card ${index === activeResult ? "bg-card" : ""}`}
                      >
                         <span>
                            <span className="block text-sm font-medium text-fg group-hover:text-primary">

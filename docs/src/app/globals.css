@@ -326,55 +326,45 @@ body {
 .page-outline .outline-level-4.outline-transition::after { left: .85rem; }
 
 
-/* Site navbar: a floating glass bar. The header stays 4rem tall because the docs sidebar sticks at top: 4rem.
-   The header itself is transparent and lets clicks through; only the bar catches them. */
-.site-header { --glass-bg: color-mix(in srgb, var(--bg) 68%, transparent); --glass-edge: color-mix(in srgb, var(--fg) 10%, transparent); --glass-shine: rgb(255 255 255 / .7); --glass-shadow: 0 1px 2px rgb(15 23 42 / .05), 0 12px 32px -14px rgb(15 23 42 / .22); position: sticky; top: 0; z-index: 50; height: 4rem; padding: .5rem .75rem; pointer-events: none; }
-.dark .site-header { --glass-bg: color-mix(in srgb, #0d1320 62%, transparent); --glass-edge: rgb(255 255 255 / .09); --glass-shine: rgb(255 255 255 / .07); --glass-shadow: 0 1px 2px rgb(0 0 0 / .4), 0 16px 40px -16px rgb(0 0 0 / .7); }
-.site-nav { position: relative; display: flex; align-items: center; gap: .25rem; height: 3rem; max-width: 80rem; margin-inline: auto; padding-inline: .45rem .35rem; border: 1px solid var(--glass-edge); border-radius: 1rem; background: var(--glass-bg); box-shadow: inset 0 1px 0 var(--glass-shine), var(--glass-shadow); -webkit-backdrop-filter: saturate(1.7) blur(18px); backdrop-filter: saturate(1.7) blur(18px); pointer-events: auto; }
-/* Thin highlight along the top edge, brightest in the middle. */
-.site-nav::before { content: ""; position: absolute; top: -1px; left: 12%; right: 12%; height: 1px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--primary) 55%, transparent), transparent); opacity: .7; pointer-events: none; }
-@media (min-width: 768px) { .site-header { padding-inline: 1.25rem; } .site-nav { gap: .5rem; padding-inline: .6rem .45rem; } }
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .site-nav { background: color-mix(in srgb, var(--bg) 96%, transparent); } }
+/* Site navbar: a plain bar with a hairline under it. It stays 4rem tall because the docs sidebar sticks at top: 4rem. */
+.site-header { position: sticky; top: 0; z-index: 50; height: 4rem; border-bottom: 1px solid var(--border); background: var(--bg); }
+.site-nav { display: flex; align-items: center; gap: .25rem; height: 100%; padding-inline: 1rem .75rem; }
+@media (min-width: 768px) { .site-nav { gap: 1rem; padding-inline: 1.5rem; } }
 .site-nav a:focus-visible, .site-nav button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
-.site-logo { display: inline-flex; flex: none; align-items: center; gap: .5rem; height: 2.25rem; padding-inline: .3rem .45rem; border-radius: .65rem; color: var(--fg); font-size: 1.02rem; font-weight: 700; letter-spacing: -.02em; }
-.site-logo img { width: 28px; height: 28px; }
+.site-logo { display: inline-flex; flex: none; align-items: center; gap: .5rem; height: 2.25rem; color: var(--fg); font-size: 1rem; font-weight: 700; letter-spacing: -.02em; }
+.site-logo img { width: 26px; height: 26px; }
 .site-logo-accent { color: var(--primary); }
 
-.site-nav-link { display: inline-flex; flex: none; align-items: center; gap: .4rem; height: 2.1rem; padding-inline: .7rem; border-radius: .65rem; color: var(--muted); font-size: .875rem; font-weight: 550; white-space: nowrap; transition: background-color .15s, color .15s, box-shadow .15s; }
-.site-nav-link svg { display: none; width: .9rem; height: .9rem; flex: none; }
-@media (min-width: 640px) { .site-nav-link svg { display: block; } }
-.site-nav-link:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); }
-.site-nav-link[aria-current="page"] { background: color-mix(in srgb, var(--primary) 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 22%, transparent); color: var(--fg); }
-.site-nav-link[aria-current="page"] svg { color: var(--primary); }
+.site-nav-link { display: inline-flex; flex: none; align-items: center; height: 2.25rem; margin-left: .75rem; padding-inline: .5rem; border-radius: 6px; color: var(--muted); font-size: .875rem; font-weight: 500; white-space: nowrap; transition: color .12s; }
+.site-nav-link:hover { color: var(--fg); }
+.site-nav-link[aria-current="page"] { color: var(--fg); font-weight: 600; }
 
-.site-nav-actions { display: flex; align-items: center; gap: .15rem; margin-left: auto; }
-@media (min-width: 1024px) { .site-nav-actions { gap: .4rem; } }
-.site-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; flex: none; border-radius: .65rem; color: var(--muted); transition: background-color .15s, color .15s; }
-.site-icon-button svg { width: 1.05rem; height: 1.05rem; flex: none; }
-.site-icon-button:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); }
+.site-nav-actions { display: flex; align-items: center; gap: .25rem; margin-left: auto; }
+@media (min-width: 1024px) { .site-nav-actions { gap: .5rem; } }
+.site-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; flex: none; border-radius: 6px; color: var(--muted); transition: color .12s, background-color .12s; }
+.site-icon-button svg { width: 1rem; height: 1rem; flex: none; }
+.site-icon-button:hover { background: var(--card); color: var(--fg); }
 
-.site-search { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; width: 2.25rem; height: 2.25rem; flex: none; border: 1px solid transparent; border-radius: .65rem; color: var(--muted); font-size: .85rem; transition: border-color .15s, background-color .15s, color .15s; }
-.site-search svg { width: 1.05rem; height: 1.05rem; flex: none; }
-.site-search:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); }
+.site-search { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; width: 2.25rem; height: 2.25rem; flex: none; border: 1px solid transparent; border-radius: 6px; color: var(--muted); font-size: .8125rem; transition: border-color .12s, color .12s; }
+.site-search svg { width: 1rem; height: 1rem; flex: none; }
+.site-search:hover { color: var(--fg); }
 .site-search-label, .site-search kbd { display: none; }
-.site-search kbd { margin-left: auto; padding: .1rem .4rem; border: 1px solid var(--glass-edge); border-radius: .35rem; background: color-mix(in srgb, var(--bg) 70%, transparent); color: var(--muted); font: 500 .68rem var(--font-mono); }
+.site-search kbd { margin-left: auto; padding: 0 .35rem; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font: 500 .6875rem/1.5 var(--font-mono); }
 @media (min-width: 1024px) {
-   .site-search { justify-content: flex-start; width: 14rem; padding-inline: .75rem .4rem; border-color: var(--glass-edge); background: color-mix(in srgb, var(--fg) 4%, transparent); }
-   .site-search svg { width: .9rem; height: .9rem; }
-   .site-search:hover { border-color: color-mix(in srgb, var(--primary) 45%, var(--glass-edge)); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+   .site-search { justify-content: flex-start; width: 13.5rem; padding-inline: .7rem .45rem; border-color: var(--border); }
+   .site-search svg { width: .875rem; height: .875rem; }
+   .site-search:hover { border-color: var(--muted); }
    .site-search-label, .site-search kbd { display: inline; }
 }
 
-.site-github { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-width: 2.25rem; height: 2.25rem; flex: none; padding-inline: .5rem; border: 1px solid transparent; border-radius: .65rem; color: var(--muted); transition: border-color .15s, background-color .15s, color .15s; }
-.site-github > svg:first-child { width: 1.05rem; height: 1.05rem; flex: none; }
-.site-github:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); }
-.site-github-label { display: none; align-items: center; gap: .3rem; font-size: .8rem; font-weight: 550; font-variant-numeric: tabular-nums; }
-.site-github-label svg { width: .8rem; height: .8rem; color: var(--accent-yellow); }
-.site-github .site-github-arrow { display: none; width: .8rem; height: .8rem; }
+.site-github { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-width: 2.25rem; height: 2.25rem; flex: none; padding-inline: .5rem; border: 1px solid transparent; border-radius: 6px; color: var(--muted); transition: border-color .12s, color .12s; }
+.site-github > svg:first-child { width: 1rem; height: 1rem; flex: none; }
+.site-github:hover { color: var(--fg); }
+.site-github-label { display: none; align-items: center; gap: .3rem; font-size: .8125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.site-github-label svg { width: .8rem; height: .8rem; }
 @media (min-width: 1024px) {
-   .site-github { padding-inline: .7rem .55rem; border-color: var(--glass-edge); }
-   .site-github:hover { border-color: color-mix(in srgb, var(--fg) 18%, transparent); }
+   .site-github { padding-inline: .7rem; border-color: var(--border); }
+   .site-github:hover { border-color: var(--muted); }
    .site-github-label { display: inline-flex; }
-   .site-github .site-github-arrow { display: inline; }
 }

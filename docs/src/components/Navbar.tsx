@@ -6,7 +6,7 @@ import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
 import { useEffect, useRef, useState } from "react";
 import { FaGithub } from "react-icons/fa";
-import { FiArrowUpRight, FiBookOpen, FiMoon, FiSearch, FiStar, FiSun } from "react-icons/fi";
+import { FiMoon, FiSearch, FiStar, FiSun } from "react-icons/fi";
 import { SearchDialog } from "@/components/SearchDialog";
 import type { DocMeta, SearchRecord } from "@/lib/docs";
 
@@ -64,7 +64,6 @@ function GitHubStarButton() {
                "GitHub"
             )}
          </span>
-         <FiArrowUpRight aria-hidden="true" className="site-github-arrow" />
       </a>
    );
 }
@@ -97,12 +96,11 @@ export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords
          <header className="site-header">
             <nav className="site-nav" aria-label="Main">
                <Link href="/" className="site-logo" aria-label="FyroDB home">
-                  <Image src="/logo.png" alt="" width={28} height={28} className="object-contain" priority />
+                  <Image src="/logo.png" alt="" width={26} height={26} className="object-contain" priority />
                   <span>Fyro<span className="site-logo-accent">DB</span></span>
                </Link>
 
                <Link href="/docs/introduction" className="site-nav-link" aria-current={docsActive ? "page" : undefined}>
-                  <FiBookOpen aria-hidden="true" />
                   Docs
                </Link>
 
