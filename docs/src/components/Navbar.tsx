@@ -18,12 +18,13 @@ import {
 } from "react-icons/fi";
 import { FaGithub } from "react-icons/fa";
 import type { DocMeta, SearchRecord } from "@/lib/docs";
+import { latestRelease } from "@/lib/release";
 
 const navLinks = [
    { href: "/docs/getting-started",    label: "Get started", icon: FiZap       },
    { href: "/docs/commands-strings",   label: "Commands",    icon: FiBook      },
    { href: "/docs/benchmarks",         label: "Benchmarks",  icon: FiBarChart2 },
-   { href: "/docs/changelog-0-4-0",    label: "What's New",  icon: FiZap       },
+   { href: latestRelease.href,         label: "What's New",  icon: FiZap       },
 ];
 
 function isLinkActive(href: string, pathname: string) {
