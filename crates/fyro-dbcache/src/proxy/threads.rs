@@ -75,9 +75,7 @@ impl Pool {
       }
    }
 
-   /// Waits up to `IDLE_TIMEOUT` for a job. Only one parked thread receives at
-   /// a time (it holds the lock); the rest wait for the lock with the same
-   /// deadline, so idle threads retire on their own schedule.
+   /// Waits up to `IDLE_TIMEOUT` under lock so parked threads expire serially.
    fn wait_for_job(&self) -> Option<Job> {
       let deadline = Instant::now() + IDLE_TIMEOUT;
       loop {

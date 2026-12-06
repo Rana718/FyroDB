@@ -1,18 +1,5 @@
-//! Keyed hashing for cache identities.
-//!
-//! A query's fingerprint decides which cached rows it is served, and the
-//! session-context hash keeps one database user's rows apart from another's.
-//! Both used to be unkeyed hashes with seeds fixed in the source, which any
-//! client can compute offline and so steer: a crafted query or `SET`
-//! statement could be made to land on another query's (or user's) entry. A
-//! keyed PRF prevents that, because without the key a client cannot compute
-//! or predict any of these values (Aumasson, *Serious Cryptography*, ch. 7:
-//! SipHash was designed as the PRF for exactly this job).
-//!
-//! The key is 128 bits from the OS RNG, drawn once per process. Values are
-//! never compared across processes (the invalidation bus carries table
-//! names), so a per-process key is enough; cached entries written by an
-//! earlier process simply miss and expire.
+//! Per-process SipHash-1-3 keyed from OS RNG so clients cannot craft offline
+//! query/session-context hash collisions (bus invalidates by table name).
 
 use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
 use std::sync::OnceLock;
@@ -51,9 +38,8 @@ pub(crate) fn hash_prefixed(bytes: &[u8]) -> u64 {
    hasher.finish()
 }
 
-/// Process-random seed for in-memory hash tables keyed by client-chosen
-/// strings: with a seed fixed in the source, colliding keys can be computed
-/// offline and a table degraded to linear probing (hash flooding).
+/// Per-process random seed preventing offline hash-flooding collisions on
+/// client-chosen table/key strings.
 pub(crate) fn table_seed() -> u64 {
    static SEED: OnceLock<u64> = OnceLock::new();
    *SEED.get_or_init(|| hasher(Domain::TableSeed).finish())

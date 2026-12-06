@@ -308,11 +308,8 @@ impl DbCacheConfig {
       Self::from_lookup(|name| env::var(name).ok())
    }
 
-   /// Builds configuration from a variable lookup. Each setting accepts the
-   /// documented `FYRODB_PROXY_*` name first and the original `FYRODB_DB_*`
-   /// name second. The docs only ever listed the former while the code only
-   /// read the latter, so documented deployments silently ran without the
-   /// proxy (or with defaults); both now work, defaults are unchanged.
+   /// Reads config via `get`, preferring `FYRODB_PROXY_*` and falling back to
+   /// legacy `FYRODB_DB_*` env names.
    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
       let var = |names: &[&str]| -> Option<String> {
          names

@@ -18,11 +18,8 @@ use std::path::PathBuf;
 use std::thread;
 
 const RETRY: Duration = Duration::from_millis(250);
-/// Bus writes used to block forever, so one paused or wedged process filled
-/// its socket buffer, stalled the broker's relay, and then every process's
-/// writers stalled on `publish`. The broker now gives each peer this long to
-/// take a message and disconnects it otherwise; the peer flushes its own
-/// cache on reconnect and tells the others to flush, so nothing is lost.
+/// Relay write timeout per peer; wedged peers are dropped instead of stalling
+/// publishers and flush their cache on reconnect.
 const PEER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Publishers wait longer than the relay, so a stuck peer is dropped by the
 /// broker before healthy publishers give up on their own connection.
