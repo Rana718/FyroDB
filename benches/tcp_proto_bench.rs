@@ -324,7 +324,6 @@ fn main() {
    println!("── BENCHMARK 1: Pure Raw Linux Kernel Loopback TCP (Zero Application) ───");
    run_raw_kernel_tcp(workers, clients, ops_per_client, pipe_size);
 
-   // Start FyroDB server for layers 2 & 3
    let _server_guard;
    if port == 0 {
       let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
