@@ -52,7 +52,7 @@ HRANDFIELD key -5          # 5 fields (may repeat)
 HRANDFIELD key 3 WITHVALUES
 ```
 
-## Field Expiration
+## Field expiration
 
 Per-field TTLs are supported across hashes (`HTTL` rounds to the nearest second like `TTL`, and returns `-1` for fields without a deadline):
 
@@ -82,7 +82,7 @@ HSCAN key 0
 HSCAN key 0 MATCH "prefix:*" COUNT 100
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - `HSCAN ... NOVALUES` is not supported.
 - `HSCAN` on a missing or expired key validates the cursor and returns an empty `"0"` cursor without validating `COUNT` or other options (matching Valkey); on a non-hash key it returns `WRONGTYPE` before checking options.

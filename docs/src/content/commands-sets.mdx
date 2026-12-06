@@ -42,7 +42,7 @@ Move member between sets atomically:
 SMOVE src dst member
 ```
 
-## Set Operations
+## Set operations
 
 ```bash
 SUNION  set1 set2 set3
@@ -65,13 +65,13 @@ SSCAN key 0
 SSCAN key 0 MATCH "prefix:*" COUNT 100
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - `SMOVE` on a wrong type returns `WRONGTYPE`.
 - Set members must be valid UTF-8 (`ERR invalid UTF-8 in request`).
 - `SSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 
-## Use Cases
+## Use cases
 
 ```bash
 # Online users

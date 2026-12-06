@@ -7,6 +7,11 @@ import {
    FiBox,
    FiCode,
    FiChevronRight,
+   FiCpu,
+   FiFilter,
+   FiSearch,
+   FiAlertTriangle,
+   FiClock,
    FiDatabase,
    FiFileText,
    FiSettings,
@@ -16,6 +21,9 @@ import {
    FiServer,
 } from "react-icons/fi";
 import { SiGo, SiNodedotjs, SiOpenjdk, SiPython, SiRust } from "react-icons/si";
+
+/** The current release: the sidebar header badge and the first Changelog entry both point at it. */
+const LATEST = { version: "v0.7.0", slug: "changelog-0-7-0" };
 
 const sections = [
    {
@@ -37,6 +45,7 @@ const sections = [
          { label: "Go (go-redis)", slug: "golang", icon: SiGo },
          { label: "Rust (redis-rs)", slug: "rust-client", icon: SiRust },
          { label: "Java (Jedis)", slug: "java", icon: SiOpenjdk },
+         { label: "DB Cache Proxy", slug: "db-cache-proxy", icon: FiDatabase },
       ],
    },
    {
@@ -53,6 +62,10 @@ const sections = [
          { label: "Pub/Sub", slug: "commands-pubsub", icon: FiRadio },
          { label: "Server", slug: "commands-server", icon: FiServer },
          { label: "Bitmap, HLL, Geo, Tx", slug: "commands-other", icon: FiBox },
+         { label: "Vector Sets", slug: "commands-vectors", icon: FiCpu },
+         { label: "Search", slug: "commands-search", icon: FiSearch },
+         { label: "Probabilistic", slug: "commands-probabilistic", icon: FiFilter },
+         { label: "AI & Semantic Cache", slug: "commands-ai", icon: FiCpu },
       ],
    },
    {
@@ -61,13 +74,15 @@ const sections = [
          { label: "Overview", slug: "architecture", icon: FiLayers },
          { label: "Persistence", slug: "persistence", icon: FiDatabase },
          { label: "Benchmarks", slug: "benchmarks", icon: FiBarChart },
+         { label: "Benchmark History", slug: "benchmark-history", icon: FiClock },
          { label: "Production Tips", slug: "production-tips", icon: FiServer },
+         { label: "Compatibility", slug: "compatibility", icon: FiAlertTriangle },
       ],
    },
    {
       title: "Changelog",
       items: [
-         { label: "v0.7.0 — Latest", slug: "changelog-0-7-0", icon: FiFileText },
+         { label: `${LATEST.version} — Latest`, slug: LATEST.slug, icon: FiFileText },
       ],
       history: [
          { label: "v0.6.0", slug: "changelog-0-6-0", icon: FiFileText },
@@ -127,7 +142,20 @@ export function Sidebar() {
 
    return (
       <>
-         <aside className="docs-sidebar">{navigation}</aside>
+         <aside className="docs-sidebar">
+            <div className="docs-sidebar-header">
+               <span className="docs-sidebar-title">Docs</span>
+               <Link
+                  href={`/docs/${LATEST.slug}`}
+                  className="docs-version-badge"
+                  aria-label={`Version ${LATEST.version.slice(1)}, read the changelog`}
+                  aria-current={pathname === `/docs/${LATEST.slug}` ? "page" : undefined}
+               >
+                  {LATEST.version}
+               </Link>
+            </div>
+            <div className="docs-sidebar-scroll">{navigation}</div>
+         </aside>
          <details className="docs-mobile-nav">
             <summary>Browse documentation</summary>
             {navigation}

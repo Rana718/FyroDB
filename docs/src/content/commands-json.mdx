@@ -31,21 +31,21 @@ JSON.TYPE user:1 .age       # "number"
 JSON.TYPE user:1 .tags      # "array"
 ```
 
-## Numeric Operations
+## Numeric operations
 
 ```bash
 JSON.NUMINCRBY user:1 .age 1
 JSON.NUMMULTBY user:1 .score 2.5
 ```
 
-## String Operations
+## String operations
 
 ```bash
 JSON.STRAPPEND user:1 .name " Dolui"
 JSON.STRLEN user:1 .name
 ```
 
-## Array Operations
+## Array operations
 
 ```bash
 JSON.ARRAPPEND user:1 .tags '"go"' '"python"'
@@ -56,7 +56,7 @@ JSON.ARRPOP user:1 .tags -1
 JSON.ARRTRIM user:1 .tags 0 4
 ```
 
-## Object Operations
+## Object operations
 
 ```bash
 JSON.OBJKEYS user:1 .
@@ -70,14 +70,14 @@ JSON.TOGGLE user:1 .active    # flip boolean
 JSON.CLEAR user:1 .tags       # empty array/object, zero number
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - **`JSON.SET` validation**: Invalid JSON returns `ERR invalid JSON`.
 - **Path syntax**: Paths are simple (`$.a`, `.a`, array index `.a.[0]`). Advanced JSONPath syntax such as `$.a[0]`, `$..a`, `$.*`, and filter expressions is not supported (returns `nil`).
 - **Reply format**: Single-path replies return the bare value (for example `[1,2]`), not wrapped in an outer array. Passing two or more paths to `JSON.GET` returns a JSON object keyed by path (with `null` for missing paths).
 - **Type & missing commands**: `TYPE` returns `ReJSON-RL`. `JSON.MERGE` is not supported.
 
-## Use Cases
+## Use cases
 
 ```bash
 # Store full document

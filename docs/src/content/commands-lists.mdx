@@ -79,14 +79,14 @@ BLMOVE src dst LEFT RIGHT 0
 BLMOVEM src dst LEFT RIGHT 10 0
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - `LINSERT` on a missing key returns `0`.
 - Emptied lists disappear automatically.
 - List elements must be valid UTF-8 (`ERR invalid UTF-8 in request`).
 - Missing commands: `LMPOP`, `BLMPOP`, `LPUSHX`.
 
-## Use Cases
+## Use cases
 
 ```bash
 # Task queue

@@ -218,6 +218,7 @@ body {
 .docs-article .prose table { margin-top: 1.5rem; }
 .docs-article .prose figure img { min-width: 0; }
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.docs-search-input:focus, .docs-search-input:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--primary); }
 @media (max-width: 1023px) {
    .docs-shell { display: block; }
    .docs-sidebar { display: none; }
@@ -296,7 +297,8 @@ body {
 .changelog-history > summary::-webkit-details-marker { display: none; }
 .changelog-history[open] > summary svg { transform: rotate(90deg); }
 .changelog-history > ul { margin-left: 1.2rem; border-left: 1px solid var(--border); }
-.docs-nav-link.is-active { background: var(--card); color: var(--fg); box-shadow: inset 2px 0 0 var(--primary); }
+.docs-nav-link.is-active { background: var(--card); color: var(--fg); font-weight: 600; }
+.docs-nav-link.is-active svg { opacity: 1; }
 .docs-page-header { padding-bottom: 1.7rem; margin-bottom: 2rem; }
 .docs-page-header h1 { font-size: clamp(2rem, 3vw, 2.75rem); }
 .docs-eyebrow { color: var(--muted); letter-spacing: .06em; }
@@ -323,3 +325,93 @@ body {
 
 .page-outline .outline-transition::after { content: ""; position: absolute; top: 0; left: 0; width: .85rem; height: .85rem; border-top: 1px solid var(--border); transform: skewY(45deg); transform-origin: left top; pointer-events: none; }
 .page-outline .outline-level-4.outline-transition::after { left: .85rem; }
+
+/* Docs sidebar header. On desktop the sidebar is a column: a fixed header row ("Docs" and the current
+   version, which links to its changelog) over the nav, which scrolls on its own. The article, the first
+   sidebar heading and "On this page" share one top line, 5.5rem (1.5rem under the 4rem navbar strip).
+   From 90rem the 72rem pill leaves at least 9rem free on each side, so the sidebar rises to the top of
+   the viewport and its header fills the top-left corner on the pill's centre line (.625rem + 3rem, the
+   pill's offset and height); the shell is pulled up under the header strip, which lets clicks through.
+   Below 90rem the pill covers the top of the sidebar, so the sidebar starts under it and the header
+   leads the list on the shared top line. Under 1024px the sidebar is hidden as before. */
+.docs-sidebar-title { color: var(--fg); font-size: .875rem; font-weight: 600; letter-spacing: -.01em; }
+.docs-version-badge { display: inline-flex; align-items: center; height: 1.375rem; padding-inline: .5rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font: 500 .6875rem/1 var(--font-mono); font-variant-numeric: tabular-nums; transition: color .12s, border-color .12s; }
+.docs-version-badge:hover, .docs-version-badge[aria-current] { color: var(--fg); border-color: var(--muted); }
+@media (min-width: 1024px) {
+   .docs-sidebar { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+   .docs-sidebar-header { display: flex; flex: none; align-items: center; gap: .5rem; height: 1.75rem; margin-top: 1.5rem; padding-inline: 1.25rem; }
+   .docs-sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1.25rem 1.25rem 3rem; }
+   .docs-main { padding-top: 1.5rem; }
+   .page-outline { top: 5.5rem; max-height: calc(100vh - 7.5rem); }
+}
+@media (min-width: 90rem) {
+   .docs-shell { margin-top: -4rem; }
+   .docs-sidebar { top: 0; height: 100vh; border-right: 0; }
+   .docs-sidebar-header { height: 3rem; margin: .625rem 0 .375rem; }
+   .docs-sidebar-scroll { padding-top: 1.5rem; border-right: 1px solid var(--border); }
+   .docs-main { padding-top: 5.5rem; }
+}
+
+
+/* Site navbar: a floating glass pill, centred, .625rem off the top and at least .75rem off each side.
+   The header itself stays a transparent 4rem strip because the docs sidebar sticks at top: 4rem; it lets
+   clicks through so the page under the gaps beside the pill stays usable.
+   Glass: the page colour at 72% with a blur behind it. Where backdrop-filter is missing the bar is nearly
+   opaque (94%) so scrolled text never shows through it unblurred. */
+.site-header { position: sticky; top: 0; z-index: 50; height: 4rem; padding-top: .625rem; pointer-events: none; }
+.site-nav {
+   --nav-glass: color-mix(in srgb, var(--bg) 94%, transparent);
+   --nav-line: color-mix(in srgb, var(--fg) 10%, transparent);
+   --nav-shadow: 0 1px 2px rgb(0 0 0 / .04), 0 8px 24px -6px rgb(0 0 0 / .10);
+   display: flex; align-items: center; gap: .25rem;
+   width: min(calc(100% - 1.5rem), 72rem); height: 3rem; margin-inline: auto; padding-inline: .875rem .375rem;
+   border: 1px solid var(--nav-line); border-radius: 999px; background: var(--nav-glass); box-shadow: var(--nav-shadow);
+   pointer-events: auto;
+}
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+   .site-nav { --nav-glass: color-mix(in srgb, var(--bg) 72%, transparent); -webkit-backdrop-filter: blur(14px) saturate(160%); backdrop-filter: blur(14px) saturate(160%); }
+}
+.dark .site-nav { --nav-line: color-mix(in srgb, var(--fg) 12%, transparent); --nav-shadow: 0 1px 2px rgb(0 0 0 / .4), 0 10px 28px -8px rgb(0 0 0 / .6); }
+@media (min-width: 768px) { .site-nav { gap: 1rem; width: min(calc(100% - 3rem), 72rem); padding-inline: 1.25rem .5rem; } }
+.site-nav a:focus-visible, .site-nav button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.site-logo { display: inline-flex; flex: none; align-items: center; gap: .5rem; height: 2.25rem; color: var(--fg); font-size: 1rem; font-weight: 700; letter-spacing: -.02em; }
+.site-logo img { width: 26px; height: 26px; }
+.site-logo-accent { color: var(--primary); }
+
+.site-nav-link { display: inline-flex; flex: none; align-items: center; height: 2.25rem; margin-left: .75rem; padding-inline: .5rem; border-radius: 6px; color: var(--muted); font-size: .875rem; font-weight: 500; white-space: nowrap; transition: color .12s; }
+.site-nav-link:hover { color: var(--fg); }
+/* The active link takes the brand blue. Light shades the primary 25% toward black (#065fb8, 6.0:1 on
+   #fafafa) because the raw #087ff5 is 3.75:1; dark uses #20b8ff as is (8.9:1 on #090909). */
+.site-nav-link[aria-current="page"] { color: color-mix(in srgb, var(--primary) 75%, #000); font-weight: 600; text-decoration: underline 2px; text-decoration-color: var(--primary); text-underline-offset: 6px; }
+.dark .site-nav-link[aria-current="page"] { color: var(--primary); }
+
+.site-nav-actions { display: flex; align-items: center; gap: .25rem; margin-left: auto; }
+@media (min-width: 1024px) { .site-nav-actions { gap: .5rem; } }
+.site-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; flex: none; border-radius: 999px; color: var(--muted); transition: color .12s, background-color .12s; }
+.site-icon-button svg { width: 1rem; height: 1rem; flex: none; }
+.site-icon-button:hover { background: var(--card); color: var(--fg); }
+
+.site-search { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; width: 2.25rem; height: 2.25rem; flex: none; border: 1px solid transparent; border-radius: 999px; color: var(--muted); font-size: .8125rem; transition: border-color .12s, color .12s; }
+.site-search svg { width: 1rem; height: 1rem; flex: none; }
+.site-search:hover { color: var(--fg); }
+.site-nav .site-search:focus-visible { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 28%, transparent); }
+.site-search-label, .site-search kbd { display: none; }
+.site-search kbd { margin-left: auto; padding: 0 .4rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font: 500 .6875rem/1.5 var(--font-mono); }
+@media (min-width: 1024px) {
+   .site-search { justify-content: flex-start; width: 13.5rem; padding-inline: .85rem .45rem; border-color: var(--border); }
+   .site-search svg { width: .875rem; height: .875rem; }
+   .site-search:hover { border-color: var(--muted); }
+   .site-search-label, .site-search kbd { display: inline; }
+}
+
+.site-github { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-width: 2.25rem; height: 2.25rem; flex: none; padding-inline: .5rem; border: 1px solid transparent; border-radius: 999px; color: var(--muted); transition: border-color .12s, color .12s; }
+.site-github > svg:first-child { width: 1rem; height: 1rem; flex: none; }
+.site-github:hover { color: var(--fg); }
+.site-github-label { display: none; align-items: center; gap: .3rem; font-size: .8125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.site-github-label svg { width: .8rem; height: .8rem; }
+@media (min-width: 1024px) {
+   .site-github { padding-inline: .85rem; border-color: var(--border); }
+   .site-github:hover { border-color: var(--muted); }
+   .site-github-label { display: inline-flex; }
+}

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { Navbar } from "@/components/Navbar";
 import { getAllDocs, getSearchRecords } from "@/lib/docs";
+import { formatStars, getGitHubStars } from "@/lib/github";
 import "./globals.css";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
@@ -73,17 +74,18 @@ export const metadata: Metadata = {
    },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
    children,
 }: {
    children: React.ReactNode;
 }) {
    const docs = getAllDocs();
+   const stars = formatStars(await getGitHubStars());
    return (
       <html lang="en" suppressHydrationWarning className="font-sans">
          <body className="min-h-screen flex flex-col" suppressHydrationWarning>
             <ThemeProvider>
-               <Navbar docs={docs} searchRecords={getSearchRecords()} />
+               <Navbar docs={docs} searchRecords={getSearchRecords()} stars={stars} />
                {children}
             </ThemeProvider>
          </body>

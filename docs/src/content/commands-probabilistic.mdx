@@ -4,7 +4,7 @@ description: Bloom filter, Cuckoo filter, Count-Min Sketch, and Top-K commands.
 order: 20.6
 ---
 
-## Bloom Filter (`BF.*`)
+## Bloom filter (`BF.*`)
 
 ```bash
 BF.RESERVE bf 0.01 10000            # optional: [EXPANSION n] [NONSCALING]
@@ -17,7 +17,7 @@ BF.CARD bf
 BF.INFO bf
 ```
 
-## Cuckoo Filter (`CF.*`)
+## Cuckoo filter (`CF.*`)
 
 ```bash
 CF.RESERVE cf 10000                 # optional: [BUCKETSIZE n] [MAXITERATIONS n] [EXPANSION n]
@@ -32,7 +32,7 @@ CF.COUNT cf item1
 CF.INFO cf
 ```
 
-## Count-Min Sketch (`CMS.*`)
+## Count-min sketch (`CMS.*`)
 
 ```bash
 CMS.INITBYDIM cms 2000 5
@@ -56,6 +56,6 @@ TOPK.LIST top WITHCOUNT
 TOPK.INFO top
 ```
 
-## Compatibility Notes
+## Compatibility notes
 
 - Missing commands: `BF.SCANDUMP`, `BF.LOADCHUNK`, t-digest, and time series commands.

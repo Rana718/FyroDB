@@ -1,77 +1,234 @@
+/* Landing page. Ink on paper with 1px rules; the brand blue and cyan from the logo mark only what
+   is interactive or about FyroDB itself: actions, links, the terminal prompt and replies, the release
+   badge, the facts values and the FyroDB benchmark figures.
+
+   Brand tokens, all derived from --primary and --accent-blue in globals.css:
+   --brand       the raw primary, for non-text marks (cursor, rules, focus ring; 3.75:1 on light paper)
+   --brand-text  primary for text. In light it is shaded 25% toward black, because #087ff5 is only
+                 3.75:1 on #fafafa; #065fb8 is 6.0:1 on the paper and 5.5:1 on the sheet.
+   --brand-alt   accent-blue for text (terminal replies). Light shades it 45% toward black (#006880,
+                 5.6:1 on the sheet); dark uses #36ddff as is (11.6:1).
+   --brand-solid the solid button. Light: primary shaded 20% (#0666c4) under white, 5.7:1. Dark: the
+                 primary under the page colour, 8.9:1.
+   --brand-tint  a faint wash of the primary for the badge, the FyroDB row and hovers. */
 .landing {
-   --ink: #192237;
-   --soft: #48566e;
-   --tint: #f2f6fb;
-   --signal: #12629b;
-   --edge: #d7e1ee;
+   --ink: #161616;
+   --soft: #5a5a5f;
+   --faint: #636368;
+   --line: #e2e1dc;
+   --sheet: #f1f0ec;
+   --brand: var(--primary);
+   --brand-text: color-mix(in srgb, var(--primary) 75%, #000);
+   --brand-alt: color-mix(in srgb, var(--accent-blue) 55%, #000);
+   --tok-str: color-mix(in srgb, var(--accent-green) 60%, #000);
+   --tok-num: color-mix(in srgb, var(--accent-yellow) 55%, #000);
+   --brand-solid: color-mix(in srgb, var(--primary) 80%, #000);
+   --brand-solid-hover: color-mix(in srgb, var(--primary) 70%, #000);
+   --brand-solid-fg: #fff;
+   --brand-tint: color-mix(in srgb, var(--primary) 7%, var(--bg));
+   --brand-line: color-mix(in srgb, var(--primary) 35%, var(--bg));
+   --brand-select: color-mix(in srgb, var(--primary) 20%, var(--bg));
+   --mono: "JetBrains Mono Variable", ui-monospace, monospace;
+   /* Backdrop tints (see .landing::before and ::after). Kept low so every text colour on the landing
+      stays at 4.5:1 or more on the darkest point of the wash: tint peak plus a dot under the glyph. */
+   --dot: color-mix(in srgb, var(--primary) 13%, transparent);
+   --wash-a: color-mix(in srgb, var(--primary) 4.5%, transparent);
+   --wash-b: color-mix(in srgb, var(--accent-blue) 3.5%, transparent);
+   position: relative;
+   isolation: isolate;
+   flex: 1;
    background: var(--bg);
    color: var(--ink);
+   font-size: 1rem;
+   line-height: 1.6;
 }
 .dark .landing {
-   --ink: #e8f0ff;
-   --soft: #a2b2ca;
-   --tint: #101826;
-   --signal: #73d9f3;
-   --edge: #27354a;
-   background: #0b101a;
+   --ink: #ededeb;
+   --soft: #a3a3a6;
+   --faint: #949499;
+   --line: #26262a;
+   --sheet: #111113;
+   --dot: color-mix(in srgb, var(--primary) 12%, transparent);
+   --wash-a: color-mix(in srgb, var(--primary) 6%, transparent);
+   --wash-b: color-mix(in srgb, var(--accent-blue) 4%, transparent);
+   --brand-text: var(--primary);
+   --brand-alt: var(--accent-blue);
+   --tok-str: var(--accent-green);
+   --tok-num: var(--accent-yellow);
+   --brand-solid: var(--primary);
+   --brand-solid-hover: color-mix(in srgb, var(--primary) 85%, #fff);
+   --brand-solid-fg: var(--bg);
+   --brand-tint: color-mix(in srgb, var(--primary) 9%, var(--bg));
+   --brand-line: color-mix(in srgb, var(--primary) 40%, var(--bg));
+   --brand-select: color-mix(in srgb, var(--primary) 30%, var(--bg));
 }
-.landing-wrap { width: min(calc(100% - 3rem), 74rem); margin-inline: auto; }
-.landing-mast { position: relative; isolation: isolate; overflow: hidden; border-bottom: 1px solid var(--edge); background: linear-gradient(115deg, #f8fbff 20%, #eef2fc 67%, #e7f7fa); }
-.dark .landing-mast { background: radial-gradient(ellipse at 80% 65%, #19314a 0%, transparent 48%), linear-gradient(115deg, #0b101a 25%, #161c32 76%, #102934); }
-.landing-mast::before { content: ""; position: absolute; inset: 0; z-index: -1; background-image: linear-gradient(var(--edge) 1px, transparent 1px), linear-gradient(90deg, var(--edge) 1px, transparent 1px); background-size: 42px 42px; mask-image: linear-gradient(95deg, transparent 24%, #0008); }
-.landing-hero { display: grid; grid-template-columns: 1.06fr .94fr; align-items: center; padding-block: clamp(3rem, 6vw, 6rem); }
-.landing-hero h1 { margin: 1.2rem 0; font-size: clamp(3.15rem, 5.6vw, 5.3rem); font-weight: 690; line-height: 1.02; letter-spacing: -.075em; }
-.landing-hero h1 span { color: #346bb9; background: linear-gradient(110deg, #5859ba, #147c9d); background-clip: text; -webkit-text-fill-color: transparent; }
-.dark .landing-hero h1 span { background-image: linear-gradient(105deg, #a0a0ff, #67dff3); }
-.landing-version, .landing-terminal, .landing-native dd { font-family: var(--font-mono); }
-.landing-version { display: inline-flex; align-items: center; gap: .6rem; font-size: .79rem; color: var(--signal); }
-.landing-version i { width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
-.landing-lead > p { max-width: 46ch; color: var(--soft); line-height: 1.7; }
-.landing-lead > p { font-size: clamp(1.02rem, 1.5vw, 1.18rem); }
-.landing-illustration { width: 100%; height: auto; filter: drop-shadow(0 14px 18px #09192c35); }
-.landing-actions { display: flex; gap: .7rem; flex-wrap: wrap; margin-top: 1.7rem; }
-.landing-actions a { display: inline-flex; align-items: center; gap: .75rem; padding: .74rem 1.1rem; border-radius: .5rem; font-size: .92rem; font-weight: 620; }
-.landing-primary { background: var(--ink); color: var(--bg); }
-.landing-secondary { background: var(--bg); border: 1px solid var(--edge); }
-.landing-actions a:hover { box-shadow: 0 3px 12px #46798e26; }
-.landing h2 { font-size: clamp(1.85rem, 3vw, 2.8rem); line-height: 1.1; letter-spacing: -.055em; font-weight: 640; }
-.engine-comparison { display: grid; grid-template-columns: .8fr 1.2fr; gap: clamp(2rem, 5vw, 5rem); align-items: center; padding-block: clamp(3.5rem, 6vw, 6rem); scroll-margin-top: 4rem; }
-.comparison-intro h2, .landing-start h2 { margin: .65rem 0 1rem; }
-.landing-text-link { display: inline-flex; align-items: center; gap: .3rem; color: var(--signal); font-weight: 570; font-size: .9rem; }
-.landing-text-link:hover { text-decoration: underline; }
-.go-results { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.go-results caption { text-align: left; padding: .85rem 0; color: var(--soft); font-size: .83rem; }
-.go-results th, .go-results td { padding: .8rem .7rem; border-bottom: 1px solid var(--edge); }
-.go-results th { text-align: left; }
-.go-results thead th { color: var(--soft); font: 600 .8rem var(--font-mono); text-align: right; }
+
+/* Backdrop behind the hero, two static layers that start under the floating navbar (top: -4rem) and
+   fade out before the first band. ::before is a 24px dot grid in the primary, masked to an ellipse so it
+   dies away toward the sides and the bottom. ::after is a soft wash: the primary at the upper left behind
+   the headline, the cyan at the upper right behind the terminal. Both are absolutely placed inside
+   .landing (isolation: isolate keeps z-index -1 above its background), so they add no scroll width, never
+   repaint on scroll and have no animation. Faint marks, not glows: see the contrast note on --dot. */
+.landing::before,
+.landing::after { content: ""; position: absolute; z-index: -1; inset: -4rem 0 auto; height: min(64rem, 100%); pointer-events: none; }
+.landing::before {
+   background-image: radial-gradient(circle at 1px 1px, var(--dot) 1px, transparent 1.5px);
+   background-size: 24px 24px;
+   -webkit-mask-image: radial-gradient(ellipse 75% 70% at 50% 0%, #000 20%, rgb(0 0 0 / .45) 55%, transparent 85%);
+   mask-image: radial-gradient(ellipse 75% 70% at 50% 0%, #000 20%, rgb(0 0 0 / .45) 55%, transparent 85%);
+}
+.landing::after {
+   background:
+      radial-gradient(ellipse 55% 60% at 18% 12%, var(--wash-a), transparent 70%),
+      radial-gradient(ellipse 45% 50% at 85% 28%, var(--wash-b), transparent 70%);
+}
+
+/* Selected text keeps the ink colour so it reads on the tint in both themes (13.5:1 light, 9.9:1 dark). */
+.landing ::selection { background: var(--brand-select); color: var(--ink); }
+.landing :focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: 3px; }
+
+/* 16px side gutter on phones, 24px from tablet width up. */
+.landing-wrap { width: min(calc(100% - 2rem), 72rem); margin-inline: auto; }
+@media (min-width: 761px) { .landing-wrap { width: min(calc(100% - 3rem), 72rem); } }
+
+.landing code { font-family: var(--mono); font-size: .875em; }
+.landing p code { padding: .05rem .3rem; border-radius: 3px; background: var(--sheet); white-space: nowrap; }
+.landing h2 { margin: 0; font-size: 1.375rem; font-weight: 600; line-height: 1.25; letter-spacing: -.015em; }
+.landing h3 { margin: 0; font-size: .9375rem; font-weight: 600; }
+.landing .muted { color: var(--soft); font-size: .875rem; }
+.landing a { text-underline-offset: 3px; }
+.text-link { color: var(--brand-text); text-decoration: underline; text-decoration-color: var(--brand-line); text-decoration-thickness: 1px; transition: text-decoration-color .12s; }
+.text-link:hover { text-decoration-color: currentColor; }
+
+/* Hero: text on the left, the terminal beside it, then the facts table across the full width. */
+.hero { padding-top: 2.5rem; }
+.hero-grid { display: grid; gap: 2.5rem; }
+@media (min-width: 960px) {
+   .hero { padding-top: 5rem; }
+   .hero-grid { grid-template-columns: minmax(0, 33.5rem) minmax(0, 1fr); gap: 4rem; align-items: start; }
+}
+
+/* Release badge: the only filled shape in the hero besides the solid button. */
+.hero-release { margin: 0 0 1.5rem; font: 500 .8125rem var(--mono); }
+.hero-release a { display: inline-flex; align-items: center; height: 1.75rem; padding-inline: .625rem; border: 1px solid var(--brand-line); border-radius: 999px; background: var(--brand-tint); color: var(--brand-text); transition: border-color .12s; }
+.hero-release a:hover { border-color: var(--brand); }
+
+.hero h1 { margin: 0; font-size: clamp(2rem, 1.35rem + 2.4vw, 2.875rem); font-weight: 650; line-height: 1.1; letter-spacing: -.03em; text-wrap: balance; }
+.hero h1 .nobreak { white-space: nowrap; }
+.hero-lede { margin: 1.25rem 0 0; max-width: 36rem; color: var(--soft); font-size: 1.0625rem; line-height: 1.65; }
+.hero-lede code { color: var(--ink); }
+
+.hero-actions { display: flex; flex-wrap: wrap; gap: .625rem; margin-top: 2rem; }
+.btn { display: inline-flex; align-items: center; height: 2.5rem; padding-inline: 1rem; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: .875rem; font-weight: 550; transition: border-color .12s, background-color .12s, color .12s; }
+.btn:hover { border-color: var(--brand-line); background: var(--brand-tint); color: var(--brand-text); }
+.btn-solid { border-color: var(--brand-solid); background: var(--brand-solid); color: var(--brand-solid-fg); }
+.btn-solid:hover { border-color: var(--brand-solid-hover); background: var(--brand-solid-hover); color: var(--brand-solid-fg); }
+
+.hero-install { display: grid; gap: .4rem; margin-top: 2.25rem; }
+.hero-install span { color: var(--faint); font-size: .75rem; font-family: var(--mono); }
+.hero-install code { display: block; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: 6px; font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
+
+/* Terminal: a plain sheet. Lines wrap like a real terminal instead of scrolling sideways. */
+.term { margin: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); min-width: 0; }
+.term-head { display: flex; justify-content: space-between; gap: 1rem; padding: .5rem .875rem; border-bottom: 1px solid var(--line); color: var(--soft); font: 500 .75rem var(--mono); }
+.term-head a { color: var(--faint); }
+.term-head a:hover { color: var(--brand-text); text-decoration: underline; }
+.term pre { margin: 0; padding: .875rem; font: .75rem/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+@media (min-width: 761px) { .term pre { padding: 1rem 1.125rem 1.125rem; font-size: .8125rem; } }
+.term pre:focus-visible { outline-offset: -2px; }
+.term-ps { color: var(--brand-text); }
+.term-out { color: var(--brand-alt); }
+.term-cursor { display: inline-block; width: .6em; height: 1.15em; vertical-align: text-bottom; background: var(--brand); animation: term-blink 1.1s steps(1) infinite; }
+@keyframes term-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .term-cursor { animation: none; } }
+
+/* Facts: a dense ruled table. Hairlines come from the 1px grid gap over the line colour. */
+.facts { display: grid; gap: 1px; margin: 3.5rem 0 0; border-block: 1px solid var(--line); background: var(--line); }
+.facts > div { padding: 1rem 1rem 1.125rem 0; background: var(--bg); }
+.facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.facts > div:nth-child(2n) { padding-left: 1rem; }
+@media (min-width: 1024px) {
+   .facts { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 4.5rem; }
+   .facts > div, .facts > div:nth-child(2n) { padding-left: 1.25rem; }
+   .facts > div:nth-child(4n + 1) { padding-left: 0; }
+}
+.facts dt { font: 500 .75rem var(--mono); }
+.facts dt a { color: var(--faint); }
+.facts dt a:hover { color: var(--brand-text); text-decoration: underline; }
+.facts dd { margin: .35rem 0 0; }
+.facts strong { display: block; color: var(--brand-text); font: 600 .9375rem var(--mono); letter-spacing: -.01em; }
+.facts dd span { display: block; margin-top: .2rem; color: var(--soft); font-size: .8125rem; line-height: 1.5; }
+
+/* Bands below the hero. Each one is laid out differently on purpose. */
+.band { padding-block: 4rem; border-top: 1px solid var(--line); }
+.hero + .band { border-top: 0; }
+@media (min-width: 960px) { .band { padding-block: 5.5rem; } }
+
+/* Proxy: narrow text column, the SQL from the guide beside it. */
+.split { display: grid; gap: 2rem; }
+@media (min-width: 960px) { .split { grid-template-columns: minmax(0, 25rem) minmax(0, 1fr); gap: 4.5rem; align-items: start; } }
+.split-text p { margin: 1rem 0 0; color: var(--soft); max-width: 34rem; }
+.split-text p code { color: var(--ink); }
+.split-text .text-link { display: inline-block; margin-top: 1.25rem; font-size: .9375rem; }
+
+.code-sheet { margin: 0; min-width: 0; }
+.code-sheet figcaption { margin-bottom: .5rem; color: var(--faint); font: 500 .75rem var(--mono); }
+.code-sheet pre { margin: 0; padding: 1rem 1.125rem; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); font: .8125rem/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Code colouring for the shell command and the SQL sample: keywords and commands in the brand blue,
+   flags in the cyan, strings green, numbers amber, comments muted. All at 4.5:1 or more on the sheet. */
+.landing .tok-kw { color: var(--brand-text); font-weight: 600; }
+.landing .tok-cmd { color: var(--ink); font-weight: 700; }
+.landing .tok-flag { color: var(--brand-alt); }
+.landing .tok-val { color: var(--ink); }
+.landing .tok-str { color: var(--tok-str); }
+.landing .tok-num { color: var(--tok-num); }
+.landing .tok-com { color: var(--faint); font-style: italic; }
+
+/* Benchmarks: heading beside its caveat, then big figures and the comparison table. */
+.band-head { display: grid; gap: .75rem; margin-bottom: 2.75rem; }
+.band-head p { margin: 0; max-width: 44rem; color: var(--soft); }
+@media (min-width: 960px) { .band-head { grid-template-columns: 14rem minmax(0, 1fr); gap: 2rem; align-items: baseline; } }
+
+.bench { display: grid; gap: 3rem; }
+@media (min-width: 960px) { .bench { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 4.5rem; } }
+.bench h3 { color: var(--soft); font-weight: 500; font-size: .875rem; }
+.bench-native dl { display: grid; margin: 1rem 0 1.25rem; border-top: 1px solid var(--line); }
+.bench-native dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+.bench-native dt { color: var(--soft); font-size: .875rem; }
+.bench-native dd { margin: 0; color: var(--brand-text); font: 500 1.5rem/1.2 var(--mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.bench-native dd span { color: var(--faint); font-size: .8125rem; letter-spacing: 0; }
+@media (min-width: 600px) {
+   .bench-native dl { grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+   .bench-native dl > div { display: block; padding: 1rem 0 1.25rem; border-bottom: 0; }
+   .bench-native dl > div + div { padding-left: 1.25rem; border-left: 1px solid var(--line); }
+   .bench-native dd { margin-top: .4rem; font-size: clamp(1.75rem, 1.2rem + 1.4vw, 2.375rem); }
+}
+.bench-native .muted { margin: 0; max-width: 32rem; }
+
+.go-results-scroll { overflow-x: auto; }
+.go-results { width: 100%; margin-top: 1rem; border-collapse: collapse; font-size: .9375rem; }
+.go-results caption { caption-side: bottom; padding-top: .875rem; color: var(--soft); font-size: .875rem; text-align: left; }
+.go-results thead th { padding: 0 0 .5rem; border-bottom: 1px solid var(--line); color: var(--faint); font: 500 .75rem var(--mono); text-align: right; }
 .go-results thead th:first-child { text-align: left; }
-.go-results tbody td { font: 550 clamp(1.1rem,2vw,1.5rem) var(--font-mono); text-align: right; }
-.go-results tbody tr:first-child { background: var(--tint); color: var(--signal); }
-.landing-native { padding: 1.45rem 0; border-block: 1px solid var(--edge); display: grid; grid-template-columns: 1fr 2.5fr; align-items: center; gap: .7rem 1.4rem; }
-.landing-native h2 { font-size: 1.3rem; margin-bottom: .3rem; }
-.landing-native dl { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); }
-.landing-native dl > div { padding-left: 1rem; border-left: 1px solid var(--edge); }
-.landing-native dt { color: var(--soft); font-size: .78rem; }
-.landing-native dd { margin-top: .35rem; font-size: clamp(1.1rem,2.2vw,1.8rem); line-height: 1.25; letter-spacing: -.055em; font-weight: 580; }
-.landing-native dd span { font-size: .66em; }
-.landing-resources { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(2rem,5vw,5rem); padding-block: clamp(3.5rem,6vw,6rem); align-items: center; }
-.landing-resources > * { min-width: 0; }
-.landing-terminal { background: #0d1727; border: 1px solid #35445b; border-radius: .65rem; color: #e6eef9; margin-top: 1.4rem; }
-.landing-terminal > div { display: flex; align-items: center; gap: .55rem; border-bottom: 1px solid #35445b; padding: .7rem .95rem; color: #b8cce3; font-size: .76rem; }
-.landing-terminal pre { padding: 1rem; font-size: .78rem; line-height: 1.9; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.landing-terminal code span, .landing-terminal b { color: #83d5e9; }
-.landing-guides > a { display: grid; grid-template-columns: auto 1fr auto; gap: 1rem; align-items: center; border-bottom: 1px solid var(--edge); padding: 1rem .4rem; }
-.landing-guides > a:hover { background: var(--tint); }
-.landing-guides svg { color: var(--signal); }
-.landing-guides h3 { font-weight: 620; }
-.landing-guides p { font-size: .84rem; color: var(--soft); margin-top: .2rem; }
-.landing-footer { display: flex; justify-content: space-between; border-top: 1px solid var(--edge); padding: 1.5rem 0; font-weight: 650; }
-@media (max-width: 760px) {
-   .landing-wrap { width: min(calc(100% - 2rem), 38rem); }
-   .landing-hero, .engine-comparison, .landing-resources { grid-template-columns: minmax(0,1fr); }
-   .landing-hero { padding-block: 2.8rem 1rem; }
-   .landing-illustration { width: min(88%, 24rem); justify-self: center; }
-   .landing-resources { gap: 1.8rem; }
-   .landing-native { grid-template-columns: minmax(0,1fr); gap: 1rem; }
-   .landing-native dl > div:first-child { border: 0; padding: 0; }
-}
+.go-results tbody th { padding: .7rem 0; color: var(--soft); font-weight: 500; text-align: left; }
+.go-results td { padding: .7rem 0 .7rem 1.5rem; font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; color: var(--soft); }
+.go-results tbody tr { border-bottom: 1px solid var(--line); }
+.go-results tr.is-self { background: var(--brand-tint); }
+.go-results tr.is-self th { color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--brand); padding-left: .75rem; }
+.go-results tr.is-self td { color: var(--brand-text); font-weight: 600; }
+
+/* Documentation index: two columns of ruled links, no cards. */
+.guides { display: grid; gap: 1.5rem; }
+@media (min-width: 960px) { .guides { grid-template-columns: 14rem minmax(0, 1fr); gap: 2rem; } }
+.guides ul { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+@media (min-width: 700px) { .guides ul { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 2.5rem; } }
+.guides li { border-bottom: 1px solid var(--line); }
+.guides a { display: grid; gap: .15rem; padding: .875rem 0; }
+.guides strong { font-size: .9375rem; font-weight: 600; }
+.guides span { color: var(--soft); font-size: .875rem; }
+.guides a:hover strong { color: var(--brand-text); text-decoration: underline; text-underline-offset: 3px; }
+
+.landing-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; padding-block: 2rem 3rem; border-top: 1px solid var(--line); color: var(--faint); font: .8125rem var(--mono); }
+.landing-footer nav { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
+.landing-footer a { color: var(--soft); }
+.landing-footer a:hover { color: var(--brand-text); text-decoration: underline; }
