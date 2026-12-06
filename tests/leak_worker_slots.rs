@@ -1,11 +1,5 @@
-//! Leak tests for the worker connection-slot arena (`src/worker.rs`,
-//! `src/handler/conn/park.rs`).
-//!
-//! Spawns a real worker on an ephemeral port, hammers connect/disconnect
-//! cycles (slot reuse, generational bumps, parked-client arenas) and then
-//! verifies the tracked allocation counter returned to baseline. The worker
-//! thread itself retains steady-state buffers; those are part of the
-//! baseline, not the delta.
+//! Leak tests for worker connection-slot arenas (`src/worker.rs`,
+//! `src/handler/conn/park.rs`) under connect/disconnect and parking churn.
 
 #[path = "leak_common.rs"]
 mod leak_common;
@@ -92,12 +86,7 @@ fn abrupt_disconnects_release_slot_memory() {
       set_and_check(server.port, &format!("warm:{i}"), "warm");
    }
 
-   // Buffer pools and the slot arena warm up to a steady state; the warm-up
-   // round absorbs it and later rounds must not grow. Linear growth here
-   // would be a genuine per-connection leak.
-   // The first heavy park churn retains ~290 KB (global reply-pool thread
-   // warm-up); the tolerance documents that one-time floor while cycles 2+
-   // must not grow linearly (that would be a genuine per-connection leak).
+   // First cycle retains ~290 KB reply-pool warm-up; repeats must not grow.
    const PARK_TOLERANCE: usize = 512 * 1024;
    leak_common::assert_stable_across_cycles(PARK_TOLERANCE, 3, || {
       // Clients that connect, send a partial command, and vanish — the
@@ -126,9 +115,7 @@ fn large_value_roundtrips_recycle_buffers() {
       set_and_check(server.port, &format!("warm:{i}"), "warm");
    }
 
-   // Oversized reply buffers should be recycled into a bounded pool, not
-   // accumulated per connection: warm-up absorbs pool growth, repeats must
-   // not grow.
+   // Oversized reply buffers recycle via a bounded pool rather than accumulating.
    leak_common::assert_stable_across_cycles(TOLERANCE * 4, 3, || {
       // 64 KiB values force oversized reply buffers through the codec; the
       // worker must recycle rather than accumulate them per connection.

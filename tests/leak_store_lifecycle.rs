@@ -1,6 +1,4 @@
-//! Integration leak test: mixed Store workloads across every value type —
-//! string/hash/list/zset/set/stream/json, TTL expiry churn, compaction —
-//! must return the tracked allocation counter to baseline after drain.
+//! Integration leak test across all Store value types, TTL churn, and compaction.
 
 #[path = "leak_common.rs"]
 mod leak_common;
@@ -16,9 +14,7 @@ const TOLERANCE: usize = 128 * 1024; // mixed workload across shards; generous b
 
 #[test]
 fn mixed_types_set_delete_cycles() {
-   // Shard slot capacity is retained after deletes (by design, like a Redis
-   // dict), so assert the workload is stable across repeats rather than
-   // demanding a return to the pre-growth baseline.
+   // Shard capacity is retained after deletes, so assert cycle stability.
    leak_common::assert_stable_across_cycles(TOLERANCE, 2, || {
       let store = store();
 

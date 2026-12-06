@@ -25,16 +25,7 @@ fn bench_pure_resp_parser_throughput() {
       }
 
       let mut parser = RespParser::new();
-      // Pre-fill the parser buffer with all 10M commands to test raw parsing latency
-      let target = parser.read_buf();
-      // Grow to accommodate
-      let needed = big_buf.len();
-      let current_cap = target.len();
-      if current_cap < needed {
-         // feed in chunks
-      }
 
-      // We can feed all bytes directly
       let mut offset = 0;
       while offset < big_buf.len() {
          let buf = parser.read_buf();

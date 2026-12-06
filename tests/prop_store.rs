@@ -1,6 +1,5 @@
-//! Model-based property tests for the Store data types: list, hash, set,
-//! zset, bitmap, string and scan are driven by random operation sequences and
-//! compared against plain std collections implementing Redis semantics.
+//! Model-based property tests comparing Store types against std collections
+//! implementing Redis semantics.
 
 use common::*;
 use proptest::prelude::*;
@@ -582,9 +581,7 @@ proptest! {
    }
 }
 
-/// STRICT (currently failing — reported, not fixed): Redis ZRANGE with a
-/// positive start beyond the list length returns an empty array. FyroDB
-/// clamps the start to the last element instead.
+/// Redis ZRANGE with start > len returns empty; FyroDB currently clamps start.
 #[test]
 fn strict_zrange_positive_out_of_range_is_empty() {
    let s = store();
@@ -605,10 +602,7 @@ fn strict_zrange_positive_out_of_range_is_empty() {
    }
 }
 
-/// STRICT (currently failing — reported, not fixed): Redis rejects
-/// INCRBYFLOAT/HINCRBYFLOAT increments that would produce NaN or Infinity.
-/// FyroDB persists the strings "NaN"/"inf" and every later float op on the
-/// key keeps producing NaN.
+/// Redis rejects NaN/Inf in INCRBYFLOAT/HINCRBYFLOAT; FyroDB persists them.
 #[test]
 fn strict_incrbyfloat_rejects_nan_and_infinity() {
    let s = store();

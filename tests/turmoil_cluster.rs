@@ -1,20 +1,5 @@
-//! Turmoil simulation tests for the cluster protocol.
-//!
-//! FyroDB's cluster transport is mio/std-net based, which turmoil cannot
-//! intercept (it replaces tokio's TCP). These simulations therefore drive the
-//! cluster's real codecs and state machines (`FailureTracker`,
-//! `ClusterState`, `ReplicationCoordinator`, `ReplicaApplier`, the topology
-//! and replication wire codecs) over simulated tokio TCP links, with real
-//! network chaos: latency, partitions (`hold_failures`), and disconnects.
-//!
-//! What is proven under the simulator:
-//! 1. Gossip convergence: after partitions heal, every node converges to the
-//!    same topology epoch, and slot ownership is unique and complete.
-//! 2. Failover: a quorum-confirmed failed primary is replaced by its replica
-//!    with a strictly higher epoch; the promoted topology stays complete.
-//! 3. Replication stream resilience: a replica disconnected mid-stream
-//!    resumes from its applied offset and applies every mutation exactly
-//!    once, in order.
+//! Turmoil simulations of cluster gossip convergence, quorum failover, and
+//! offset-resumed replication over simulated tokio TCP links (since cluster uses mio).
 
 #![cfg(feature = "turmoil")]
 
@@ -177,9 +162,7 @@ fn turmoil_gossip_convergence_and_failover() {
             let listener = turmoil::net::TcpListener::bind("0.0.0.0:9000")
                .await
                .expect("bind cluster port");
-            // Inbound gossip is handled by a task that is always polled: in
-            // turmoil a connect resolves only once the peer accepts, so a host
-            // that connects without polling accept deadlocks its peers.
+            // Always poll accept in turmoil; connect blocks until peer accepts.
             let state_in = Arc::clone(&state);
             let name_in = name.clone();
             tokio::task::spawn_local(async move {
@@ -205,9 +188,7 @@ fn turmoil_gossip_convergence_and_failover() {
                   else {
                      continue;
                   };
-                  // While p1 is suspected, the other primaries gossip a failure
-                  // report about it to every peer (quorum is built across the
-                  // surviving nodes, not on the failed one).
+                  // Surviving primaries gossip failure reports to form quorum.
                   let report = if name != "p1" && name != "r1" && accept_guard > 3 {
                      Some(FailureReport {
                         target_id: "p1".into(),
@@ -246,9 +227,7 @@ fn turmoil_gossip_convergence_and_failover() {
    assert!(result.is_ok(), "simulation errored: {:?}", result.err());
 
    let notes = observed.lock().unwrap().clone();
-   // Failover must have happened exactly once overall (epoch 1 -> 2): the
-   // first node to reach quorum promotes, and later attempts see a stale
-   // epoch and are rejected.
+   // Exactly one promotion (epoch 1 -> 2); later attempts see a stale epoch.
    let promotions = notes.iter().filter(|n| n.contains("promoted")).count();
    assert!(
       promotions >= 1,
@@ -296,10 +275,7 @@ fn turmoil_replication_stream_resumes_after_partition() {
                break;
             };
             served += 1;
-            // Stream everything from offset 1 on every (re)connection: the
-            // replica's applier deduplicates via its applied offset. The
-            // first link is broken after three records (a mid-stream
-            // disconnect); the second serves the whole log.
+            // Stream from offset 1; replica deduplicates via applied offset.
             let limit = if served == 1 { 3 } else { replay_len_max };
             let replay = coordinator.replay_from(1).expect("replay");
             for record in replay.iter().take(limit) {
@@ -394,9 +370,7 @@ fn turmoil_replication_stream_resumes_after_partition() {
    );
 }
 
-/// Routing consistency: for random keys, every node's routing table agrees
-/// on the owner, and the owner is unique. Runs entirely in-process (no sim)
-/// as the routing property behind the cluster sims.
+/// Verifies all nodes' routing tables agree on a unique slot owner.
 #[test]
 fn turmoil_routing_tables_agree_across_nodes() {
    let topology = initial_topology();

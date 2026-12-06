@@ -31,9 +31,8 @@ fn ref_crc16(bytes: &[u8]) -> u16 {
    crc
 }
 
-/// Redis hashtag extraction reference: content between the first '{' and the
-/// first '}' after it; falls back to the whole key when either is missing or
-/// the pair is empty.
+/// Redis hashtag rule: substring between first `{` and next `}` if non-empty,
+/// else the whole key.
 fn ref_hashtag(key: &[u8]) -> &[u8] {
    let open = match key.iter().position(|&b| b == b'{') {
       Some(i) => i,
@@ -157,9 +156,7 @@ fn classify(decision: &RouteDecision<'_>) -> ExpectedDecision {
 proptest! {
    #![proptest_config(proptest::test_runner::Config::with_cases(512))]
 
-   /// The slicing-by-8 CRC and hashtag extraction must match the reference
-   /// definition for every possible key shape, including braces, empty tags
-   /// and binary payloads.
+   /// Verifies slicing-by-8 CRC and hashtag extraction match the reference.
    #[test]
    fn hash_slot_matches_reference_semantics(key in key_strategy()) {
       let expected = ref_crc16(ref_hashtag(&key)) % HASH_SLOTS as u16;
@@ -182,9 +179,8 @@ proptest! {
       }
    }
 
-   /// The flat routing table must agree with the scanning `Topology::owner`
-   /// lookup for all 16,384 slots on arbitrary (even overlapping or
-   /// incomplete) topologies, and must never report a replica as owner.
+   /// Verifies `RoutingTable` matches `Topology::owner` across all 16,384 slots
+   /// and never routes to a replica.
    #[test]
    fn routing_table_agrees_with_scan_for_every_slot(topology in topology_strategy()) {
       let table = RoutingTable::build(&topology);

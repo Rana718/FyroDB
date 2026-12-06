@@ -1,13 +1,5 @@
-//! Property tests for the RESP request parser (`src/utils/parser.rs`).
-//!
-//! Invariants exercised:
-//! 1. Round-trip: arbitrary multibulk commands (binary-safe payloads) decode
-//!    to exactly the parts that were encoded, fed through in random chunks.
-//! 2. Streaming: any strict prefix of a complete command is Incomplete.
-//! 3. The SIMD fast paths (GET/SET/HSET/HGET/DEL/...) agree with the
-//!    expectations for their shapes on arbitrary binary payloads.
-//! 4. Malformed inputs are rejected with `Error` and never panic.
-//! 5. Byte-deletion inside a bulk body degrades to `Incomplete`, not garbage.
+//! Property tests for RESP request parsing (`src/utils/parser.rs`):
+//! streaming chunk round-trips, SIMD fast paths, error rejection, no panics.
 
 use fyro_db::utils::parser::{ParseResult, RespParser};
 use proptest::prelude::*;
@@ -24,9 +16,8 @@ fn encode_command(parts: &[Vec<u8>]) -> Vec<u8> {
    out
 }
 
-/// Feed `input` through the parser in `chunk`-sized writes, collecting every
-/// completed command. Parts are copied out immediately: `parts_raw` pointers
-/// are only valid until the next `read_buf`.
+/// Feeds `input` in `chunk`-sized reads, copying `parts_raw` before `read_buf`
+/// invalidates them.
 fn feed_all(
    parser: &mut RespParser,
    input: &[u8],
@@ -240,18 +231,14 @@ fn empty_multibulk_is_skipped() {
    assert_eq!(decoded, vec![vec![b"PING".to_vec()]]);
 }
 
-/// CHARACTERIZATION (upstream v0.6.0): inline commands are now supported
-/// (Redis-compatible). Non-multibulk lines parse as space-split commands
-/// instead of Error; the leading `+` is kept as part of the first token.
+/// Redis-compatible inline commands split on spaces; leading `+` stays in token 0.
 #[test]
 fn characterization_inline_commands_parse() {
    let cases: Vec<(&[u8], Vec<&str>)> = vec![
       (b"+PING\r\n".as_slice(), vec!["+PING"]),
       (b"PING\r\n", vec!["PING"]),
       (b"set foo bar\r\n", vec!["set", "foo", "bar"]),
-      // Even a stray bulk outside multibulk parses as an inline command —
-      // one line per command, so only "$3" lands here ("GET\r\n" stays
-      // buffered for the next parse).
+      // Stray bulk line parses inline; "GET\r\n" stays buffered for next parse.
       (b"$3\r\nGET\r\n", vec!["$3"]),
    ];
    for (wire, expected) in cases {

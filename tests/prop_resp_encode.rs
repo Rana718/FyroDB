@@ -222,10 +222,8 @@ proptest! {
       }
    }
 
-   /// The fast f64 parser must agree with Rust's `str::parse::<f64>` on all
-   /// inputs it accepts. This is the contract its fallback path implies.
-   /// KNOWN FAILURES (reported, not fixed): integer strings >= 20 digits wrap
-   /// via `wrapping_mul` and 15-digit fractions double-round.
+   /// Fast f64 parser must match `str::parse::<f64>` (known failures: >=20-digit
+   /// integer wrap and 15-digit fraction double-rounding).
    #[test]
    fn fast_parse_f64_matches_std_parse(
       int_digits in proptest::collection::vec(proptest::char::range('0', '9'), 1..=25),

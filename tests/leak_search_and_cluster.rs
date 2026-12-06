@@ -1,11 +1,5 @@
 //! Leak tests for search index hooks (`src/search/hooks.rs`) and cluster
-//! replication bookkeeping (`MutationLog`, codec buffers, replica mutation
-//! application in `src/cluster/replication.rs`).
-//!
-//! The HookObserver is attached to the store's map by `with_config_workers`,
-//! so every set/del under a matching prefix writes into the search index;
-//! deleting a doc must release its postings. Cluster-side, mutation log
-//! wraparound and codec round-trips must recycle their buffers.
+//! replication bookkeeping (`src/cluster/replication.rs`).
 
 #[path = "leak_common.rs"]
 mod leak_common;

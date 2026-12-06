@@ -198,18 +198,15 @@ fn verus_rule_pipelined_wire_framing_consistency() {
       let mut out = Vec::new();
       assert!(store.get_to_buf(k, &mut out));
 
-      // Verify header matches format_bulk_header
       let mut expected_hdr = [0u8; 24];
       let hdr_len = format_bulk_header(expected_v.len(), &mut expected_hdr);
       assert_eq!(&out[..hdr_len], &expected_hdr[..hdr_len]);
 
-      // Verify payload
       assert_eq!(
          &out[hdr_len..hdr_len + expected_v.len()],
          expected_v.as_slice()
       );
 
-      // Verify trailing CRLF
       assert_eq!(&out[hdr_len + expected_v.len()..], b"\r\n");
    }
 }
@@ -326,7 +323,6 @@ fn verus_rule_striped_admission_dekker_mutual_exclusion() {
             start.wait();
             for iter in 0..1000 {
                if worker % 2 == 0 {
-                  // Reader path
                   let Some(guard) = map.try_read_epoch() else {
                      std::thread::yield_now();
                      continue;
@@ -349,7 +345,6 @@ fn verus_rule_striped_admission_dekker_mutual_exclusion() {
                   readers.fetch_sub(1, Ordering::SeqCst);
                   drop(guard);
                } else {
-                  // Writer path
                   let guard = map.write_epoch();
                   writers.fetch_add(1, Ordering::SeqCst);
                   // Soundness invariant: 0 readers can be in critical section
@@ -416,7 +411,6 @@ fn verus_rule_block_registry_wait_signal_no_lost_wakeup() {
    registry.signal(&key);
    assert_eq!(wake.count.load(Ordering::SeqCst), 100);
 
-   // Unregister 40 waiters
    for w in &waiters[0..40] {
       registry.unregister(std::slice::from_ref(&key), w.uid);
    }
@@ -426,7 +420,6 @@ fn verus_rule_block_registry_wait_signal_no_lost_wakeup() {
    registry.signal(&key);
    assert_eq!(wake.count.load(Ordering::SeqCst), 160);
 
-   // Unregister remaining 60
    for w in &waiters[40..100] {
       registry.unregister(std::slice::from_ref(&key), w.uid);
    }
@@ -468,7 +461,6 @@ fn verus_rule_spin_mutex_and_write_fence_mutual_exclusion() {
       "Worker proceeded while fence was held!"
    );
 
-   // Drop fence guard: worker now unblocks and proceeds
    drop(fence_guard);
    worker.join().unwrap();
    assert!(
@@ -523,7 +515,6 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
    }
    assert_eq!(q.len(), 10_000);
 
-   // Pop 5,000 items from front: must match FIFO order exactly
    for i in 0..5_000 {
       let expected = format!("val_{i:06}");
       let popped = q.pop_front_with(|val| val.to_string());
@@ -531,7 +522,6 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
    }
    assert_eq!(q.len(), 5_000);
 
-   // Pop remaining 5,000 from back: must match LIFO order exactly
    for i in (5_000..10_000).rev() {
       let expected = format!("val_{i:06}");
       let popped = q.pop_back();
@@ -597,9 +587,9 @@ fn verus_rule_storage_shard_partitioning_disjointness() {
 
 #[test]
 fn verus_rule_ttl_expiration_monotonicity() {
-   let ttl = 1000; // expires at 1000
-   assert!(1000 >= ttl); // expired
-   assert!(!(999 >= ttl)); // not expired
+   let ttl = 1000;
+   assert!(1000 >= ttl);
+   assert!(!(999 >= ttl));
 }
 
 #[test]

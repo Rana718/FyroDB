@@ -12,28 +12,21 @@ fn run_cmd(store: &Arc<Store>, parts: &[&str]) -> String {
 fn test_lua_eval_basic_returns() {
    let store = Arc::new(Store::new());
 
-   // String
    assert_eq!(
       run_cmd(&store, &["EVAL", "return 'hello world'", "0"]),
       "$11\r\nhello world\r\n"
    );
 
-   // Integer
    assert_eq!(run_cmd(&store, &["EVAL", "return 42", "0"]), ":42\r\n");
 
-   // Float truncated
    assert_eq!(run_cmd(&store, &["EVAL", "return 42.9", "0"]), ":42\r\n");
 
-   // Boolean true -> 1
    assert_eq!(run_cmd(&store, &["EVAL", "return true", "0"]), ":1\r\n");
 
-   // Boolean false -> nil ($-1\r\n)
    assert_eq!(run_cmd(&store, &["EVAL", "return false", "0"]), "$-1\r\n");
 
-   // Nil -> nil ($-1\r\n)
    assert_eq!(run_cmd(&store, &["EVAL", "return nil", "0"]), "$-1\r\n");
 
-   // Array table
    assert_eq!(
       run_cmd(&store, &["EVAL", "return {'first', 100, false}", "0"]),
       "*3\r\n$5\r\nfirst\r\n:100\r\n$-1\r\n"

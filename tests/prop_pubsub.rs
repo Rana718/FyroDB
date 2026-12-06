@@ -59,10 +59,7 @@ fn run_worker_fanout(
    slots: &HashMap<usize, (Arc<SubSlot>, usize)>,
 ) {
    notifier.drain_fanout(|entry| {
-      // Upstream v0.6.0: both message and pmessage frames ride the worker
-      // fanout queue. Message entries carry the real channel name; pattern
-      // entries carry the pattern string (which always contains a wildcard
-      // in this model, so the two are distinguishable).
+      // Exact frames carry channel names; pattern entries carry wildcard patterns.
       let is_pattern_entry = entry.channel.contains('*') || entry.channel.contains('?');
       if !is_pattern_entry {
          if let Some(tokens) = exact.get(entry.channel.as_ref()) {
@@ -184,9 +181,7 @@ proptest! {
       prop_assert_eq!(out, expected);
    }
 
-   /// Registry fan-out model: exact subscribers receive one message frame per
-   /// publish, pattern subscribers one pmessage per matching pattern, and the
-   /// publish return value is exactly the delivery count.
+   /// Verifies message/pmessage delivery counts and return totals match the model.
    #[test]
    fn registry_fanout_matches_model(
       ops in proptest::collection::vec(
@@ -300,10 +295,8 @@ proptest! {
                   if let Some((slot, _worker)) = slots.get(token) {
                      let got = drain_frames(slot);
                      prop_assert_eq!(got.len(), expected_frames.len(), "token {}", token);
-                     // Delivery order between direct pattern pushes and
-                     // worker-dispatched exact frames is not an invariant
-                     // (the worker runs asynchronously), so compare as
-                     // multisets.
+                     // Exact and pattern deliveries can interleave across async drains;
+                     // compare as multisets.
                      let mut sorted_got: Vec<&Vec<u8>> = got.iter().collect();
                      sorted_got.sort();
                      let mut sorted_expected: Vec<&Vec<u8>> = expected_frames.iter().collect();
@@ -496,9 +489,7 @@ fn worker_notifier_rearm_protocol() {
    notifier.drain_completions(&mut completions);
    assert_eq!(completions.len(), 1);
 
-   // FanEntry is no longer publicly constructible upstream (private epoch
-   // field); fan-out re-arm is covered by upstream's tests/pubsub_wakeup.rs.
-   // The notifier queues must be empty after the drains.
+   // Notifier queues must be empty after the drains.
    let mut tokens3 = Vec::new();
    notifier.drain_pending_into(&mut tokens3);
    assert!(tokens3.is_empty(), "no pending tokens may remain");
