@@ -1,7 +1,5 @@
-//! `LMOVEM`: move up to `count` elements between lists in one step.
-//! Elements keep their relative order as seen from the source end they
-//! were popped from, exactly as `count` repeated `LMOVE` calls would
-//! produce — but under one pop and one push.
+//! `LMOVEM`: moves up to `count` elements in one pop+push while preserving
+//! relative order as `count` repeated `LMOVE` calls would.
 
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, ListInner, StoreValue};

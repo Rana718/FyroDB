@@ -1,7 +1,5 @@
-//! Record codecs for the v4 value kinds: hashes with field deadlines,
-//! vector sets, probabilistic sketches and streams with NACK queues.
-//! Each payload is a single length-prefixed blob so a loader can skip an
-//! expired record without understanding it.
+//! v4 RDB codecs (volatile hashes, vector sets, sketches, stream NACKs);
+//! single length-prefixed blobs let loaders skip expired entries blindly.
 
 use super::*;
 use crate::storage::codec::{ByteReader, ByteWriter};
@@ -97,7 +95,6 @@ pub(super) fn ext_record_type(value: &FyroDB) -> Option<u8> {
    }
 }
 
-/// Writes the payload of a v4 record (the part after the record head).
 pub(super) fn write_ext_payload(w: &mut impl Write, value: &FyroDB) -> io::Result<()> {
    match value {
       FyroDB::Hash(h) => write_bytes(w, &encode_hash_ttl(h)),
@@ -108,7 +105,6 @@ pub(super) fn write_ext_payload(w: &mut impl Write, value: &FyroDB) -> io::Resul
    }
 }
 
-/// Reads the payload of a v4 record of `type_byte`.
 pub(super) fn read_ext_payload(r: &mut impl Read, type_byte: u8) -> io::Result<FyroDB> {
    Ok(match type_byte {
       TYPE_HASH_TTL => FyroDB::Hash(Box::new(decode_hash_ttl(&read_bytes_bounded(r)?)?)),
@@ -119,7 +115,6 @@ pub(super) fn read_ext_payload(r: &mut impl Read, type_byte: u8) -> io::Result<F
    })
 }
 
-/// Skips the payload of an expired v4 record.
 pub(super) fn skip_ext_payload(r: &mut impl Read, type_byte: u8) -> io::Result<()> {
    match type_byte {
       TYPE_HASH_TTL | TYPE_VSET | TYPE_SKETCH => skip_string(r),

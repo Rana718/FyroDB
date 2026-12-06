@@ -1,7 +1,5 @@
-//! Hash payload whose fields can carry individual deadlines (Redis 7.4
-//! `HEXPIRE` family). Expired fields are invisible to every reader the
-//! moment their deadline passes; they are physically removed by the next
-//! write that calls `purge` and by the background field-expiry sweep.
+//! Volatile hash payload (Redis 7.4 `HEXPIRE`): expired fields are hidden
+//! immediately and purged lazily on write or by the active field-expiry sweep.
 
 use super::approx_now_ms;
 use super::collections::{HashInner, HashIter};
@@ -11,11 +9,8 @@ use foldhash::HashMap;
 /// TTL state of one hash field, as reported by `HTTL` and friends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldTtl {
-   /// The field does not exist (or has already expired).
    Missing,
-   /// The field exists and never expires.
    Persistent,
-   /// The field expires at this absolute unix-millisecond deadline.
    At(u64),
 }
 
@@ -151,7 +146,6 @@ impl VolatileHash {
       }
    }
 
-   /// Sets a deadline on a live field; false when the field is absent.
    pub(super) fn set_expiry(&mut self, field: &str, at_ms: u64) -> bool {
       if self.get(field).is_none() {
          return false;
@@ -193,7 +187,6 @@ impl VolatileHash {
       false
    }
 
-   /// Drops every field whose deadline is at or before `now`.
    pub(super) fn purge(&mut self, now: u64) -> usize {
       if !self.any_due(now) {
          return 0;

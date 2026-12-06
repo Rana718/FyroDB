@@ -1,6 +1,5 @@
-//! `INCREX`: a bounded, self-expiring counter in one atomic step — the
-//! fixed/sliding-window rate-limiter primitive that otherwise needs a Lua
-//! script (`INCRBY` + bound check + `EXPIRE NX`).
+//! `INCREX`: atomic bounded, self-expiring counter for rate-limiter windows
+//! (`INCRBY` + bound check + `EXPIRE NX` in one step).
 
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, SmallStr, StoreValue, now_ms};
@@ -11,9 +10,8 @@ pub struct IncrExOpts {
    pub max: Option<i64>,
    /// Absolute deadline to apply.
    pub expire_at: Option<u64>,
-   /// Reapply the deadline on every applied increment (sliding window).
-   /// Without it the deadline is set only when the counter has none, so
-   /// the window starts with the first hit (fixed window).
+   /// True renews the deadline on every applied increment (sliding window);
+   /// false sets it only when absent (fixed window).
    pub renew: bool,
    /// Clamp to the bound and apply instead of rejecting.
    pub saturate: bool,
@@ -136,7 +134,6 @@ impl Store {
             Some(Err(e)) => return Err(e),
             None => {}
          }
-         // Absent key: start from zero.
          let Some(next) = decide(0, delta, &opts)? else {
             return Ok(IncrExResult {
                value: 0,

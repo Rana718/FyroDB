@@ -198,7 +198,6 @@ impl Store {
                let mut changed = 0usize;
                for (score, member) in members {
                   if nx || xx || gt || lt {
-                     // Slow path: need to check existing score for conditional logic
                      let existing = z.get_score(member);
                      match existing {
                         Some(old) => {
@@ -228,8 +227,6 @@ impl Store {
                         }
                      }
                   } else {
-                     // Fast path: no flags, just insert directly.
-                     // insert() returns true if new, false if updated.
                      let old = if ch { z.get_score(member) } else { None };
                      if z.insert(*score, member) {
                         added += 1;

@@ -1,10 +1,5 @@
-//! `XNACK`: explicit negative acknowledgement for consumer groups.
-//!
-//! A worker that cannot process a message releases it instead of letting
-//! it sit in the PEL until an `XAUTOCLAIM` idle timeout fires. Released
-//! entries leave the consumer's PEL and are handed to the very next
-//! `XREADGROUP ... >` of any consumer in the group, ahead of new entries,
-//! with their delivery count preserved. Blocked readers are woken at once.
+//! `XNACK`: releases PEL entries for immediate priority redelivery on
+//! `XREADGROUP ... >` (preserving delivery count) and wakes blocked readers.
 
 use super::*;
 
