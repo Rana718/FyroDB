@@ -1903,9 +1903,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          let mut new_cap = (old_cap * 2).max(capacity_for(live));
          if live < old_table.threshold {
             new_cap = old_cap;
-         } else if old_cap < INITIAL_SHARD_CAPACITY * 4 {
-            // Early growth skips a step; past it, a 4x jump would leave a shard
-            // at 17% load with a megabyte of slots.
+         } else if old_cap <= INITIAL_SHARD_CAPACITY * 4 {
+            // Early growth skips a step, up to and including 32,768 slots. Doubling
+            // at 32,768 (2026-12-06, 10 M-key insert) was 31% slower and peaked
+            // 134 MiB higher from the extra rebuild and the retired table it keeps.
             new_cap = old_cap * 4;
          }
          if new_cap > old_cap && old_cap == self.initial_capacity {
