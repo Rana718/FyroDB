@@ -796,7 +796,6 @@ impl HnswGraph {
       )
    }
 
-   /// Encode a query for this graph's payloads.
    pub(crate) fn encode_query(&self, v: &[f32]) -> QEnc {
       quant::encode_query(
          self.quant,
