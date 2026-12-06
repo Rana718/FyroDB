@@ -1,6 +1,5 @@
-//! Standalone benchmark: std HashMap (SipHash) vs foldhash FixedState vs CustomMap
-//! Simulates fyro-dbcache cache-key access patterns: prefixed 32-char hex string keys.
-//! Usage: cargo run --release --features bench-tools --bin hashmap_bench
+//! std HashMap (SipHash) vs foldhash FixedState vs CustomMap on 32-char hex keys.
+//! Run: `cargo run --release --features bench-tools --bin hashmap_bench`.
 
 use customhash::CustomMap;
 use foldhash::fast::FixedState;
@@ -41,7 +40,6 @@ fn mem_kb<F: FnMut() -> usize>(label: &str, mut f: F) {
 }
 
 fn allocated_kb() -> usize {
-   // Read /proc/self/status VmRSS as a proxy for heap usage
    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
       for line in s.lines() {
          if line.starts_with("VmRSS:") {
@@ -106,7 +104,6 @@ fn main() {
       sum
    });
 
-   // Build helper so each variant gets its own independent map + warmup.
    let make_custom = || {
       let c: CustomMap<u64> = CustomMap::with_capacity(128, N);
       for (i, k) in keys.iter().enumerate() {

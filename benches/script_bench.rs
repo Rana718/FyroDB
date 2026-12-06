@@ -1,8 +1,5 @@
-//! script_bench — FyroDB Lua scripting benchmark suite.
-//! Measures single-thread and multi-thread throughput for EVAL and EVALSHA.
-//!
-//! Run with:
-//!   cargo bench --bench script_bench
+//! Lua scripting benchmark for single- and multi-thread EVAL/EVALSHA.
+//! Run: `cargo bench --bench script_bench`.
 
 use fyro_db::commands;
 use fyro_db::storage::store::Store;
@@ -44,7 +41,6 @@ fn main() {
    let store = Arc::new(Store::new());
    let mut out = Vec::with_capacity(256);
 
-   // Pre-seed some keys for GET / INCR benchmarks
    commands::execute(&["SET", "bench:key", "100"], &store, &mut out);
 
    bench_rate("EVAL 'return 42' (with compilation)", 50_000, || {

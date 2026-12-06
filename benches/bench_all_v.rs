@@ -1,13 +1,5 @@
-//! bench_all_v — FyroDB RESP + dbcache PostgreSQL proxy combined benchmark.
-//!
-//! Benchmarks both subsystems in a single run and prints a unified summary
-//! table. Vector benchmarks are intentionally excluded.
-//!
-//! Usage:
-//!   cargo run --release --features bench-tools --bin bench_all_v [-- --smoke]
-//!
-//! Environment:
-//!   FYRODB_WORKERS=N   override RESP worker count (default: num_cpus)
+//! Combined FyroDB RESP + dbcache PostgreSQL proxy benchmark (excludes vectors).
+//! Run: `cargo run --release --features bench-tools --bin bench_all_v [-- --smoke]`.
 
 use fyro_db::storage::store::Store;
 use fyro_dbcache::protocol::{PROTOCOL_VERSION_3, encode_bind, put_message};
@@ -220,7 +212,6 @@ fn bench_pg_simple(port: u16, clients: usize, ops: usize, sql: &str) -> Duration
 fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Duration {
    let param: Option<Vec<u8>> = Some(b"42".to_vec());
 
-   // Parse frame: named statement "s1"
    let mut parse_body = Vec::new();
    parse_body.extend_from_slice(b"s1\0");
    parse_body.extend_from_slice(sql.as_bytes());
@@ -229,10 +220,8 @@ fn bench_pg_extended(port: u16, clients: usize, ops: usize, sql: &str) -> Durati
    let mut parse_frame = Vec::new();
    put_message(&mut parse_frame, b'P', &parse_body);
 
-   // Bind frame: portal "p1", statement "s1", param = "42"
    let bind_frame = encode_bind("p1", "s1", &[], &[param], &[]);
 
-   // Execute frame: portal "p1", max_rows = 0
    let mut exec_body = b"p1\0".to_vec();
    exec_body.extend_from_slice(&0i32.to_be_bytes());
    let mut exec_frame = Vec::new();
@@ -305,7 +294,6 @@ fn sample_rs() -> DbResultSet {
 fn main() {
    let smoke = std::env::args().any(|a| a == "--smoke" || a == "-s");
 
-   // Scale: (pg_clients, pg_ops, resp_clients, resp_ops, batch)
    let (pg_c, pg_ops, resp_c, resp_ops, batch) = if smoke {
       (2usize, 500usize, 4usize, 20_000usize, 500usize)
    } else {
@@ -374,7 +362,6 @@ fn main() {
       elapsed: el,
    });
 
-   // GET: keys were populated by the SET run above (same key range)
    let el = bench_resp(resp_port, resp_c, resp_ops, batch, false, 11);
    println!(
       "  GET pipelined    {:>7.0}ms  {}\n",
@@ -404,7 +391,6 @@ fn main() {
    );
    pg_mgr.store_cached_query("db:", &pe.tables, fp_ext, &sample_rs(), 60_000);
 
-   // Allocate two ports: one per proxy instance (simple vs extended)
    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
    let port_simple = probe.local_addr().unwrap().port();
    drop(probe);
@@ -416,7 +402,7 @@ fn main() {
       enabled: true,
       mode: DbProxyMode::Dual,
       upstream_addr: None,
-      listen_addr: String::new(), // overridden below
+      listen_addr: String::new(),
       default_ttl_ms: 60_000,
       key_prefix: "db:".into(),
       flush_on_start: true,
