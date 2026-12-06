@@ -1,7 +1,5 @@
-//! `SUNIONCARD` / `SDIFFCARD`: cardinality of a set union or difference
-//! without materializing the result. Union counts each member the first
-//! time it appears (a member of set *i* counts only when absent from sets
-//! 0..i), so no temporary set is ever built; `LIMIT` stops early.
+//! `SUNIONCARD`/`SDIFFCARD` without allocating a temporary set: union counts
+//! each member on its first set (absent from `0..i`), stopping at `LIMIT`.
 
 use crate::storage::store::Store;
 use crate::storage::value::{SetInner, StoreValue};

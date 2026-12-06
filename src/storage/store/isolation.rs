@@ -5,10 +5,8 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Slots reserved for threads that are not workers (expiry, persistence,
-/// search jobs, dbcache proxy sessions). Striped so that hundreds of proxy
-/// session threads do not all bounce one lock's cache line, while still
-/// never sharing a line with a worker.
+/// Striped auxiliary slots for non-worker threads (expiry, AOF, search,
+/// proxy) to avoid bouncing one lock line or sharing worker lines.
 const AUX_SLOTS: usize = 4;
 
 thread_local! {

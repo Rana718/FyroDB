@@ -23,7 +23,6 @@ pub fn purge_allocator() {
 pub fn purge_allocator_if_fragmented() {
    let used = rust_zmalloc::used_memory();
    let rss = rust_zmalloc::resident_memory();
-   // If RSS is more than 20% above used memory, trigger a purge
    if rss > used.saturating_add(used / 5) && rss.saturating_sub(used) >= 10 * 1024 * 1024 {
       rust_zmalloc::purge();
    }

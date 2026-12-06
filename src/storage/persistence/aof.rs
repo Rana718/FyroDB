@@ -551,9 +551,8 @@ impl Aof {
       }
    }
 
-   /// Record a captured value. The sequence number is taken here, so the
-   /// caller must hold whatever keeps `encoded` current (the entry read
-   /// guard) until this returns; see `Store::record_current_value_bytes`.
+   /// Records a value; caller must keep `encoded` valid (hold entry read guard)
+   /// until this assigns the sequence number.
    pub fn record_encoded(&self, key: &str, encoded: Option<&[u8]>) {
       self.record_encoded_bytes(key.as_bytes(), encoded)
    }
@@ -567,9 +566,8 @@ impl Aof {
       });
    }
 
-   /// Take a sequence number now and write its record later with
-   /// `record_reserved_bytes` on the same thread. Unused numbers leave gaps,
-   /// which replay tolerates (it merges by sequence).
+   /// Reserves a sequence number for `record_reserved_bytes` on this thread;
+   /// unused gaps are tolerated by sequence-ordered replay.
    #[inline]
    pub fn reserve_seq(&self) -> u64 {
       self.seq.fetch_add(1, Ordering::AcqRel)

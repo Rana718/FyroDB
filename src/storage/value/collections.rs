@@ -364,7 +364,6 @@ impl HashInner {
       }
    }
 
-   /// Shrinks every owned buffer; used by the defragmenter.
    pub fn shrink_to_fit(&mut self) {
       match self {
          Self::Compact(v) => v.shrink_to_fit(),
@@ -373,7 +372,6 @@ impl HashInner {
       }
    }
 
-   /// True when at least one field carries a deadline.
    #[inline]
    pub fn has_field_ttls(&self) -> bool {
       matches!(self, Self::Volatile(v) if v.has_ttls())
@@ -403,7 +401,6 @@ impl HashInner {
       }
    }
 
-   /// Removes a field's deadline; true when it had one.
    pub fn persist_field(&mut self, field: &str) -> bool {
       let cleared = match self {
          Self::Volatile(v) => v.clear_expiry(field),
@@ -413,7 +410,6 @@ impl HashInner {
       cleared
    }
 
-   /// Physically drops fields whose deadline passed; returns how many.
    pub fn purge_expired(&mut self, now_ms: u64) -> usize {
       let purged = match self {
          Self::Volatile(v) => v.purge(now_ms),
@@ -423,7 +419,6 @@ impl HashInner {
       purged
    }
 
-   /// Earliest field deadline, if any field has one.
    pub fn next_field_deadline(&self) -> Option<u64> {
       match self {
          Self::Volatile(v) => v.next_deadline(),
@@ -478,7 +473,6 @@ impl HashInner {
       }
    }
 
-   /// A random live field.
    pub fn random_at(&self, now: u64) -> Option<(&SmallStr, &SmallStr)> {
       match self {
          Self::Compact(v) if v.is_empty() => None,
@@ -809,7 +803,6 @@ impl SetInner {
       }
    }
 
-   /// Like `HashInner::scan_at`.
    pub fn scan(&self, cursor: u64, count: usize, mut emit: impl FnMut(SetMemberRef<'_>)) -> u64 {
       if let Self::Full(s) = self {
          return s.scan(cursor, count, |m, ()| emit(SetMemberRef::String(m)));
@@ -829,7 +822,6 @@ impl SetInner {
       }
    }
 
-   /// Up to `count` distinct random members.
    pub fn sample(&self, count: usize) -> Vec<SetMemberRef<'_>> {
       if let Self::Full(s) = self
          && let Some(picked) = s.sample(count)

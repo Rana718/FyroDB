@@ -1,10 +1,8 @@
 use super::*;
 
 pub(super) const MAGIC: &[u8; 4] = b"FLDB";
-/// v3: index records carry M / EF_CONSTRUCTION / vector type, and
-/// `TYPE_VECTOR_GRAPH` records persist HNSW links.
-/// v4: hash field deadlines, vector sets, sketches, stream NACK queues.
-/// v5: the file ends with a CRC-32 of everything before it.
+/// v3: index params + vector graphs; v4: volatile hashes, vsets, sketches,
+/// stream NACKs; v5: trailing file CRC-32.
 pub(super) const VERSION: u8 = 5;
 pub(super) const CRC_VERSION: u8 = 5;
 pub(super) const TYPE_STRING: u8 = 0;

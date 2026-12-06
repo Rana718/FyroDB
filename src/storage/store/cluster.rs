@@ -110,21 +110,8 @@ impl Store {
       self.replication.is_some() || crate::storage::persistence::aof::enabled()
    }
 
-   /// Log `key`'s current state to the AOF and the replication log.
-   ///
-   /// Writers call this after releasing the entry lock, so two writers of one
-   /// key can reach it in either order. Each call therefore logs the state it
-   /// observes, and takes its AOF sequence number and replication offset at a
-   /// point where that state cannot change:
-   /// - a present key: while holding the entry read guard, which excludes
-   ///   writers until both numbers are assigned;
-   /// - an absent key: after taking both numbers, it re-checks that the key is
-   ///   still absent. An insert after the re-check is logged by its own writer
-   ///   with later numbers; an insert before it fails the re-check and the
-   ///   call starts over.
-   ///
-   /// Per key, log order therefore matches apply order and the last record is
-   /// the key's latest state, so replay and replicas converge on the live value.
+   /// Logs `key`'s live state to AOF and replication under read guard (or
+   /// post-assign absent re-check) so per-key log order matches apply order.
    pub fn record_current_value_bytes(&self, key: &[u8]) {
       if self.has_replication() && !(DEFER_RECORDS.get() && self.defer_record(key)) {
          self.record_now(key);
@@ -269,10 +256,8 @@ impl Store {
       changed
    }
 
-   /// Persists the installed topology. Local changes (failover, SETSLOT,
-   /// migration commit) are applied to the cluster state in place, so
-   /// `install_cluster_topology` would reject them as "not newer" and they
-   /// were never written to nodes.conf or the epoch metadata.
+   /// Persists in-place local topology changes (failover, SETSLOT, migration)
+   /// that `install_cluster_topology` would skip as not newer.
    pub fn persist_cluster_topology(&self) {
       let meta_path = self.cluster_meta_path.load_full();
       let _ = self.cluster_state.persist_with_extra(
@@ -580,7 +565,6 @@ impl Store {
       keys
    }
 
-   /// Updates the replica applied offset in memory.
    #[inline]
    pub fn set_replica_applied_offset(&self, offset: u64) {
       self.replica_applied_offset.store(offset, Ordering::Release);

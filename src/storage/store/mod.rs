@@ -886,9 +886,8 @@ mod tests {
       assert!(!store.has_ttl_keys());
    }
 
-   /// Writers log after releasing the entry lock, so two writers of one key
-   /// can reach the log in either order. The log must still end on each key's
-   /// live state, or a replica (and AOF replay) diverges.
+   /// Concurrent per-key writers log out of lock order; log must converge on
+   /// each key's live state.
    #[test]
    fn concurrent_same_key_writes_replicate_to_the_live_value() {
       use std::sync::Arc;

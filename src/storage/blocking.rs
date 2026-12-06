@@ -55,9 +55,8 @@ impl BlockRegistry {
       })
    }
 
-   /// The caller must re-attempt its operation after this returns: together
-   /// with the check in `signal_many` that closes the race with a push that
-   /// lands while the waiter registers.
+   /// Caller must re-attempt after this returns; paired with `signal_many`'s
+   /// fence, this prevents lost wakeups across concurrent pushes.
    pub fn register(&self, keys: &[String], waiter: &Waiter) {
       let shards = self.shards();
       for k in keys {
@@ -104,9 +103,8 @@ impl BlockRegistry {
       self.signal_many(key, usize::MAX);
    }
 
-   /// Called after the push is published. Either this sees a registration and
-   /// takes the shard lock (which orders it after the waiter's insert), or the
-   /// waiter's re-attempt after `register` sees the pushed data.
+   /// Must run after the push is published; either sees a waiter under lock
+   /// or the waiter's post-`register` re-attempt sees the push.
    pub(super) fn signal_many(&self, key: &str, count: usize) {
       if self.queued.load(Ordering::Relaxed) == 0 {
          return;
@@ -207,9 +205,7 @@ mod tests {
       assert!(rec.0.lock().is_empty());
    }
 
-   /// A push that lands while a waiter registers is never lost: either the
-   /// push sees the registration and wakes it, or the waiter's re-check
-   /// after `register` sees the pushed item.
+   /// Verifies no lost wakeup when a push lands concurrently with `register`.
    #[test]
    fn a_push_racing_a_registration_is_never_lost() {
       use std::sync::atomic::AtomicBool;
