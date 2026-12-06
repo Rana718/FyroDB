@@ -296,7 +296,8 @@ body {
 .changelog-history > summary::-webkit-details-marker { display: none; }
 .changelog-history[open] > summary svg { transform: rotate(90deg); }
 .changelog-history > ul { margin-left: 1.2rem; border-left: 1px solid var(--border); }
-.docs-nav-link.is-active { background: var(--card); color: var(--fg); box-shadow: inset 2px 0 0 var(--primary); }
+.docs-nav-link.is-active { background: var(--card); color: var(--fg); font-weight: 600; }
+.docs-nav-link.is-active svg { opacity: 1; }
 .docs-page-header { padding-bottom: 1.7rem; margin-bottom: 2rem; }
 .docs-page-header h1 { font-size: clamp(2rem, 3vw, 2.75rem); }
 .docs-eyebrow { color: var(--muted); letter-spacing: .06em; }
