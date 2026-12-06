@@ -233,16 +233,24 @@ impl ZSetData {
       }
       ix.sums.resize(blocks, 0);
       let len = |i: usize| self.chunks.get(i).map_or(0, |c| c.len() as u32);
-      for b in at / BLOCK + 1..blocks {
+      for (b, sum) in ix.sums.iter_mut().enumerate().skip(at / BLOCK + 1) {
          let (start, end) = (b * BLOCK, (b + 1) * BLOCK);
          let (gained, lost) = match inserted {
             true => (len(start), len(end)),
             false => (len(end - 1), len(start - 1)),
          };
-         ix.sums[b] = ix.sums[b] + gained - lost;
+         *sum = *sum + gained - lost;
       }
-      for b in at.saturating_sub(1) / BLOCK..=(at / BLOCK).min(blocks - 1) {
-         ix.sums[b] = count(block(&self.chunks, b));
+      let first_dirty = at.saturating_sub(1) / BLOCK;
+      let last_dirty = (at / BLOCK).min(blocks - 1);
+      for (b, sum) in ix
+         .sums
+         .iter_mut()
+         .enumerate()
+         .take(last_dirty + 1)
+         .skip(first_dirty)
+      {
+         *sum = count(block(&self.chunks, b));
       }
    }
 
