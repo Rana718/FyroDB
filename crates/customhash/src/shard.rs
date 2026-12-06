@@ -706,6 +706,18 @@ impl<V> SlotTable<V> {
       unsafe { &*self.slots.add(i) }
    }
 
+   /// Entries in the table that hold a value (tombstones excluded).
+   pub(crate) fn occupied(&self) -> usize {
+      self
+         .slots()
+         .iter()
+         .filter(|slot| {
+            let p = slot.load(Ordering::Acquire);
+            !p.is_null() && state_occupied(&unsafe { &*p }.state, Ordering::Acquire)
+         })
+         .count()
+   }
+
    #[inline(always)]
    pub(crate) fn slots(&self) -> &[TaggedSlot<V>] {
       unsafe { std::slice::from_raw_parts(self.slots, self.capacity) }
@@ -1899,7 +1911,15 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          let old_ptr = self.table.load(Ordering::Acquire);
          let old_table = unsafe { &*old_ptr };
          let old_cap = old_table.capacity();
-         let live = self.live.load(Ordering::Relaxed);
+         let mut live = self.live.load(Ordering::Relaxed);
+         if live < old_table.threshold {
+            // `live` lags inserts that claimed a slot but have not counted
+            // themselves yet; their thread may be waiting on this lock. Trusting
+            // it here rebuilt a full table at the same size over and over (one
+            // shard did 61,155 rebuilds and the heap reached 4 GiB). The gate is
+            // drained, so the occupied count is exact.
+            live = live.max(old_table.occupied());
+         }
          let mut new_cap = (old_cap * 2).max(capacity_for(live));
          if live < old_table.threshold {
             new_cap = old_cap;
@@ -2052,6 +2072,24 @@ unsafe impl<V: Send> Send for Shard<V> {}
 
 #[cfg(test)]
 mod tests {
+
+   /// Inserts that have not reached the map's `live` counter must not stop a
+   /// full table from growing. At shard level nothing bumps `live`, so a grow
+   /// that trusted it rebuilt the full table at the same size forever.
+   #[test]
+   fn a_full_table_grows_even_when_live_lags() {
+      use super::{CompactKey, Shard};
+      let shard = Shard::<u32>::new(64, 0, std::sync::Arc::new(crate::snap::SnapCtl::new()));
+      let _pin = super::ebr::pin();
+      for i in 0..1_000u32 {
+         let key = format!("k{i}");
+         let hash = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+         assert!(shard.set_key(&key, hash, i, || CompactKey::from_str(&key)));
+      }
+      assert_eq!(shard.live.load(std::sync::atomic::Ordering::Relaxed), 0);
+      assert_eq!(shard.table().occupied(), 1_000);
+      assert!(shard.table().capacity() >= 1_024);
+   }
 
    #[test]
    fn packed_layout_publishes_the_slot_address_and_mask_together() {
