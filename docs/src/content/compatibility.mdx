@@ -6,13 +6,13 @@ order: 21
 
 FyroDB speaks the Redis RESP2 protocol (`HELLO 3` replies with a RESP3 map; all other replies remain RESP2) for the documented command set. This page lists known differences and gaps.
 
-## Silent Differences
+## Silent differences
 
 > **Warning — behaviors that do not return an error:**
 > - **`GET` on wrong type**: `GET` and `GETEX` on a non-string key return `nil` (instead of `WRONGTYPE`).
 > - **Cluster `SUNION` / `EVAL`**: `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`. Always use `{...}` hash tags.
 
-## Accepted Stubs
+## Accepted stubs
 
 The following commands return `OK` or fixed values without full Redis functionality:
 
@@ -22,7 +22,7 @@ The following commands return `OK` or fixed values without full Redis functional
 - `SLOWLOG GET` returns empty.
 - No `maxmemory` eviction policy exists; `FYRODB_MAX_KEYS` is the capacity limit.
 
-## Missing Commands
+## Missing commands
 
 The following commands return an unknown command error:
 
@@ -33,7 +33,7 @@ The following commands return an unknown command error:
 - **Geo / Bitmap / HLL / Stream / JSON**: `GEORADIUS`, `BITFIELD_RO`, `PFDEBUG`, `XSETID`, `XINFO HELP`, `JSON.MERGE`
 - **Probabilistic / Search / Vector**: `BF.SCANDUMP`, `BF.LOADCHUNK`, `VLINKS`, `VRANGE`, `FT._LIST`, `FT.TAGVALS`, `FT.EXPLAIN`, `FT.PROFILE`, `FT.DICT*`, `FT.SUG*`, `FT.SYN*`, t-digest, time series
 
-## Operational Limits
+## Operational limits
 
 - **RSS growth under mixed big values**: With many mixed large values under the default allocator setting, RSS can grow for the first 15–20 minutes even when live data does not. Setting `FYRODB_MALLOC_ARENA_RESERVE_MB=64` made RSS plateau in tests.
 - **No TLS**: Client connections and the cluster bus are unencrypted.

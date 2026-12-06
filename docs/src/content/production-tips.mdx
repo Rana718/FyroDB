@@ -4,7 +4,7 @@ description: Best practices and configuration for running FyroDB in production.
 order: 13
 ---
 
-## Pre-warming the Hash Table
+## Pre-warming the hash table
 
 FyroDB starts with 8,192 slots per shard by default (`FYRODB_SHARD_CAPACITY=0`). For small keyspaces (under ~350k keys on a 512-shard server) or many small instances, set `FYRODB_SHARD_CAPACITY=1024` to reduce idle/small-table memory by about 30 MB per server; keep `8192` for large keyspaces to avoid extra table growth pauses past ~350k keys.
 
@@ -19,7 +19,7 @@ Physical cores, SMT threads and client CPU time are different resources. Sweep t
 
 More workers can increase shared-counter traffic, cache/memory pressure and allocator footprint. Keep the value guards and Lua/transaction isolation enabled; reducing coordination is useful only when matched end-to-end tests improve. [All benchmark methods, ranges and raw evidence](/docs/benchmarks).
 
-## Recommended Configuration
+## Recommended configuration
 
 ### High-Throughput (dedicated server, 8+ cores)
 
@@ -49,7 +49,7 @@ FYRODB_SHARD_CAPACITY=1024
 FYRODB_MAX_KEYS=100000
 ```
 
-## Docker Best Practices
+## Docker best practices
 
 ```yaml
 services:
@@ -72,7 +72,7 @@ services:
 
 FyroDB sets its allocator options at startup, which overrides `MIMALLOC_PURGE_DELAY`. Use `FYRODB_MALLOC_PURGE_DELAY_MS=0` instead to return freed memory to the OS immediately; this keeps container RSS close to live data at the cost of more page faults when memory is reused. The default is 3,000 ms. Independently, a worker that has been idle for one second returns its freed allocator memory.
 
-## Memory Behavior
+## Memory behavior
 
 FyroDB uses mimalloc which eagerly decommits unused pages. After bulk deletes or FLUSHALL:
 
@@ -97,7 +97,7 @@ Redis Cluster behaves the same way in this test — 120 MB resident before and
 after a flush — so this is allocator behaviour rather than something specific to
 FyroDB.
 
-## Sorted Set Performance
+## Sorted set performance
 
 Sorted sets use a score-ordered Vec with a bloom filter for fast membership checks:
 
@@ -108,7 +108,7 @@ Sorted sets use a score-ordered Vec with a bloom filter for fast membership chec
 
 For best ZADD performance, insert members with ascending scores when possible. The bloom filter skips the O(n) scan for new members that definitely don't exist yet.
 
-## Connection Tuning
+## Connection tuning
 
 Each connection uses:
 - 2 KB read buffer (grows on demand for large commands)
@@ -146,9 +146,9 @@ Key metrics:
 
 ---
 
-## DB Cache Proxy in Production
+## DB Cache Proxy in production
 
-### Proxy Connections
+### Proxy connections
 
 Each proxy client connection is served by its own thread, separate from the KV engine's workers. `FYRODB_PROXY_MAX_CONNECTIONS` caps how many are accepted at once (default `4096`, `0` = unlimited); clients over the cap get PostgreSQL's `53300 sorry, too many clients already`. Size it to the sum of your applications' connection pools plus headroom.
 
@@ -156,7 +156,7 @@ Each proxy client connection is served by its own thread, separate from the KV e
 FYRODB_PROXY_MAX_CONNECTIONS=512   # e.g. 8 app instances x 32-connection pools, doubled
 ```
 
-### TTL Tuning
+### TTL tuning
 
 Start conservative and tighten based on your staleness tolerance:
 
@@ -168,7 +168,7 @@ FYRODB_PROXY_CACHE_TTL_JITTER=10    # 10% jitter to spread expiry
 
 `FYRODB_PROXY_CACHE_TTL_JITTER` spreads cache entry expiry across a ±10% window so a large cohort of entries doesn't expire simultaneously and hammer the database (thundering herd).
 
-### Trust Auth
+### Trust auth
 
 Set `FYRODB_PROXY_TRUST_AUTH=true` on internal container networks where network-level isolation is already in place. This eliminates the SCRAM round-trip on every new connection, reducing connection setup latency from ~5 ms to under 1 ms.
 
@@ -176,7 +176,7 @@ Set `FYRODB_PROXY_TRUST_AUTH=true` on internal container networks where network-
 FYRODB_PROXY_TRUST_AUTH=true   # safe inside Docker Compose / Kubernetes pod network
 ```
 
-### Upstream Pool
+### Upstream pool
 
 Cache hits never touch the upstream pool — only cache misses and new connections use it. The default of 4 idle connections per proxy worker is enough for most workloads. Increase only if you see upstream connection wait times in your query logs.
 
@@ -184,7 +184,7 @@ Cache hits never touch the upstream pool — only cache misses and new connectio
 FYRODB_PROXY_UPSTREAM_POOL=8   # for workloads with sustained high miss rates
 ```
 
-### Health Checks
+### Health checks
 
 The proxy speaks full PostgreSQL wire protocol. Use standard PostgreSQL health tools:
 
@@ -194,7 +194,7 @@ pg_isready -h fyrodb-host -p 5432
 psql -h fyrodb-host -p 5432 -c "SELECT 1"
 ```
 
-### Cache-Only vs Dual Mode
+### Cache-only vs dual mode
 
 | Mode | When to use |
 | ---- | ----------- |
@@ -206,7 +206,7 @@ FYRODB_PROXY_MODE=dual        # default — automatic cache population
 FYRODB_PROXY_MODE=cache-only  # app controls what is cached; misses are errors
 ```
 
-### Recommended Proxy Configuration
+### Recommended proxy configuration
 
 #### High-throughput (8+ core server)
 

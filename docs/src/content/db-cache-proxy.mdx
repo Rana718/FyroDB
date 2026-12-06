@@ -10,7 +10,7 @@ FyroDB includes a built-in PostgreSQL query caching proxy. Your application conn
 
 Both the KV engine and the proxy run in the same process on separate threads — neither can block the other.
 
-## How It Works
+## How it works
 
 ```
 App ──► FyroDB Proxy (port 5432, PostgreSQL wire protocol)
@@ -28,7 +28,69 @@ App ──► FyroDB Proxy (port 5432, PostgreSQL wire protocol)
 
 After the first query for a given SQL + parameter combination, every subsequent identical query is served from cache with no database involvement.
 
-## Connection Setup
+## Quick start
+
+### Docker Compose
+
+```yaml
+services:
+  app:
+    build: .
+    depends_on: [fyrodb, postgres]
+    environment:
+      REDIS_URL: redis://fyrodb:8000          # KV / sessions / queues
+      DATABASE_URL: postgres://appuser:secret@fyrodb:5432/mydb   # proxied Postgres
+
+  fyrodb:
+    image: rana718/fyrodb:latest
+    ports:
+      - "8000:8000"    # KV / Redis-compatible
+      - "5432:5432"    # DB Cache Proxy (PostgreSQL wire protocol)
+    environment:
+      # KV engine
+      FYRODB_PORT: "8000"
+      FYRODB_MAX_KEYS: "5000000"
+      FYRODB_RDB_PATH: /data/fyrodb.rdb
+      # DB Cache Proxy
+      FYRODB_PROXY_ENABLED: "true"
+      FYRODB_PROXY_PORT: "5432"
+      FYRODB_PROXY_UPSTREAM_URL: postgres://appuser:secret@postgres:5432/mydb
+      FYRODB_PROXY_CACHE_TTL_MS: "30000"
+      FYRODB_PROXY_TRUST_AUTH: "true"
+    volumes:
+      - fyrodb-data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: mydb
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+volumes:
+  fyrodb-data:
+  pg-data:
+```
+
+### Bare Docker
+
+```bash
+docker run -d \
+  -p 8000:8000 \
+  -p 5432:5432 \
+  -e FYRODB_PROXY_ENABLED=true \
+  -e FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@your-db:5432/mydb \
+  -e FYRODB_PROXY_TRUST_AUTH=true \
+  -e FYRODB_PROXY_CACHE_TTL_MS=30000 \
+  rana718/fyrodb:latest
+```
+
+Point your app at port `5432`. The proxy starts caching immediately. No warm-up, no code changes, no schema changes.
+
+## Connection setup
 
 Change one environment variable in your application — that is the entire migration:
 
@@ -63,7 +125,7 @@ DataSource ds = new PGSimpleDataSource();
 ds.setUrl("jdbc:postgresql://fyrodb:5432/mydb");
 ```
 
-## Cache Invalidation
+## Cache invalidation
 
 FyroDB parses every query and tracks which tables it touches. When a write reaches the database — INSERT, UPDATE, DELETE, or DDL on table `users` — FyroDB atomically invalidates every cached result that involved `users`. No manual cache busting, no stale reads after writes.
 
@@ -91,7 +153,7 @@ WHERE u.id = $1
 GROUP BY u.name;
 ```
 
-## Extended Protocol and Prepared Statements
+## Extended protocol and prepared statements
 
 FyroDB fully supports the PostgreSQL extended protocol — the binary protocol used by prepared statements and parameterized queries. Parameters are part of the cache key fingerprint, so each unique combination is cached independently:
 
@@ -105,7 +167,7 @@ EXECUTE get_user(42);   -- cache hit — no DB call
 
 Batch pipelines (sending many `Parse → Bind → Execute → Sync` cycles in one TCP write) are coalesced by the proxy: cache-hit replies for a pipelined batch leave in one write, so pipeline throughput is preserved.
 
-## Dual Mode vs Cache-Only
+## Dual mode vs cache-only
 
 **Dual mode** (default) — the proxy auto-populates the cache on the first miss. No warm-up logic needed; cold apps just work.
 
@@ -123,7 +185,7 @@ FYRODB_PROXY_MODE=cache-only
 
 Cache-only is also the right choice when FyroDB is your primary database (backed by the KV engine) and you use the proxy purely as a query-result serving layer.
 
-## Proxy-Only Mode
+## Proxy-only mode
 
 If you only need the PostgreSQL query caching proxy — no Redis KV, no RESP port — you can run FyroDB in proxy-only mode. The KV engine still starts internally (the proxy cache uses the same store), but you simply don't expose or use the KV port.
 
@@ -213,13 +275,13 @@ The minimal set of variables for a production proxy-only deployment:
 | `FYRODB_PROXY_MAX_CONNECTIONS` | `4096` | concurrent clients; extra clients get `53300 too many clients` |
 | `FYRODB_PROXY_MODE` | `dual` or `cache-only` | fallback behaviour on miss |
 
-## Per-Session Context Fingerprinting
+## Per-session context fingerprinting
 
 Session-level settings — `search_path`, `timezone`, `datestyle`, `client_encoding`, and others — are probed on connection and mixed into every cache key for that session. A query under `search_path = myschema` and the same query under `search_path = public` produce different fingerprints and are cached separately. Changing `SET search_path` mid-session is handled correctly — the fingerprint updates and the next query is treated as a miss against the new context.
 
 Fingerprints are keyed: they are computed with SipHash under a 128-bit key drawn from the operating system when the process starts. A client cannot compute or predict a fingerprint, so it cannot craft a query, parameter or `SET` statement that lands on another query's or another session's cache entry. Because the key is new for each process, cache entries left by an earlier process are never hit and expire on their TTL. The parse cache serves a stored parse only for exactly the same SQL text.
 
-## Cache Purge
+## Cache purge
 
 FyroDB's proxy cache and KV engine share the same in-memory store. Proxy results are stored under the key prefix `db:` (configurable via `FYRODB_PROXY_KEY_PREFIX`). This means you have precise control over what you purge.
 
@@ -295,7 +357,7 @@ for await (const key of r.scanIterator({ MATCH: "db:*" })) {
 await r.flushAll()
 ```
 
-## Verifying the Cache Is Working
+## Verifying the cache is working
 
 Connect with `psql` directly through the proxy and run `EXPLAIN`:
 
@@ -319,68 +381,6 @@ redis-cli -p 8000 INFO stats
 # proxy_cache_misses: 4102
 ```
 
-## Quick Start
-
-### Docker Compose
-
-```yaml
-services:
-  app:
-    build: .
-    depends_on: [fyrodb, postgres]
-    environment:
-      REDIS_URL: redis://fyrodb:8000          # KV / sessions / queues
-      DATABASE_URL: postgres://appuser:secret@fyrodb:5432/mydb   # proxied Postgres
-
-  fyrodb:
-    image: rana718/fyrodb:latest
-    ports:
-      - "8000:8000"    # KV / Redis-compatible
-      - "5432:5432"    # DB Cache Proxy (PostgreSQL wire protocol)
-    environment:
-      # KV engine
-      FYRODB_PORT: "8000"
-      FYRODB_MAX_KEYS: "5000000"
-      FYRODB_RDB_PATH: /data/fyrodb.rdb
-      # DB Cache Proxy
-      FYRODB_PROXY_ENABLED: "true"
-      FYRODB_PROXY_PORT: "5432"
-      FYRODB_PROXY_UPSTREAM_URL: postgres://appuser:secret@postgres:5432/mydb
-      FYRODB_PROXY_CACHE_TTL_MS: "30000"
-      FYRODB_PROXY_TRUST_AUTH: "true"
-    volumes:
-      - fyrodb-data:/data
-    restart: unless-stopped
-
-  postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: secret
-      POSTGRES_DB: mydb
-    volumes:
-      - pg-data:/var/lib/postgresql/data
-
-volumes:
-  fyrodb-data:
-  pg-data:
-```
-
-### Bare Docker
-
-```bash
-docker run -d \
-  -p 8000:8000 \
-  -p 5432:5432 \
-  -e FYRODB_PROXY_ENABLED=true \
-  -e FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@your-db:5432/mydb \
-  -e FYRODB_PROXY_TRUST_AUTH=true \
-  -e FYRODB_PROXY_CACHE_TTL_MS=30000 \
-  rana718/fyrodb:latest
-```
-
-Point your app at port `5432`. The proxy starts caching immediately. No warm-up, no code changes, no schema changes.
-
 ## Performance
 
 All numbers on a 6-core Intel i5-11400H (12 hardware threads), no upstream database involved for cache-hit benchmarks.
@@ -400,6 +400,6 @@ The proxy runs one thread per client connection, separate from the KV engine's w
 
 Cache hits are answered on the client's thread straight from the in-memory encoded cache, without touching the upstream. Misses, authentication relay and writes go to the upstream over a pooled connection (`FYRODB_PROXY_UPSTREAM_POOL`).
 
-## Configuration Reference
+## Configuration reference
 
 See the [Configuration](/docs/configuration) page for the full list of `FYRODB_PROXY_*` environment variables and sizing guidance.

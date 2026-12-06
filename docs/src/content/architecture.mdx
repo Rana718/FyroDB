@@ -16,7 +16,7 @@ FyroDB combines seven key architectural decisions:
 6. **Embedded Lua 5.4 scripting** — Redis-compatible runtime with SHA1 chunk caching, re-entrant in-process command execution, and generational GC
 7. **In-process L1 DB Cache routing** — direct memory query routing between PostgreSQL proxy and KV store, completely bypassing loopback network hops
 
-## Data Flow
+## Data flow
 
 <svg viewBox="0 0 720 92" xmlns="http://www.w3.org/2000/svg" style={{maxWidth:'100%',display:'block',margin:'1.5rem 0'}}>
   <defs>
@@ -107,7 +107,7 @@ Counter-striping variants and a later handler that retained write admission acro
 
 The six added regressions cover deep binary pipelines and command boundaries, malformed/partial packets, nested admission cleanup, expiry/large-payload transitions, concurrent SET/read/SAVE and WATCH aborts. The retained source passed 789 workspace tests, zero failures, and 14 io-uring-feature large-reply tests. [Evidence, full coverage and graphs](/docs/benchmarks#safety-and-regression-coverage).
 
-## Compact Values and Collections
+## Compact values and collections
 
 - Strings use `SmallStr`, keeping values up to 23 bytes inline; JSON uses a boxed recursive value representation
 - Hashes use compact sequential storage before promotion; lists use a quicklist of packed chunks
@@ -117,7 +117,7 @@ The six added regressions cover deep binary pipelines and command boundaries, ma
 - Sorted sets use sorted chunks of up to 256 entries plus a member-to-score index for large sets; chunk lengths support rank and range traversal
 - Fast float formatting uses `ryu` for zero-allocation floating point serialization
 
-## Memory Allocation and Reclamation
+## Memory allocation and reclamation
 
 FyroDB uses the internal `rust-zmalloc` layer backed by mimalloc. Live allocated
 bytes are tracked by per-CPU striped counters over every allocation, so
@@ -142,7 +142,7 @@ Memory maintenance runs outside command hot paths:
 - **Lock-free delivery & batched fanout** — SegQueue per subscriber, batched worker fanout, uniform `CachedFrame` sharing, and 1 MB `SO_SNDBUF` tuning on subscriber sockets
 - **Protocol conformance** — per-channel subscribe/unsubscribe response emission directly into connection buffers without temporary `Vec` allocations
 
-## Redis Lua Scripting Engine
+## Redis Lua scripting engine
 
 FyroDB embeds a Lua 5.4 scripting runtime powered by `mlua`:
 
@@ -152,7 +152,7 @@ FyroDB embeds a Lua 5.4 scripting runtime powered by `mlua`:
 - **Write classification & time limit**: `EVAL` and `EVALSHA` are classified as writes (replicas return `READONLY`, and their writes reach AOF and replicas). Scripts exceeding `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000` ms) are stopped; earlier writes are kept. `SCRIPT KILL` answers `NOTBUSY`.
 - **Lua 5.4 semantics**: Libraries include `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, and `sha1hex` (`cmsgpack` and `struct` are absent). `redis.call` and `redis.pcall` format float arguments like Valkey 9 (`1e-5` → `"0.00001"`, `42.0` → `"42"`, `-0.0` → `"0"`), while Lua's global `tostring()` keeps Lua 5.4 formatting (whole-number floats with `.0`), and table replies continue past `nil` holes.
 
-## DB Cache Proxy & In-Process L1 Routing
+## DB Cache Proxy & in-process L1 routing
 
 The PostgreSQL caching proxy sits in front of upstream PostgreSQL instances while sharing memory with the KV engine:
 
@@ -161,7 +161,7 @@ The PostgreSQL caching proxy sits in front of upstream PostgreSQL instances whil
 - **Zero-allocation parameter parsing**: Decodes extended protocol parameters directly from wire slices
 - **mio worker event loop**: N worker threads multiplex client connections with coalesced batch flushing (`flush_out_batched`)
 
-## Vector and Full-Text Search
+## Vector and full-text search
 
 `FT.*` queries run on a persistent, optionally pinned thread pool while the network workers keep serving other clients. Job dispatch uses a lock-free `SegQueue<Job>` per priority tier (index builds run low), so submission never takes a lock.
 
@@ -173,7 +173,7 @@ Int8 HNSW graphs store the same error bound per node. Results are re-scored agai
 
 Negated filter sets resolve as a sorted merge over the ascending id range, using O(output) space instead of a boolean array per query.
 
-## Concurrency Model
+## Concurrency model
 
 <svg viewBox="0 0 680 218" xmlns="http://www.w3.org/2000/svg" style={{maxWidth:'100%',display:'block',margin:'1.5rem 0'}}>
   <defs>
