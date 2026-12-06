@@ -53,7 +53,6 @@ fn format_turn_json(role: &str, content: &str, ts: u64) -> String {
 }
 
 impl Store {
-   /// Atomically appends a turn and trims to the newest `window`.
    pub fn memory_append(
       &self,
       session: &str,
@@ -225,7 +224,6 @@ impl Store {
       Ok(out)
    }
 
-   /// Deletes both tiers of a session; returns how many keys existed.
    pub fn memory_clear(&self, session: &str) -> usize {
       [turns_key(session), facts_key(session)]
          .iter()
@@ -234,7 +232,6 @@ impl Store {
    }
 }
 
-/// Renders recalled memories and recent turns into one prompt-ready block.
 pub fn render_context(memories: &[Recalled], turns: &[String]) -> String {
    let mut out = String::new();
    if !memories.is_empty() {

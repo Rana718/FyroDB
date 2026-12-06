@@ -12,7 +12,6 @@ use std::hash::BuildHasher;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// Idle throttle buckets older than this are forgotten.
 const THROTTLE_IDLE: Duration = Duration::from_secs(600);
 
 const BOARD_LOCKS: usize = 64;
@@ -70,13 +69,11 @@ impl AiState {
       }
    }
 
-   /// True once semcache has been initialized by proxy or RESP command.
    #[inline]
    pub fn has_semcache(&self) -> bool {
       self.semcache.get().is_some()
    }
 
-   /// Sweeps expired semcache entries if initialized.
    pub fn sweep_semcache(&self) {
       if let Some(cache) = self.semcache.get() {
          cache.sweep();

@@ -473,7 +473,6 @@ impl<'a> Compiler<'a> {
    }
 }
 
-/// Validates and lowers `schema` into a reusable IR for fast validation.
 pub fn compile(schema: &Value) -> Result<CompiledSchema, String> {
    validate_schema_tree(schema)?;
    let mut compiler = Compiler {
@@ -903,7 +902,6 @@ impl<'a> Ctx<'a> {
    }
 }
 
-/// Validates `value` against a pre-compiled `CompiledSchema`.
 pub fn validate_compiled(schema: &CompiledSchema, value: &Value) -> Result<(), Vec<String>> {
    let mut ctx = Ctx {
       schema,

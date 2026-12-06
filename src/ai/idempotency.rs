@@ -6,14 +6,11 @@ use crate::storage::value::{FyroDB, SmallStr, StoreValue};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Acquire {
-   /// This caller owns the key now and should run the tool.
    Acquired,
-   /// Someone already did; here is what they stored.
    Exists(SmallStr),
 }
 
 impl Store {
-   /// Sets `key = value` with an absolute deadline only if absent.
    pub fn idempotent_acquire(
       &self,
       key: &str,
