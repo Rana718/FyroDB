@@ -258,6 +258,119 @@ fn add_to(value: &mut SmallStr, element: &[u8]) -> bool {
    true
 }
 
+/// Runs at least this long merge into a sparse value in one pass instead of one
+/// sorted insert per element.
+const SPARSE_RUN_MIN: usize = 8;
+
+/// Adds a run of elements to a sparse value in one merge pass. The result is
+/// byte for byte what `add_to` gives one element at a time: the same sorted
+/// triplets, or the dense form once more than the sparse limit is in use.
+fn add_sparse_run(value: &mut SmallStr, elements: &[&str]) -> bool {
+   let mut adds: Vec<(u16, u8)> = elements
+      .iter()
+      .map(|element| {
+         let (register, rho) = target(element.as_bytes());
+         (register as u16, rho)
+      })
+      .collect();
+   adds.sort_unstable();
+   // Sorted by rho within a register, so the survivor takes the largest.
+   adds.dedup_by(|later, kept| {
+      let same = later.0 == kept.0;
+      if same {
+         kept.1 = later.1;
+      }
+      same
+   });
+   let bytes = value.as_bytes();
+   let merge = |mut emit: Option<&mut Vec<u8>>| {
+      let (mut used, mut changed) = (0usize, false);
+      let mut old = triplets(bytes).peekable();
+      let mut new = adds.iter().map(|&(r, rho)| (r as usize, rho)).peekable();
+      loop {
+         let next = match (old.peek().copied(), new.peek().copied()) {
+            (None, None) => break,
+            (Some(o), None) => {
+               old.next();
+               o
+            }
+            (None, Some(n)) => {
+               new.next();
+               changed = true;
+               n
+            }
+            (Some(o), Some(n)) if o.0 < n.0 => {
+               old.next();
+               o
+            }
+            (Some(o), Some(n)) if n.0 < o.0 => {
+               new.next();
+               changed = true;
+               n
+            }
+            (Some(o), Some(n)) => {
+               old.next();
+               new.next();
+               changed |= n.1 > o.1;
+               (o.0, o.1.max(n.1))
+            }
+         };
+         used += 1;
+         if let Some(out) = emit.as_deref_mut() {
+            out.extend_from_slice(&(next.0 as u16).to_le_bytes());
+            out.push(next.1);
+         }
+      }
+      (used, changed)
+   };
+   let (used, changed) = merge(None);
+   if !changed {
+      return false;
+   }
+   if HEADER + used * TRIPLET > MAX_SPARSE_LEN {
+      let mut registers = vec![0u8; REGISTERS];
+      for (register, rho) in triplets(bytes) {
+         registers[register] = rho;
+      }
+      for &(register, rho) in &adds {
+         raise(&mut registers[register as usize], rho);
+      }
+      *value = dense(&registers);
+      return true;
+   }
+   let mut out = Vec::with_capacity(HEADER + used * TRIPLET);
+   out.extend_from_slice(SPARSE);
+   merge(Some(&mut out));
+   *value = SmallStr::from_bytes(out);
+   true
+}
+
+/// Adds every element, reporting whether any register rose. Once the value is
+/// dense the registers are borrowed once for the rest of the run.
+fn add_all(value: &mut SmallStr, elements: &[&str]) -> bool {
+   if elements.len() >= SPARSE_RUN_MIN && !value.as_bytes().starts_with(DENSE) {
+      return add_sparse_run(value, elements);
+   }
+   let mut changed = false;
+   let mut rest = elements;
+   while let [element, tail @ ..] = rest {
+      if value.as_bytes().starts_with(DENSE) {
+         break;
+      }
+      changed |= add_to(value, element.as_bytes());
+      rest = tail;
+   }
+   if rest.is_empty() {
+      return changed;
+   }
+   let registers = &mut value.as_bytes_mut()[HEADER..];
+   for element in rest {
+      let (register, rho) = target(element.as_bytes());
+      changed |= raise(&mut registers[register], rho);
+   }
+   changed
+}
+
 impl Store {
    /// Runs `f` on the HLL at `key`, creating an empty one when absent.
    fn hll_update<R>(
@@ -297,11 +410,7 @@ impl Store {
 
    pub fn pfadd(&self, key: &str, elements: &[&str]) -> Result<bool, &'static str> {
       let created = elements.is_empty() && !self.exists(key);
-      let changed = self.hll_update(key, |hll| {
-         elements
-            .iter()
-            .fold(false, |changed, e| add_to(hll, e.as_bytes()) | changed)
-      })?;
+      let changed = self.hll_update(key, |hll| add_all(hll, elements))?;
       Ok(changed || created)
    }
 
@@ -390,6 +499,34 @@ mod tests {
          }
       }
       assert_eq!(value.len(), DENSE_LEN);
+   }
+
+   #[test]
+   fn a_run_gives_the_same_bytes_as_adding_one_at_a_time() {
+      let mut batched = empty();
+      let mut single = empty();
+      let mut next = 0u32;
+      for run in [1usize, 7, 8, 9, 50, 300, 500, 500, 2_000, 8, 500] {
+         let elements: Vec<String> = (0..run)
+            .map(|i| {
+               next = next.wrapping_add(1);
+               // Every fifth element repeats an earlier one.
+               let n = if i % 5 == 4 { next / 2 } else { next };
+               format!("e{}", n.wrapping_mul(2_654_435_761))
+            })
+            .collect();
+         let refs: Vec<&str> = elements.iter().map(String::as_str).collect();
+         let one_by_one = refs.iter().fold(false, |changed, e| {
+            add_to(&mut single, e.as_bytes()) | changed
+         });
+         assert_eq!(add_all(&mut batched, &refs), one_by_one, "run {run}");
+         assert_eq!(batched.as_bytes(), single.as_bytes(), "run {run}");
+         assert!(
+            !add_all(&mut batched, &refs),
+            "a repeated run changes nothing"
+         );
+      }
+      assert_eq!(batched.len(), DENSE_LEN);
    }
 
    #[test]
