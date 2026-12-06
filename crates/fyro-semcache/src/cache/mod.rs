@@ -501,7 +501,6 @@ impl SemanticCache {
          .sum()
    }
 
-   /// Removes expired entries everywhere and reaps empty partitions.
    pub fn sweep(&self) -> usize {
       let now = now_ms();
       let mut expired = 0;

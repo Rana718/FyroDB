@@ -35,11 +35,8 @@ pub struct Client {
 }
 
 pub enum ReadOutcome {
-   /// Data (possibly none) arrived; the socket stays open.
    Open,
-   /// The peer closed its side.
    Eof,
-   /// Unrecoverable socket error.
    Failed,
 }
 

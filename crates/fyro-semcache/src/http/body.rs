@@ -12,11 +12,8 @@ fn bad(msg: &'static str) -> io::Error {
 
 #[derive(Debug)]
 pub enum Chunk {
-   /// Expecting a size line.
    Size,
-   /// Inside a chunk with this many bytes left.
    Data(u64),
-   /// Expecting the CRLF that ends a chunk.
    DataEnd,
    Done,
 }
