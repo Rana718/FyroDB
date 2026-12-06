@@ -57,6 +57,16 @@ jobs:
       - name: Run E2E Stress Test
         run: python3 scripts/e2e_stress_test.py
 
+      - name: Report Peak Memory
+        if: always()
+        run: |
+          if docker exec fyrodb-container grep -E 'VmHWM|VmRSS' /proc/1/status > /tmp/mem.txt 2>&1; then
+            cat /tmp/mem.txt
+            { echo "### FyroDB peak memory after the E2E stress test"; echo '```'; cat /tmp/mem.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Could not read /proc/1/status in the container"
+          fi
+
       - name: Stop Container
         if: always()
         run: docker stop fyrodb-container || true
