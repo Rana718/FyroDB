@@ -7,7 +7,6 @@ pub mod topk;
 
 use crate::utils::resp;
 
-/// Writes an `Ok` value with `w`, or the error.
 pub(crate) fn reply<T>(
    out: &mut Vec<u8>,
    r: Result<T, &'static str>,
@@ -33,7 +32,6 @@ pub(crate) fn write_ints(out: &mut Vec<u8>, v: &[i64]) {
    }
 }
 
-/// Flat `name, value` info reply.
 pub(crate) fn write_info(out: &mut Vec<u8>, pairs: &[(&str, i64)]) {
    resp::write_array_header(out, pairs.len() * 2);
    for (k, v) in pairs {

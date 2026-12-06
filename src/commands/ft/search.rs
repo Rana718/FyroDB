@@ -541,8 +541,6 @@ fn knn_search(
             }
             Some(vids) if vids.is_empty() => (Vec::new(), 0),
             Some(vids) => {
-               // Cost-based strategy: pick cheaper path between brute-force
-               // and graph traversal based on subset and graph size.
                let n_graph = entry.len().max(1);
                let selectivity = vids.len() as f64 / n_graph as f64;
                let dims = graph.dims();

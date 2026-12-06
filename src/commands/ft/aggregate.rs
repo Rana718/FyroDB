@@ -607,10 +607,8 @@ mod tests {
       String::from_utf8(out).unwrap()
    }
 
-   /// Queries racing for the last cursor slots. Each admitted query is held between its
-   /// admission and its row collection until every query has either been admitted or refused,
-   /// so admissions overlap no matter how the threads are scheduled. Only the free slots may
-   /// be admitted; a check that does not reserve would let all of them through to build rows.
+   /// Holds admitted `WITHCURSOR` queries before row collection so concurrent
+   /// contenders cannot all bypass the slot cap.
    #[test]
    fn only_the_free_cursor_slots_are_admitted_while_queries_overlap() {
       use std::sync::{Condvar, Mutex};

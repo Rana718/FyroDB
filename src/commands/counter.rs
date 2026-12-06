@@ -1,10 +1,5 @@
-//! `INCREX key delta [MIN min] [MAX max] [EX s | PX ms | EXAT ts | PXAT ms]
-//! [RENEW] [SATURATE]`
-//!
-//! Atomic bounded increment with an expiring window. Replies with
-//! `[value, applied, pttl]`: `applied` is 0 when the bound rejected the
-//! increment (the counter is left unchanged), `pttl` is -1 for no expiry
-//! and -2 when the key does not exist.
+//! `INCREX key delta [MIN min] [MAX max] [EX s | PX ms | EXAT ts | PXAT ms] [RENEW] [SATURATE]`.
+//! Returns `[value, applied, pttl]` (`applied = 0` when bounded; `pttl` -1 none, -2 missing).
 
 use super::args::{self, TimeUnit, eq};
 use crate::storage::counter::IncrExOpts;

@@ -605,9 +605,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if node_id == cluster.local_id {
          return resp::write_err(out, "Can't forget myself");
       }
-      // The locked FORGET step can release a pin that was still pending when
-      // the command started. The tracked call reports that in the same step,
-      // so the cleared pin is never left only in memory.
+      // Atomic FORGET+pin-expiry check so an elapsed pin is never left unpersisted.
       let (result, persist) = store.cluster_state_ref().try_forget_node_tracked(node_id);
       if persist {
          store.persist_cluster_topology();
