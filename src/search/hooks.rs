@@ -77,7 +77,6 @@ impl DirtySet {
       !self.overflow.load(Ordering::Acquire) && self.pending.load(Ordering::Acquire) == 0
    }
 
-   /// Take everything recorded so far.
    pub fn drain(&self) -> Drained {
       if self.overflow.swap(false, Ordering::AcqRel) {
          for s in &self.shards {
@@ -165,7 +164,6 @@ impl SearchHooks {
       dirty
    }
 
-   /// Attach the keyspace's observing flag (store construction).
    pub fn attach(&self, flag: Arc<customhash::Flag>) {
       let _ = self.observing.set(flag);
       self.set_active(!self.indexes.load_full().is_empty());
@@ -201,7 +199,6 @@ impl SearchHooks {
    }
 }
 
-/// Adapter installed as the keyspace's write observer.
 pub struct HookObserver(pub Arc<SearchHooks>);
 
 impl customhash::WriteObserver for HookObserver {
