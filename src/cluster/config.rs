@@ -26,7 +26,6 @@ pub struct ClusterConfig {
    pub max_inbound_peers: usize,
    pub auth_token: Option<String>,
    pub replication_log_capacity: usize,
-   /// Local replica role in the startup configuration.
    pub is_replica: bool,
    /// Path where cluster topology is auto-saved (nodes.conf style).
    pub nodes_config_file: String,
@@ -69,9 +68,8 @@ impl ClusterConfig {
       Self::from_env_with_state().map(|(config, _)| config)
    }
 
-   /// `from_env`, also returning the persisted admission and topology state.
-   /// That state is read from the same bytes as `topology`, in this one call,
-   /// and is `None` when there is no nodes.conf.
+   /// Same as `from_env`, also returning persisted admission/topology state from
+   /// the same read (`None` if no nodes.conf).
    pub(crate) fn from_env_with_state() -> Result<(Self, Option<NodesConfState>), ClusterConfigError>
    {
       let enabled = std::env::var("FYRODB_CLUSTER_ENABLED")
@@ -83,11 +81,8 @@ impl ClusterConfig {
 
       let nodes_config_file = std::env::var("FYRODB_CLUSTER_CONFIG_FILE")
          .unwrap_or_else(|_| "fyrodb-nodes.conf".to_string());
-      // Generated identities are persisted next to nodes.conf so a restart
-      // keeps the same ID instead of failing to find itself in the saved
-      // topology.
-      // The identity, the topology and the admission state all come from one
-      // read of nodes.conf (see `load_startup`).
+      // Persist generated IDs and load identity/topology/admission from one
+      // read so a restart keeps its ID and cannot mix file versions.
       let startup = load_startup(std::env::var("FYRODB_NODE_ID").ok(), &nodes_config_file)?;
       let local_id = startup.local_id;
       let bind = std::env::var("FYRODB_BIND").unwrap_or_else(|_| "127.0.0.1".into());
@@ -247,27 +242,19 @@ fn default_node_id() -> String {
    format!("{nanos:040x}")
 }
 
-/// Upper bound on restored admission-window entries. Saves above this are
-/// rejected at load so a damaged or hostile file cannot allocate unbounded
-/// history.
+/// Rejects oversized saved admission histories so damaged files cannot OOM.
 pub const MAX_PERSISTED_WINDOW_EVENTS: usize = 100_000;
 
-/// Longest line (newline included) that the loader and the writer accept. The
-/// writer checks its own output against this same constant, so anything it
-/// saves can be loaded again.
+/// Longest line (with newline) accepted by both loader and writer.
 pub const MAX_NODES_CONF_LINE_BYTES: usize = 1024 * 1024;
 
-/// Largest `nodes.conf` the loader reads or the writer produces. The window is
-/// already capped in entries; this bounds the topology lines around it.
+/// Largest `nodes.conf` accepted by loader and writer (caps topology lines).
 pub const MAX_NODES_CONF_BYTES: usize = 64 * 1024 * 1024;
 
-/// Largest node-identity sidecar, newline included. A real identity is a short
-/// token. The writer and the reader both enforce this one cap.
+/// Largest `<nodes.conf>.id` sidecar (with newline), enforced on read & write.
 const MAX_IDENTITY_BYTES: u64 = 4096;
 
-/// First line of every file written with a completeness marker. A file that
-/// has this line or the completeness line is a current file and must be whole;
-/// only a file with neither is a legacy file.
+/// Header marking current-format files requiring completeness verification.
 const NODES_CONF_FORMAT_LINE: &str = "# fyrodb-file-format 1";
 /// Prefix shared by the format line and the completeness line.
 const NODES_CONF_FILE_PREFIX: &str = "# fyrodb-file-";
@@ -281,13 +268,8 @@ fn identity_path(nodes_config_file: &str) -> Option<String> {
    }
 }
 
-/// Resolves the local node ID. A generated ID is stored in a sibling
-/// `<nodes.conf>.id` file on first start and reused on every later start. An
-/// explicit `FYRODB_NODE_ID` must agree with that saved identity: silently
-/// starting under a different ID would abandon the saved topology, so a
-/// mismatch is a startup error. When the ID file is missing, a `myself` row in
-/// an existing nodes.conf can supply the identity (and is then saved).
-/// What startup takes from `nodes.conf` and its identity sidecar.
+/// Generated IDs persist in `<nodes.conf>.id`; an explicit `FYRODB_NODE_ID`
+/// must match it (or `myself` when sidecar is absent) so topology isn't lost.
 #[derive(Debug, Clone)]
 pub(crate) struct StartupNodesConf {
    pub local_id: String,
@@ -296,10 +278,8 @@ pub(crate) struct StartupNodesConf {
    pub state: Option<NodesConfState>,
 }
 
-/// Resolves the local node ID and loads the persisted state for startup. The
-/// file is read once. Its bytes are validated once, and the `myself` check,
-/// the topology and the admission state are all taken from that buffer, so a
-/// replacement written during startup cannot be applied in part.
+/// Reads and validates `nodes.conf` once so a mid-startup rewrite cannot mix
+/// local ID, topology, and admission state.
 pub(crate) fn load_startup(
    explicit: Option<String>,
    nodes_config_file: &str,
@@ -344,9 +324,8 @@ fn load_startup_with<F: FnOnce()>(
       }
       None => (false, None),
    };
-   // Every way of choosing the ID is checked against the `myself` row of the
-   // saved topology, so a sidecar, an explicit ID or a generated ID cannot
-   // start the node as a different member than the one nodes.conf describes.
+   // Every ID source must match `myself` in nodes.conf so a node cannot boot
+   // as a different member than the saved topology describes.
    let (local_id, save_identity) = choose_local_id(explicit, &path, nodes_config_file, myself)?;
    let state = match &bytes {
       Some(bytes) => {
@@ -379,9 +358,7 @@ fn load_startup_with<F: FnOnce()>(
    Ok(StartupNodesConf { local_id, state })
 }
 
-/// Picks the local ID from the sidecar, the explicit ID or the `myself` row,
-/// and checks the choice against that row. Returns the ID and whether it still
-/// has to be saved to the sidecar.
+/// Picks and validates local ID against `myself`; returns `(id, needs_save)`.
 fn choose_local_id(
    explicit: Option<String>,
    path: &str,
@@ -452,9 +429,7 @@ fn read_saved_identity(path: &str) -> Result<Option<String>, ClusterConfigError>
    Ok(Some(saved.to_owned()))
 }
 
-/// Whether a sidecar of this many bytes, newline included, is above the cap.
-/// The writer and the reader both use it, so neither accepts what the other
-/// refuses.
+/// Shared cap check so writer never saves what reader refuses.
 fn identity_exceeds_cap(len: usize) -> bool {
    len as u64 > MAX_IDENTITY_BYTES
 }
@@ -534,8 +509,8 @@ pub fn load_nodes_conf_with_pending(
       .map(|state| (state.topology, state.pending_meets.into_keys().collect()))
 }
 
-/// Loads `nodes.conf` along with pending `handshake` peers, their generations,
-/// and persisted forgotten-node tombstones.
+/// Loads `nodes.conf` with pending `handshake` peers, generations, and
+/// forgotten-node tombstones.
 pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfState> {
    // Lenient callers treat corruption as "no state"; startup uses
    // `load_nodes_conf_state_checked` so corruption is rejected, not reset.
@@ -545,11 +520,8 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
       .map(|(state, _)| state)
 }
 
-/// Reads a whole `nodes.conf` exactly once. The size is checked against
-/// `MAX_NODES_CONF_BYTES` from the file metadata before any buffer is reserved,
-/// and the read itself is capped, so a file that grows after the check still
-/// cannot exceed the cap. The returned bytes are the only copy that validation
-/// and parsing use, so the file cannot change between check and use.
+/// Reads `nodes.conf` once under `MAX_NODES_CONF_BYTES` (metadata + bounded
+/// read) so concurrent modifications cannot alter or exceed the snapshot.
 fn read_nodes_conf_snapshot(path: &str) -> std::io::Result<Vec<u8>> {
    use std::io::Read;
    let file = std::fs::File::open(path)?;
@@ -586,12 +558,8 @@ fn load_from_snapshot(bytes: &[u8], local_id: &str) -> Result<(NodesConfState, b
    Ok((state, !current))
 }
 
-/// Strict loader for startup. A missing file means no persisted admission
-/// window (start with an empty one); an unreadable or corrupt file is an error
-/// so startup fails instead of silently resetting admission credit. A file
-/// with neither the format line nor the completeness line is legacy and is
-/// accepted; the next save writes both. Any file with either line must be
-/// whole, and a file that fails validation is rejected.
+/// Strict startup loader: missing file starts empty, corrupt current files
+/// fail instead of resetting credit, and legacy files (no markers) still load.
 pub fn load_nodes_conf_state_checked(
    path: &str,
    local_id: &str,
@@ -622,11 +590,8 @@ fn load_nodes_conf_state_checked_with<F: FnOnce()>(
    Ok(Some(state))
 }
 
-/// Validates a complete `nodes.conf` image. Returns `Ok(true)` for a current
-/// file (format line or completeness line present, and both verified) and
-/// `Ok(false)` for a legacy file with neither. Every line is bounded before
-/// it is inspected, and the marker count and checksum are checked before any
-/// caller parses or allocates from the contents.
+/// Validates `nodes.conf` bounds, line limits, and completeness checksum before
+/// parsing; `Ok(true)` for current files, `Ok(false)` for legacy.
 pub(crate) fn validate_nodes_conf_bytes(bytes: &[u8]) -> Result<bool, String> {
    if bytes.len() > MAX_NODES_CONF_BYTES {
       return Err(format!(
