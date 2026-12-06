@@ -50,7 +50,7 @@ FyroDB embeds Lua 5.4 (`EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIP
 - Scripts exceeding `FYRODB_SCRIPT_TIME_LIMIT_MS` (default `10000` ms) are stopped; earlier writes are kept. `SCRIPT KILL` answers `NOTBUSY`.
 - `redis.call` and `redis.pcall` format float arguments like Valkey 9 (for example `1e-5` becomes `"0.00001"`, `42.0` becomes `"42"`, and `-0.0` becomes `"0"`), so integer commands like `EXPIRE` accept whole-number floats directly. Lua's global `tostring()` is unchanged (Lua 5.4 still prints whole-number floats with `.0`). Table replies continue past `nil` holes.
 - Available libraries: `cjson`, `bit`, `redis.call`/`pcall`, `status_reply`, `error_reply`, `sha1hex`. Missing: `cmsgpack`, `struct`, `EVAL_RO`, `FUNCTION`, `FCALL`.
-- The `EVALSHA` script source cache has no size limit; `SCRIPT FLUSH` clears it.
+- The `EVAL` script source cache is capped at `4,096` unpinned entries with LRU eviction (dropping the least-recently-used 25% and keeping `3,072` when exceeded). `SCRIPT LOAD` pins entries so they are never evicted by LRU (including scripts previously inserted by `EVAL`). Both eviction and `SCRIPT FLUSH` bump a shared script epoch so every worker drops its thread-local compiled copy and sees the removal immediately, while compiled-cache hits refresh LRU recency lock-free.
 
 ## Compatibility Notes
 
