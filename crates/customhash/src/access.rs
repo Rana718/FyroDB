@@ -4,9 +4,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 type LocalWrite = (u64, usize);
-/// One stripe per worker (bound with `bind_thread_stripe`) plus room for
-/// auxiliary threads, which take stripes from the top so they do not share a
-/// line with low-numbered workers.
+/// One stripe per worker (`bind_thread_stripe`), plus top stripes for aux threads
+/// so they never share a cache line with low-numbered workers.
 const WRITE_STRIPES: usize = 16;
 static NEXT_AUX_STRIPE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -41,9 +40,8 @@ fn stripe() -> usize {
    })
 }
 
-/// Bind the calling thread to a writer stripe (a worker passes its index).
-/// A thread that already wrote keeps its stripe: changing it while a write
-/// epoch is open would unbalance the stripe's started/finished counters.
+/// Binds calling thread to a stripe; no-op once it has already written so
+/// started/finished counters stay balanced across open write epochs.
 pub fn bind_thread_stripe(index: usize) {
    STRIPE.with(|cell| {
       if cell.get() == UNBOUND {

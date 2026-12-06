@@ -753,11 +753,8 @@ impl<V> ShardFast<V> {
    }
 }
 
-/// Read-mostly fields come first; the three counters every insert writes
-/// (`insert_gate`, `len`, `live`) share one separate line. They are written by
-/// the same inserting thread in the same operation, so splitting them across
-/// lines bought no false-sharing protection and cost three line transfers per
-/// insert instead of one.
+/// Read-mostly fields first; the three write counters share one 128B line
+/// since they mutate together, avoiding extra line transfers per insert.
 #[repr(C, align(128))]
 pub(crate) struct Shard<V> {
    pub(crate) table: AtomicPtr<SlotTable<V>>,

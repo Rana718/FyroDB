@@ -1003,10 +1003,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       })
    }
 
-   /// Looks at a value without its lock; `f` answers `None` to decline.
-   ///
    /// # Safety
-   /// `f` may read only the value's own bytes: what they point to may be freed.
+   /// `f` may read only the value's bytes (targets may be freed concurrently).
    #[inline]
    pub unsafe fn peek_with<R>(&self, key: &str, f: impl FnOnce(&V) -> Option<R>) -> Peeked<R> {
       let (h, idx) = self.locate(key);
@@ -1026,8 +1024,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
    }
 
-   /// `peek_with` on an entry `probe_and_prefetch_entries` returned for `key`.
-   ///
    /// # Safety
    /// As for `peek_with`, and `entry` was probed under `_pin`.
    #[inline(always)]
@@ -1049,8 +1045,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       f(&*e.peek(state)?)
    }
 
-   /// Read lock on such an entry; `None` when it no longer holds `key`.
-   ///
    /// # Safety
    /// `entry` was probed under `_pin`.
    #[inline(always)]
