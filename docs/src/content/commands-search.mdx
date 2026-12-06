@@ -30,11 +30,17 @@ FT.SEARCH idx "*"
 
 ```bash
 FT.AGGREGATE idx "*" GROUPBY 1 @tag REDUCE COUNT 0 AS cnt
+FT.AGGREGATE idx "*" GROUPBY 1 @tag REDUCE COUNT 0 AS cnt WITHCURSOR COUNT 100 MAXIDLE 60000
+FT.CURSOR READ idx <cursor_id> COUNT 100
+FT.CURSOR DEL idx <cursor_id>
 ```
+
+- **Cursors (`WITHCURSOR` / `FT.CURSOR`)**: Server-wide live and reserved cursors are capped at `1,024`. A `WITHCURSOR` query atomically reserves its cursor slot before collecting or rendering rows (sweeping expired cursors if full) and immediately returns `-ERR Too many cursors allocated` if the cap is reached; failed queries and single-page results release the reservation.
+- **`MAXIDLE` & sweeping**: Cursors default to `COUNT 10` and `MAXIDLE 300000` ms (5 minutes; `MAXIDLE 0` uses the `300,000` ms default). `FT.CURSOR READ` resets the cursor's idle timer; expired cursors are swept every `1` second on the maintenance tick as well as when the cursor table is full.
 
 ## Other `FT.*` Commands
 
-Present in the command table (`FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`).
+Present in the command table (`FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`, `FT.CURSOR DEL`).
 
 ## Persistence & Fixed Issues
 
