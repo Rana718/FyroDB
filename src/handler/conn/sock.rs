@@ -523,7 +523,6 @@ mod tests {
          0,
       );
 
-      // 1. Prepare pipeline: BLPOP key 0 + EVAL "return 1" 0
       let blpop = b"*3\r\n$5\r\nBLPOP\r\n$3\r\nkey\r\n$1\r\n0\r\n";
       let eval = b"*3\r\n$4\r\nEVAL\r\n$8\r\nreturn 1\r\n$1\r\n0\r\n";
 
@@ -535,30 +534,23 @@ mod tests {
       conn.parser.rbuf = wire;
       conn.authenticated = true;
 
-      // 2. Process: BLPOP should park
       let result = conn.process_buffered();
 
-      // Should be true (successful processing, even though it parked)
       assert!(result, "process_buffered failed");
 
-      // Verify it is parked
       assert!(conn.is_parked(), "Connection should be parked");
 
-      // 3. Verify that EVAL was not processed
-      // Parser position should NOT have advanced past the BLPOP command.
       assert!(
          conn.parser.pos < blpop.len() + eval.len(),
          "Parser pos advanced too far"
       );
 
-      // 4. Simulate wakeup and verify EVAL is processed
       store.lpush("key", &["value"]).unwrap();
       conn.on_completion(crate::pubsub::Completion::Retry {
          token: conn.token,
          uid: conn.uid,
       });
 
-      // Check if EVAL was processed.
       assert!(
          conn.parser.wbuf.windows(4).any(|w| w == b":1\r\n"),
          "EVAL result not found in wbuf: {:?}",

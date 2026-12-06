@@ -25,9 +25,8 @@ pub(super) fn is_set_expire_pair(conn: &Conn<'_>, raw: &[(*const u8, usize)]) ->
       .starts_with(EXPIRE_PREFIX)
 }
 
-/// Plain `EXPIRE` seconds: ASCII digits only, without overflow. Anything else
-/// (sign, junk, overflow) goes to the generic command path, which owns the
-/// error replies.
+/// Plain `EXPIRE` seconds (ASCII digits, no overflow); errors defer to the
+/// generic command path.
 #[inline]
 fn parse_ttl_secs(bytes: &[u8]) -> Option<u64> {
    if bytes.is_empty() {
@@ -58,11 +57,8 @@ fn set_plain(conn: &mut Conn<'_>, key_part: (*const u8, usize), value_part: (*co
 /// Pairs applied per write epoch.
 const PAIR_BATCH: usize = 256;
 
-/// `SET k v` + `EXPIRE k secs` pairs, applied as one batch: the pairs are
-/// parsed first, their slots and entries prefetched, then applied under one
-/// write epoch. Keys and values are binary-safe; a pair the batch cannot
-/// express exactly (another command, another key, a non-digit or overflowing
-/// TTL) ends the batch and is handled by the generic path.
+/// Prefetches and applies binary-safe `SET`+`EXPIRE` pairs under one write epoch;
+/// unsupported commands or TTL forms fall back to the generic path.
 pub(super) fn dispatch_set_expire_pair(
    conn: &mut Conn<'_>,
    set: &[(*const u8, usize)],
@@ -482,7 +478,6 @@ fn text(part: (*const u8, usize)) -> Option<&'static str> {
    std::str::from_utf8(unsafe { part_bytes(part) }).ok()
 }
 
-/// Run one coalesced write batch.
 pub(super) fn execute_write_run(
    conn: &mut Conn<'_>,
    key: &str,
@@ -694,7 +689,6 @@ pub(super) fn execute_write_run(
    }
 }
 
-/// A queue command eligible for run coalescing.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum QueueOp {
    PushFront,
@@ -867,7 +861,6 @@ pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    execute_queue_run(conn, key, op, cmds, tail);
 }
 
-/// Run one coalesced batch.
 pub(super) fn execute_queue_run(
    conn: &mut Conn<'_>,
    key: &str,

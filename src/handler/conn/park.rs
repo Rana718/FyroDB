@@ -30,9 +30,7 @@ pub struct Blocked {
 }
 
 pub enum Attempt {
-   /// Reply (or error) written.
    Served,
-   /// Nothing available yet.
    Wait,
 }
 
@@ -198,8 +196,7 @@ impl<'a> Conn<'a> {
       })));
    }
 
-   /// Apply a completion delivered to this worker. Returns false when the
-   /// connection should close.
+   /// Returns false when the connection should close.
    pub fn on_completion(&mut self, c: Completion) -> bool {
       match c {
          Completion::Reply { uid, bytes, .. } => {
@@ -233,8 +230,7 @@ impl<'a> Conn<'a> {
       }
    }
 
-   /// A deadline fired for this worker. Returns false when the connection
-   /// should close.
+   /// Returns false when the connection should close.
    pub fn on_timeout(&mut self, uid: u64, now: Instant) -> bool {
       if uid != self.uid {
          return true;

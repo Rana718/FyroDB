@@ -256,10 +256,8 @@ struct PointCache {
 }
 
 impl PointCache {
-   /// Starts tracking a new key (at most 32 bytes). Backoff and failure counts
-   /// belong to the previous key: carried over, a key that was contended
-   /// would leave the next hot key uncached for up to `POINT_CACHE_BACKOFF`
-   /// GETs.
+   /// Tracks a new key (<=32 bytes), resetting backoff/failures so contention
+   /// on the prior key cannot starve the next hot key.
    fn switch_to(&mut self, key: &[u8]) {
       self.key[..key.len()].copy_from_slice(key);
       self.key_len = key.len();
@@ -269,9 +267,8 @@ impl PointCache {
    }
 }
 
-/// After this many consecutive invalidated stamps the cache stops checking:
-/// under concurrent writes each check reads every writer stripe's line from
-/// another core and still misses.
+/// Disables stamp checks after consecutive invalidations to avoid cross-core
+/// writer-stripe cacheline bouncing under concurrent writes.
 const POINT_CACHE_MAX_FAILURES: u32 = 4;
 const POINT_CACHE_BACKOFF: u32 = 1 << 16;
 
