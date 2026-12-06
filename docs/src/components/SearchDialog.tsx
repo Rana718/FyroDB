@@ -60,7 +60,7 @@ export function SearchDialog({ docs, searchRecords, onClose }: SearchDialogProps
                   }}
                   role="combobox" aria-expanded="true" aria-controls="docs-search-results" aria-activedescendant={results.length ? `search-result-${activeResult}` : undefined}
                   placeholder="Search every documentation page..."
-                  className="flex-1 bg-transparent text-base text-fg outline-none placeholder:text-muted"
+                  className="docs-search-input flex-1 rounded-lg bg-transparent px-3 py-2 text-base text-fg outline-none placeholder:text-muted"
                />
                <kbd className="rounded border border-border px-2 py-1 text-xs text-muted">ESC</kbd>
             </div>

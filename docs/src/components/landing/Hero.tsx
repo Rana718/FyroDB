@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { latestRelease } from "@/lib/release";
+import { ShellCommand } from "./Highlight";
 import { facts, REDIS_PROMPT, redisSession } from "./heroContent";
 
 /** A redis-cli session from the docs, printed as it appears in a terminal. The cursor is the only moving part. */
@@ -62,7 +63,7 @@ export function Hero() {
           <div className="hero-install">
             <span>Run it</span>
             <code>
-              docker run -d --name fyrodb -p 8000:8000 rana718/fyrodb:latest
+              <ShellCommand command="docker run -d --name fyrodb -p 8000:8000 rana718/fyrodb:latest" />
             </code>
           </div>
         </div>

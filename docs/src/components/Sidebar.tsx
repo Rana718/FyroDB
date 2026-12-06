@@ -22,6 +22,9 @@ import {
 } from "react-icons/fi";
 import { SiGo, SiNodedotjs, SiOpenjdk, SiPython, SiRust } from "react-icons/si";
 
+/** The current release: the sidebar header badge and the first Changelog entry both point at it. */
+const LATEST = { version: "v0.7.0", slug: "changelog-0-7-0" };
+
 const sections = [
    {
       title: "Getting Started",
@@ -79,7 +82,7 @@ const sections = [
    {
       title: "Changelog",
       items: [
-         { label: "v0.7.0 — Latest", slug: "changelog-0-7-0", icon: FiFileText },
+         { label: `${LATEST.version} — Latest`, slug: LATEST.slug, icon: FiFileText },
       ],
       history: [
          { label: "v0.6.0", slug: "changelog-0-6-0", icon: FiFileText },
@@ -139,7 +142,20 @@ export function Sidebar() {
 
    return (
       <>
-         <aside className="docs-sidebar">{navigation}</aside>
+         <aside className="docs-sidebar">
+            <div className="docs-sidebar-header">
+               <span className="docs-sidebar-title">Docs</span>
+               <Link
+                  href={`/docs/${LATEST.slug}`}
+                  className="docs-version-badge"
+                  aria-label={`Version ${LATEST.version.slice(1)}, read the changelog`}
+                  aria-current={pathname === `/docs/${LATEST.slug}` ? "page" : undefined}
+               >
+                  {LATEST.version}
+               </Link>
+            </div>
+            <div className="docs-sidebar-scroll">{navigation}</div>
+         </aside>
          <details className="docs-mobile-nav">
             <summary>Browse documentation</summary>
             {navigation}

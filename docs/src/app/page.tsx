@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { EngineComparison } from "@/components/EngineComparison";
 import { Hero } from "@/components/landing/Hero";
+import { SqlLines } from "@/components/landing/Highlight";
 import { proxyLines } from "@/components/landing/heroContent";
 import { latestRelease } from "@/lib/release";
 import "./landing.css";
@@ -83,15 +84,7 @@ export default function HomePage() {
           <figcaption>psql, connected through FyroDB on :5432</figcaption>
           <pre>
             <code>
-              {proxyLines.map(({ line, text }) => (
-                <span
-                  key={line}
-                  className={text.startsWith("--") ? "sql-comment" : undefined}
-                >
-                  {text}
-                  {"\n"}
-                </span>
-              ))}
+              <SqlLines lines={proxyLines} />
             </code>
           </pre>
         </figure>

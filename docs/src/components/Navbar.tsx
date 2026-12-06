@@ -11,24 +11,6 @@ import { SearchDialog } from "@/components/SearchDialog";
 import type { DocMeta, SearchRecord } from "@/lib/docs";
 
 const REPO_URL = "https://github.com/Rana718/FyroDB";
-const REPO_API = "https://api.github.com/repos/Rana718/FyroDB";
-
-/** Star count of the GitHub repository in compact notation, or null until it loads. */
-function useGitHubStars() {
-   const [stars, setStars] = useState<string | null>(null);
-   useEffect(() => {
-      fetch(REPO_API)
-         .then((r) => (r.ok ? r.json() : null))
-         .then(
-            (data) =>
-               data?.stargazers_count != null &&
-               setStars(new Intl.NumberFormat("en", { notation: "compact" }).format(data.stargazers_count)),
-         )
-         .catch(() => undefined);
-   }, []);
-   return stars;
-}
-
 function ThemeToggle() {
    const { resolvedTheme, setTheme } = useTheme();
    const [mounted, setMounted] = useState(false);
@@ -49,26 +31,28 @@ function ThemeToggle() {
    );
 }
 
-function GitHubStarButton() {
-   const stars = useGitHubStars();
+function GitHubStarButton({ stars }: { stars: string }) {
    return (
       <a href={REPO_URL} target="_blank" rel="noopener" className="site-github" aria-label="FyroDB on GitHub">
          <FaGithub aria-hidden="true" />
          <span className="site-github-label">
-            {stars ? (
-               <>
-                  <FiStar aria-hidden="true" />
-                  {stars} stars
-               </>
-            ) : (
-               "GitHub"
-            )}
+            <FiStar aria-hidden="true" />
+            {stars} stars
          </span>
       </a>
    );
 }
 
-export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords: SearchRecord[] }) {
+export function Navbar({
+   docs,
+   searchRecords,
+   stars,
+}: {
+   docs: DocMeta[];
+   searchRecords: SearchRecord[];
+   /** Repository star count in compact notation, resolved on the server (see lib/github). */
+   stars: string;
+}) {
    const pathname = usePathname();
    const searchButton = useRef<HTMLButtonElement>(null);
    const [searchOpen, setSearchOpen] = useState(false);
@@ -116,7 +100,7 @@ export function Navbar({ docs, searchRecords }: { docs: DocMeta[]; searchRecords
                      <span className="site-search-label">Search docs</span>
                      <kbd>⌘ K</kbd>
                   </button>
-                  <GitHubStarButton />
+                  <GitHubStarButton stars={stars} />
                   <ThemeToggle />
                </div>
             </nav>
