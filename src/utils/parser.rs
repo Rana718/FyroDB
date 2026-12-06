@@ -45,8 +45,6 @@ const MAX_PREALLOC_PARTS: usize = 1024;
 /// instead of re-parsing from the start on every read.
 const RESUME_THRESHOLD: usize = 64;
 
-/// Parse a 1–8 digit length at `p`, returning the value and consumed byte width.
-///
 /// # Safety
 /// `p` must point to at least `avail` readable bytes.
 #[inline(always)]
@@ -1724,7 +1722,6 @@ impl RespParser {
       ParseResult::Complete
    }
 
-   /// Return an oversized read buffer to its idle size.
    #[inline(always)]
    pub fn in_partial(&self) -> bool {
       self.partial.is_some()
@@ -1766,7 +1763,6 @@ impl RespParser {
       }
    }
 
-   /// Reclaim idle buffer capacity when a connection sits quiet.
    pub fn shrink_idle(&mut self) {
       if self.pos == self.filled && self.partial.is_none() {
          self.filled = 0;
@@ -1786,7 +1782,6 @@ impl RespParser {
       }
    }
 
-   /// Prepare parser buffers for reuse on a new connection.
    pub fn take_reusable_buffers(&mut self) -> (Vec<u8>, Vec<u8>) {
       let mut rbuf = std::mem::take(&mut self.rbuf);
       rbuf.clear();
@@ -1880,8 +1875,7 @@ mod tests {
       }
    }
 
-   /// Regression: `parts_raw` pointers must remain valid after `parse_one`
-   /// returns `Complete` — `rbuf` must not be reallocated until dispatch is
+   /// Regression: `parts_raw` pointers must outlive `parse_one` until dispatch.
    #[test]
    fn large_command_parts_stay_inside_the_live_read_buffer() {
       let mut parser = RespParser::new();
