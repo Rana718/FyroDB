@@ -64,10 +64,8 @@ unsafe extern "C" fn on_thread_exit(ptr: *mut libc::c_void) {
       });
    });
    let slot = unsafe { &*(ptr as *const ThreadSlot) };
-   // Leave `slot.total` in place and only release ownership (`in_use = false`).
-   // The next thread that reuses this slot inherits `slot.total` via AcqRel on
-   // `in_use`, eliminating any handoff window where `used_memory()` could miss
-   // or double-count live bytes across `EXITED_TOTAL` and `slot.total`.
+   // Leave `slot.total` intact and clear `in_use` (AcqRel) so the next reuser
+   // inherits it without double-counting or dropping bytes across EXITED_TOTAL.
    slot.in_use.store(false, Ordering::Release);
    #[cfg(test)]
    test_hooks::signal_allocator_exit();
@@ -263,11 +261,8 @@ unsafe impl GlobalAlloc for Zmalloc {
    }
 }
 
-/// Live bytes tracked by the allocator (`zmalloc_used_memory` analogue): requested bytes for
-/// heap allocations and page-rounded mapping lengths for `alloc_pages_zeroed` mmap allocations.
-/// Exact after synchronizing with all producing/freeing threads (e.g. thread join); approximate
-/// under concurrent allocation or cross-thread free because per-thread slots are summed without
-/// a global snapshot lock.
+/// Tracked heap + mmap bytes (`zmalloc_used_memory` analogue); exact after
+/// thread sync, approximate under concurrency since slots lack a global lock.
 #[inline]
 pub fn used_memory() -> usize {
    let mut total = EXITED_TOTAL.load(Ordering::Relaxed);
@@ -395,12 +390,8 @@ pub fn configure_allocator() {
    });
 }
 
-/// Heap size (bytes allocated through this crate) at which the allocator
-/// switches to reserving arenas. Below it every heap page is its own OS
-/// mapping, which gives the lowest peak RSS; past ~4 GiB that would exceed
-/// the kernel's default `vm.max_map_count` (65,530) and allocations would
-/// fail. Switching at 1 GiB (about 16 K mappings) keeps a wide margin, and
-/// at that size an arena's purge delay costs well under 1% of the heap.
+/// Switch to arenas at 1 GiB (~16K mappings): single-page mappings minimize
+/// RSS below this but would hit `vm.max_map_count` (65,530) past ~4 GiB.
 const ARENA_SWITCH_DEFAULT: usize = 1 << 30;
 /// Arena reservation once switched (KiB); mimalloc grows later arenas
 /// geometrically, so the mapping count stays in the hundreds.
@@ -409,9 +400,8 @@ const ARENA_RESERVE_KIB: i64 = 64 * 1024;
 static ARENA_SWITCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static ARENA_SWITCHED: AtomicBool = AtomicBool::new(false);
 
-/// Call periodically (a background tick). Once the heap passes the switch
-/// size, new memory comes from reserved arenas instead of one mapping per
-/// page. Costs one relaxed counter read per call until then.
+/// Periodic tick check: switches new allocations to arenas once heap exceeds
+/// threshold (one relaxed load until then).
 pub fn maybe_reserve_arenas() {
    #[cfg(not(any(feature = "jemalloc", feature = "system")))]
    {
@@ -496,18 +486,8 @@ pub unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
 /// Smallest allocation `alloc_pages_zeroed` maps directly from the OS.
 pub const PAGE_ALLOC_MIN: usize = 64 * 1024;
 
-/// A zeroed allocation for large, long-lived buffers that are freed whole
-/// (hash-table slot arrays). At `PAGE_ALLOC_MIN` and above it is mapped
-/// straight from the OS, so freeing it returns the pages immediately: memory
-/// freed back to the allocator stays resident until the owning thread
-/// allocates again, which an idle worker may never do. Smaller requests, other
-/// platforms and a failed mapping use the allocator.
-///
-/// Returns the pointer and whether it is page-backed; pass both to
-/// `dealloc_pages`.
-///
 /// # Safety
-/// The caller must handle a null pointer and free with `dealloc_pages`.
+/// Caller must handle null return and free via `dealloc_pages` (maps `>= PAGE_ALLOC_MIN`).
 pub unsafe fn alloc_pages_zeroed(layout: Layout) -> (*mut u8, bool) {
    #[cfg(target_os = "linux")]
    if layout.size() >= PAGE_ALLOC_MIN && layout.align() <= page_size() {
