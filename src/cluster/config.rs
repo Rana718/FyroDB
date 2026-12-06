@@ -72,8 +72,8 @@ impl ClusterConfig {
    /// `from_env`, also returning the persisted admission and topology state.
    /// That state is read from the same bytes as `topology`, in this one call,
    /// and is `None` when there is no nodes.conf.
-   pub(crate) fn from_env_with_state()
-   -> Result<(Self, Option<NodesConfState>), ClusterConfigError> {
+   pub(crate) fn from_env_with_state() -> Result<(Self, Option<NodesConfState>), ClusterConfigError>
+   {
       let enabled = std::env::var("FYRODB_CLUSTER_ENABLED")
          .ok()
          .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
@@ -435,7 +435,9 @@ fn read_saved_identity(path: &str) -> Result<Option<String>, ClusterConfigError>
    file
       .take(MAX_IDENTITY_BYTES + 1)
       .read_to_string(&mut stored)
-      .map_err(|error| ClusterConfigError(format!("cannot read node identity at {path}: {error}")))?;
+      .map_err(|error| {
+         ClusterConfigError(format!("cannot read node identity at {path}: {error}"))
+      })?;
    if identity_exceeds_cap(stored.len()) {
       return Err(ClusterConfigError(format!(
          "node identity at {path} is larger than {MAX_IDENTITY_BYTES} bytes; refusing to read it"
@@ -538,7 +540,9 @@ pub fn load_nodes_conf_state(path: &str, local_id: &str) -> Option<NodesConfStat
    // Lenient callers treat corruption as "no state"; startup uses
    // `load_nodes_conf_state_checked` so corruption is rejected, not reset.
    let bytes = read_nodes_conf_snapshot(path).ok()?;
-   load_from_snapshot(&bytes, local_id).ok().map(|(state, _)| state)
+   load_from_snapshot(&bytes, local_id)
+      .ok()
+      .map(|(state, _)| state)
 }
 
 /// Reads a whole `nodes.conf` exactly once. The size is checked against
@@ -563,7 +567,9 @@ fn read_nodes_conf_snapshot(path: &str) -> std::io::Result<Vec<u8>> {
    if bytes.len() > MAX_NODES_CONF_BYTES {
       return Err(std::io::Error::new(
          std::io::ErrorKind::InvalidData,
-         format!("nodes.conf grew above the {MAX_NODES_CONF_BYTES}-byte size cap while it was read"),
+         format!(
+            "nodes.conf grew above the {MAX_NODES_CONF_BYTES}-byte size cap while it was read"
+         ),
       ));
    }
    Ok(bytes)
@@ -575,9 +581,8 @@ fn load_from_snapshot(bytes: &[u8], local_id: &str) -> Result<(NodesConfState, b
    let current = validate_nodes_conf_bytes(bytes)?;
    // Every line was checked as UTF-8 during validation.
    let content = std::str::from_utf8(bytes).map_err(|_| "nodes.conf is not valid UTF-8")?;
-   let state = parse_nodes_conf_state(content, local_id).ok_or_else(|| {
-      format!("no valid topology containing local node {local_id}")
-   })?;
+   let state = parse_nodes_conf_state(content, local_id)
+      .ok_or_else(|| format!("no valid topology containing local node {local_id}"))?;
    Ok((state, !current))
 }
 
@@ -1746,7 +1751,10 @@ mod tests {
          error.to_string().contains("line cap"),
          "the error must name the line cap: {error}"
       );
-      assert!(!path.exists(), "nothing may be written for an unloadable file");
+      assert!(
+         !path.exists(),
+         "nothing may be written for an unloadable file"
+      );
    }
 
    #[test]

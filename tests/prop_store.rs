@@ -582,14 +582,17 @@ proptest! {
    }
 }
 
-
 /// STRICT (currently failing — reported, not fixed): Redis ZRANGE with a
 /// positive start beyond the list length returns an empty array. FyroDB
 /// clamps the start to the last element instead.
 #[test]
 fn strict_zrange_positive_out_of_range_is_empty() {
    let s = store();
-   let _ = s.zadd("z", &[(1.0, "a"), (2.0, "b"), (3.0, "c")], Default::default());
+   let _ = s.zadd(
+      "z",
+      &[(1.0, "a"), (2.0, "b"), (3.0, "c")],
+      Default::default(),
+   );
    for (start, stop) in [(10i64, 20i64), (5, -1), (5, 100)] {
       let got = s.zrange("z", start, stop, false).unwrap();
       assert!(

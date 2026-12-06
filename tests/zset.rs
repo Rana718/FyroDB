@@ -472,10 +472,22 @@ fn zrange_bad_option_returns_syntax_error_before_wrongtype() {
       String::from_utf8(out).unwrap()
    };
 
-   assert_eq!(run(&["ZRANGE", "strk", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
-   assert_eq!(run(&["ZRANGE", "strk", "bad", "1", "BADOPT"]), "-ERR syntax error\r\n");
-   assert_eq!(run(&["ZRANGE", "missing", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
-   assert_eq!(run(&["ZRANGE", "zk", "0", "1", "BADOPT"]), "-ERR syntax error\r\n");
+   assert_eq!(
+      run(&["ZRANGE", "strk", "0", "1", "BADOPT"]),
+      "-ERR syntax error\r\n"
+   );
+   assert_eq!(
+      run(&["ZRANGE", "strk", "bad", "1", "BADOPT"]),
+      "-ERR syntax error\r\n"
+   );
+   assert_eq!(
+      run(&["ZRANGE", "missing", "0", "1", "BADOPT"]),
+      "-ERR syntax error\r\n"
+   );
+   assert_eq!(
+      run(&["ZRANGE", "zk", "0", "1", "BADOPT"]),
+      "-ERR syntax error\r\n"
+   );
    assert_eq!(
       run(&["ZRANGE", "strk", "0", "1", "WITHSCORES", "BADOPT"]),
       "-ERR syntax error\r\n"

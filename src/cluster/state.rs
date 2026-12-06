@@ -252,7 +252,10 @@ impl ClusterState {
       let mut snapshot = self.published.write();
       snapshot.tombstone_window_events = event_age_ms
          .iter()
-         .map(|age_ms| now.checked_sub(Duration::from_millis(*age_ms)).unwrap_or(now))
+         .map(|age_ms| {
+            now.checked_sub(Duration::from_millis(*age_ms))
+               .unwrap_or(now)
+         })
          .collect();
       prune_window_events(
          &mut snapshot.tombstone_window_events,
@@ -1036,10 +1039,7 @@ impl ClusterState {
    pub fn try_forget_node_tracked(
       &self,
       node_id: &str,
-   ) -> (
-      Result<Option<super::Topology>, TombstoneLimitError>,
-      bool,
-   ) {
+   ) -> (Result<Option<super::Topology>, TombstoneLimitError>, bool) {
       let seq_before = self.persist_seq.load(Ordering::Acquire);
       let result = self.try_forget_node(node_id);
       let persist =
@@ -1991,12 +1991,9 @@ mod tests {
          Some(&0),
          "restart must not re-arm a pin cleared by FORGET"
       );
-      let restarted = ClusterState::with_topology(
-         2,
-         Duration::from_secs(30),
-         loaded.topology.clone(),
-      )
-      .with_meet_timeout(Duration::from_secs(30));
+      let restarted =
+         ClusterState::with_topology(2, Duration::from_secs(30), loaded.topology.clone())
+            .with_meet_timeout(Duration::from_secs(30));
       restarted.restore_persisted_state_with_pins(
          &loaded.pending_meets,
          &loaded.pending_pin_remaining_ms,
@@ -2060,12 +2057,9 @@ mod tests {
          "MEET/FORGET admission history must be persisted even with empty maps"
       );
 
-      let restarted = ClusterState::with_topology(
-         2,
-         Duration::from_secs(30),
-         loaded.topology.clone(),
-      )
-      .with_tombstone_limits(2, Duration::from_secs(60));
+      let restarted =
+         ClusterState::with_topology(2, Duration::from_secs(30), loaded.topology.clone())
+            .with_tombstone_limits(2, Duration::from_secs(60));
       restarted.restore_persisted_state_with_pins(
          &loaded.pending_meets,
          &loaded.pending_pin_remaining_ms,

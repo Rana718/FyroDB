@@ -343,7 +343,11 @@ fn intset_60k_snapshot_roundtrip_spop_srandmember_sscan() {
    assert_eq!(rand_neg.len(), 10);
 
    let mut out = Vec::new();
-   fyro_db::commands::execute(&["SSCAN", "bigints", "0", "MATCH", "5999*"], &loaded, &mut out);
+   fyro_db::commands::execute(
+      &["SSCAN", "bigints", "0", "MATCH", "5999*"],
+      &loaded,
+      &mut out,
+   );
    let resp = String::from_utf8_lossy(&out);
    assert!(resp.starts_with("*2\r\n$1\r\n0\r\n*11\r\n"), "{resp}");
    assert!(resp.contains("\r\n5999\r\n"), "missing 5999");
@@ -351,7 +355,11 @@ fn intset_60k_snapshot_roundtrip_spop_srandmember_sscan() {
       assert!(resp.contains(&format!("\r\n{i}\r\n")), "missing {i}");
    }
    out.clear();
-   fyro_db::commands::execute(&["SSCAN", "bigints", "0", "COUNT", "70000"], &loaded, &mut out);
+   fyro_db::commands::execute(
+      &["SSCAN", "bigints", "0", "COUNT", "70000"],
+      &loaded,
+      &mut out,
+   );
    let full = String::from_utf8_lossy(&out);
    assert!(full.starts_with("*2\r\n$1\r\n0\r\n*60000\r\n"));
 

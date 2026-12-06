@@ -295,17 +295,15 @@ impl Store {
       let Some(path) = self.cluster_meta_path.load_full() else {
          return Ok(());
       };
-      self.cluster_state.persist_with_extra(
-         "",
-         &self.cluster.local_id,
-         |topology| {
+      self
+         .cluster_state
+         .persist_with_extra("", &self.cluster.local_id, |topology| {
             crate::storage::rdb::save_cluster_metadata(
                &path,
                &self.cluster.local_id,
                topology.epoch,
             )
-         },
-      )
+         })
    }
 
    /// Apply an already-ordered primary mutation without appending it to the

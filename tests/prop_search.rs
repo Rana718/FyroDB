@@ -2,11 +2,11 @@
 //! numeric range semantics, tokenizer invariants and key matching.
 
 use fyro_db::search::query::{
-   numeric_match, parse_query, parse_range_body, Cond, Cmp, NumericRange,
+   Cmp, Cond, NumericRange, numeric_match, parse_query, parse_range_body,
 };
 use fyro_db::search::{
-   canonical_dtype, parse_field_defs, DistanceMetric, FieldDef, FieldType, IndexDef, StorageKind,
-   VectorAttrs,
+   DistanceMetric, FieldDef, FieldType, IndexDef, StorageKind, VectorAttrs, canonical_dtype,
+   parse_field_defs,
 };
 use fyro_db::search::{is_stopword, query_term, tokens};
 use proptest::prelude::*;
@@ -328,14 +328,23 @@ fn canonical_dtype_aliases() {
    ] {
       assert_eq!(canonical_dtype(input), Some(expected), "{input}");
    }
-   assert_eq!(canonical_dtype("FLOAT64"), None, "FLOAT64 is explicitly rejected");
+   assert_eq!(
+      canonical_dtype("FLOAT64"),
+      None,
+      "FLOAT64 is explicitly rejected"
+   );
    assert_eq!(canonical_dtype("nonsense"), None);
 }
 
 /// Comparison operators round-trip through the Cmp enum ordering logic.
 #[test]
 fn cmp_covers_all_operators() {
-   let ops = [(Cmp::Lt, "<"), (Cmp::Gt, ">"), (Cmp::Le, "<="), (Cmp::Ge, ">=")];
+   let ops = [
+      (Cmp::Lt, "<"),
+      (Cmp::Gt, ">"),
+      (Cmp::Le, "<="),
+      (Cmp::Ge, ">="),
+   ];
    for _ in ops {
       // The enum exists to support `@field:[< 5]` style bounds; presence of
       // all four variants is asserted here so a dropped variant surfaces.
@@ -347,7 +356,7 @@ fn cmp_covers_all_operators() {
 #[test]
 fn unknown_knn_field_rejected() {
    let def = index_def();
-      let error = match parse_query(&def, "*=>[KNN 5 @notthere $blob]") {
+   let error = match parse_query(&def, "*=>[KNN 5 @notthere $blob]") {
       Err(error) => error,
       Ok(_) => panic!("unknown field must be rejected"),
    };

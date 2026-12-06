@@ -13,7 +13,10 @@ mod leak_common;
 mod common;
 
 use common::set_str;
-use fyro_db::cluster::{MutationKind, MutationLog, MutationRecord, decode_replication_message, encode_replication_message};
+use fyro_db::cluster::{
+   MutationKind, MutationLog, MutationRecord, decode_replication_message,
+   encode_replication_message,
+};
 use fyro_db::search::{FieldDef, FieldType, IndexDef, StorageKind};
 use leak_common::assert_no_leak;
 use std::sync::atomic::AtomicU64;
@@ -43,15 +46,15 @@ fn text_index(name: &str, prefix: &str) -> IndexDef {
 fn indexed_docs_release_postings_on_delete() {
    assert_no_leak(TOLERANCE, || {
       let store = common::store();
-      store.search_state().create(text_index("idx", "doc:")).unwrap();
+      store
+         .search_state()
+         .create(text_index("idx", "doc:"))
+         .unwrap();
 
       // Every set goes through the HookObserver into the postings map.
       for i in 0..1024u32 {
          let k = format!("doc:{i}");
-         let json = format!(
-            r#"{{"title":"alpha beta gamma {} title words"}}"#,
-            i % 16
-         );
+         let json = format!(r#"{{"title":"alpha beta gamma {} title words"}}"#, i % 16);
          store.set(&k, store_value_json(&json));
       }
       for i in 0..1024u32 {
@@ -83,7 +86,10 @@ fn index_create_drop_cycles_leak_nothing() {
 fn repeated_set_updates_index_in_place() {
    assert_no_leak(TOLERANCE, || {
       let store = common::store();
-      store.search_state().create(text_index("idx", "hot:")).unwrap();
+      store
+         .search_state()
+         .create(text_index("idx", "hot:"))
+         .unwrap();
       for round in 0..64u32 {
          for i in 0..64u32 {
             let json = format!(r#"{{"title":"term{round} doc {i}"}}"#);
@@ -104,7 +110,7 @@ fn store_value_json(s: &str) -> fyro_db::storage::value::StoreValue {
 
 #[test]
 fn mutation_log_wraparound_reclaims_old_records() {
-      use fyro_db::storage::rdb::encode_single_value;
+   use fyro_db::storage::rdb::encode_single_value;
    use fyro_db::storage::value::StoreValue;
 
    let cap = 32;
@@ -159,7 +165,7 @@ fn replication_entry_codec_roundtrips_recycle_buffers() {
 
 #[test]
 fn replica_mutation_churn_leaks_nothing() {
-      use fyro_db::storage::rdb::encode_single_value;
+   use fyro_db::storage::rdb::encode_single_value;
    use fyro_db::storage::value::StoreValue;
 
    assert_no_leak(TOLERANCE, || {

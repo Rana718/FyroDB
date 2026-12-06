@@ -265,7 +265,9 @@ impl Store {
             }
             // Every worker keeps compiled copies and a source snapshot; a new epoch makes
             // them drop those, so an evicted script is gone for all workers alike.
-            self.script_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self
+               .script_epoch
+               .fetch_add(1, std::sync::atomic::Ordering::Release);
          }
          self.eval_scripts.store(loose.len().min(keep), Relaxed);
       }
@@ -591,7 +593,10 @@ mod tests {
       assert_eq!(store.eval_scripts.load(Ordering::Relaxed), 0);
       for n in 0..10_000 {
          let other = format!("return {n}");
-         store.ensure_script_cached(&crate::scripting::compute_sha1_hex(other.as_bytes()), &other);
+         store.ensure_script_cached(
+            &crate::scripting::compute_sha1_hex(other.as_bytes()),
+            &other,
+         );
       }
       assert!(store.script_exists(&sha), "the loaded script was evicted");
    }

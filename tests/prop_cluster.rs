@@ -4,11 +4,11 @@
 use fyro_db::cluster::{
    ApplyError, ClusterConfig, ClusterState, FailureReport, FailureTracker, LogError, MutationKind,
    MutationLog, MutationRecord, NodeInfo, NodeRole, ReplicaApplier, ReplicationCodecError,
-   ReplicationMessage, ReplicationStream, RouteDecision, RoutingTable, Slot, SlotRange,
-   StreamError, Topology, decode_failure_report, decode_mutation, decode_mutation_batch,
+   ReplicationMessage, ReplicationStream, RouteDecision, RoutingScope, RoutingTable, Slot,
+   SlotRange, StreamError, Topology, decode_failure_report, decode_mutation, decode_mutation_batch,
    decode_replication_message, decode_topology, encode_failure_report, encode_mutation,
    encode_mutation_batch, encode_replication_message, encode_topology, hash_slot, route_command,
-   route_command_with_topology, routing_scope, RoutingScope,
+   route_command_with_topology, routing_scope,
 };
 use proptest::prelude::*;
 use std::time::Duration;
@@ -21,7 +21,11 @@ fn ref_crc16(bytes: &[u8]) -> u16 {
    for &b in bytes {
       crc ^= (b as u16) << 8;
       for _ in 0..8 {
-         crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+         crc = if crc & 0x8000 != 0 {
+            (crc << 1) ^ 0x1021
+         } else {
+            crc << 1
+         };
       }
    }
    crc
@@ -57,7 +61,11 @@ fn topologies_equal(a: &Topology, b: &Topology) -> bool {
             && x.replica_of == y.replica_of
             && x.epoch == y.epoch
             && x.slots.len() == y.slots.len()
-            && x.slots.iter().zip(y.slots.iter()).all(|(r1, r2)| r1.start == r2.start && r1.end == r2.end)
+            && x
+               .slots
+               .iter()
+               .zip(y.slots.iter())
+               .all(|(r1, r2)| r1.start == r2.start && r1.end == r2.end)
       })
 }
 
@@ -65,7 +73,13 @@ fn key_strategy() -> impl Strategy<Value = Vec<u8>> {
    proptest::collection::vec(proptest::num::u8::ANY, 0..=64)
 }
 
-fn node(id: &str, role: NodeRole, ranges: Vec<SlotRange>, replica_of: Option<&str>, epoch: u64) -> NodeInfo {
+fn node(
+   id: &str,
+   role: NodeRole,
+   ranges: Vec<SlotRange>,
+   replica_of: Option<&str>,
+   epoch: u64,
+) -> NodeInfo {
    NodeInfo {
       id: id.to_string(),
       address: format!("{id}:8000"),
@@ -108,7 +122,11 @@ fn topology_strategy() -> impl Strategy<Value = Topology> {
                   .collect();
                node(
                   &name,
-                  if is_replica { NodeRole::Replica } else { NodeRole::Primary },
+                  if is_replica {
+                     NodeRole::Replica
+                  } else {
+                     NodeRole::Primary
+                  },
                   ranges,
                   None,
                   node_epoch,
@@ -505,8 +523,19 @@ proptest! {
 #[test]
 fn routing_scope_classification() {
    for command in [
-      "MGET", "MSET", "MSETNX", "DEL", "UNLINK", "EXISTS", "TOUCH", "RENAME", "RENAMENX",
-      "COPY", "SMOVE", "LMOVE", "RPOPLPUSH",
+      "MGET",
+      "MSET",
+      "MSETNX",
+      "DEL",
+      "UNLINK",
+      "EXISTS",
+      "TOUCH",
+      "RENAME",
+      "RENAMENX",
+      "COPY",
+      "SMOVE",
+      "LMOVE",
+      "RPOPLPUSH",
    ] {
       assert_eq!(
          routing_scope(command.as_bytes()),
@@ -521,7 +550,9 @@ fn routing_scope_classification() {
          "{command} must be case-insensitive"
       );
    }
-   for command in ["GET", "SET", "PING", "ECHO", "TTL", "HGET", "LPUSH", "ZADD", "JSON.SET"] {
+   for command in [
+      "GET", "SET", "PING", "ECHO", "TTL", "HGET", "LPUSH", "ZADD", "JSON.SET",
+   ] {
       assert_ne!(
          routing_scope(command.as_bytes()),
          RoutingScope::ManyKeys,
@@ -554,7 +585,10 @@ fn slot_operations_preserve_full_coverage() {
    let state = ClusterState::with_topology(2, Duration::from_secs(30), topology);
    let before_epoch = state.topology().epoch;
 
-   assert!(state.begin_slot_migration(Slot(7000), "b".into()), "begin migration");
+   assert!(
+      state.begin_slot_migration(Slot(7000), "b".into()),
+      "begin migration"
+   );
    let committed = state.commit_slot_migration(Slot(7000)).expect("commit");
    assert_eq!(committed.owner(Slot(7000)).unwrap().id, "b");
    assert!(committed.epoch > before_epoch);
@@ -581,8 +615,20 @@ fn full_three_primary_topology() -> Topology {
    Topology::new(
       1,
       vec![
-         node("a", NodeRole::Primary, vec![SlotRange::new(Slot(0), Slot(5460)).unwrap()], None, 1),
-         node("b", NodeRole::Primary, vec![SlotRange::new(Slot(5461), Slot(10922)).unwrap()], None, 1),
+         node(
+            "a",
+            NodeRole::Primary,
+            vec![SlotRange::new(Slot(0), Slot(5460)).unwrap()],
+            None,
+            1,
+         ),
+         node(
+            "b",
+            NodeRole::Primary,
+            vec![SlotRange::new(Slot(5461), Slot(10922)).unwrap()],
+            None,
+            1,
+         ),
          node(
             "c",
             NodeRole::Primary,
@@ -612,18 +658,94 @@ fn assert_full_coverage(topology: &Topology) {
 #[test]
 fn strict_all_redis_write_commands_are_classified_as_writes() {
    let writes = [
-      "SET", "SETNX", "SETEX", "PSETEX", "GETDEL", "GETSET", "GETEX", "APPEND", "SETRANGE",
-      "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "HSET", "HSETNX", "HMSET", "HDEL",
-      "HINCRBY", "HINCRBYFLOAT", "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LREM", "LINSERT",
-      "LMOVE", "RPOPLPUSH", "BLPOP", "BRPOP", "BLMOVE", "SADD", "SREM", "SPOP", "SMOVE",
-      "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN",
-      "ZPOPMAX", "ZRANGESTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "SETBIT",
-      "BITOP", "BITFIELD", "PFADD", "PFMERGE", "GEOADD", "GEOSEARCHSTORE", "XADD", "XDEL",
-      "XTRIM", "XGROUP", "XACK", "XCLAIM", "XAUTOCLAIM", "XREADGROUP", "DEL", "UNLINK",
-      "EXPIRE", "PEXPIRE", "EXPIREAT", "PERSIST", "RENAME", "RENAMENX", "COPY", "FLUSHDB",
-      "FLUSHALL", "MSET", "MSETNX", "JSON.SET", "JSON.DEL", "JSON.FORGET", "JSON.NUMINCRBY",
-      "JSON.NUMMULTBY", "JSON.STRAPPEND", "JSON.ARRAPPEND", "JSON.ARRINSERT", "JSON.ARRPOP",
-      "JSON.ARRTRIM", "JSON.TOGGLE", "JSON.CLEAR",
+      "SET",
+      "SETNX",
+      "SETEX",
+      "PSETEX",
+      "GETDEL",
+      "GETSET",
+      "GETEX",
+      "APPEND",
+      "SETRANGE",
+      "INCR",
+      "DECR",
+      "INCRBY",
+      "DECRBY",
+      "INCRBYFLOAT",
+      "HSET",
+      "HSETNX",
+      "HMSET",
+      "HDEL",
+      "HINCRBY",
+      "HINCRBYFLOAT",
+      "LPUSH",
+      "RPUSH",
+      "LPOP",
+      "RPOP",
+      "LSET",
+      "LREM",
+      "LINSERT",
+      "LMOVE",
+      "RPOPLPUSH",
+      "BLPOP",
+      "BRPOP",
+      "BLMOVE",
+      "SADD",
+      "SREM",
+      "SPOP",
+      "SMOVE",
+      "SUNIONSTORE",
+      "SINTERSTORE",
+      "SDIFFSTORE",
+      "ZADD",
+      "ZREM",
+      "ZINCRBY",
+      "ZPOPMIN",
+      "ZPOPMAX",
+      "ZRANGESTORE",
+      "ZUNIONSTORE",
+      "ZINTERSTORE",
+      "ZDIFFSTORE",
+      "SETBIT",
+      "BITOP",
+      "BITFIELD",
+      "PFADD",
+      "PFMERGE",
+      "GEOADD",
+      "GEOSEARCHSTORE",
+      "XADD",
+      "XDEL",
+      "XTRIM",
+      "XGROUP",
+      "XACK",
+      "XCLAIM",
+      "XAUTOCLAIM",
+      "XREADGROUP",
+      "DEL",
+      "UNLINK",
+      "EXPIRE",
+      "PEXPIRE",
+      "EXPIREAT",
+      "PERSIST",
+      "RENAME",
+      "RENAMENX",
+      "COPY",
+      "FLUSHDB",
+      "FLUSHALL",
+      "MSET",
+      "MSETNX",
+      "JSON.SET",
+      "JSON.DEL",
+      "JSON.FORGET",
+      "JSON.NUMINCRBY",
+      "JSON.NUMMULTBY",
+      "JSON.STRAPPEND",
+      "JSON.ARRAPPEND",
+      "JSON.ARRINSERT",
+      "JSON.ARRPOP",
+      "JSON.ARRTRIM",
+      "JSON.TOGGLE",
+      "JSON.CLEAR",
    ];
    let misclassified: Vec<&str> = writes
       .iter()

@@ -32,8 +32,8 @@
 
 #![cfg(feature = "loom")]
 
-use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use loom::sync::Arc;
+use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use loom::thread;
 
 const INACTIVE: u64 = 0;
@@ -71,8 +71,12 @@ fn loom_ebr_grace_period_is_safe_and_live() {
       };
 
       let collector = {
-         let (global, local, reading, reclaimed) =
-            (global.clone(), local.clone(), reading.clone(), reclaimed.clone());
+         let (global, local, reading, reclaimed) = (
+            global.clone(),
+            local.clone(),
+            reading.clone(),
+            reclaimed.clone(),
+         );
          thread::spawn(move || {
             // Collect rounds mirror unpin_slow's double collect.
             for _ in 0..2 {
@@ -151,8 +155,7 @@ fn loom_ebr_two_readers_block_epoch_advance() {
                let eb = local_b.load(Ordering::Acquire);
                let caught = (ea == INACTIVE || ea >= g) && (eb == INACTIVE || eb >= g);
                if caught {
-                  let _ =
-                     global.compare_exchange(g, g + 1, Ordering::AcqRel, Ordering::Relaxed);
+                  let _ = global.compare_exchange(g, g + 1, Ordering::AcqRel, Ordering::Relaxed);
                }
                let safe = global.load(Ordering::Acquire);
                if garbage_epoch + 2 <= safe {

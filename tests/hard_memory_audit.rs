@@ -19,8 +19,8 @@ static DHAT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use dhat::HeapStats;
 use fyro_db::storage::store::Store;
 use fyro_db::storage::value::StoreValue;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// FNV-1a — deterministic checksum stamped into every value so a torn or
@@ -40,7 +40,9 @@ fn stamped_value(key: &str, seq: usize, len: usize) -> String {
    let mut payload = Vec::with_capacity(len);
    let mut state = checksum(key.as_bytes()) as u64 ^ (seq as u64).wrapping_mul(0x9e3779b97f4a7c15);
    for _ in 0..len {
-      state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      state = state
+         .wrapping_mul(6364136223846793005)
+         .wrapping_add(1442695040888963407);
       // Alphanumeric only: valid UTF-8, so the round-trip is lossless and
       // the CRC detects torn/cross-wired reads instead of encoding noise.
       payload.push(b'a' + ((state >> 33) % 26) as u8);
@@ -57,11 +59,14 @@ fn stamped_value(key: &str, seq: usize, len: usize) -> String {
 fn validate_stamped(value: &str) -> Result<usize, String> {
    let parts: Vec<&str> = value.splitn(3, ':').collect();
    if parts.len() != 3 {
-      return Err(format!("malformed stamp: {:?}", &value[..value.len().min(48)]));
+      return Err(format!(
+         "malformed stamp: {:?}",
+         &value[..value.len().min(48)]
+      ));
    }
    let payload = parts[2];
-   let expected_crc = u32::from_str_radix(parts[1], 16)
-      .map_err(|_| format!("bad crc field: {:?}", parts[1]))?;
+   let expected_crc =
+      u32::from_str_radix(parts[1], 16).map_err(|_| format!("bad crc field: {:?}", parts[1]))?;
    let actual_crc = checksum(payload.as_bytes());
    if actual_crc != expected_crc {
       return Err(format!(
@@ -79,10 +84,7 @@ fn validate_stamped(value: &str) -> Result<usize, String> {
 fn heap_delta(before: &HeapStats, after: &HeapStats) -> (usize, usize) {
    let after_blocks = after.curr_blocks as i64 - before.curr_blocks as i64;
    let after_bytes = after.curr_bytes as i64 - before.curr_bytes as i64;
-   (
-      after_blocks.max(0) as usize,
-      after_bytes.max(0) as usize,
-   )
+   (after_blocks.max(0) as usize, after_bytes.max(0) as usize)
 }
 
 /// 1. Concurrent GET/SET corruption storm with CRC-stamped values
@@ -137,7 +139,10 @@ fn hard_string_corruption_storm() {
          "hard_string_corruption_storm[key_len={key_len}]: reads={total_reads} corruptions={bad}"
       );
       assert!(total_reads > 1000, "storm must actually exercise reads");
-      assert_eq!(bad, 0, "CRC-stamped values were corrupted under concurrency");
+      assert_eq!(
+         bad, 0,
+         "CRC-stamped values were corrupted under concurrency"
+      );
    }
 }
 
@@ -155,7 +160,11 @@ fn hard_multidatatype_chaos() {
 
    let mut handles = Vec::new();
    for w in 0..6usize {
-      let (store, stop, anomalies) = (Arc::clone(&store), Arc::clone(&stop), Arc::clone(&anomalies));
+      let (store, stop, anomalies) = (
+         Arc::clone(&store),
+         Arc::clone(&stop),
+         Arc::clone(&anomalies),
+      );
       handles.push(std::thread::spawn(move || {
          let mut rng_state = (w as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1;
          let mut i = 0usize;
@@ -267,8 +276,11 @@ fn hard_ttl_expiry_storm() {
       }
       let mut handles = Vec::new();
       for _ in 0..3usize {
-         let (store, stop, violations) =
-            (Arc::clone(&store), Arc::clone(&stop), Arc::clone(&violations));
+         let (store, stop, violations) = (
+            Arc::clone(&store),
+            Arc::clone(&stop),
+            Arc::clone(&violations),
+         );
          handles.push(std::thread::spawn(move || {
             let mut checked = 0usize;
             while !stop.load(Ordering::Relaxed) {
@@ -324,14 +336,20 @@ fn hard_pubsub_churn_leak() {
 
       // Subscriber churn: subscribe/unsubscribe across channels + patterns.
       for w in 0..3usize {
-         let (pubsub, stop, violations) =
-            (Arc::clone(&pubsub), Arc::clone(&stop), Arc::clone(&violations));
+         let (pubsub, stop, violations) = (
+            Arc::clone(&pubsub),
+            Arc::clone(&stop),
+            Arc::clone(&violations),
+         );
          handles.push(std::thread::spawn(move || {
             let poll = Arc::new(mio::Poll::new().unwrap());
             let waker = mio::Waker::new(poll.registry(), mio::Token(w + 1)).unwrap();
             let notifier = fyro_db::pubsub::WorkerNotifier::new(Arc::new(waker), w);
             // Keep the poll alive exactly as long as the notifier (LSan-clean).
-            POOLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&poll));
+            POOLS
+               .lock()
+               .unwrap_or_else(|e| e.into_inner())
+               .push(Arc::clone(&poll));
             let mut i = 0usize;
             while !stop.load(Ordering::Relaxed) {
                let channel = format!("ch-{}", (i % 50));
@@ -417,7 +435,9 @@ fn hard_store_lifecycle_leak() {
       }
       let now = HeapStats::get();
       let (blocks, bytes) = heap_delta(&before, &now);
-      println!("hard_store_lifecycle_leak: cycle {cycle} cumulative leaked blocks={blocks} bytes={bytes}");
+      println!(
+         "hard_store_lifecycle_leak: cycle {cycle} cumulative leaked blocks={blocks} bytes={bytes}"
+      );
       assert!(
          bytes <= 8 * 1024 * 1024,
          "cycle {cycle}: store lifecycle leaked {blocks} blocks / {bytes} bytes"
@@ -477,5 +497,8 @@ fn hard_scan_under_writes() {
    }
    let scans = handle.join().unwrap();
    println!("hard_scan_under_writes: completed {scans} full scans under writes");
-   assert!(scans >= 30, "scan must complete full passes under write load");
+   assert!(
+      scans >= 30,
+      "scan must complete full passes under write load"
+   );
 }

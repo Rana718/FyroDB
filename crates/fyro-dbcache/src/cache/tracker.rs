@@ -283,7 +283,11 @@ mod tests {
          tracker.register("t", k.to_string(), "db:idx:t:0000000000000000".to_string());
       }
       tracker.remove_markers("A");
-      tracker.register("t", "A".to_string(), "db:idx:t:0000000000000000".to_string());
+      tracker.register(
+         "t",
+         "A".to_string(),
+         "db:idx:t:0000000000000000".to_string(),
+      );
       let mut evicted = Vec::new();
       while let Some(key) = tracker.oldest_key() {
          tracker.detach_key("db:", &key);
