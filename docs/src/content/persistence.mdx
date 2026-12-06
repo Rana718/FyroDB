@@ -69,6 +69,14 @@ FYRODB_AOF_FSYNC=everysec       # always | everysec | no
 - **Crash durability**: across all three `FYRODB_AOF_FSYNC` modes (`always`, `everysec`, `no`), acknowledged writes reach the OS before the client reply (`always` also calls `fsync`). In `kill -9` tests (48 runs, 4.80M acknowledged writes, with and without `SAVE`), 0 acknowledged writes were lost. With `everysec`, a power cut can still lose up to about one second of data.
 - **Compaction**: `BGREWRITEAOF` is not supported (unknown command); AOF compaction happens with snapshots.
 
+## Replication Journal (Cluster Mode)
+
+When a cluster primary has configured replicas, mutations are buffered in `1 MiB` chunks and appended to `<FYRODB_RDB_PATH>.repllog` (flushed on worker loop passes and `SAVE`) so restarted primaries can resume replica sync without a full snapshot:
+
+- **Bounded reads & record size cap**: On startup, the journal is read in bounded `64 KiB` chunks rather than buffering the entire file in memory. Each record is capped at `16 MiB` (matching the cluster frame payload limit); declared sizes above `16 MiB` are rejected before allocating, and oversized mutations write a placeholder entry so older replica offsets fall back to a snapshot.
+- **Out-of-order restoration**: Startup validates every record and checks offset order in a first pass. Records in monotonic offset order stream directly into the replication log; out-of-order journals are sorted by offset before restoring.
+- **Torn-tail behavior**: A partial 4-byte length prefix at EOF ends reading cleanly without error, while a torn record payload fails `open_journal` with the original `UnexpectedEof` (`"failed to fill whole buffer"`) without truncating the file (on primary startup, a failed journal open removes and recreates the journal so startup continues).
+
 ## Upgrade Note
 
 Files written by this release (RDB v5 snapshots and AOF index records) cannot be read by older FyroDB binaries, and older replicas cannot accept a snapshot from a newer primary. Keep a backup copy of your old files before upgrading if you may need to roll back.
