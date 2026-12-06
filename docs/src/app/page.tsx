@@ -12,6 +12,7 @@ import {
    FiTerminal,
 } from "react-icons/fi";
 import { EngineComparison } from "@/components/EngineComparison";
+import { Hero } from "@/components/landing/Hero";
 import { latestRelease } from "@/lib/release";
 import "./landing.css";
 
@@ -42,35 +43,6 @@ const features = [
    },
 ];
 
-const dataTypes = ["Strings", "Hashes", "Lists", "Sets", "Sorted sets", "JSON", "Streams", "Vector sets", "Search", "Sketches"];
-
-const heroFacts = [
-   { value: "RESP2", label: "Redis protocol on port 8000" },
-   { value: "PG wire", label: "Cache proxy on port 5432" },
-   { value: "16,384", label: "Hash slots in cluster mode" },
-];
-
-// Taken from the redis-cli session in docs/src/content/cli-usage.mdx and getting-started.mdx.
-const terminalSession: { kind: "shell" | "cli" | "out"; text: string }[] = [
-   { kind: "shell", text: "docker run -d --name fyrodb -p 8000:8000 rana718/fyrodb:latest" },
-   { kind: "shell", text: "redis-cli -p 8000" },
-   { kind: "cli", text: "PING" },
-   { kind: "out", text: "PONG" },
-   { kind: "cli", text: 'HSET user:1 email "rana@example.com" role "admin"' },
-   { kind: "out", text: "(integer) 2" },
-   { kind: "cli", text: "HGETALL user:1" },
-   { kind: "out", text: '1) "email"' },
-   { kind: "out", text: '2) "rana@example.com"' },
-   { kind: "out", text: '3) "role"' },
-   { kind: "out", text: '4) "admin"' },
-   { kind: "cli", text: 'SET session:abc "token123" EX 3600' },
-   { kind: "out", text: "OK" },
-   { kind: "cli", text: "TTL session:abc" },
-   { kind: "out", text: "(integer) 3600" },
-   { kind: "cli", text: "INCR page:views" },
-   { kind: "out", text: "(integer) 1" },
-];
-
 const guides = [
    { href: "/docs/getting-started", title: "Getting started", text: "Install FyroDB and connect your first client.", icon: FiTerminal },
    { href: "/docs/docker", title: "Docker deployment", text: "Run a container and keep your data across restarts.", icon: FiBox },
@@ -81,111 +53,7 @@ const guides = [
 export default function HomePage() {
    return (
       <main className="landing">
-         <section className="hero" aria-labelledby="hero-title">
-            <div className="hero-inner landing-wrap">
-               <div className="hero-top">
-                  <div className="hero-copy">
-                     <Link className="hero-badge" href={latestRelease.href}>
-                        <span className="hero-badge-version">v{latestRelease.version}</span>
-                        <span>What&apos;s new in this release</span>
-                        <FiArrowRight aria-hidden="true" />
-                     </Link>
-                     <h1 id="hero-title">
-                        <span>Speak Redis.</span> <span>Cache Postgres.</span> <span className="hero-accent">Run one binary.</span>
-                     </h1>
-                     <p className="hero-sub">
-                        An in-memory database written in Rust. Point redis-cli or any standard Redis client at it, and let the same
-                        process cache your PostgreSQL SELECT results.
-                     </p>
-                     <div className="hero-actions">
-                        <Link className="hero-button hero-button-main" href="/docs/getting-started">Get started <FiArrowRight aria-hidden="true" /></Link>
-                        <Link className="hero-button" href="/docs/commands-strings"><FiCode aria-hidden="true" /> Browse commands</Link>
-                        <a className="hero-button hero-button-quiet" href="https://github.com/Rana718/FyroDB"><FiGithub aria-hidden="true" /> GitHub</a>
-                     </div>
-                     <ul className="hero-facts" aria-label="At a glance">
-                        {heroFacts.map(({ label, value }) => (
-                           <li key={label}><strong>{value}</strong><span>{label}</span></li>
-                        ))}
-                     </ul>
-                  </div>
-
-                  <figure className="hero-term">
-                     <div className="hero-term-bar" aria-hidden="true">
-                        <span className="hero-term-dots"><i /><i /><i /></span>
-                        <span className="hero-term-title">redis-cli -p 8000</span>
-                     </div>
-                     <pre>
-                        <code>
-                           {terminalSession.map((line, index) => (
-                              // biome-ignore lint/suspicious/noArrayIndexKey: static list, never reordered
-                              <span key={index} className={`hero-term-line is-${line.kind}`}>
-                                 {line.kind === "shell" && <span className="hero-term-prompt">$ </span>}
-                                 {line.kind === "cli" && <span className="hero-term-prompt">127.0.0.1:8000&gt; </span>}
-                                 {line.text}
-                                 {"\n"}
-                              </span>
-                           ))}
-                           <span className="hero-term-line is-cli"><span className="hero-term-prompt">127.0.0.1:8000&gt; </span><span className="hero-term-cursor" aria-hidden="true" /></span>
-                        </code>
-                     </pre>
-                     <figcaption>Commands and replies from the <Link href="/docs/cli-usage">redis-cli guide</Link>.</figcaption>
-                  </figure>
-               </div>
-
-               <figure className="hero-map" aria-labelledby="hero-map-caption">
-                  <div className="hero-map-head">
-                     <h2 id="hero-map-caption">Two engines, one process</h2>
-                     <p>Both engines run in one process on separate threads. The proxy is optional.</p>
-                  </div>
-                  <div className="hero-map-grid">
-                     <div className="hero-map-process" aria-hidden="true"><span>fyro_db</span> one process</div>
-
-                     <div className="hero-lane">
-                        <div className="hero-node">
-                           <FiTerminal aria-hidden="true" />
-                           <strong>Redis clients</strong>
-                           <span>redis-cli and standard SDKs</span>
-                           <code>RESP2 · port 8000</code>
-                        </div>
-                        <i className="hero-link" aria-hidden="true" />
-                        <div className="hero-node hero-engine">
-                           <strong>KV engine</strong>
-                           <ul className="hero-types" aria-label="Data types">
-                              {dataTypes.map((type) => <li key={type}>{type}</li>)}
-                           </ul>
-                           <span>Cluster mode with 16,384 hash slots</span>
-                        </div>
-                        <i className="hero-link" aria-hidden="true" />
-                        <div className="hero-node">
-                           <FiHardDrive aria-hidden="true" />
-                           <strong>Disk</strong>
-                           <span>RDB v5 snapshots and an append-only file</span>
-                        </div>
-                     </div>
-
-                     <div className="hero-lane hero-lane-proxy">
-                        <div className="hero-node">
-                           <FiCode aria-hidden="true" />
-                           <strong>PostgreSQL drivers</strong>
-                           <span>Your existing drivers and ORMs</span>
-                           <code>PG wire · port 5432</code>
-                        </div>
-                        <i className="hero-link" aria-hidden="true" />
-                        <div className="hero-node hero-engine">
-                           <strong>DB cache proxy</strong>
-                           <span>Serves cached SELECT results from memory. Writes and DDL drop the results for the tables they touch.</span>
-                        </div>
-                        <i className="hero-link" aria-hidden="true" />
-                        <div className="hero-node">
-                           <FiDatabase aria-hidden="true" />
-                           <strong>PostgreSQL</strong>
-                           <span>Cache misses go upstream, then the result is cached.</span>
-                        </div>
-                     </div>
-                  </div>
-               </figure>
-            </div>
-         </section>
+         <Hero />
 
          <div className="landing-wrap">
             <section className="landing-section" aria-labelledby="features-title">
