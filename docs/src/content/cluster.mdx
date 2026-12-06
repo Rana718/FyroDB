@@ -162,15 +162,15 @@ done
 | Variable                        | Default              | Description                                            |
 | ------------------------------- | -------------------- | ------------------------------------------------------ |
 | `FYRODB_CLUSTER_ENABLED`        | `false`              | `true`/`1`/`yes` turns on cluster mode                 |
-| `FYRODB_NODE_ID`                | auto                 | Stable node identity; must match `nodes.conf`          |
+| `FYRODB_NODE_ID`                | auto                 | Stable node identity; saved in `<nodes.conf>.id` and must match `nodes.conf` |
 | `FYRODB_CLUSTER_PORT`           | `18000`              | Cluster bus port (clients never use it)                |
 | `FYRODB_ADVERTISE_ADDR`         | `FYRODB_BIND`        | Address used when there is no `nodes.conf`             |
 | `FYRODB_CLUSTER_CONFIG_FILE`    | `fyrodb-nodes.conf`  | Topology file, Redis `nodes.conf` format               |
 | `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Ping interval on the bus                               |
 | `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | Continuous peer outage before a failure vote, including at startup. Must exceed the heartbeat interval. |
 | `FYRODB_CLUSTER_MEET_TIMEOUT_MS`| `30000`              | Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff) |
-| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window; excess returns an error; reload conservatively exhausts one window |
-| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; 4096 retained FORGET exclusions maximum, never evicted (oversized legacy files refuse startup) |
+| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window (cap `100000`); excess returns an error; reload without window history exhausts one window |
+| `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; `4096` retained FORGET exclusions maximum, never evicted (oversized files refuse startup) |
 | `FYRODB_CLUSTER_FAILURE_QUORUM` | `2`                  | Reports needed to confirm a failure                    |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |
@@ -209,9 +209,20 @@ node-2 127.0.0.1:8001@node-2:18000 master - 1 0 0 connected 5462-10922
 Point the client-facing address at a Compose service name instead if your client
 runs *inside* the network. Bus addresses may be hostnames — they are resolved on
 every connect attempt, so a node that restarts with a new IP recovers on its own.
+DNS lookups on the cluster bus share a fixed process-wide pool capped at **4
+concurrent lookups** (`3 s` per-attempt connect/resolve deadline, `250 ms`
+shutdown grace); if all 4 slots are busy, new lookups fail immediately and retry
+with backoff instead of queueing behind hung resolvers or spawning unbounded
+threads.
 
 `id` is opaque and does not have to look like an address. Node identity is
 compared by id, never by address.
+
+### Identity & Durable Persistence
+
+- **Persistent node ID**: When `FYRODB_NODE_ID` is unset on first start, FyroDB generates an ID (or recovers it from an existing `myself` row in `nodes.conf`) and writes it atomically to `<FYRODB_CLUSTER_CONFIG_FILE>.id` (default `fyrodb-nodes.conf.id`, max `4096` bytes). Later restarts reuse that saved ID automatically; if `FYRODB_NODE_ID` conflicts with the saved `.id` file or the `myself` row in `nodes.conf` (or if the `.id` file is empty or oversized), startup fails rather than silently starting with a new identity.
+- **Atomic `nodes.conf` writes**: Saves are serialized under a persist lock, validated as reloadable before writing, written to a temporary file and `fsync`ed, atomically renamed onto `nodes.conf`, and followed by an `fsync` of the parent directory.
+- **Completeness & size bounds**: Current `nodes.conf` files include a `# fyrodb-file-format 1` header and a trailing `# fyrodb-file-meta <count> <checksum>` completeness line, with caps of `64 MiB` per file and `1 MiB` per line. Truncated or checksum-mismatched files fail startup; legacy files without markers still load and are upgraded on the next save.
 
 ## Verifying a Cluster
 
@@ -302,6 +313,13 @@ This moves *ownership*. Key data moves separately.
 
 `nodes.conf` is rewritten whenever the topology changes, so a restarted node
 comes back with the slot map it last agreed on.
+
+### Joining Nodes (`CLUSTER MEET`) and Tombstones
+
+- **Seed-based join**: `CLUSTER MEET <ip> <port> [cluster-port]` (default cluster port `port + 10000`) adds a provisional `handshake` peer, persists `nodes.conf`, and connects immediately. During the handshake, FyroDB learns and adopts the peer's real node ID in place of the provisional address, merges the seed's cluster topology and slot ownership, and gossips the merged topology back out.
+- **Pending `MEET` deadline**: Pending `MEET` handshakes carry a prune-pin deadline (`FYRODB_CLUSTER_MEET_TIMEOUT_MS`, default `30000` ms). Once the deadline expires, the pin is cleared and persisted so `CLUSTER FORGET` or topology updates are not pinned indefinitely, while reachable seeds continue retrying with exponential backoff (`100 ms` to `5 s`).
+- **Wildcard listener self-check**: When a node's cluster listener binds a wildcard address (`0.0.0.0` or `::`), `CLUSTER MEET` resolves local host interfaces and treats `127.0.0.0/8` loopback aliases, `::1`, and host interface IPs on the node's own cluster port as self (returning `OK` without adding a peer), while still allowing non-local remote addresses on that port.
+- **Forgotten-node tombstones & rate limits**: `CLUSTER FORGET <node-id>` records a tombstone so gossip cannot resurrect the removed node (an explicit `CLUSTER MEET` clears the tombstone). Up to `4096` tombstones are retained and never evicted automatically (`nodes.conf` files above `4096` tombstones refuse startup). `MEET`/`FORGET` tombstone changes are bounded to `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` (default `1024`, max `100000`) per `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` (default `60000` ms) sliding window, persisted across restarts; excess requests return an error.
 
 ## Client Examples
 
