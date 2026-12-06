@@ -66,7 +66,6 @@ impl SendRing {
       }
    }
 
-   /// Submits everything queued this loop turn.
    pub fn submit(&mut self) -> io::Result<()> {
       if self.unsubmitted > 0 {
          self.ring.submit()?;
