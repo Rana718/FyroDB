@@ -1,56 +1,149 @@
 import Image from "next/image";
 import Link from "next/link";
-import { FiArrowRight, FiArrowUpRight, FiBox, FiCode, FiGithub, FiLayers, FiTerminal } from "react-icons/fi";
+import {
+   FiArrowRight,
+   FiArrowUpRight,
+   FiBox,
+   FiCode,
+   FiDatabase,
+   FiGithub,
+   FiHardDrive,
+   FiLayers,
+   FiServer,
+   FiTerminal,
+} from "react-icons/fi";
 import { EngineComparison } from "@/components/EngineComparison";
+import { latestRelease } from "@/lib/release";
 import "./landing.css";
+
+const features = [
+   {
+      href: "/docs/cli-usage",
+      title: "Redis protocol and cluster",
+      text: "Standard Redis clients and redis-cli work with the documented commands. Redis Cluster mode uses 16,384 hash slots with MOVED and ASK redirects.",
+      icon: FiServer,
+   },
+   {
+      href: "/docs/commands-strings",
+      title: "Many data types",
+      text: "Strings, hashes with field TTLs, lists, sets, sorted sets, JSON, streams, vector sets, full-text search and probabilistic sketches.",
+      icon: FiLayers,
+   },
+   {
+      href: "/docs/persistence",
+      title: "Snapshots and AOF",
+      text: "Checksummed RDB v5 snapshots and an append-only file, with a recovery mode for damaged files.",
+      icon: FiHardDrive,
+   },
+   {
+      href: "/docs/db-cache-proxy",
+      title: "PostgreSQL cache proxy",
+      text: "The same binary can cache SELECT results in front of PostgreSQL and drop them when the underlying tables change.",
+      icon: FiDatabase,
+   },
+];
 
 const guides = [
    { href: "/docs/getting-started", title: "Getting started", text: "Install FyroDB and connect your first client.", icon: FiTerminal },
-   { href: "/docs/docker", title: "Docker deployment", text: "Run a container and persist your data.", icon: FiBox },
-   { href: "/docs/commands-strings", title: "Command reference", text: "Look up commands and their arguments.", icon: FiCode },
-   { href: "/docs/architecture", title: "Architecture", text: "Explore storage, concurrency, and isolation.", icon: FiLayers },
+   { href: "/docs/docker", title: "Docker deployment", text: "Run a container and keep your data across restarts.", icon: FiBox },
+   { href: "/docs/commands-strings", title: "Command reference", text: "Look up each command and its arguments.", icon: FiCode },
+   { href: "/docs/architecture", title: "Architecture", text: "How storage, concurrency and isolation work.", icon: FiLayers },
 ];
 
 export default function HomePage() {
    return (
       <main className="landing">
          <div className="landing-mast">
-            <section className="landing-hero landing-wrap">
+            <section className="landing-hero landing-wrap" aria-labelledby="hero-title">
                <div className="landing-lead">
-                  <Link className="landing-version" href="/docs/changelog-0-7-0"><i aria-hidden="true" />FyroDB v0.7.0 <FiArrowUpRight /></Link>
-                  <h1>In-memory database<br /><span>built in Rust.</span></h1>
-                  <p>Use your Redis client to store key-value data, run transactions, and search vectors with FyroDB.</p>
+                  <Link className="landing-version" href={latestRelease.href}>
+                     <i aria-hidden="true" />FyroDB v{latestRelease.version}<span className="landing-version-note">What&apos;s new</span><FiArrowUpRight aria-hidden="true" />
+                  </Link>
+                  <h1 id="hero-title">In-memory database <span>built in Rust.</span></h1>
+                  <p>
+                     FyroDB speaks the Redis protocol, so the Redis client you already use can store keys, run transactions and search
+                     vectors. One binary runs the key-value engine and an optional PostgreSQL query cache.
+                  </p>
                   <div className="landing-actions">
-                     <Link className="landing-primary" href="/docs/getting-started">Get started <FiArrowRight /></Link>
-                     <Link className="landing-secondary" href="#benchmarks">Go benchmarks</Link>
+                     <Link className="landing-primary" href="/docs/getting-started">Get started <FiArrowRight aria-hidden="true" /></Link>
+                     <Link className="landing-secondary" href="#benchmarks">See benchmarks</Link>
+                     <a className="landing-text-link" href="https://github.com/Rana718/FyroDB"><FiGithub aria-hidden="true" /> Source on GitHub</a>
                   </div>
                </div>
                <Image className="landing-illustration" src="/engine-layers.svg" width={560} height={410} alt="" priority />
             </section>
          </div>
+
          <div className="landing-wrap">
-            <EngineComparison />
-            <section className="landing-native" aria-labelledby="native-title">
-               <h2 id="native-title">FyroDB with 12 workers</h2>
-               <dl>
-                  <div><dt>Pipelined GET / sec</dt><dd>49.75<span>M</span></dd></div>
-                  <div><dt>Pipelined SET / sec</dt><dd>44.27<span>M</span></dd></div>
-                  <div><dt>Peak server RSS</dt><dd>1,096<span> MiB</span></dd></div>
-               </dl>
+            <section className="landing-section" aria-labelledby="features-title">
+               <header className="landing-section-head">
+                  <h2 id="features-title">What you get</h2>
+                  <p>A Redis-compatible server with persistence, clustering and a database cache in one process.</p>
+               </header>
+               <ul className="landing-features">
+                  {features.map(({ href, title, text, icon: Icon }) => (
+                     <li key={href}>
+                        <Link href={href}>
+                           <Icon aria-hidden="true" />
+                           <h3>{title}</h3>
+                           <p>{text}</p>
+                        </Link>
+                     </li>
+                  ))}
+               </ul>
             </section>
-            <div className="landing-resources">
-               <section className="landing-start" aria-labelledby="start-title">
-                  <h2 id="start-title">Run locally</h2>
+
+            <section id="benchmarks" className="landing-section" aria-labelledby="benchmarks-title">
+               <header className="landing-section-head">
+                  <h2 id="benchmarks-title">Benchmarks</h2>
+                  <p>Three-run medians from the Go TCP suite. Throughput depends on payloads, clients and CPU budget, so compare like-for-like runs.</p>
+                  <Link className="landing-text-link" href="/docs/benchmarks">Full results and method <FiArrowUpRight aria-hidden="true" /></Link>
+               </header>
+               <div className="landing-bench">
+                  <article className="landing-card landing-native" aria-labelledby="native-title">
+                     <h3 id="native-title">12 workers over loopback TCP</h3>
+                     <dl>
+                        <div><dt>Pipelined GET</dt><dd>49.75<span>M/s</span></dd></div>
+                        <div><dt>Pipelined SET</dt><dd>44.27<span>M/s</span></dd></div>
+                        <div><dt>Peak server RSS</dt><dd>1,096<span> MiB</span></dd></div>
+                     </dl>
+                     <p className="landing-card-note">Revision 021baed on an Intel Core i5-11400H. Server and Go client shared all twelve hardware threads.</p>
+                  </article>
+                  <EngineComparison />
+               </div>
+            </section>
+
+            <section className="landing-section landing-resources" aria-label="Get started">
+               <div className="landing-start">
+                  <h2 id="start-title">Run it locally</h2>
+                  <p>Start a container, then talk to it with redis-cli.</p>
                   <div className="landing-terminal">
                      <div><FiTerminal aria-hidden="true" /> Terminal</div>
                      <pre tabIndex={0} aria-label="Docker quick start commands"><code><span>$</span> docker run -d -p 127.0.0.1:8000:8000 rana718/fyrodb:latest{"\n"}<span>$</span> redis-cli -p 8000 SET hello world{"\n"}<b>OK</b>{"\n"}<span>$</span> redis-cli -p 8000 GET hello{"\n"}<b>"world"</b></code></pre>
                   </div>
-               </section>
-               <section className="landing-guides" aria-label="Documentation guides">
-                  {guides.map(({ href, title, text, icon: Icon }) => <Link key={href} href={href}><Icon aria-hidden="true" /><div><h3>{title}</h3><p>{text}</p></div><FiArrowUpRight aria-hidden="true" /></Link>)}
-               </section>
-            </div>
-            <footer className="landing-footer"><span>FyroDB</span><a className="landing-text-link" href="https://github.com/Rana718/FyroDB"><FiGithub /> GitHub</a></footer>
+               </div>
+               <nav className="landing-guides" aria-labelledby="guides-title">
+                  <h2 id="guides-title">Read the guides</h2>
+                  <ul>
+                     {guides.map(({ href, title, text, icon: Icon }) => (
+                        <li key={href}>
+                           <Link href={href}><Icon aria-hidden="true" /><div><h3>{title}</h3><p>{text}</p></div><FiArrowUpRight aria-hidden="true" /></Link>
+                        </li>
+                     ))}
+                  </ul>
+                  <Link className="landing-text-link" href="/docs/introduction">All documentation <FiArrowRight aria-hidden="true" /></Link>
+               </nav>
+            </section>
+
+            <footer className="landing-footer">
+               <span>FyroDB</span>
+               <nav aria-label="Footer">
+                  <Link href="/docs/introduction">Docs</Link>
+                  <Link href={latestRelease.href}>Changelog</Link>
+                  <a href="https://hub.docker.com/r/rana718/fyrodb">Docker Hub</a>
+                  <a href="https://github.com/Rana718/FyroDB"><FiGithub aria-hidden="true" /> GitHub</a>
+               </nav>
+            </footer>
          </div>
       </main>
    );
