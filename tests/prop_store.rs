@@ -419,13 +419,13 @@ proptest! {
       // bitpos: first set bit from 0.
       let expected_first = model.iter().position(|&b| b == 1);
       prop_assert_eq!(
-         s.bitpos("bits", 1, 0, -1, true, false).unwrap(),
+         s.bitpos("bits", true, 0, -1, true, false).unwrap(),
          expected_first.map(|i| i as i64).unwrap_or(-1),
          "bitpos 1"
       );
       let expected_zero = model.iter().position(|&b| b == 0);
       prop_assert_eq!(
-         s.bitpos("bits", 0, 0, -1, true, false).unwrap(),
+         s.bitpos("bits", false, 0, -1, true, false).unwrap(),
          expected_zero.map(|i| i as i64).unwrap_or(-1),
          "bitpos 0"
       );
