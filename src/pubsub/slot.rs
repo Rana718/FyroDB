@@ -67,10 +67,8 @@ pub(crate) struct Subscriber {
 }
 
 type Members = SmallVec<[Subscriber; 1]>;
-/// Channel names are client-chosen. A hasher seeded with a constant from the
-/// source lets anyone compute colliding names offline and degrade lookups to
-/// linear probing (hash flooding); `RandomState` seeds from the process's
-/// random seed instead.
+/// `RandomState` prevents offline hash-flooding collisions on client-chosen
+/// channel names.
 type SubMap = HashMap<Arc<str>, Members, RandomState>;
 const SUB_SHARDS: usize = 64;
 
