@@ -8,14 +8,8 @@ pub fn mix64(mut value: u64) -> u64 {
    value ^ (value >> 31)
 }
 
-/// Wall-clock milliseconds for cache expiry.
-///
-/// This used to be a per-thread value refreshed every 1,024 calls, which is
-/// a call budget rather than a time bound: on a quiet proxy connection (one
-/// thread per client) "now" could lag by minutes, so expired results kept
-/// being served past their TTL and new entries were stamped with deadlines
-/// already in the past. The coarse realtime clock is a vDSO read costing a
-/// few nanoseconds with 1-4 ms resolution, which is plenty for TTLs.
+/// Wall-clock ms via `CLOCK_REALTIME_COARSE` vDSO (~1-4 ms resolution); avoids
+/// per-thread call-count clocks lagging on idle connections.
 #[inline(always)]
 pub fn now_ms() -> u64 {
    #[cfg(target_os = "linux")]

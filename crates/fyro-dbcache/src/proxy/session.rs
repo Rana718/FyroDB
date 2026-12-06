@@ -49,9 +49,7 @@ impl Write for ClientSink<'_> {
    }
 }
 
-/// The client socket, preceded by any bytes an event loop already read from
-/// it before handing the connection to a blocking session (the mio worker
-/// reads the startup message itself, then offloads upstream sessions).
+/// Client socket plus already-read prefix bytes handed off from mio worker.
 pub(super) struct ClientStream {
    prefix: Vec<u8>,
    consumed: usize,
@@ -1568,9 +1566,7 @@ impl Session {
       )
    }
 
-   /// Context of a session in its startup state: a pooled connection
-   /// remembers it (DISCARD ALL restores that state exactly), saving the probe
-   /// round trip on every reuse; a new connection probes and remembers.
+   /// Probes startup context once; pooled connections restore it via `DISCARD ALL`.
    fn probe_startup_context(&mut self) -> bool {
       if let Some(hash) = self.upstream.as_ref().and_then(|u| u.baseline_context()) {
          self.context_hash = hash;

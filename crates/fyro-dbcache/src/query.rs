@@ -718,11 +718,8 @@ pub fn compute_fingerprint_with_params_slice(
    params_fingerprint(base_fingerprint, params.iter().copied(), param_formats)
 }
 
-/// Keyed fingerprint of a statement's base fingerprint and bound values. The
-/// encoding is injective (counts and lengths are explicit, NULL is −1). It is
-/// built in one buffer and hashed with a single write: the keyed SipHash
-/// costs ~11 ns for a short buffer, against ~25 ns for the same bytes fed
-/// through a dozen small writes. Parameters past the stack buffer allocate.
+/// Injective single-buffer SipHash of base fingerprint and bound params
+/// (~11 ns vs ~25 ns incremental); allocates past stack buffer.
 fn params_fingerprint<'a, I>(base_fingerprint: u64, params: I, param_formats: &[i16]) -> u64
 where
    I: ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
@@ -940,10 +937,8 @@ impl ParsedQueryCache {
    }
 }
 
-/// Index of `sql` in the parse cache. A hit also requires the stored text to
-/// equal `sql`, so a collision costs a re-parse and never serves another
-/// text's parse; the seed is per process so collisions cannot be computed
-/// offline either.
+/// Process-seeded SQL hash; hits verify exact text equality so collisions
+/// only force a re-parse.
 fn hash_sql(sql: &str) -> u64 {
    let mut hasher = std::hash::BuildHasher::build_hasher(&FixedState::with_seed(
       crate::keyed::table_seed() ^ 0x5bd1_e995,
@@ -956,9 +951,7 @@ fn hash_sql(sql: &str) -> u64 {
 mod parse_cache_identity_tests {
    use super::*;
 
-   /// A cached parse is served only for the exact text it was parsed from:
-   /// an entry under the same index for another text (a forged or accidental
-   /// hash collision) is never returned.
+   /// Verifies hash collisions never return another SQL statement's parsed entry.
    #[test]
    fn an_index_collision_with_another_text_is_not_served() {
       let cache = ParsedQueryCache::new(1, 16);

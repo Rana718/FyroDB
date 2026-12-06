@@ -459,16 +459,8 @@ impl DbCacheManager {
       true
    }
 
-   /// Serves a result persisted in storage that has no in-memory encoding
-   /// yet (typically right after a restart) and promotes it to the encoded
-   /// cache.
-   ///
-   /// The promotion is checked like a fill: table versions are captured
-   /// before the storage read and re-checked under the tracker lock, and the
-   /// key must still be registered. Without that, an invalidation landing
-   /// between the read and the insert brought the stale result back,
-   /// untracked, so later writes could not remove it either. The encoded copy
-   /// also keeps the stored deadline instead of a fresh full TTL.
+   /// Promotes a persisted result to encoded cache, re-checking table versions
+   /// and tracker under lock so concurrent invalidation cannot resurrect stale data.
    pub fn load_stored(
       &self,
       prefix: &str,
@@ -517,9 +509,8 @@ impl DbCacheManager {
       None
    }
 
-   /// Changes whenever any cached entry is added, replaced or removed. A
-   /// connection-local copy of an entry is only valid while this is equal to
-   /// the value read before the copy was looked up.
+   /// Bumped on every cache change; connection-local copies are valid only while
+   /// `generation` matches what they were looked up under.
    #[inline]
    pub fn generation(&self) -> u64 {
       self.generation.load(Ordering::Acquire)

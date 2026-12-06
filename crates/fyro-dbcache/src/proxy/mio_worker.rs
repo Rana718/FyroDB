@@ -163,9 +163,8 @@ struct PortalEntry {
    cached_generation: u64,
 }
 
-/// Connection-local shortcut to a cached result. Only valid while the
-/// manager's generation still equals `generation`: before, these copies only
-/// checked the TTL, so they kept serving a result after a write invalidated it.
+/// Connection-local cached shortcut; valid only while manager's `generation`
+/// matches to prevent serving invalidated results before TTL expiry.
 #[derive(Clone)]
 struct HotQuerySlot {
    fp: u64,
@@ -1159,15 +1158,8 @@ fn handle_startup_event(conn: &mut ProxyConn, shared: &WorkerShared) -> Next {
    }
 }
 
-/// Moves a connection out of the event loop into a blocking session thread.
-///
-/// The previous version `dup`ed the fd and left the original registered:
-/// O_NONBLOCK is shared by both descriptors, so switching the copy to
-/// blocking also made the event loop's reads block, and both sides then
-/// raced for the client's bytes. It also dropped the startup message it had
-/// already consumed, and gave up silently when its fixed pool was full. Now
-/// the socket is deregistered and owned by the session alone, and every byte
-/// already read is replayed into it.
+/// Deregisters socket and moves ownership to a blocking session thread (never
+/// `dup`, which shares `O_NONBLOCK`), replaying already-read prefix bytes.
 #[cfg(unix)]
 fn offload_conn(
    conns: &mut [Option<ProxyConn>],

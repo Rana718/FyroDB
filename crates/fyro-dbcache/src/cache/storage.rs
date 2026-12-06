@@ -15,9 +15,8 @@ pub trait DbCacheStorage: Send + Sync {
       self.get(key).is_some()
    }
 
-   /// The value plus its absolute expiry in Unix milliseconds (0 = none), so
-   /// an in-memory copy can expire with the stored entry instead of getting
-   /// a fresh full TTL. The default reports no expiry.
+   /// Value plus absolute Unix-ms expiry (`0` = none) so promoted copies preserve
+   /// stored deadlines instead of getting a fresh TTL.
    fn get_with_expiry(&self, key: &str) -> Option<(String, u64)> {
       self.get(key).map(|value| (value, 0))
    }

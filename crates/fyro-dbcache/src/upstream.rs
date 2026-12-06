@@ -123,9 +123,8 @@ pub struct UpstreamConnection {
    required_password: bool,
    /// A `DISCARD ALL` was sent at check-in and its reply not yet read.
    reset_pending: bool,
-   /// Session-context hash probed while the session was in its startup
-   /// state. `DISCARD ALL` returns it to exactly that state, so a pooled
-   /// reuse can skip the probe round trip.
+   /// Startup session-context hash; `DISCARD ALL` restores it, letting pooled
+   /// reuse skip the probe round trip.
    baseline_context: Option<u64>,
 }
 
@@ -333,10 +332,8 @@ impl UpstreamConnection {
       self.finish_reset()
    }
 
-   /// Sends `DISCARD ALL` without waiting for the reply, so the connection
-   /// can go back to the pool at once; `finish_reset` (run on the next
-   /// checkout, when the reply has normally arrived) checks the result.
-   /// Waiting here held the connection out of the pool for a round trip.
+   /// Sends `DISCARD ALL` asynchronously at check-in; `finish_reset` checks the
+   /// reply on next checkout to avoid blocking check-in for a round trip.
    pub fn begin_reset(&mut self) -> io::Result<()> {
       self.writer.write_all(DISCARD_ALL)?;
       self.reset_pending = true;
