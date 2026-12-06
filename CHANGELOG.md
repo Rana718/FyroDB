@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
 ### Added
 - **Hash Field Expiration**: Added per-field TTL commands `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX`, and `HGETDEL`.
 - **Vector Sets & Search**: Added native Vector Set commands (`VADD`, `VREM`, `VSIM`, `VQUERY`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VSETATTR`, `VISMEMBER`, `VRANDMEMBER`, `VINFO`) and extended `FT.*` search with `FT.AGGREGATE`, `FT.ALIASADD`, `FT.ALTER`, `FT.HYBRID`, `FT.CURSOR READ`, and `|` OR queries.
