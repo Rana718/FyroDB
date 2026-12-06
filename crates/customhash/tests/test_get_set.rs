@@ -45,15 +45,10 @@ pub fn heap_allocated_bytes() -> usize {
 /// Memory statistics read directly from tracking allocator and Linux `/proc/self/status` / `/proc/self/statm`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemoryInfo {
-   /// Exact heap allocated bytes tracked by allocator
    pub heap_bytes: usize,
-   /// Resident Set Size (physical memory in bytes)
    pub rss_bytes: usize,
-   /// Anonymous Resident Memory (actual heap & stack in bytes, excluding file pages)
    pub rss_anon_bytes: usize,
-   /// Virtual Memory Size in bytes
    pub vm_size_bytes: usize,
-   /// Peak Virtual Memory in bytes
    pub vm_peak_bytes: usize,
 }
 
@@ -440,7 +435,7 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
          let is_new = map.set(&k, v, || k.clone());
          let elapsed_ns = t0.elapsed().as_nanos() as u64;
          update_latencies.push(elapsed_ns);
-         assert!(!is_new); // Existing key, returns false for is_new
+         assert!(!is_new);
       } else {
          let is_new = map.set(&k, v, || k.clone());
          assert!(!is_new);
@@ -694,11 +689,9 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
                let key_id = start_idx + (i % count);
                let k = format!("ckey:{key_id:08}");
                if i % 10 == 0 {
-                  // 10% SET / Overwrite
                   let v = format!("newval:{i:08}");
                   map.set(&k, v, || k.clone());
                } else {
-                  // 90% GET
                   let _ = map.get(&k);
                }
             }

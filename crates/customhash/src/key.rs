@@ -1,6 +1,5 @@
-/// Inline key bytes. 23 bytes plus the tag make the key 24 bytes, which fills
-/// the 8 bytes `Entry`'s 64-byte alignment used to leave as padding, so keys of
-/// 16-23 bytes no longer need a separate heap allocation.
+/// 23 inline bytes + tag = 24 bytes, filling `Entry`'s 8-byte alignment
+/// padding so 16-23B keys avoid heap allocation.
 pub(crate) const INLINE_CAP: usize = 23;
 /// Width of a full-width inline key (its last byte doubles as the tag).
 const FULL_WIDTH: usize = INLINE_CAP + 1;
