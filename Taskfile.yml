@@ -151,6 +151,18 @@ tasks:
          - curl -fL -o temp/datasets/sift.tar.gz ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
          - tar -xzf temp/datasets/sift.tar.gz -C temp/datasets
 
+   bench-ann-cohere:
+      desc: "ANN benchmark on Cohere 768-d text embeddings, 100k (run task cohere-download first)"
+      cmds:
+         - cd bench && go run . -m ann -ann-dir ../temp/datasets/cohere100k -ann-n 0 -ann-metric COSINE {{.CLI_ARGS}}
+
+   cohere-download:
+      desc: Download VectorDBBench Cohere 100k (~310 MB parquet) and convert to .fvecs/.ivecs
+      cmds:
+         - mkdir -p temp/datasets/cohere100k_raw temp/datasets/cohere100k
+         - for f in train test neighbors; do curl -fL -o temp/datasets/cohere100k_raw/$f.parquet https://assets.zilliz.com/benchmark/cohere_small_100k/$f.parquet; done
+         - uv run scripts/parquet2texmex.py temp/datasets/cohere100k_raw temp/datasets/cohere100k cohere 768 100000
+
    bench-json:
       desc: "Full suite writing results to temp/bench/<name>.json (task bench-json NAME=candidate)"
       vars:
