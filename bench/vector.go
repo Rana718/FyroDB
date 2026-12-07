@@ -74,13 +74,14 @@ func vecRecall(conn *net.TCPConn, r *bufio.Reader, cmd []byte, want []int) float
 }
 
 const (
-	VEC_DIM       = 768
-	VEC_DOCS      = 50_000
-	VEC_QUERIES   = 2_000
-	VEC_K         = 10
-	VEC_LOAD_PIPE = 200
-	vecKeyPrefix  = "vec:"
-	vecIndexName  = "vecbench"
+	VEC_DIM            = 768
+	VEC_DOCS           = 50_000
+	VEC_QUERIES        = 2_000
+	VEC_K              = 10
+	VEC_RECALL_QUERIES = 100
+	VEC_LOAD_PIPE      = 200
+	vecKeyPrefix       = "vec:"
+	vecIndexName       = "vecbench"
 )
 
 // vecKeyTag is a cluster hash tag ("{n}:") whose slot is owned by addrs[0], so
@@ -107,11 +108,27 @@ func vecID(key string) (int, bool) {
 	return id, err == nil
 }
 
-func f32bytes(r *rand.Rand, buf []byte) []byte {
-	for i := range VEC_DIM {
-		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(r.Float32()*2-1))
+// vecCentroids draws 256 N(0,1) centroids, the model synthClustered uses:
+// uniform high-dim data has no neighbourhoods, so HNSW recall on it is noise.
+func vecCentroids(r *rand.Rand) [][]float32 {
+	cents := make([][]float32, 256)
+	for i := range cents {
+		cents[i] = make([]float32, VEC_DIM)
+		for j := range cents[i] {
+			cents[i][j] = float32(r.NormFloat64())
+		}
 	}
-	return buf
+	return cents
+}
+
+// vecDraw writes one vector (centroid + N(0, 0.35) noise) into f and its
+// little-endian float32 bytes into buf.
+func vecDraw(r *rand.Rand, cents [][]float32, f []float32, buf []byte) {
+	c := cents[r.IntN(len(cents))]
+	for i := range VEC_DIM {
+		f[i] = c[i] + float32(r.NormFloat64()*0.35)
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(f[i]))
+	}
 }
 
 func appendBulk(out []byte, b []byte) []byte {
@@ -317,6 +334,8 @@ func runVector() {
 	mustOK(r)
 
 	rng := rand.New(rand.NewPCG(42, 42))
+	cents := vecCentroids(rng)
+	fv := make([]float32, VEC_DIM)
 
 	// ── Vector load (pipelined HSET with binary blobs) ──────────────────────
 	var keyBuf [32]byte
@@ -331,10 +350,8 @@ func runVector() {
 		for j := range batch {
 			id := done + j
 			key := vecKey(keyBuf[:0], id)
-			f32bytes(rng, vecBuf)
-			for i := range VEC_DIM {
-				vecs = append(vecs, math.Float32frombits(binary.LittleEndian.Uint32(vecBuf[i*4:])))
-			}
+			vecDraw(rng, cents, fv, vecBuf)
+			vecs = append(vecs, fv...)
 			out = appendArrayHdr(out, 10)
 			out = appendBulkStr(out, "HSET")
 			out = appendBulk(out, key)
@@ -365,13 +382,17 @@ func runVector() {
 
 	// ── KNN search ───────────────────────────────────────────────────────────
 	qvec := make([]byte, VEC_DIM*4)
-	qf := make([]float32, VEC_DIM)
-	for i := range VEC_DIM {
-		qf[i] = rng.Float32()*2 - 1
-		binary.LittleEndian.PutUint32(qvec[i*4:], math.Float32bits(qf[i]))
+	vecDraw(rng, cents, fv, qvec) // the one query the timed loops repeat
+	// Recall is untimed: mean over VEC_RECALL_QUERIES distinct queries.
+	rblobs := make([][]byte, VEC_RECALL_QUERIES)
+	gtAll := make([][]int, VEC_RECALL_QUERIES)
+	gtA := make([][]int, VEC_RECALL_QUERIES) // category "a" is id%3 == 0
+	for i := range rblobs {
+		rblobs[i] = make([]byte, VEC_DIM*4)
+		vecDraw(rng, cents, fv, rblobs[i])
+		gtAll[i] = vecTopK(vecs, fv, VEC_K, nil)
+		gtA[i] = vecTopK(vecs, fv, VEC_K, func(id int) bool { return id%3 == 0 })
 	}
-	gtAll := vecTopK(vecs, qf, VEC_K, nil)
-	gtA := vecTopK(vecs, qf, VEC_K, func(id int) bool { return id%3 == 0 })
 	vecs = nil
 	efClause := ""
 	efLabel := "server default"
@@ -380,7 +401,7 @@ func runVector() {
 		efLabel = ef
 	}
 	recalls := map[string]float64{}
-	buildSearchOn := func(idx, query string) []byte {
+	buildSearchOn := func(idx, query string, blob []byte) []byte {
 		out := appendArrayHdr(nil, 15)
 		out = appendBulkStr(out, "FT.SEARCH")
 		out = appendBulkStr(out, idx)
@@ -396,10 +417,18 @@ func runVector() {
 		out = appendBulkStr(out, "PARAMS")
 		out = appendBulkStr(out, "2")
 		out = appendBulkStr(out, "v")
-		out = appendBulk(out, qvec)
+		out = appendBulk(out, blob)
 		return out
 	}
-	knnCmd := buildSearchOn(vecIndexName, "*=>[KNN 10 @embedding $v AS score]")
+	recallMean := func(idx, query string, gts [][]int) float64 {
+		var sum float64
+		for i, gt := range gts {
+			sum += vecRecall(conn, r, buildSearchOn(idx, query, rblobs[i]), gt)
+		}
+		return sum / float64(len(gts))
+	}
+	knnQ := "*=>[KNN 10 @embedding $v AS score]"
+	knnCmd := buildSearchOn(vecIndexName, knnQ, qvec)
 
 	vecCommand(conn, []byte("ECHO"), []byte("warm"))
 	skipReply(r)
@@ -415,10 +444,11 @@ func runVector() {
 	}
 	knnElapsed := time.Since(knnStart)
 	recordResult("Vector KNN-10", int64(VEC_QUERIES), knnElapsed)
-	recalls["flat"] = vecRecall(conn, r, knnCmd, gtAll)
+	recalls["flat"] = recallMean(vecIndexName, knnQ, gtAll)
 
 	// ── Filtered KNN (tag pre-filter) ───────────────────────────────────────
-	fknnCmd := buildSearchOn(vecIndexName, "(@category:{a})=>[KNN 10 @embedding $v AS score]")
+	fknnQ := "(@category:{a})=>[KNN 10 @embedding $v AS score]"
+	fknnCmd := buildSearchOn(vecIndexName, fknnQ, qvec)
 	for range 20 {
 		writeFull(conn, fknnCmd)
 		skipReply(r)
@@ -430,10 +460,10 @@ func runVector() {
 	}
 	fknnElapsed := time.Since(fknnStart)
 	recordResult("Vector KNN-10 +tag filter", int64(VEC_QUERIES/2), fknnElapsed)
-	recalls["flat+tag"] = vecRecall(conn, r, fknnCmd, gtA)
+	recalls["flat+tag"] = recallMean(vecIndexName, fknnQ, gtA)
 
 	// ── Tag+numeric filter only ─────────────────────────────────────────────
-	filCmd := buildSearchOn(vecIndexName, "@category:{a} @views:[50 150]")
+	filCmd := buildSearchOn(vecIndexName, "@category:{a} @views:[50 150]", qvec)
 	for range 20 {
 		writeFull(conn, filCmd)
 		skipReply(r)
@@ -555,7 +585,8 @@ func runVector() {
 	}
 	hBuildElapsed := createHnsw(vecIndexName+"H", 16, 100)
 
-	hnnCmd := buildSearchOn(vecIndexName+"H", "*=>[KNN 10 @embedding $v"+efClause+" AS score]")
+	hnswQ := "*=>[KNN 10 @embedding $v" + efClause + " AS score]"
+	hnnCmd := buildSearchOn(vecIndexName+"H", hnswQ, qvec)
 	for i := 20; i >= 0; i-- {
 		writeFull(conn, hnnCmd)
 		skipReply(r)
@@ -567,12 +598,12 @@ func runVector() {
 	}
 	hnnElapsed := time.Since(hnnStart)
 	recordResult("Vector HNSW KNN-10", int64(VEC_QUERIES), hnnElapsed)
-	recalls["hnsw"] = vecRecall(conn, r, hnnCmd, gtAll)
+	recalls["hnsw"] = recallMean(vecIndexName+"H", hnswQ, gtAll)
 
 	// Same corpus, doubled connectivity: M=32 doubles level-0 edges and
 	// EF_CONSTRUCTION=200 widens the candidate search during the build.
 	h32BuildElapsed := createHnsw(vecIndexName+"H32", 32, 200)
-	h32Cmd := buildSearchOn(vecIndexName+"H32", "*=>[KNN 10 @embedding $v"+efClause+" AS score]")
+	h32Cmd := buildSearchOn(vecIndexName+"H32", hnswQ, qvec)
 	for range 20 {
 		writeFull(conn, h32Cmd)
 		skipReply(r)
@@ -584,7 +615,7 @@ func runVector() {
 	}
 	h32Elapsed := time.Since(h32Start)
 	recordResult("Vector HNSW M=32 KNN-10", int64(VEC_QUERIES), h32Elapsed)
-	recalls["hnsw M=32"] = vecRecall(conn, r, h32Cmd, gtAll)
+	recalls["hnsw M=32"] = recallMean(vecIndexName+"H32", hnswQ, gtAll)
 
 	vecCommand(conn, []byte("FT.DROPINDEX"), []byte(vecIndexName), []byte("DD"))
 	mustOK(r)
@@ -605,6 +636,6 @@ func runVector() {
 	fmt.Printf("conc. throughput:  %s q/s\n", fmtRate(float64(perClient*concN)/concElapsed.Seconds()))
 	fmt.Printf("hnsw ef_runtime:   %s\n", efLabel)
 	for _, k := range []string{"flat", "flat+tag", "hnsw", "hnsw M=32"} {
-		fmt.Printf("recall@10 %-9s %.3f\n", k+":", recalls[k])
+		fmt.Printf("recall@10 (%d queries) %-9s %.3f\n", VEC_RECALL_QUERIES, k+":", recalls[k])
 	}
 }
