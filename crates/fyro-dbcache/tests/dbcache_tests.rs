@@ -974,6 +974,86 @@ fn test_views_are_cached_up_to_eight_deep() {
 }
 
 #[test]
+fn test_every_table_a_select_reads_is_a_dependency() {
+   for (sql, expected) in [
+      ("SELECT id FROM ONLY parent", &["parent"][..]),
+      ("SELECT id FROM a, ONLY b", &["a", "b"]),
+      (
+         "WITH t AS (SELECT id FROM public.t) SELECT id FROM t",
+         &["public.t", "t"],
+      ),
+      (
+         "WITH u AS (SELECT id FROM u) SELECT id FROM u, o",
+         &["u", "o"],
+      ),
+      (
+         "SELECT id FROM (WITH u AS (SELECT 1) SELECT * FROM u) x, u",
+         &["u"],
+      ),
+      ("SELECT id FROM a UNION TABLE b", &["a", "b"]),
+      (
+         "SELECT id FROM a WHERE id IN (TABLE s.b)",
+         &["a", "s.b", "b"],
+      ),
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(parsed.is_cacheable, "{sql}");
+      let mut tables = parsed.tables.clone();
+      let mut expected = expected.to_vec();
+      tables.sort();
+      expected.sort();
+      assert_eq!(tables, expected, "{sql}");
+   }
+   for (sql, table) in [
+      ("UPDATE ONLY users SET a = 1", "users"),
+      ("DELETE FROM ONLY users", "users"),
+      ("TRUNCATE ONLY users", "users"),
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(parsed.writes, "{sql}");
+      assert_eq!(parsed.tables, [table], "{sql}");
+   }
+   assert!(parse_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv").schema_change);
+   // Where the names cannot be known, nothing is cached.
+   for sql in [
+      "SELECT * FROM ROWS FROM (generate_series(1, 2)), a",
+      "SELECT id FROM U&\"d\\0061ta\"",
+   ] {
+      assert!(!parse_sql(sql).is_cacheable, "{sql}");
+   }
+}
+
+#[test]
+fn test_volatile_functions_are_found_whatever_their_spelling() {
+   let text = |values: &[&str]| DbRow {
+      values: values
+         .iter()
+         .map(|v| DbValue::Text(v.to_string()))
+         .collect(),
+   };
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(CatalogSnapshot::from_rows(
+      &[text(&["app", "MyFn"])],
+      &[
+         // Two schemas each have a view `same`; only the second is volatile.
+         text(&["same", "select 1", "a"]),
+         text(&["same", "select app.\"MyFn\"()", "b"]),
+         text(&["calls", "select \"MyFn\"() from a", "a"]),
+      ],
+   ));
+   for sql in [
+      "SELECT MyFn() FROM t",
+      "SELECT \"MyFn\"() FROM t",
+      "SELECT app.\"MyFn\"() FROM t",
+      "SELECT id FROM same",
+      "SELECT id FROM calls",
+   ] {
+      assert!(!manager.is_cacheable(&parse_sql(sql)), "{sql}");
+   }
+   assert!(manager.is_cacheable(&parse_sql("SELECT id FROM t")));
+}
+
+#[test]
 fn test_tracked_table_names_reflects_active_cache() {
    let storage = Arc::new(MemoryStorage::default());
    let manager = DbCacheManager::new(storage);

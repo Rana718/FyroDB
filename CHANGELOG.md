@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DB cache proxy: stale results after invalidation**: a fill in flight could survive an invalidation or a cache flush, and results could be registered against view definitions that had since changed.
 - **DB cache proxy: views over quoted or non-ASCII names** are now traced to their tables. Queries on views nested more than eight deep are no longer cached.
 - **DB cache proxy: upstream connections** no longer wait forever for the TLS negotiation (15 s limit).
+- **DB cache proxy: tables missing from a result's dependencies**: `FROM ONLY t`, a CTE sharing a table's name, `TABLE t` inside a query and mixed-case volatile functions were mishandled, and DDL inside a transaction could leave old view definitions loaded. A `SELECT` that cannot be fully parsed is no longer cached, and `REFRESH MATERIALIZED VIEW` now flushes the cache.
 - **Proxy documentation**: examples no longer set `FYRODB_PROXY_TRUST_AUTH=true`, which disables the password check, and the bare `docker run` example now sets `FYRODB_PROXY_PORT=5432` to match its port mapping (the default is `5433`).
 
 ## [0.7.0] - 2026-12-06

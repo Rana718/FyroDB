@@ -206,6 +206,8 @@ Not traced, through the proxy or around it:
 - Tables read only inside a function or a row-level security policy. Writes to them leave the result cached until its TTL.
 - Views in a second database. View definitions are loaded from one database at a time, so use one database per proxy.
 
+A `SELECT` whose syntax the proxy cannot fully parse is never cached.
+
 Requirements:
 
 - Only the database named in `FYRODB_PROXY_UPSTREAM_URL` is watched, with the credentials from that URL.

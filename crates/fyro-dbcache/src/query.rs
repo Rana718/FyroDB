@@ -4,8 +4,10 @@ use sqlparser::ast::{
    ContextModifier, CopySource, DiscardObject, Expr, ObjectName, ObjectNamePart, Query, Set,
    SetExpr, Statement, Visit, Visitor,
 };
-use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
+use sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::ops::ControlFlow;
@@ -62,13 +64,16 @@ pub struct ParsedQuery {
    pub catalog_independent: bool,
 }
 
-// AST visitor collecting table references, CTE definitions, and volatile functions.
+// AST visitor collecting table references, CTE scopes, and volatile functions.
 struct AstTableExtractor {
    tables: Vec<String>,
    functions: Vec<String>,
    seen_tables: HashSet<String, FixedState>,
    seen_functions: HashSet<String, FixedState>,
-   ctes: HashSet<String, FixedState>,
+   // CTE names visible in each enclosing query, innermost last.
+   cte_scopes: Vec<Vec<String>>,
+   // What a CTE body will see, by the address of its query.
+   cte_bodies: Vec<(usize, Vec<String>)>,
    has_volatile_functions: bool,
    has_writes: bool,
    schema_change: bool,
@@ -82,7 +87,8 @@ impl Default for AstTableExtractor {
          functions: Vec::new(),
          seen_tables: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          seen_functions: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
-         ctes: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
+         cte_scopes: Vec::new(),
+         cte_bodies: Vec::new(),
          has_volatile_functions: false,
          has_writes: false,
          schema_change: false,
@@ -105,11 +111,35 @@ impl Visitor for AstTableExtractor {
    }
 
    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+      let address = std::ptr::from_ref(query) as usize;
+      let mut visible = match self.cte_bodies.iter().position(|(at, _)| *at == address) {
+         Some(index) => self.cte_bodies.swap_remove(index).1,
+         None => self.cte_scopes.last().cloned().unwrap_or_default(),
+      };
       if let Some(with) = &query.with {
-         for cte in &with.cte_tables {
-            self.ctes.insert(cte.alias.name.value.to_lowercase());
+         let names: Vec<String> = with
+            .cte_tables
+            .iter()
+            .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+            .collect();
+         for (index, cte) in with.cte_tables.iter().enumerate() {
+            // A body sees the CTEs declared before it, and all of them only
+            // when recursive. Otherwise a name there is the real table.
+            let declared = if with.recursive { names.len() } else { index };
+            let mut body = visible.clone();
+            body.extend_from_slice(&names[..declared]);
+            let at = std::ptr::from_ref::<Query>(&cte.query) as usize;
+            self.cte_bodies.push((at, body));
          }
+         visible.extend(names);
       }
+      self.cte_scopes.push(visible);
+      self.table_commands(&query.body);
+      ControlFlow::Continue(())
+   }
+
+   fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+      self.cte_scopes.pop();
       ControlFlow::Continue(())
    }
 
@@ -122,13 +152,7 @@ impl Visitor for AstTableExtractor {
             other => other.to_string().to_ascii_lowercase(),
          })
          .collect();
-      let Some(bare) = parts.last() else {
-         return ControlFlow::Continue(());
-      };
-      if self.ctes.contains(bare) {
-         return ControlFlow::Continue(());
-      }
-      push_relation(&mut self.tables, &mut self.seen_tables, &parts);
+      self.reference(&parts);
       ControlFlow::Continue(())
    }
 
@@ -163,6 +187,76 @@ impl Visitor for AstTableExtractor {
       }
       ControlFlow::Continue(())
    }
+}
+
+impl AstTableExtractor {
+   // A schema-qualified name is never a CTE.
+   fn reference(&mut self, parts: &[String]) {
+      if let [name] = parts
+         && self
+            .cte_scopes
+            .last()
+            .is_some_and(|visible| visible.contains(name))
+      {
+         return;
+      }
+      push_relation(&mut self.tables, &mut self.seen_tables, parts);
+   }
+
+   // `TABLE x` names its relation as plain text, which the visitor skips.
+   fn table_commands(&mut self, body: &SetExpr) {
+      match body {
+         SetExpr::Table(table) => {
+            let parts: Vec<String> = table
+               .schema_name
+               .iter()
+               .chain(&table.table_name)
+               .map(|part| part.to_ascii_lowercase())
+               .collect();
+            self.reference(&parts);
+         }
+         SetExpr::SetOperation { left, right, .. } => {
+            self.table_commands(left);
+            self.table_commands(right);
+         }
+         _ => {}
+      }
+   }
+}
+
+// `ONLY` before a relation limits a statement to that table. The parser would
+// read it as the table's name, so it is blanked first.
+fn parse_statements(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
+   if !sql
+      .as_bytes()
+      .windows(4)
+      .any(|word| word.eq_ignore_ascii_case(b"only"))
+   {
+      return Parser::parse_sql(dialect, sql);
+   }
+   let mut tokens = Tokenizer::new(dialect, sql).tokenize()?;
+   let mut previous: Option<Token> = None;
+   for token in &mut tokens {
+      if matches!(token, Token::Whitespace(_)) {
+         continue;
+      }
+      let is_only = matches!(token, Token::Word(word)
+         if word.quote_style.is_none() && word.keyword == Keyword::ONLY);
+      let names_relation = match &previous {
+         Some(Token::Comma) => true,
+         Some(Token::Word(word)) => matches!(
+            word.keyword,
+            Keyword::FROM | Keyword::JOIN | Keyword::UPDATE | Keyword::TRUNCATE | Keyword::TABLE
+         ),
+         _ => false,
+      };
+      if is_only && names_relation {
+         *token = Token::Whitespace(Whitespace::Space);
+      } else {
+         previous = Some(token.clone());
+      }
+   }
+   Parser::new(dialect).with_tokens(tokens).parse_statements()
 }
 
 // Registers both the qualified and bare name so unqualified writes still evict
@@ -225,9 +319,8 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
    let normalized = normalize_sql(trimmed);
    let fingerprint = compute_fingerprint(&normalized);
 
-   let dialect = PostgreSqlDialect {};
-   let ast = Parser::parse_sql(&dialect, trimmed)
-      .or_else(|_| Parser::parse_sql(&GenericDialect {}, trimmed));
+   let ast = parse_statements(&PostgreSqlDialect {}, trimmed)
+      .or_else(|_| parse_statements(&GenericDialect {}, trimmed));
 
    if let Ok(statements) = ast
       && !statements.is_empty()
@@ -287,7 +380,8 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
          && !extractor
             .tables
             .iter()
-            .any(|table| is_system_relation(table));
+            // A `U&"..."` name arrives undecoded, so writes could not match it.
+            .any(|table| is_system_relation(table) || table.starts_with("u&\""));
       let writes = extractor.has_writes;
 
       let catalog_independent = is_cacheable && extractor.functions.is_empty();
@@ -439,17 +533,10 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
    };
 
    let tables = extract_tables_fallback(&lower, kind);
-   let single_statement = count_statements(trimmed) == 1;
-   let data_modifying = (kind == QueryKind::Select
-      && (lower.contains(" insert ") || lower.contains(" update ") || lower.contains(" delete ")))
-      || lower.contains("for update")
-      || lower.contains("for share");
-   let is_cacheable = kind == QueryKind::Select
-      && !tables.is_empty()
-      && !tables.iter().any(|table| is_system_relation(table))
-      && single_statement
-      && !data_modifying
-      && !has_volatile_keyword(&lower);
+   // This scanner sees at most one name after each `FROM` and `JOIN`, so a
+   // result could depend on tables it never lists. It is only used to
+   // invalidate; nothing it reads is cached.
+   let is_cacheable = false;
    let writes = matches!(
       kind,
       QueryKind::Insert | QueryKind::Update | QueryKind::Delete | QueryKind::Ddl
@@ -465,9 +552,12 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
       writes,
       functions: Vec::new(),
       session_changes,
+      // A refresh replaces a materialized view's contents; it is treated as a
+      // definition change because the scanner cannot name it reliably.
       schema_change: lower.starts_with("create ")
          || lower.starts_with("alter ")
-         || lower.starts_with("drop "),
+         || lower.starts_with("drop ")
+         || lower.starts_with("refresh materialized view "),
       mutates_session: lower.contains("set_config("),
       // Fallback path never extracts functions, so always catalog_independent.
       catalog_independent: is_cacheable,
@@ -563,45 +653,6 @@ fn has_write_keyword(sql: &str) -> bool {
       }
    }
    wlen > 0 && WRITE_KEYWORDS.contains(&unsafe { std::str::from_utf8_unchecked(&word[..wlen]) })
-}
-
-fn has_volatile_keyword(lower: &str) -> bool {
-   [
-      "now(",
-      "random(",
-      "nextval(",
-      "currval(",
-      "current_timestamp",
-      "current_user",
-      "pg_backend_pid(",
-   ]
-   .iter()
-   .any(|needle| lower.contains(needle))
-}
-
-// Counts top-level statement terminators outside string/identifier literals.
-fn count_statements(sql: &str) -> usize {
-   let mut count = 1;
-   let mut in_quote = false;
-   let mut quote_char = 0u8;
-   for &b in sql.as_bytes() {
-      if in_quote {
-         if b == quote_char {
-            in_quote = false;
-         }
-         continue;
-      }
-      if b == b'\'' || b == b'"' {
-         in_quote = true;
-         quote_char = b;
-      } else if b == b';' {
-         count += 1;
-      }
-   }
-   if sql.trim_end().ends_with(';') {
-      count -= 1;
-   }
-   count.max(1)
 }
 
 // Normalizes SQL whitespace and lowercases keywords while preserving literal values.

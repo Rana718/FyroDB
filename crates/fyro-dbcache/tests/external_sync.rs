@@ -104,6 +104,8 @@ fn serve(stream: TcpStream, state: &Upstream) {
    if out.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").is_err() {
       return;
    }
+   let mut in_transaction = false;
+   let mut uncommitted_view = None;
    loop {
       let mut header = [0u8; 5];
       if reader.read_exact(&mut header).is_err() || header[0] != b'Q' {
@@ -114,7 +116,8 @@ fn serve(stream: TcpStream, state: &Upstream) {
       if reader.read_exact(&mut body).is_err() {
          return;
       }
-      let sql = String::from_utf8_lossy(&body[..length - 1]).to_ascii_lowercase();
+      let text = String::from_utf8_lossy(&body[..length - 1]).into_owned();
+      let sql = text.to_ascii_lowercase();
       let mut reply = Vec::new();
       if sql.contains("pg_stat_get_tuples_inserted") {
          state.polls.fetch_add(1, Ordering::SeqCst);
@@ -170,9 +173,25 @@ fn serve(stream: TcpStream, state: &Upstream) {
       } else if sql.starts_with("select") {
          rows(&mut reply, &[], 3);
       } else {
+         if sql == "begin" {
+            in_transaction = true;
+         } else if let Some(base) =
+            text.strip_prefix("CREATE OR REPLACE VIEW v AS SELECT name FROM ")
+         {
+            uncommitted_view = Some(base.to_string());
+         } else if sql == "commit" {
+            in_transaction = false;
+         }
+         if !in_transaction && let Some(base) = uncommitted_view.take() {
+            *state.view_base.lock().unwrap() = base;
+         }
          reply.extend_from_slice(&encode_command_complete("SET"));
       }
-      reply.extend_from_slice(b"Z\0\0\0\x05I");
+      reply.extend_from_slice(if in_transaction {
+         b"Z\0\0\0\x05T"
+      } else {
+         b"Z\0\0\0\x05I"
+      });
       if out.write_all(&reply).is_err() {
          return;
       }
@@ -313,6 +332,28 @@ fn a_view_redefined_before_the_first_snapshot_is_reloaded() {
 
    external_write(&upstream, "b", "new");
    wait_until("a write to the new base", || client.query(read) == ["new"]);
+}
+
+#[test]
+fn a_catalog_reloaded_before_a_ddl_commit_is_reloaded_again() {
+   let (url, upstream) = fake_postgres();
+   // No polling: only the proxy's own view of the DDL can help.
+   let (proxy, _) = start_proxy(&url, 0);
+   let mut writer = Client::connect(&proxy);
+   let mut reader = Client::connect(&proxy);
+   let read = "SELECT name FROM v";
+
+   writer.query("BEGIN");
+   writer.query("CREATE OR REPLACE VIEW v AS SELECT name FROM b");
+   // Another session reloads now and still sees the old definition.
+   thread::sleep(CATALOG_PAUSE);
+   reader.query("SELECT name FROM users");
+   writer.query("COMMIT");
+
+   assert_eq!(cache(&mut reader, &upstream, read), ["old"]);
+   *upstream.value.lock().unwrap() = "new".to_string();
+   reader.query("UPDATE b SET name = 'new'");
+   assert_eq!(reader.query(read), ["new"]);
 }
 
 #[test]

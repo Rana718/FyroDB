@@ -32,21 +32,28 @@ impl CatalogSnapshot {
          let (Some(schema), Some(name)) = (row_text(row, 0), row_text(row, 1)) else {
             continue;
          };
-         snapshot.volatile.insert(name.to_string());
-         snapshot.volatile.insert(format!("{schema}.{name}"));
+         // Parsed queries carry lowercase names.
+         let name = name.to_ascii_lowercase();
+         snapshot
+            .volatile
+            .insert(format!("{}.{name}", schema.to_ascii_lowercase()));
+         snapshot.volatile.insert(name);
       }
 
-      let mut definitions: HashMap<String, String, FixedState> =
-         HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
+      // Every distinct definition: views in two schemas may share a name.
+      let mut definitions: HashSet<(String, String), FixedState> =
+         HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
       for row in view_rows {
          let Some(view) = row_text(row, 0) else {
             continue;
          };
          let view = view.to_ascii_lowercase();
          if let Some(definition) = row_text(row, 1) {
-            definitions
-               .entry(view.clone())
-               .or_insert_with(|| definition.to_ascii_lowercase());
+            // Unquoted, so a needle also finds `"MyFn"(`.
+            definitions.insert((
+               view.clone(),
+               definition.to_ascii_lowercase().replace('"', ""),
+            ));
          }
          let Some(base) = row_text(row, 2) else {
             continue;

@@ -113,6 +113,7 @@ pub(super) fn handle_client_with_prefix(
       in_transaction: false,
       transaction_failed: false,
       transaction_writes: Vec::new(),
+      ddl_uncommitted: false,
       cycle_forwarded: false,
       cycle_error: false,
       statements: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
@@ -164,6 +165,9 @@ struct Session {
    in_transaction: bool,
    transaction_failed: bool,
    transaction_writes: Vec<String>,
+   // DDL ran but is not committed: another session reloading the catalog now
+   // would still read the old definitions.
+   ddl_uncommitted: bool,
    cycle_forwarded: bool,
    cycle_error: bool,
    statements: HashMap<String, StatementState, FixedState>,
@@ -539,6 +543,7 @@ impl Session {
       if !outcome.error {
          if parsed.schema_change {
             self.flush_catalog_entries();
+            self.ddl_uncommitted |= outcome.status != b'I';
          }
          self.apply_session_changes(&parsed);
       }
@@ -1111,6 +1116,8 @@ impl Session {
       } else {
          if parsed.schema_change {
             self.flush_catalog_entries();
+            // Even outside a transaction block it commits only at `Sync`.
+            self.ddl_uncommitted = true;
          }
          self.apply_session_changes(&parsed);
          if parsed.writes {
@@ -1277,7 +1284,8 @@ impl Session {
          };
          upstream.send_raw(&frame)?;
          upstream.flush()?;
-         if self.transaction_writes.is_empty() {
+         // Held back so the client reads "ready" only after the invalidation.
+         if self.transaction_writes.is_empty() && !self.ddl_uncommitted {
             let outcome = upstream.relay_until(&mut self.client, ReplyStop::Sync, false)?;
             self.update_status(&outcome);
          } else {
@@ -1691,6 +1699,9 @@ impl Session {
             self.in_transaction = false;
             self.transaction_failed = false;
             self.invalidate_committed();
+            if std::mem::take(&mut self.ddl_uncommitted) {
+               self.flush_catalog_entries();
+            }
          }
          _ => {}
       }
