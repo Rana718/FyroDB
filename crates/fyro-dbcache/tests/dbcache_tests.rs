@@ -724,6 +724,7 @@ fn test_external_write_detection_invalidates_changed_tables() {
          inserts: 7,
          updates: 0,
          deletes: 0,
+         schema: 1,
       },
    )];
    assert!(manager.apply_external_counters(baseline).is_empty());
@@ -740,6 +741,7 @@ fn test_external_write_detection_invalidates_changed_tables() {
          inserts: 7,
          updates: 1,
          deletes: 0,
+         schema: 1,
       },
    )];
    let changed_tables = manager.apply_external_counters(changed);
@@ -756,6 +758,219 @@ fn test_external_write_detection_invalidates_changed_tables() {
          .load(Ordering::Relaxed),
       1
    );
+}
+
+#[test]
+fn test_external_ddl_and_vanished_tables_invalidate() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let result = probe_result();
+   let queries = ["users", "orders", "items"].map(|table| {
+      let parsed = parse_sql(&format!("SELECT id FROM {table}"));
+      manager.store_cached_query("db:", &parsed.tables, parsed.fingerprint, &result, 60_000);
+      (table, parsed.fingerprint)
+   });
+   let rows = |tables: &[(&str, u64)]| {
+      tables
+         .iter()
+         .map(|&(table, schema)| {
+            let counters = TableCounters {
+               schema,
+               ..TableCounters::default()
+            };
+            (table.to_string(), counters)
+         })
+         .collect::<Vec<_>>()
+   };
+   manager.apply_external_counters(rows(&[("users", 1), ("orders", 1), ("items", 1)]));
+
+   // `users` was truncated or altered, `orders` dropped, `audit` created.
+   let mut changed =
+      manager.apply_external_counters(rows(&[("users", 2), ("items", 1), ("audit", 1)]));
+   changed.sort();
+   assert_eq!(changed, ["audit", "orders", "users"]);
+   for (table, fingerprint) in queries {
+      assert_eq!(
+         manager
+            .get_cached_query("db:", table, fingerprint)
+            .is_some(),
+         table == "items",
+         "{table}"
+      );
+   }
+}
+
+/// `(view, base relation)` rows as `CATALOG_VIEWS_SQL` returns them; `regclass`
+/// keeps the quotes of a mixed-case name.
+fn views(rows: &[(&str, &str)]) -> CatalogSnapshot {
+   let rows: Vec<DbRow> = rows
+      .iter()
+      .map(|(view, base)| DbRow {
+         values: [view, &"select 1", base]
+            .map(|text| DbValue::Text(text.to_string()))
+            .to_vec(),
+      })
+      .collect();
+   CatalogSnapshot::from_rows(&[], &rows)
+}
+
+/// Starts a fill of `sql` and returns what finishes it, as a session does.
+fn begin_fill<'a>(manager: &'a DbCacheManager, sql: &str) -> impl FnOnce() -> bool + 'a {
+   let parsed = parse_sql(sql);
+   let tables = manager.expanded_tables(&parsed);
+   let versions = manager.table_versions(&tables);
+   move || {
+      manager.store_cached_query_versioned(
+         "db:",
+         &tables,
+         parsed.fingerprint,
+         &probe_result(),
+         60_000,
+         &versions,
+      )
+   }
+}
+
+fn is_cached(manager: &DbCacheManager, sql: &str) -> bool {
+   let parsed = parse_sql(sql);
+   manager
+      .get_encoded("db:", &parsed.tables[0], parsed.fingerprint)
+      .is_some()
+}
+
+fn counters(rows: &[(&str, u64)]) -> Vec<(String, TableCounters)> {
+   rows
+      .iter()
+      .map(|&(table, schema)| {
+         let counters = TableCounters {
+            schema,
+            ..TableCounters::default()
+         };
+         (table.to_string(), counters)
+      })
+      .collect()
+}
+
+#[test]
+fn test_a_poll_rejects_fills_whatever_the_spelling_of_the_table() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(views(&[("v", "\"Users\"")]));
+   for (write, read) in [
+      (
+         "UPDATE public.users SET id = 1",
+         "SELECT id FROM public.users",
+      ),
+      ("UPDATE v SET id = 1", "SELECT id FROM v"),
+   ] {
+      // An earlier write through the proxy has versioned every spelling.
+      manager.invalidate_tables(&manager.expanded_tables(&parse_sql(write)));
+      let finish = begin_fill(&manager, read);
+      manager.invalidate_tables(&["users".to_string()]);
+      assert!(!finish(), "stale fill stored: {read}");
+   }
+}
+
+#[test]
+fn test_a_flush_rejects_fills_in_flight() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let finish = begin_fill(&manager, "SELECT id FROM users");
+   // A schema change through the proxy flushes while the query still runs.
+   manager.flush_all("db:");
+   assert!(!finish());
+}
+
+#[test]
+fn test_nothing_is_cached_against_a_view_definition_that_changed() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let read = "SELECT id FROM v";
+   manager.install_catalog(views(&[("v", "a")]));
+   manager.apply_external_counters(counters(&[("v", 1), ("a", 1), ("b", 1)]));
+   assert!(begin_fill(&manager, read)());
+
+   // `v` was redefined directly to read `b`; the catalog is not reloaded yet.
+   manager.apply_external_counters(counters(&[("v", 2), ("a", 1), ("b", 1)]));
+   assert!(!is_cached(&manager, read));
+   assert!(!begin_fill(&manager, read)(), "registered against `a`");
+
+   // Nor does a fill started before the reload slip in after it.
+   let finish = begin_fill(&manager, read);
+   manager.install_catalog(views(&[("v", "b")]));
+   assert!(!finish());
+
+   assert!(begin_fill(&manager, read)());
+   manager.invalidate_tables(&["b".to_string()]);
+   assert!(!is_cached(&manager, read));
+}
+
+#[test]
+fn test_a_catalog_refresh_overtaken_by_a_change_stays_stale() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   assert!(manager.try_begin_catalog_refresh());
+   // The definitions change while the refresh is reading them.
+   manager.mark_catalog_stale();
+   manager.install_catalog(views(&[("v", "a")]));
+   assert!(!begin_fill(&manager, "SELECT id FROM v")());
+}
+
+#[test]
+fn test_results_filled_without_a_view_dependency_are_dropped_when_it_loads() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let read = "SELECT id FROM v";
+   assert!(begin_fill(&manager, read)());
+   manager.install_catalog(views(&[("v", "a"), ("v", "b")]));
+   assert!(!is_cached(&manager, read), "registered without `a` and `b`");
+
+   // Reloading the same definitions keeps the cache, in any row order and
+   // however another `search_path` makes `regclass` spell the bases.
+   assert!(begin_fill(&manager, read)());
+   manager.install_catalog(views(&[("v", "b"), ("v", "a")]));
+   manager.install_catalog(views(&[("v", "public.a"), ("v", "b")]));
+   assert!(is_cached(&manager, read));
+}
+
+#[test]
+fn test_a_list_expanded_under_a_replaced_catalog_is_not_cached() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(views(&[("v", "a")]));
+   manager.mark_catalog_stale();
+   let parsed = parse_sql("SELECT id FROM v");
+   let tables = manager.expanded_tables(&parsed);
+
+   // Another session reloads between this one's expansion and its capture.
+   manager.install_catalog(views(&[("v", "b")]));
+   let versions = manager.table_versions(&tables);
+   assert!(!manager.store_cached_query_versioned(
+      "db:",
+      &tables,
+      parsed.fingerprint,
+      &probe_result(),
+      60_000,
+      &versions,
+   ));
+   assert!(begin_fill(&manager, "SELECT id FROM v")());
+}
+
+/// Expansion stops after eight views, and a result whose tables are not all
+/// known is not cached.
+#[test]
+fn test_views_are_cached_up_to_eight_deep() {
+   for (depth, cached) in [(8, true), (9, false)] {
+      let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+      let names: Vec<String> = (1..=depth).map(|level| format!("v{level}")).collect();
+      let chain: Vec<(&str, &str)> = names
+         .iter()
+         .enumerate()
+         .map(|(level, view)| {
+            let base = names.get(level + 1).map_or("t", String::as_str);
+            (view.as_str(), base)
+         })
+         .collect();
+      manager.install_catalog(views(&chain));
+      assert_eq!(
+         begin_fill(&manager, "SELECT id FROM v1")(),
+         cached,
+         "{depth}"
+      );
+   }
 }
 
 #[test]

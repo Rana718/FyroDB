@@ -146,6 +146,8 @@ impl UpstreamConnection {
 
       let mut tcp = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(5))?;
       tcp.set_nodelay(true)?;
+      // Bounds the SSL negotiation; every caller then sets its own timeout.
+      tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
       let transport = if parsed.sslmode != SslMode::Disable {
          tcp.write_all(&protocol::SSL_REQUEST)?;
@@ -308,6 +310,10 @@ impl UpstreamConnection {
             _ => {}
          }
       }
+   }
+
+   pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+      self.writer.set_read_timeout(timeout)
    }
 
    // True when the upstream demanded a password during the relayed handshake,

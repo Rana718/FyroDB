@@ -10,10 +10,39 @@ FyroDB includes a built-in PostgreSQL query caching proxy. Your application conn
 
 Both the KV engine and the proxy run in the same process on separate threads — neither can block the other.
 
+## Enabling the proxy
+
+The proxy is **off by default**. Any one of these turns it on:
+
+- `FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@host:5432/dbname`
+- the `--db-upstream <url>` command-line flag
+- `FYRODB_PROXY_ENABLED=true`
+
+It listens on port **5433** unless you set `FYRODB_PROXY_PORT`. The examples below that use `5432` set it explicitly.
+
+The shortest working setup:
+
+```bash
+docker run -d \
+  -p 5433:5433 \
+  -e FYRODB_PROXY_UPSTREAM_URL=postgres://appuser:secret@your-db:5432/mydb \
+  rana718/fyrodb:latest
+
+psql postgres://appuser:secret@localhost:5433/mydb
+```
+
+## Authentication
+
+When the upstream URL carries a user and password, the proxy asks every client for that password (SCRAM-SHA-256), so your application keeps the same credentials. Add more users with `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`; each one must exist in PostgreSQL with the same password.
+
+> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**. Anyone who can reach the proxy port can then run queries with the upstream credentials. The proxy listens on `0.0.0.0` by default, so leave this unset unless nothing untrusted can reach the port.
+
+In `cache-only` mode, or with no upstream URL, there is no password to check against and the proxy accepts every client. Do not expose that port to untrusted networks.
+
 ## How it works
 
 ```
-App ──► FyroDB Proxy (port 5432, PostgreSQL wire protocol)
+App ──► FyroDB Proxy (port 5433 by default, PostgreSQL wire protocol)
               │
               ▼
         Cache lookup (fingerprint = SQL + params + session context)
@@ -56,7 +85,6 @@ services:
       FYRODB_PROXY_PORT: "5432"
       FYRODB_PROXY_UPSTREAM_URL: postgres://appuser:secret@postgres:5432/mydb
       FYRODB_PROXY_CACHE_TTL_MS: "30000"
-      FYRODB_PROXY_TRUST_AUTH: "true"
     volumes:
       - fyrodb-data:/data
     restart: unless-stopped
@@ -81,14 +109,13 @@ volumes:
 docker run -d \
   -p 8000:8000 \
   -p 5432:5432 \
-  -e FYRODB_PROXY_ENABLED=true \
+  -e FYRODB_PROXY_PORT=5432 \
   -e FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@your-db:5432/mydb \
-  -e FYRODB_PROXY_TRUST_AUTH=true \
   -e FYRODB_PROXY_CACHE_TTL_MS=30000 \
   rana718/fyrodb:latest
 ```
 
-Point your app at port `5432`. The proxy starts caching immediately. No warm-up, no code changes, no schema changes.
+Point your app at port `5432`, with the user and password from the upstream URL. The proxy starts caching immediately. No warm-up, no code changes, no schema changes.
 
 ## Connection setup
 
@@ -153,6 +180,39 @@ WHERE u.id = $1
 GROUP BY u.name;
 ```
 
+### Writes that bypass the proxy
+
+Migrations, cron jobs, `psql` sessions and other services may write to PostgreSQL directly. The proxy finds those writes by polling PostgreSQL's per-table counters every `FYRODB_PROXY_SYNC_MS` milliseconds (default `5000`, `0` turns it off) while it has cached results. Only the tables whose counters moved are invalidated. `TRUNCATE`, table and column changes, dropped tables, redefined views, grants, row-level security being switched on or off, and partitions attached or detached are detected the same way. `ANALYZE` and `VACUUM` are ignored, except `VACUUM FULL` and `CLUSTER`, which rewrite the table and count as `TRUNCATE` does.
+
+The polling uses one extra upstream connection (`application_name` `fyrodb-sync`). While results are cached it also keeps a database that suspends when idle, such as a serverless one, awake.
+
+Some events drop the whole cache instead: the first successful poll, any sign that the counters started over (a statistics reset, a crash recovery, a restart or a failover), and a reload that finds a view now reads different tables. After the first poll or a schema change, new results are cached again only once the proxy has reloaded the view and function definitions; if that keeps failing, nothing new is cached until it succeeds.
+
+A query on views nested more than eight deep is not cached.
+
+This is **not immediate**, and there is no hard upper bound. Until a poll sees the change, cached results are served as they are.
+
+- With the default interval a direct write normally shows within about 5 seconds.
+- When a session stays connected and writes twice within a second, PostgreSQL holds back the second write's counters for up to 10 seconds, which can bring this to about 15 seconds.
+- A slow poll is spaced out: the next one waits ten times as long as the last one took, up to 60 seconds (or the interval, if that is longer). On a large database or a slow link, expect tens of seconds.
+- If the upstream cannot be polled, the proxy logs it once and retries with a growing delay, up to the same limit. Cached results live until their TTL in the meantime. An upstream that does not answer the TLS negotiation within 15 seconds counts as a failed connection.
+
+Set a cache TTL you can live with: it is the only firm limit on staleness.
+
+Not detected: changes to functions, types, row-level security policies or role membership, and writes to foreign tables.
+
+Not traced, through the proxy or around it:
+
+- Tables read only inside a function or a row-level security policy. Writes to them leave the result cached until its TTL.
+- Views in a second database. View definitions are loaded from one database at a time, so use one database per proxy.
+
+Requirements:
+
+- Only the database named in `FYRODB_PROXY_UPSTREAM_URL` is watched, with the credentials from that URL.
+- The URL must point at the primary: a read replica does not count the primary's writes.
+- PostgreSQL's `track_counts` setting must be on (it is by default).
+- `FYRODB_PROXY_MODE=cache-only` has no upstream to poll.
+
 ## Extended protocol and prepared statements
 
 FyroDB fully supports the PostgreSQL extended protocol — the binary protocol used by prepared statements and parameterized queries. Parameters are part of the cache key fingerprint, so each unique combination is cached independently:
@@ -194,10 +254,8 @@ If you only need the PostgreSQL query caching proxy — no Redis KV, no RESP por
 ```bash
 docker run -d \
   -p 5432:5432 \
-  -e FYRODB_PROXY_ENABLED=true \
   -e FYRODB_PROXY_PORT=5432 \
   -e FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@db:5432/mydb \
-  -e FYRODB_PROXY_TRUST_AUTH=true \
   -e FYRODB_PROXY_CACHE_TTL_MS=60000 \
   -e FYRODB_PROXY_CACHE_MAX_KEYS=500000 \
   rana718/fyrodb:latest
@@ -221,7 +279,6 @@ services:
       FYRODB_PROXY_ENABLED: "true"
       FYRODB_PROXY_PORT: "5432"
       FYRODB_PROXY_UPSTREAM_URL: postgres://appuser:secret@postgres:5432/mydb
-      FYRODB_PROXY_TRUST_AUTH: "true"
       FYRODB_PROXY_CACHE_TTL_MS: "60000"
       FYRODB_PROXY_CACHE_MAX_KEYS: "500000"
     restart: unless-stopped
@@ -236,7 +293,7 @@ services:
 
 ### Docker Compose — proxy only, cache-only (no upstream, pre-warmed)
 
-Use this when your app populates the cache via the FyroDB API and queries only ever come from cache — no database needed at all:
+Use this when your app populates the cache via the FyroDB API and queries only ever come from cache — no database needed at all. This mode accepts every client without a password, so keep the port on a private network:
 
 ```yaml
 services:
@@ -248,7 +305,6 @@ services:
       FYRODB_PROXY_ENABLED: "true"
       FYRODB_PROXY_PORT: "5432"
       FYRODB_PROXY_MODE: "cache-only"
-      FYRODB_PROXY_TRUST_AUTH: "true"
       FYRODB_PROXY_CACHE_MAX_KEYS: "1000000"
       FYRODB_PROXY_CACHE_TTL_MS: "0"        # 0 = never expire, app controls TTL
       FYRODB_PROXY_FLUSH_ON_START: "false"  # keep cache across restarts
@@ -266,10 +322,10 @@ The minimal set of variables for a production proxy-only deployment:
 
 | Variable | Recommended value | Why |
 |---|---|---|
-| `FYRODB_PROXY_ENABLED` | `true` | enables the proxy |
-| `FYRODB_PROXY_PORT` | `5432` | standard Postgres port |
+| `FYRODB_PROXY_ENABLED` | `true` | enables the proxy (an upstream URL does too) |
+| `FYRODB_PROXY_PORT` | `5432` | standard Postgres port (the default is `5433`) |
 | `FYRODB_PROXY_UPSTREAM_URL` | your DB URL | omit for cache-only mode |
-| `FYRODB_PROXY_TRUST_AUTH` | `true` | skip SCRAM on internal networks |
+| `FYRODB_PROXY_TRUST_AUTH` | leave unset | `true` disables the password check |
 | `FYRODB_PROXY_CACHE_TTL_MS` | `30000`–`60000` | result freshness window |
 | `FYRODB_PROXY_CACHE_MAX_KEYS` | `100000`–`1000000` | tune to your query surface |
 | `FYRODB_PROXY_MAX_CONNECTIONS` | `4096` | concurrent clients; extra clients get `53300 too many clients` |

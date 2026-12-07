@@ -168,13 +168,11 @@ FYRODB_PROXY_CACHE_TTL_JITTER=10    # 10% jitter to spread expiry
 
 `FYRODB_PROXY_CACHE_TTL_JITTER` spreads cache entry expiry across a ±10% window so a large cohort of entries doesn't expire simultaneously and hammer the database (thundering herd).
 
-### Trust auth
+### Client authentication
 
-Set `FYRODB_PROXY_TRUST_AUTH=true` on internal container networks where network-level isolation is already in place. This eliminates the SCRAM round-trip on every new connection, reducing connection setup latency from ~5 ms to under 1 ms.
+Keep the password check on. With a user and password in `FYRODB_PROXY_UPSTREAM_URL`, clients log in with those same credentials.
 
-```bash
-FYRODB_PROXY_TRUST_AUTH=true   # safe inside Docker Compose / Kubernetes pod network
-```
+> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` **disables the password check**. Anyone who can reach the proxy port can then query the database with the upstream credentials. A container network is not enough on its own if the port is also published on the host.
 
 ### Upstream pool
 
@@ -189,9 +187,10 @@ FYRODB_PROXY_UPSTREAM_POOL=8   # for workloads with sustained high miss rates
 The proxy speaks full PostgreSQL wire protocol. Use standard PostgreSQL health tools:
 
 ```bash
-pg_isready -h fyrodb-host -p 5432
-# or from psql
-psql -h fyrodb-host -p 5432 -c "SELECT 1"
+# 5433 is the default; use your FYRODB_PROXY_PORT if you changed it
+pg_isready -h fyrodb-host -p 5433
+# or from psql, with the user and password from the upstream URL
+psql -h fyrodb-host -p 5433 -U appuser -d mydb -c "SELECT 1"
 ```
 
 ### Cache-only vs dual mode
@@ -214,7 +213,6 @@ FYRODB_PROXY_MODE=cache-only  # app controls what is cached; misses are errors
 FYRODB_PROXY_UPSTREAM_POOL=32
 FYRODB_PROXY_CACHE_MAX_KEYS=500000
 FYRODB_PROXY_CACHE_TTL_MS=60000
-FYRODB_PROXY_TRUST_AUTH=true
 ```
 
 #### Low-latency reads (small dataset, sub-ms response target)
@@ -223,7 +221,6 @@ FYRODB_PROXY_TRUST_AUTH=true
 FYRODB_PROXY_CACHE_TTL_MS=5000
 FYRODB_PROXY_CACHE_TTL_JITTER=5
 FYRODB_PROXY_MODE=cache-only
-FYRODB_PROXY_TRUST_AUTH=true
 ```
 
 #### Memory-constrained container

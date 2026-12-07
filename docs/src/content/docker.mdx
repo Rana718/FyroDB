@@ -113,6 +113,8 @@ volumes:
 
 Point your app at FyroDB's proxy port instead of directly at PostgreSQL. The first query for each pattern goes to Postgres; every subsequent identical query is served from memory — no database involved.
 
+The proxy is off by default; `FYRODB_PROXY_UPSTREAM_URL`, `--db-upstream` or `FYRODB_PROXY_ENABLED=true` turns it on. It listens on port `5433` unless `FYRODB_PROXY_PORT` says otherwise, as it does here. Clients log in with the user and password from the upstream URL.
+
 ```yaml
 services:
   app:
@@ -141,7 +143,6 @@ services:
       FYRODB_PROXY_PORT: "5432"
       FYRODB_PROXY_UPSTREAM_URL: postgres://appuser:secret@postgres:5432/mydb
       FYRODB_PROXY_CACHE_TTL_MS: "30000"
-      FYRODB_PROXY_TRUST_AUTH: "true"
     volumes:
       - fyrodb-data:/data
     restart: unless-stopped
@@ -164,7 +165,7 @@ Your app's `DATABASE_URL` changes from `postgres://appuser:secret@postgres:5432/
 
 ## Cache-only mode (no upstream)
 
-Use this when your application pre-warms the cache at startup and you want cache misses to be explicit errors rather than slow upstream fallbacks:
+Use this when your application pre-warms the cache at startup and you want cache misses to be explicit errors rather than slow upstream fallbacks. There is no upstream password here, so the proxy accepts every client: keep the port on a private network.
 
 ```yaml
 services:
@@ -177,7 +178,6 @@ services:
       FYRODB_PROXY_ENABLED: "true"
       FYRODB_PROXY_PORT: "5432"
       FYRODB_PROXY_MODE: "cache-only"
-      FYRODB_PROXY_TRUST_AUTH: "true"
       FYRODB_PROXY_CACHE_TTL_MS: "0"   # never expire — app controls invalidation
 ```
 

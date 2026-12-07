@@ -1,5 +1,6 @@
 use foldhash::fast::FixedState;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -8,12 +9,23 @@ pub struct TableCounters {
    pub inserts: u64,
    pub updates: u64,
    pub deletes: u64,
+   /// Moves on DDL and `TRUNCATE`, which leave the write counters alone.
+   pub schema: u64,
 }
+
+/// Versions remembered one by one before they are folded into `floor`.
+const MAX_EPOCHS: usize = 4_096;
 
 pub(super) struct TableTracker {
    tables: HashMap<String, HashSet<String, FixedState>, FixedState>,
    markers: HashMap<String, Tracked, FixedState>,
+   /// Version of each recently invalidated table, by bare lowercase name, so
+   /// every way of spelling a table shares one version.
    epochs: HashMap<String, u64, FixedState>,
+   /// Version of every table not in `epochs`. Raising it rejects all fills in
+   /// flight, which is what lets `epochs` be emptied.
+   floor: u64,
+   clock: u64,
    /// Live keys by insertion sequence: one entry per live key, oldest first.
    pub(super) insert_order: BTreeMap<u64, String>,
    next_seq: u64,
@@ -30,6 +42,8 @@ impl Default for TableTracker {
          tables: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          markers: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          epochs: HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
+         floor: 0,
+         clock: 0,
          insert_order: BTreeMap::new(),
          next_seq: 0,
       }
@@ -90,22 +104,30 @@ impl TableTracker {
    }
 
    pub(super) fn epoch(&self, table: &str) -> u64 {
-      self.epochs.get(table).copied().unwrap_or_else(|| {
-         let bare = normalize_table_name(table);
-         self.epochs.get(&bare).copied().unwrap_or(0)
-      })
+      let name = canonical_table(table);
+      self.epochs.get(&*name).copied().unwrap_or(self.floor)
    }
 
-   pub(super) fn bump(&mut self, tables: &[String]) {
-      for table in tables {
-         let epoch = self.epochs.entry(table.clone()).or_insert(0);
-         *epoch = epoch.wrapping_add(1);
-         let bare = normalize_table_name(table);
-         if bare != *table {
-            let bare_epoch = self.epochs.entry(bare).or_insert(0);
-            *bare_epoch = bare_epoch.wrapping_add(1);
+   pub(super) fn bump(&mut self, tables: &TableNames<'_>) {
+      self.clock += 1;
+      for name in tables {
+         match self.epochs.get_mut(&**name) {
+            Some(epoch) => *epoch = self.clock,
+            None => {
+               self.epochs.insert(name.to_string(), self.clock);
+            }
          }
       }
+      if self.epochs.len() > MAX_EPOCHS {
+         self.raise_floor();
+      }
+   }
+
+   /// Moves the version of every table at once.
+   pub(super) fn raise_floor(&mut self) {
+      self.clock += 1;
+      self.floor = self.clock;
+      self.epochs.clear();
    }
 
    pub(super) fn remove_table(&mut self, table: &str) -> Vec<String> {
@@ -116,20 +138,39 @@ impl TableTracker {
          .unwrap_or_default()
    }
 
-   pub(super) fn matching_tables(&self, name: &str) -> Vec<String> {
-      let bare = normalized_table_slice(name);
+   /// One pass over the tracked tables. A write through the proxy names one or
+   /// two, which are cheaper to compare than to hash.
+   pub(super) fn matching_tables(&self, names: &TableNames<'_>) -> Vec<String> {
+      let few = names.len() <= 4;
       self
          .tables
          .keys()
-         .filter(|tracked| normalized_table_slice(tracked).eq_ignore_ascii_case(bare))
+         .filter(|tracked| {
+            if few {
+               let bare = bare_table(tracked);
+               names.iter().any(|name| bare.eq_ignore_ascii_case(name))
+            } else {
+               names.contains(&*canonical_table(tracked))
+            }
+         })
          .cloned()
          .collect()
    }
 
    pub(super) fn clear(&mut self) {
-      self.tables.clear();
-      self.markers.clear();
+      drop(self.drain());
+   }
+
+   /// Empties the tracker and hands back every key with its markers, so the
+   /// caller can delete them after releasing the lock.
+   pub(super) fn drain(&mut self) -> impl Iterator<Item = (String, Vec<String>)> + use<> {
+      self.raise_floor();
       self.insert_order.clear();
+      self.tables.clear();
+      let empty = HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
+      std::mem::replace(&mut self.markers, empty)
+         .into_iter()
+         .map(|(key, tracked)| (key, tracked.markers))
    }
 
    pub(super) fn key_count(&self) -> usize {
@@ -140,9 +181,9 @@ impl TableTracker {
       let mut set: HashSet<String, FixedState> =
          HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
       for table in self.tables.keys() {
-         let norm = normalize_table_name(table);
+         let norm = canonical_table(table);
          if !norm.is_empty() {
-            set.insert(norm);
+            set.insert(norm.into_owned());
          }
       }
       let mut list: Vec<String> = set.into_iter().collect();
@@ -179,7 +220,8 @@ pub(super) struct ExternalSync {
    pub(super) last_poll_ms: AtomicU64,
    pub(super) poll_started_ms: AtomicU64,
    pub(super) in_progress: AtomicBool,
-   pub(super) snapshot: Mutex<HashMap<String, TableCounters, FixedState>>,
+   /// The previous poll's counters; `None` until the first one succeeds.
+   pub(super) snapshot: Mutex<Option<HashMap<String, TableCounters, FixedState>>>,
 }
 
 impl Default for ExternalSync {
@@ -188,9 +230,7 @@ impl Default for ExternalSync {
          last_poll_ms: AtomicU64::new(0),
          poll_started_ms: AtomicU64::new(0),
          in_progress: AtomicBool::new(false),
-         snapshot: Mutex::new(HashMap::with_hasher(FixedState::with_seed(
-            crate::keyed::table_seed(),
-         ))),
+         snapshot: Mutex::new(None),
       }
    }
 }
@@ -216,17 +256,51 @@ pub(super) fn table_from_marker_any(marker: &str) -> Option<&str> {
    idx_part.rsplit_once(':').map(|(table, _)| table)
 }
 
-fn normalized_table_slice(name: &str) -> &str {
+pub(super) type TableNames<'a> = HashSet<Cow<'a, str>, FixedState>;
+
+fn bare_table(name: &str) -> &str {
    name.rsplit('.').next().unwrap_or(name).trim_matches('"')
 }
 
-fn normalize_table_name(name: &str) -> String {
-   normalized_table_slice(name).to_ascii_lowercase()
+/// A table's bare lowercase name, which invalidation and versions are keyed by.
+pub(super) fn canonical_table(name: &str) -> Cow<'_, str> {
+   let bare = bare_table(name);
+   if bare.bytes().any(|byte| byte.is_ascii_uppercase()) {
+      Cow::Owned(bare.to_ascii_lowercase())
+   } else {
+      Cow::Borrowed(bare)
+   }
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   fn names<'a>(list: &[&'a str]) -> TableNames<'a> {
+      let mut set = TableNames::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
+      set.extend(list.iter().map(|name| canonical_table(name)));
+      set
+   }
+
+   #[test]
+   fn short_lived_table_names_do_not_accumulate() {
+      let mut tracker = TableTracker::default();
+      let before = tracker.epoch("users");
+      for round in 0..100_000 {
+         let name = format!("staging_{round}");
+         tracker.bump(&names(&[&name]));
+         assert!(tracker.epochs.len() <= MAX_EPOCHS);
+      }
+      assert_ne!(
+         tracker.epoch("users"),
+         before,
+         "folding rejects fills in flight"
+      );
+      let settled = tracker.epoch("users");
+      tracker.bump(&names(&["orders"]));
+      assert_eq!(tracker.epoch("users"), settled);
+      assert_ne!(tracker.epoch("public.\"Orders\""), settled);
+   }
 
    #[test]
    fn insert_order_stays_bounded_across_fill_and_invalidate() {

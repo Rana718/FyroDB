@@ -258,11 +258,15 @@ fn apply_txn_state(in_txn: &mut bool, sql: &str) {
 fn is_internal_query(lower: &str) -> bool {
    lower.contains("from pg_proc p")
       || lower.contains("from pg_rewrite r")
-      || lower.contains("from pg_stat_all_tables")
+      || lower.contains("pg_stat_get_tuples_inserted")
+      || lower.starts_with("set statement_timeout")
       || lower.starts_with("select current_setting('search_path'")
 }
 
 fn respond_internal<W: Write>(out: &mut W, lower: &str) -> io::Result<()> {
+   if lower.starts_with("set ") {
+      return out.write_all(&encode_command_complete("SET"));
+   }
    if lower.contains("from pg_proc") {
       out.write_all(&row_description_names(&["nspname", "proname"]))?;
       write_msg(
@@ -281,12 +285,14 @@ fn respond_internal<W: Write>(out: &mut W, lower: &str) -> io::Result<()> {
             Some("users"),
          ]),
       )?;
-   } else if lower.contains("from pg_stat_all_tables") {
-      out.write_all(&row_description_names(&["relname", "ins", "upd", "del"]))?;
+   } else if lower.contains("pg_stat_get_tuples_inserted") {
+      out.write_all(&row_description_names(&[
+         "relname", "ins", "upd", "del", "schema",
+      ]))?;
       write_msg(
          out,
          b'D',
-         &data_row_body(&[Some("users"), Some("0"), Some("0"), Some("0")]),
+         &data_row_body(&[Some("users"), Some("0"), Some("0"), Some("0"), Some("1")]),
       )?;
    } else {
       out.write_all(&row_description_frame())?;

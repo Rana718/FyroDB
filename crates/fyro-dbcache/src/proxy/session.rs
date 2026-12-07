@@ -517,10 +517,9 @@ impl Session {
       let _fill_guard = fill_guard;
 
       self.flush_out()?;
-      let tables = cacheable.then(|| self.mgr.expanded_tables(&parsed));
-      let versions = tables
-         .as_ref()
-         .map(|tables| self.mgr.table_versions(tables));
+      // Decided afresh: the catalog may have changed since `cacheable`, for
+      // example while waiting for another session's fill.
+      let plan = cacheable.then(|| self.mgr.plan_fill(&parsed)).flatten();
       let buffer_tail = cacheable || parsed.writes || !self.transaction_writes.is_empty();
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
@@ -559,7 +558,7 @@ impl Session {
          return result;
       }
 
-      if let (Some(versions), Some(tables)) = (versions, tables.as_deref())
+      if let Some((tables, versions)) = &plan
          && !outcome.error
          && !outcome.capture_overflow
          && !outcome.copy_out
@@ -570,7 +569,7 @@ impl Session {
             fingerprint,
             row_description,
             &outcome.data_rows,
-            &versions,
+            versions,
          );
       }
       self.flush_out()
@@ -1087,10 +1086,7 @@ impl Session {
       }
       let _fill_guard = fill_guard;
 
-      let tables = wants_cache.then(|| self.mgr.expanded_tables(&parsed));
-      let versions = tables
-         .as_ref()
-         .map(|tables| self.mgr.table_versions(tables));
+      let plan = wants_cache.then(|| self.mgr.plan_fill(&parsed)).flatten();
       let execute_frame = self.reader.last_frame().to_vec();
       self.flush_out()?;
       let buffer_tail = wants_cache || parsed.kind == QueryKind::Commit;
@@ -1168,15 +1164,13 @@ impl Session {
                .and_then(|p| p.row_description.clone());
             statement_rd.or(portal_rd).or(outcome.row_description)
          };
-         if let (Some(row_description), Some(versions), Some(tables)) =
-            (row_description, versions, tables.as_deref())
-         {
+         if let (Some(row_description), Some((tables, versions))) = (row_description, &plan) {
             self.fill_cache(
                tables,
                fingerprint,
                &row_description,
                &outcome.data_rows,
-               &versions,
+               versions,
             );
          }
       }

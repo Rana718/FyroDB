@@ -72,7 +72,7 @@ export const facts: {
   },
   {
     term: "Postgres proxy",
-    value: "PG wire on :5432",
+    value: "PG wire on :5433",
     detail: "caches SELECT results, drops them when the tables change",
     href: "/docs/db-cache-proxy",
   },

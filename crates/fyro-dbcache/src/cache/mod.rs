@@ -2,6 +2,8 @@ mod catalog;
 mod encoded;
 mod inflight;
 mod metrics;
+#[cfg(test)]
+mod publication_tests;
 mod storage;
 mod tracker;
 pub(crate) mod util;
@@ -22,11 +24,14 @@ use catalog::CatalogState;
 use foldhash::fast::FixedState;
 use inflight::{FILL_WAIT_MS, FillWait, INFLIGHT_SHARDS, InflightShard, inflight_shard_idx};
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tracker::{ExternalSync, TableTracker, index_key, index_prefix, table_from_marker};
+use tracker::{
+   ExternalSync, TableNames, TableTracker, canonical_table, index_key, index_prefix,
+   table_from_marker,
+};
 
 const ENCODED_SHARDS: usize = 64;
 const CATALOG_REFRESH_MIN_MS: u64 = 1_000;
@@ -85,6 +90,8 @@ pub struct DbCacheManager {
    last_prune_ms: AtomicU64,
    inflight: Arc<Box<[InflightShard]>>,
    generation: AtomicU64,
+   #[cfg(test)]
+   published: parking_lot::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl DbCacheManager {
@@ -117,7 +124,15 @@ impl DbCacheManager {
          last_prune_ms: AtomicU64::new(now_ms()),
          inflight: Arc::new(inflight_shards.into_boxed_slice()),
          generation: AtomicU64::new(1),
+         #[cfg(test)]
+         published: parking_lot::Mutex::new(None),
       }
+   }
+
+   /// Runs `hook` inside the next reloads, once the new snapshot is visible.
+   #[cfg(test)]
+   fn on_catalog_published(&self, hook: impl Fn() + Send + 'static) {
+      *self.published.lock() = Some(Box::new(hook));
    }
 
    pub fn limits(&self) -> CacheLimits {
@@ -172,8 +187,32 @@ impl DbCacheManager {
       self.catalog.generation.load(Ordering::Acquire)
    }
 
+   /// Every change to what a fill is judged by (this, and installing a reload)
+   /// happens under the tracker lock, which planning and accepting a fill take.
    pub fn mark_catalog_stale(&self) {
-      self.catalog.stale.store(true, Ordering::Release);
+      let mut tracker = self.tracker.write();
+      self.catalog.marks.fetch_add(1, Ordering::SeqCst);
+      self.catalog.stale.store(true, Ordering::SeqCst);
+      // Rejects every fill planned before this.
+      tracker.raise_floor();
+   }
+
+   /// A loaded catalog that no longer matches the database: view dependencies
+   /// may be wrong, so nothing new is cached until it is reloaded.
+   fn catalog_outdated(&self) -> bool {
+      self.catalog.stale.load(Ordering::SeqCst)
+         && self.catalog.generation.load(Ordering::Acquire) > 0
+   }
+
+   /// The list may have been expanded under a catalog that has since been
+   /// replaced, with its versions captured after the replacement.
+   fn catalog_covers(&self, tables: &[String]) -> bool {
+      self
+         .catalog
+         .snapshot
+         .read()
+         .as_ref()
+         .is_none_or(|snapshot| snapshot.covers(tables))
    }
 
    pub fn catalog_ready(&self) -> bool {
@@ -210,6 +249,8 @@ impl DbCacheManager {
          .catalog
          .last_attempt_ms
          .store(now_ms(), Ordering::Relaxed);
+      let marks = self.catalog.marks.load(Ordering::SeqCst);
+      self.catalog.marks_at_refresh.store(marks, Ordering::SeqCst);
       true
    }
 
@@ -222,10 +263,34 @@ impl DbCacheManager {
             .has_volatile_views
             .store(true, Ordering::Release);
       }
-      *self.catalog.snapshot.write() = Some(Arc::new(snapshot));
-      self.catalog.generation.fetch_add(1, Ordering::AcqRel);
-      self.catalog.stale.store(false, Ordering::Release);
-      self.catalog.refreshing.store(false, Ordering::Release);
+      let snapshot = Arc::new(snapshot);
+      let dropped = {
+         let mut tracker = self.tracker.write();
+         let previous = self.catalog.snapshot.write().replace(Arc::clone(&snapshot));
+         // A change seen after this reload began may not be in it, so it is
+         // then never shown as current.
+         let overtaken = self.catalog.refreshing.swap(false, Ordering::SeqCst)
+            && self.catalog.marks.load(Ordering::SeqCst)
+               != self.catalog.marks_at_refresh.load(Ordering::SeqCst);
+         self.catalog.stale.store(overtaken, Ordering::SeqCst);
+         self.catalog.generation.fetch_add(1, Ordering::AcqRel);
+         #[cfg(test)]
+         if let Some(hook) = self.published.lock().as_ref() {
+            hook();
+         }
+         // Fills planned under the previous snapshot are rejected; entries
+         // registered under definitions that changed are dropped as well.
+         if snapshot.same_dependencies(previous.as_deref()) {
+            tracker.raise_floor();
+            None
+         } else {
+            self.generation.fetch_add(1, Ordering::Release);
+            Some(tracker.drain())
+         }
+      };
+      if let Some(entries) = dropped {
+         self.delete_entries(entries);
+      }
       self
          .catalog
          .last_refresh_ms
@@ -260,6 +325,23 @@ impl DbCacheManager {
          Some(_) => parsed.functions.is_empty(),
          None => true,
       }
+   }
+
+   /// What a result of `parsed` would be registered under: the tables it reads,
+   /// expanded through views, and their versions. `None` if it must not be
+   /// cached. All of it is read in one step: the catalog cannot be retired or
+   /// replaced meanwhile, and doing so afterwards moves the versions.
+   pub fn plan_fill(&self, parsed: &ParsedQuery) -> Option<(Vec<String>, Vec<u64>)> {
+      let tracker = self.tracker.read();
+      if self.catalog_outdated() || !self.is_cacheable(parsed) {
+         return None;
+      }
+      let tables = self.expanded_tables(parsed);
+      if tables.is_empty() {
+         return None;
+      }
+      let versions = tables.iter().map(|table| tracker.epoch(table)).collect();
+      Some((tables, versions))
    }
 
    pub fn expanded_tables(&self, parsed: &ParsedQuery) -> Vec<String> {
@@ -416,6 +498,10 @@ impl DbCacheManager {
       let key = make_cache_key(prefix, primary_table, fingerprint);
       let ttl_ms = util::jittered_ttl(ttl_ms, jitter_pct, fingerprint);
       if !versions.is_empty() {
+         if self.catalog_outdated() {
+            self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
+            return false;
+         }
          let tracker = self.tracker.read();
          for (table, version) in tables.iter().zip(versions) {
             if tracker.epoch(table) != *version {
@@ -429,6 +515,12 @@ impl DbCacheManager {
 
       let mut tracker = self.tracker.write();
       if !versions.is_empty() {
+         // Checked under the tracker lock: a replacement after this point
+         // drops the entry when it takes the same lock.
+         if self.catalog_outdated() || !self.catalog_covers(tables) {
+            self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
+            return false;
+         }
          for (table, version) in tables.iter().zip(versions) {
             if tracker.epoch(table) != *version {
                self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
@@ -522,21 +614,22 @@ impl DbCacheManager {
    }
 
    pub fn invalidate_tables(&self, tables: &[String]) -> usize {
+      // Built outside the lock, which is then held for one pass over the
+      // tracked tables however many names there are.
+      let mut names = TableNames::with_capacity_and_hasher(
+         tables.len(),
+         FixedState::with_seed(crate::keyed::table_seed()),
+      );
+      names.extend(tables.iter().map(|table| canonical_table(table)));
       let mut to_delete = Vec::new();
       let mut markers = Vec::new();
       {
          let mut tracker = self.tracker.write();
-         tracker.bump(tables);
+         tracker.bump(&names);
          // Retire connection-local copies (hot slots, portals) before the deletes, or they serve invalidated rows.
          self.generation.fetch_add(1, Ordering::Release);
-         let mut matched: HashSet<String, FixedState> =
-            HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
-         for table in tables {
-            for name in tracker.matching_tables(table) {
-               if matched.insert(name.clone()) {
-                  to_delete.extend(tracker.remove_table(&name));
-               }
-            }
+         for name in tracker.matching_tables(&names) {
+            to_delete.extend(tracker.remove_table(&name));
          }
          for key in &to_delete {
             markers.extend(tracker.remove_markers(key));
@@ -552,6 +645,38 @@ impl DbCacheManager {
       }
       for marker in markers {
          self.storage.del(&marker);
+      }
+      self
+         .metrics
+         .invalidated_entries
+         .fetch_add(count as u64, Ordering::Relaxed);
+      self.generation.fetch_add(1, Ordering::Release);
+      count
+   }
+
+   /// Drops every tracked result and rejects every fill in flight, whatever
+   /// tables they read.
+   pub fn invalidate_all(&self) -> usize {
+      let entries = {
+         let mut tracker = self.tracker.write();
+         let entries = tracker.drain();
+         self.generation.fetch_add(1, Ordering::Release);
+         entries
+      };
+      self.delete_entries(entries)
+   }
+
+   /// Deletes what the tracker has already let go of.
+   fn delete_entries(&self, entries: impl Iterator<Item = (String, Vec<String>)>) -> usize {
+      let mut count = 0;
+      for (key, markers) in entries {
+         if self.storage.del(&key) {
+            count += 1;
+         }
+         self.encoded_shard(&key).write().remove(&key);
+         for marker in markers {
+            self.storage.del(&marker);
+         }
       }
       self
          .metrics
@@ -700,7 +825,9 @@ impl DbCacheManager {
          return false;
       }
       let now = now_ms();
-      if now.saturating_sub(self.sync.last_poll_ms.load(Ordering::Relaxed)) < interval {
+      // A wall clock stepped backwards must not stop the polling.
+      let last = self.sync.last_poll_ms.load(Ordering::Relaxed);
+      if now >= last && now - last < interval {
          return false;
       }
       if self.sync.in_progress.swap(true, Ordering::AcqRel) {
@@ -718,26 +845,54 @@ impl DbCacheManager {
       self.sync.in_progress.store(false, Ordering::Release);
    }
 
+   pub fn external_baseline_ready(&self) -> bool {
+      self.sync.snapshot.lock().is_some()
+   }
+
+   /// Compares a complete set of table counters with the previous poll and
+   /// invalidates the tables that changed, appeared or disappeared. The first
+   /// call only records the baseline.
+   ///
+   /// A row with an empty name identifies the statistics themselves. When it
+   /// changes they were reset or lost, equal counts prove nothing, and every
+   /// result is dropped.
    pub fn apply_external_counters(&self, rows: Vec<(String, TableCounters)>) -> Vec<String> {
+      let mut next = HashMap::with_capacity_and_hasher(
+         rows.len(),
+         FixedState::with_seed(crate::keyed::table_seed()),
+      );
+      next.extend(rows);
       let mut changed = Vec::new();
+      let mut schema_changed = false;
       {
          let mut snapshot = self.sync.snapshot.lock();
-         for (table, counters) in rows {
-            match snapshot.get(&table) {
-               Some(previous) if *previous == counters => {}
-               Some(_) => {
-                  snapshot.insert(table.clone(), counters);
-                  changed.push(table);
+         if let Some(previous) = snapshot.as_ref() {
+            for (table, counters) in &next {
+               let old = previous.get(table);
+               if old != Some(counters) {
+                  schema_changed |= old.is_none_or(|old| old.schema != counters.schema);
+                  changed.push(table.clone());
                }
-               None => {
-                  snapshot.insert(table, counters);
+            }
+            for table in previous.keys() {
+               if !next.contains_key(table) {
+                  schema_changed = true;
+                  changed.push(table.clone());
                }
             }
          }
+         *snapshot = Some(next);
       }
       self.sync.in_progress.store(false, Ordering::Release);
       if changed.is_empty() {
          return changed;
+      }
+      // View dependencies may have moved with the definitions.
+      if schema_changed {
+         self.mark_catalog_stale();
+      }
+      if changed.iter().any(String::is_empty) {
+         self.invalidate_all();
       }
       self
          .metrics

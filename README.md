@@ -270,18 +270,20 @@ FyroDB can run as an intelligent caching proxy in front of PostgreSQL:
 ```
 
 1. **Zero Code Changes**: Connect with any standard PostgreSQL driver (`psycopg2`, `node-postgres`, `asyncpg`, GORM, Diesel).
-2. **Table-Aware Invalidation**: Whenever a transaction commits writes (`INSERT`, `UPDATE`, `DELETE`, `DDL`) to a table (e.g., `orders`), all cached queries that touch `orders` are automatically invalidated in real-time.
+2. **Table-Aware Invalidation**: Whenever a transaction commits writes (`INSERT`, `UPDATE`, `DELETE`, `DDL`) through the proxy to a table (e.g., `orders`), all cached queries that touch `orders` are invalidated at once. Writes made directly to PostgreSQL are found by polling its table counters every 5 s (`FYRODB_PROXY_SYNC_MS`), so they show after a delay that has no hard upper bound short of the cache TTL.
 3. **Prepared Statements**: Parameterized queries and statement fingerprints are fully cached across connections.
 
-To enable the proxy, configure upstream PostgreSQL settings via CLI flags or `FYRODB_PROXY_*` environment variables:
+The proxy is off by default. `FYRODB_PROXY_UPSTREAM_URL`, `--db-upstream` or `FYRODB_PROXY_ENABLED=true` turns it on, and it listens on port `5433` unless `FYRODB_PROXY_PORT` is set:
 
 ```bash
-FYRODB_PROXY_ENABLED=true \
 FYRODB_PROXY_PORT=6432 \
   ./target/release/fyro_db \
-  --db-upstream postgres://user:pass@127.0.0.1:5432/mydb \
-  --db-trust
+  --db-upstream postgres://user:pass@127.0.0.1:5432/mydb
+
+psql postgres://user:pass@127.0.0.1:6432/mydb
 ```
+
+Clients log in with the user and password from the upstream URL. `FYRODB_PROXY_TRUST_AUTH=true` or `--db-trust` **disables that password check**; do not use it on a port others can reach.
 
 ---
 

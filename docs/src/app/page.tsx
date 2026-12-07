@@ -62,7 +62,7 @@ export default function HomePage() {
           <h2 id="proxy-title">A PostgreSQL cache in the same binary</h2>
           <p>
             Point your application&apos;s <code>DATABASE_URL</code> at FyroDB on
-            port 5432 instead of Postgres. Drivers and ORMs connect unchanged,
+            port 5433 instead of Postgres. Drivers and ORMs connect unchanged,
             because the proxy speaks the PostgreSQL wire protocol, prepared
             statements included.
           </p>
@@ -74,14 +74,16 @@ export default function HomePage() {
           </p>
           <p className="muted">
             The proxy runs on its own threads beside the KV engine. It is off
-            unless <code>FYRODB_PROXY_ENABLED=true</code>.
+            until you set <code>FYRODB_PROXY_UPSTREAM_URL</code>, pass{" "}
+            <code>--db-upstream</code> or set{" "}
+            <code>FYRODB_PROXY_ENABLED=true</code>.
           </p>
           <Link className="text-link" href="/docs/db-cache-proxy">
             DB cache proxy guide
           </Link>
         </div>
         <figure className="code-sheet">
-          <figcaption>psql, connected through FyroDB on :5432</figcaption>
+          <figcaption>psql, connected through FyroDB on :5433</figcaption>
           <pre>
             <code>
               <SqlLines lines={proxyLines} />

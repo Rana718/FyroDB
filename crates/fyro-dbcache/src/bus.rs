@@ -164,8 +164,8 @@ impl InvalidationBus {
             // Joining a broker that outlived a previous run means entries in
             // this process may have missed invalidations while it was down.
             if !ever_connected && self.manager.tracked_key_count() > 0 {
-               self.manager.flush_all(&self.prefix);
                self.manager.mark_catalog_stale();
+               self.manager.flush_all(&self.prefix);
             }
             ever_connected = true;
             self.serve_client(stream, rejoined);
@@ -186,8 +186,8 @@ impl InvalidationBus {
    }
 
    fn recover(&self) {
-      self.manager.flush_all(&self.prefix);
       self.manager.mark_catalog_stale();
+      self.manager.flush_all(&self.prefix);
    }
 
    fn serve_client(&self, stream: UnixStream, rejoined: bool) {
@@ -396,8 +396,8 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
       metrics
          .bus_messages_received
          .fetch_add(1, Ordering::Relaxed);
-      manager.flush_all(prefix);
       manager.mark_catalog_stale();
+      manager.flush_all(prefix);
       return;
    }
    let Some(tables) = message.get("inv").and_then(|value| value.as_array()) else {

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **DB cache proxy: writes that bypass the proxy**: `FYRODB_PROXY_SYNC_MS` (default `5000`, `0` disables) polls PostgreSQL again; the polling had been lost in a module split, so such writes stayed hidden until the cache TTL. Only changed tables are invalidated, and `TRUNCATE`, DDL and partition writes are detected too; a statistics reset or crash recovery drops the whole cache. Detection usually takes up to one poll interval plus PostgreSQL's own statistics delay, and longer when polls are slow.
+- **DB cache proxy: stale results after invalidation**: a fill in flight could survive an invalidation or a cache flush, and results could be registered against view definitions that had since changed.
+- **DB cache proxy: views over quoted or non-ASCII names** are now traced to their tables. Queries on views nested more than eight deep are no longer cached.
+- **DB cache proxy: upstream connections** no longer wait forever for the TLS negotiation (15 s limit).
+- **Proxy documentation**: examples no longer set `FYRODB_PROXY_TRUST_AUTH=true`, which disables the password check, and the bare `docker run` example now sets `FYRODB_PROXY_PORT=5432` to match its port mapping (the default is `5433`).
+
 ## [0.7.0] - 2026-12-06
 
 ### Added

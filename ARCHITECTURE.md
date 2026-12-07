@@ -653,6 +653,8 @@ The default prefix `db:` is configurable via `FYRODB_PROXY_KEY_PREFIX`. Each cac
 
 Multi-table queries (JOINs, CTEs) are invalidated when any of their referenced tables receive a write.
 
+**Writes that bypass the proxy** (`proxy/sync.rs`): one thread with its own upstream session reads `pg_stat_get_tuples_{inserted,updated,deleted}` and a catalog hash (for DDL and `TRUNCATE`) for every user relation each `FYRODB_PROXY_SYNC_MS`, only while results are cached. Names whose values changed are invalidated. The first snapshot, and any sign that the statistics started over (reset, crash recovery, another server), drops everything and retires the catalog. A fill is planned and accepted under the tracker lock, which every catalog retirement and reload also takes, and is refused if its dependency list misses a base the current catalog knows. While the catalog is stale nothing new is cached, and a reload that changes view dependencies drops everything. Polls never overlap, time out, are spaced out when slow, back off on failure and end with the listener.
+
 ### flush_out_batched
 
 `session.rs` exposes two flush functions:
@@ -723,6 +725,7 @@ crates/fyro-dbcache/src/
 │   ├── encoded.rs          Serialize cached result rows directly into PostgreSQL wire frames
 │   └── util.rs             Fingerprint mixing, effective_fingerprint, context_hash helpers
 └── proxy/
+    ├── sync.rs             Polls upstream table counters for writes that bypass the proxy
     ├── mod.rs              start_proxy_listener (thread-per-connection), start_proxy_listener_mio (SO_REUSEPORT N-worker)
     ├── mio_worker.rs       ReadBuf, WriteBuf, ProxyConn (Startup/Active/Offloaded/Dead), BlockingPool,
     │                       ActiveState (inline cache-hit handler for Q/P/B/E/S/D/C/X frames),

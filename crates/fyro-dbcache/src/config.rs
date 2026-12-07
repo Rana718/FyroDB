@@ -246,6 +246,8 @@ pub struct DbCacheConfig {
    // When non-empty, the proxy terminates frontend authentication with
    // SCRAM-SHA-256 and logs in to the origin with the same credentials.
    pub auth_users: AuthUsers,
+   // Disables the client password check: anyone who can reach the listener
+   // queries the origin with the proxy's credentials.
    pub trust_auth: bool,
    // Unix socket used to broadcast invalidations to sibling processes.
    pub bus_path: Option<String>,

@@ -85,19 +85,21 @@ Supported command-line flags are:
 
 ## DB Cache Proxy
 
-The proxy engine speaks the full PostgreSQL wire protocol and caches SELECT results in memory. Enable it alongside the KV engine.
+The proxy engine speaks the full PostgreSQL wire protocol and caches SELECT results in memory. It runs alongside the KV engine and is **off by default**: set `FYRODB_PROXY_UPSTREAM_URL`, pass `--db-upstream`, or set `FYRODB_PROXY_ENABLED=true` to turn it on.
+
+> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**: anyone who can reach the proxy port can query the database with the upstream credentials.
 
 | Variable                       | Default        | Description                                                                          |
 | ------------------------------ | -------------- | ------------------------------------------------------------------------------------ |
-| `FYRODB_PROXY_ENABLED`         | `false`        | Set `true` to enable the proxy                                                       |
+| `FYRODB_PROXY_ENABLED`         | `false`        | Set `true` to enable the proxy (an upstream URL enables it too) |
 | `FYRODB_PROXY_PORT`            | `5433`         | PostgreSQL wire protocol listen port (set `5432` to replace Postgres transparently)  |
 | `FYRODB_PROXY_BIND`            | `0.0.0.0`      | Proxy bind address                                                                   |
 | `FYRODB_PROXY_MAX_CONNECTIONS` | `4096`         | Concurrent client connections (one thread each); `0` = unlimited                    |
-| `FYRODB_PROXY_UPSTREAM_URL`    | (none)         | `postgres://user:pass@host:5432/dbname` — omit for cache-only mode                  |
+| `FYRODB_PROXY_UPSTREAM_URL`    | (none)         | `postgres://user:pass@host:5432/dbname` — enables the proxy; omit for cache-only mode |
 | `FYRODB_PROXY_UPSTREAM_POOL`   | `10`           | Max idle authenticated upstream connections kept for reuse                           |
 | `FYRODB_PROXY_UPSTREAM_IDLE_MS`| `60000`        | Idle upstream connection lifetime in milliseconds                                    |
-| `FYRODB_PROXY_TRUST_AUTH`      | `false`        | Skip client password verification — safe on internal/container networks              |
-| `FYRODB_PROXY_USERS`           | (none)         | Per-user passwords: `alice:secret,bob:pass` — checked when `TRUST_AUTH` is false    |
+| `FYRODB_PROXY_TRUST_AUTH`      | `false`        | **Disables the client password check.** Leave `false` unless nothing untrusted can reach the port |
+| `FYRODB_PROXY_USERS`           | (none)         | Per-user passwords: `alice:secret,bob:pass` — not checked when `TRUST_AUTH` is true |
 | `FYRODB_PROXY_CACHE_TTL_MS`    | `60000`        | Default cached result TTL in milliseconds                                            |
 | `FYRODB_PROXY_CACHE_MAX_KEYS`  | `100000`       | Maximum number of cached query results                                               |
 | `FYRODB_PROXY_CACHE_TTL_JITTER`| `10`           | TTL jitter percentage — spreads expiry to avoid thundering herd                      |
@@ -108,7 +110,7 @@ The proxy engine speaks the full PostgreSQL wire protocol and caches SELECT resu
 | `FYRODB_DB_*`                  | —              | Legacy aliases of the `FYRODB_PROXY_*` settings                                      |
 | `FYRODB_PROXY_WORKERS`         | (auto)         | Proxy worker threads                                                                 |
 | `FYRODB_PROXY_BUS`             | (off)          | Proxy invalidation bus configuration                                                 |
-| `FYRODB_PROXY_SYNC_MS`         | (auto)         | External sync polling interval in milliseconds                                       |
+| `FYRODB_PROXY_SYNC_MS`         | `5000`         | How often to poll PostgreSQL for writes that bypass the proxy; `0` disables ([details](/docs/db-cache-proxy#writes-that-bypass-the-proxy)) |
 | `FYRODB_PROXY_USERS_FILE`      | (none)         | Path to file with proxy user credentials                                             |
 
 ## Semantic cache proxy
@@ -118,23 +120,22 @@ The OpenAI-compatible HTTP semantic cache proxy is configured via `FYRODB_SEMCAC
 ### Proxy examples
 
 ```bash
-# Proxy in front of an existing Postgres database
+# Proxy in front of an existing Postgres database; clients log in as app / pass
 docker run -p 8000:8000 -p 5432:5432 \
   -e FYRODB_PROXY_ENABLED=true \
   -e FYRODB_PROXY_PORT=5432 \
   -e FYRODB_PROXY_UPSTREAM_URL=postgres://app:pass@db-host:5432/mydb \
-  -e FYRODB_PROXY_TRUST_AUTH=true \
   rana718/fyrodb:latest
 
-# Cache-only mode (no upstream, app pre-warms cache via API)
+# Cache-only mode (no upstream, app pre-warms cache via API).
+# No password is asked for in this mode: keep the port private.
 docker run -p 8000:8000 -p 5432:5432 \
   -e FYRODB_PROXY_ENABLED=true \
   -e FYRODB_PROXY_PORT=5432 \
   -e FYRODB_PROXY_MODE=cache-only \
-  -e FYRODB_PROXY_TRUST_AUTH=true \
   rana718/fyrodb:latest
 
-# Locked-down proxy with per-user auth
+# Extra users; each must exist in Postgres with the same password
 docker run -p 8000:8000 -p 5432:5432 \
   -e FYRODB_PROXY_ENABLED=true \
   -e FYRODB_PROXY_PORT=5432 \
@@ -151,7 +152,7 @@ docker run -p 8000:8000 -p 5432:5432 \
 - **`FYRODB_PROXY_CACHE_TTL_MS`** — shorter TTL = fresher data but higher miss rate. Start with `30000` (30 s) and tune based on your acceptable staleness window.
 - **`FYRODB_PROXY_CACHE_TTL_JITTER`** — keeps cache entries from expiring simultaneously. Leave at `10` unless you have a specific reason.
 - **`FYRODB_PROXY_MODE=cache-only`** — use when your application pre-populates the cache at startup. Misses return an explicit error instead of falling back to the database, giving predictable latency at the cost of needing warm-up.
-- **`FYRODB_PROXY_TRUST_AUTH`** — always set `true` in container networks where network-level isolation is already in place. Eliminates SCRAM round-trips on connection startup.
+- **`FYRODB_PROXY_TRUST_AUTH`** — disables the password check. Leave it unset; clients authenticate with the user and password from the upstream URL.
 
 ---
 

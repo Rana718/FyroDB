@@ -1,3 +1,4 @@
+use super::tracker::canonical_table;
 use crate::row::{DbRow, DbValue};
 use foldhash::fast::FixedState;
 use parking_lot::RwLock;
@@ -101,6 +102,48 @@ impl CatalogSnapshot {
             .contains(name.rsplit('.').next().unwrap_or(name))
    }
 
+   /// Whether `tables` already holds every base of every view in it, as a
+   /// list expanded under this snapshot does.
+   pub(super) fn covers(&self, tables: &[String]) -> bool {
+      tables.iter().all(|table| {
+         let bare = table.rsplit('.').next().unwrap_or(table);
+         let bases = self
+            .view_tables
+            .get(table)
+            .or_else(|| self.view_tables.get(bare));
+         bases.is_none_or(|bases| {
+            bases.iter().all(|base| {
+               let base = canonical_table(base);
+               tables.iter().any(|listed| canonical_table(listed) == base)
+            })
+         })
+      })
+   }
+
+   /// Whether results cached under `previous` are registered against the same
+   /// tables they would be under this snapshot. Row order does not matter.
+   pub(super) fn same_dependencies(&self, previous: Option<&CatalogSnapshot>) -> bool {
+      let covered = |bases: &[String], by: &[String]| {
+         bases.iter().all(|base| {
+            by.iter()
+               .any(|other| canonical_table(base) == canonical_table(other))
+         })
+      };
+      match previous {
+         Some(previous) => {
+            self.volatile_views == previous.volatile_views
+               && self.view_tables.len() == previous.view_tables.len()
+               && self.view_tables.iter().all(|(view, bases)| {
+                  previous
+                     .view_tables
+                     .get(view)
+                     .is_some_and(|old| covered(bases, old) && covered(old, bases))
+               })
+         }
+         None => self.view_tables.is_empty() && self.volatile_views.is_empty(),
+      }
+   }
+
    pub fn has_volatile_views(&self) -> bool {
       !self.volatile_views.is_empty()
    }
@@ -150,6 +193,10 @@ pub(super) struct CatalogState {
    pub(super) generation: AtomicU64,
    pub(super) stale: AtomicBool,
    pub(super) refreshing: AtomicBool,
+   // Counts `mark_catalog_stale` calls; a refresh that was overtaken by one
+   // may have read the old definitions, so it leaves the catalog stale.
+   pub(super) marks: AtomicU64,
+   pub(super) marks_at_refresh: AtomicU64,
    pub(super) last_attempt_ms: AtomicU64,
    pub(super) last_refresh_ms: AtomicU64,
    // Set to true once any snapshot contains volatile views.  Used by
@@ -164,6 +211,8 @@ impl Default for CatalogState {
          generation: AtomicU64::new(0),
          stale: AtomicBool::new(false),
          refreshing: AtomicBool::new(false),
+         marks: AtomicU64::new(0),
+         marks_at_refresh: AtomicU64::new(0),
          last_attempt_ms: AtomicU64::new(0),
          last_refresh_ms: AtomicU64::new(0),
          has_volatile_views: AtomicBool::new(false),

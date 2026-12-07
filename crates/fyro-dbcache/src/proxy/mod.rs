@@ -1,5 +1,6 @@
 pub(crate) mod mio_worker;
 mod session;
+mod sync;
 mod threads;
 
 use crate::bus::InvalidationBus;
@@ -24,16 +25,22 @@ pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', tr
    current_setting('standard_conforming_strings', true), \
    current_setting('server_encoding', true), current_database()";
 
-pub(crate) const CATALOG_FUNCTIONS_SQL: &str = "SELECT n.nspname, p.proname FROM pg_proc p \
+// Overloads share a name, which is all that is matched.
+pub(crate) const CATALOG_FUNCTIONS_SQL: &str = "SELECT DISTINCT n.nspname, p.proname FROM pg_proc p \
    JOIN pg_namespace n ON n.oid = p.pronamespace \
    WHERE p.provolatile IN ('s', 'v')";
 
-pub(crate) const CATALOG_VIEWS_SQL: &str = "SELECT v.relname, pg_get_viewdef(v.oid), \
-   d.refobjid::regclass::text FROM pg_rewrite r \
-   JOIN pg_class v ON v.oid = r.ev_class AND v.relkind IN ('v', 'm') \
-   JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass \
-      AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n' \
-   WHERE r.rulename = '_RETURN'";
+/// Names are raw `relname`s, as the counter poll reports them; `regclass` text
+/// would quote and qualify them. Each pair comes once and each definition once,
+/// which keeps a reload small.
+pub(crate) const CATALOG_VIEWS_SQL: &str = "SELECT relname, \
+   CASE WHEN pg_catalog.row_number() OVER (PARTITION BY oid) = 1 THEN pg_get_viewdef(oid) END, \
+   base FROM (SELECT DISTINCT v.oid, v.relname, b.relname AS base FROM pg_rewrite r \
+      JOIN pg_class v ON v.oid = r.ev_class AND v.relkind IN ('v', 'm') \
+      JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass \
+         AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n' \
+      JOIN pg_class b ON b.oid = d.refobjid \
+      WHERE r.rulename = '_RETURN') dependencies";
 
 /// One admitted client connection; releases its slot when the session ends.
 pub(crate) struct ConnectionPermit(Arc<AtomicUsize>);
@@ -143,6 +150,10 @@ pub fn start_proxy_listener(
       None
    };
 
+   // Held by the accepting thread; the poller ends when it does.
+   let (alive, stopped) = std::sync::mpsc::channel();
+   sync::start(&config, Arc::clone(&cache_mgr), bus.clone(), stopped);
+
    let janitor_pool = Arc::clone(&pool);
    let janitor_mgr = Arc::clone(&cache_mgr);
    let janitor_prefix = config.key_prefix.clone();
@@ -176,6 +187,7 @@ pub fn start_proxy_listener(
       .name("fyrodb-dbproxy".into())
       .stack_size(256 * 1024)
       .spawn(move || {
+         let _alive: std::sync::mpsc::Sender<()> = alive;
          for stream in listener.incoming() {
             match stream {
                Ok(client) => {
@@ -254,6 +266,10 @@ pub fn start_proxy_listener_mio(
       None
    };
 
+   // Held by every worker; the poller ends with the last of them.
+   let (alive, stopped) = std::sync::mpsc::channel();
+   sync::start(&config, Arc::clone(&cache_mgr), bus.clone(), stopped);
+
    // One connection count across every worker of this listener.
    let active = Arc::new(AtomicUsize::new(0));
    let config = Arc::new(config);
@@ -286,10 +302,14 @@ pub fn start_proxy_listener_mio(
          active: Arc::clone(&active),
       };
 
+      let alive: std::sync::mpsc::Sender<()> = alive.clone();
       let handle = thread::Builder::new()
          .name(format!("fyrodb-mio-proxy-{i}"))
          .stack_size(256 * 1024)
-         .spawn(move || mio_worker::run_proxy_worker(mio_listener, shared))?;
+         .spawn(move || {
+            let _alive = alive;
+            mio_worker::run_proxy_worker(mio_listener, shared)
+         })?;
       handles.push(handle);
    }
    Ok(handles)
