@@ -55,7 +55,7 @@ Rates are operations per second. Pub/Sub delivery counts recipient messages. The
 | Vector HNSW M=32 KNN-10 | 2.14k | 2.40k |
 | Vector KNN-10 (12 clients) | — | 1.10k |
 
-The Go vector suite loaded 50,000 documents with 768-dimensional vectors. Its sampled recall@10 was 1.0 for both FLAT queries in every run. HNSW recall@10 ranged from 0.1 to 0.3 at M=16 and from 0.3 to 0.5 at M=32. These recall samples use one query per index.
+The Go vector suite loaded 50,000 documents with 768-dimensional vectors. The throughput rows above came from uniform random vectors, which have no neighbourhood structure, so the HNSW recall@10 of 0.1 to 0.3 (M=16) and 0.3 to 0.5 (M=32) reported with them did not reflect the index. The suite now draws vectors from Gaussian clusters and averages recall@10 over 100 queries. On that data FLAT and FLAT with a tag filter scored 1.0, HNSW M=16 scored 0.988 at the default EF_RUNTIME and 0.993 at EF_RUNTIME 80, and HNSW M=32 scored 1.0.
 
 For embedded vector load, parallel KNN, the hot-key workload and the producer/consumer workload, the table uses the counts scheduled across all 12 workers. The sample file also records the harness's original counts.
 
