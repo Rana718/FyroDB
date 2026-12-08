@@ -70,7 +70,11 @@ func vecReplyIDs(reply any) []int {
 
 func vecRecall(conn *net.TCPConn, r *bufio.Reader, cmd []byte, want []int) float64 {
 	writeFull(conn, cmd)
-	return recallAt(vecReplyIDs(readValue(r)), want, VEC_K)
+	reply := readValue(r)
+	if err, ok := reply.(error); ok {
+		panic("FT.SEARCH error during recall: " + err.Error())
+	}
+	return recallAt(vecReplyIDs(reply), want, VEC_K)
 }
 
 const (
@@ -339,8 +343,12 @@ func runVector() {
 
 	// ── Vector load (pipelined HSET with binary blobs) ──────────────────────
 	var keyBuf [32]byte
-	vecBuf := make([]byte, VEC_DIM*4)
-	vecs := make([]float32, 0, VEC_DOCS*VEC_DIM)
+	// Draw every vector before the timer so the load rate excludes generation.
+	vecs := make([]float32, VEC_DOCS*VEC_DIM)
+	blobs := make([]byte, VEC_DOCS*VEC_DIM*4)
+	for id := range VEC_DOCS {
+		vecDraw(rng, cents, vecs[id*VEC_DIM:(id+1)*VEC_DIM], blobs[id*VEC_DIM*4:(id+1)*VEC_DIM*4])
+	}
 	loadStart := time.Now()
 	sent := 0
 	out := make([]byte, 0, VEC_LOAD_PIPE*(VEC_DIM*4+128))
@@ -350,8 +358,6 @@ func runVector() {
 		for j := range batch {
 			id := done + j
 			key := vecKey(keyBuf[:0], id)
-			vecDraw(rng, cents, fv, vecBuf)
-			vecs = append(vecs, fv...)
 			out = appendArrayHdr(out, 10)
 			out = appendBulkStr(out, "HSET")
 			out = appendBulk(out, key)
@@ -362,7 +368,7 @@ func runVector() {
 			out = appendBulkStr(out, "views")
 			out = appendBulkStr(out, "100")
 			out = appendBulkStr(out, "embedding")
-			out = appendBulk(out, vecBuf)
+			out = appendBulk(out, blobs[id*VEC_DIM*4:(id+1)*VEC_DIM*4])
 		}
 		writeFull(conn, out)
 		for range batch {
@@ -378,6 +384,7 @@ func runVector() {
 		sent = done
 	}
 	loadElapsed := time.Since(loadStart)
+	blobs = nil
 	recordResult("Vector HSET load", int64(sent), loadElapsed)
 
 	// ── KNN search ───────────────────────────────────────────────────────────
@@ -397,6 +404,9 @@ func runVector() {
 	efClause := ""
 	efLabel := "server default"
 	if ef := os.Getenv("VEC_EF"); ef != "" {
+		if n, err := strconv.Atoi(ef); err != nil || n <= 0 {
+			panic("VEC_EF must be a positive integer, got " + strconv.Quote(ef))
+		}
 		efClause = " EF_RUNTIME " + ef
 		efLabel = ef
 	}
