@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["numpy", "pyarrow"]
+# dependencies = ["numpy==2.5.5", "pyarrow==26.0.1"]
 # ///
 """Convert a VectorDBBench parquet dataset to TEXMEX files for `bench -m ann`.
 
@@ -45,13 +45,17 @@ def to_matrix(t, name, dtype):
     assert lo == hi, f"ragged lists in {name}: {lo}..{hi}"
     return np.asarray(arr.flatten().to_numpy(zero_copy_only=False), dtype=dtype).reshape(len(arr), lo)
 
-def write_vecs(path, m):
-    # TEXMEX: per row, little-endian int32 dim then dim values.
+def write_vecs(path, m, chunk=8192):
+    # TEXMEX: per row, little-endian int32 dim then dim values. Chunked so
+    # peak memory stays near one copy of the matrix.
     n, d = m.shape
-    buf = np.empty((n, d + 1), dtype=m.dtype)
-    buf.view(np.int32)[:, 0] = d
-    buf[:, 1:] = m
-    buf.astype("<" + buf.dtype.str[1:]).tofile(path)
+    with open(path, "wb") as f:
+        for lo in range(0, n, chunk):
+            part = m[lo:lo + chunk]
+            buf = np.empty((len(part), d + 1), dtype=m.dtype.newbyteorder("<"))
+            buf.view(np.int32)[:, 0] = d
+            buf[:, 1:] = part
+            buf.tofile(f)
     print(f"   wrote {path} rows={n} dim={d}")
 
 def sorted_by_id(t):
