@@ -177,3 +177,152 @@ fn keys_matching_all() {
    set_str(&s, "b", "2");
    assert_eq!(s.keys_matching("*").len(), 2);
 }
+
+mod expire_cond {
+   use super::*;
+   use fyro_db::storage::keys::ExpireCond;
+
+   fn cond(opts: &[&str]) -> ExpireCond {
+      ExpireCond::parse(opts).unwrap()
+   }
+
+   fn deadline_in(secs: u64) -> u64 {
+      fyro_db::storage::value::now_ms() + secs * 1000
+   }
+
+   #[test]
+   fn parse_accepts_case_insensitive_and_valid_pairs() {
+      assert!(cond(&[]).is_none());
+      assert!(cond(&["nx"]).nx);
+      let c = cond(&["Xx", "gT"]);
+      assert!(c.xx && c.gt);
+      assert!(cond(&["XX", "LT"]).lt);
+   }
+
+   #[test]
+   fn parse_rejects_incompatible_and_unknown() {
+      for opts in [&["NX", "XX"][..], &["NX", "GT"], &["NX", "LT"]] {
+         assert_eq!(
+            ExpireCond::parse(opts).unwrap_err(),
+            "NX and XX, GT or LT options at the same time are not compatible"
+         );
+      }
+      assert_eq!(
+         ExpireCond::parse(&["GT", "LT"]).unwrap_err(),
+         "GT and LT options at the same time are not compatible"
+      );
+      assert_eq!(
+         ExpireCond::parse(&["NOPE"]).unwrap_err(),
+         "Unsupported option NOPE"
+      );
+   }
+
+   #[test]
+   fn nx_sets_only_without_expiry() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["NX"])));
+      let first = s.ttl("k").unwrap();
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(500), cond(&["NX"])));
+      assert!(s.ttl("k").unwrap() <= first);
+   }
+
+   #[test]
+   fn xx_sets_only_with_expiry() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["XX"])));
+      assert_eq!(s.ttl("k"), None);
+      assert!(s.expire("k", Duration::from_secs(50)));
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["XX"])));
+      assert!(s.ttl("k").unwrap().as_secs() > 90);
+   }
+
+   #[test]
+   fn gt_never_applies_to_persistent_key() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["GT"])));
+      assert_eq!(s.ttl("k"), None);
+   }
+
+   #[test]
+   fn gt_extends_only_forward() {
+      let s = store();
+      set_str(&s, "k", "v");
+      s.expire("k", Duration::from_secs(100));
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(50), cond(&["GT"])));
+      assert!(s.ttl("k").unwrap().as_secs() > 90);
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(500), cond(&["GT"])));
+      assert!(s.ttl("k").unwrap().as_secs() > 400);
+   }
+
+   #[test]
+   fn lt_always_applies_to_persistent_key_and_shrinks_only() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["LT"])));
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(500), cond(&["LT"])));
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(10), cond(&["LT"])));
+      assert!(s.ttl("k").unwrap().as_secs() <= 10);
+   }
+
+   #[test]
+   fn xx_with_gt_needs_an_expiry_and_a_later_deadline() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(100), cond(&["XX", "GT"])));
+      s.expire("k", Duration::from_secs(100));
+      assert!(!s.expire_ms_bytes_if(b"k", deadline_in(10), cond(&["XX", "GT"])));
+      assert!(s.expire_ms_bytes_if(b"k", deadline_in(300), cond(&["XX", "GT"])));
+   }
+
+   #[test]
+   fn missing_or_expired_key_is_zero() {
+      let s = store();
+      assert!(!s.expire_ms_bytes_if(b"nope", deadline_in(10), cond(&["NX"])));
+      assert!(!s.expire_ms_bytes_if(b"nope", deadline_in(10), cond(&["LT"])));
+      set_expired(&s, "gone", "v");
+      std::thread::sleep(Duration::from_millis(5));
+      assert!(!s.expire_ms_bytes_if(b"gone", deadline_in(10), cond(&["NX"])));
+   }
+
+   #[test]
+   fn satisfied_condition_with_past_deadline_deletes() {
+      let s = store();
+      set_str(&s, "k", "v");
+      assert!(s.expire_ms_bytes_if(b"k", 1, cond(&["NX"])));
+      assert!(!s.exists("k"));
+      set_str(&s, "j", "v");
+      s.expire("j", Duration::from_secs(100));
+      assert!(!s.expire_ms_bytes_if(b"j", 1, cond(&["NX"])));
+      assert!(s.exists("j"));
+   }
+
+   #[test]
+   fn works_on_non_string_values() {
+      let s = store();
+      s.hset("h", &[("a", "1")]).unwrap();
+      assert!(s.expire_ms_bytes_if(b"h", deadline_in(60), cond(&["NX"])));
+      assert!(!s.expire_ms_bytes_if(b"h", deadline_in(120), cond(&["NX"])));
+      assert!(s.ttl("h").is_some());
+   }
+
+   #[test]
+   fn concurrent_nx_has_exactly_one_winner() {
+      let s = store();
+      set_str(&s, "k", "v");
+      let wins: usize = (0..16)
+         .map(|i| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+               s.expire_ms_bytes_if(b"k", deadline_in(100 + i), cond(&["NX"])) as usize
+            })
+         })
+         .collect::<Vec<_>>()
+         .into_iter()
+         .map(|h| h.join().unwrap())
+         .sum();
+      assert_eq!(wins, 1);
+   }
+}
