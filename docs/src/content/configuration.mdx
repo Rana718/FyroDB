@@ -16,6 +16,7 @@ FyroDB is configured with environment variables, and a few common settings also 
 | `FYRODB_SHARDS`       | `0` (auto)      | Hash map shards — `0` = `max(512, workers × 32)`, rounded up to a power of 2 |
 | `FYRODB_SHARD_CAPACITY` | `0` (8192)    | Slots in each shard's first table, rounded up to a power of 2 (8 to 16M). A full small first table grows straight to at least 8192. With `FYRODB_MAX_KEYS`, it can only make the first table smaller |
 | `FYRODB_MAX_KEYS`     | `0` (unlimited) | Key ceiling; `0` = no limit. Reads and freeing commands always work.        |
+| `FYRODB_MAXMEMORY`    | `0` (unlimited) | Memory ceiling in bytes, or with a unit (`100mb`, `1gb`; `k`/`m`/`g` are powers of 1000, `kb`/`mb`/`gb` of 1024). Also `--maxmemory`, and `CONFIG SET maxmemory`. Policy is `noeviction`: over the limit, growing writes return `-OOM` until memory falls back below it. Checked every 100 ms, so usage can overshoot briefly. |
 | `FYRODB_MAX_CLIENTS`  | `10000`         | Max concurrent KV connections (raises soft open-file limit to `FYRODB_MAX_CLIENTS + 1024` if hard limit allows) |
 | `FYRODB_AUTH`         | (none)          | Password for AUTH command — empty = no auth required                        |
 | `FYRODB_RDB_PATH`     | `fyrodb.rdb`    | RDB snapshot file path                                                      |

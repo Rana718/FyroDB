@@ -87,3 +87,62 @@ pub fn glob_match_bytes(p: &[u8], s: &[u8]) -> bool {
    }
    pi == p.len()
 }
+
+/// Parses a memory size as Redis's `maxmemory` does: a non-negative integer with an
+/// optional case-insensitive unit, where `k`/`m`/`g` are powers of 1000 and
+/// `kb`/`mb`/`gb` powers of 1024 (`b` or no unit means bytes). `None` on anything else.
+pub fn parse_memory_size(input: &str) -> Option<usize> {
+   let s = input.trim();
+   let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+   if digits == 0 {
+      return None;
+   }
+   let (num, unit) = s.split_at(digits);
+   let mult: usize = match unit.to_ascii_lowercase().as_str() {
+      "" | "b" => 1,
+      "k" => 1000,
+      "kb" => 1024,
+      "m" => 1000 * 1000,
+      "mb" => 1024 * 1024,
+      "g" => 1000 * 1000 * 1000,
+      "gb" => 1024 * 1024 * 1024,
+      _ => return None,
+   };
+   num.parse::<usize>().ok()?.checked_mul(mult)
+}
+
+#[cfg(test)]
+mod memory_size_tests {
+   use super::parse_memory_size;
+
+   #[test]
+   fn parses_redis_units() {
+      assert_eq!(parse_memory_size("0"), Some(0));
+      assert_eq!(parse_memory_size("100"), Some(100));
+      assert_eq!(parse_memory_size("100b"), Some(100));
+      assert_eq!(parse_memory_size("1k"), Some(1000));
+      assert_eq!(parse_memory_size("1KB"), Some(1024));
+      assert_eq!(parse_memory_size("100mb"), Some(100 * 1024 * 1024));
+      assert_eq!(parse_memory_size("2M"), Some(2_000_000));
+      assert_eq!(parse_memory_size("1gb"), Some(1 << 30));
+      assert_eq!(parse_memory_size(" 5mb "), Some(5 * 1024 * 1024));
+   }
+
+   #[test]
+   fn rejects_garbage_and_overflow() {
+      for bad in [
+         "",
+         "mb",
+         "-1",
+         "1.5mb",
+         "1tb",
+         "1 mb",
+         "0x10",
+         "1mbb",
+         "99999999999999999999",
+      ] {
+         assert_eq!(parse_memory_size(bad), None, "{bad:?}");
+      }
+      assert_eq!(parse_memory_size("18446744073709551615gb"), None);
+   }
+}
