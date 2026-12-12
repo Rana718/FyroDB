@@ -66,6 +66,10 @@ pub struct Store {
    peer_manager: OnceLock<Arc<crate::cluster::PeerManager>>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
    pub(crate) store_id: u64,
+   /// `maxmemory` in bytes, 0 for no limit.
+   maxmemory: AtomicUsize,
+   /// Set by the maintenance tick while `used_memory()` exceeds `maxmemory`.
+   memory_pressure: std::sync::atomic::AtomicBool,
    pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
    script_clock: AtomicU64,
    /// Test hook run by SCRIPT LOAD between its read miss and its write-lock acquisition.
@@ -175,6 +179,8 @@ impl Store {
          peer_manager: OnceLock::new(),
          dbcache_manager: OnceLock::new(),
          store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+         maxmemory: AtomicUsize::new(0),
+         memory_pressure: std::sync::atomic::AtomicBool::new(false),
          script_cache: Default::default(),
          script_clock: AtomicU64::new(0),
          #[cfg(test)]
@@ -454,10 +460,35 @@ impl Store {
          .probe_and_prefetch_entries_write(tables, hashes, entries);
    }
 
-   /// Single relaxed load, constant-false with no limit configured.
+   /// True when growing writes must be refused: the key limit is reached or
+   /// `used_memory()` is over `maxmemory`. Two relaxed loads, both constant-false
+   /// with no limit configured.
    #[inline(always)]
    pub fn at_key_capacity(&self) -> bool {
-      self.data.is_full()
+      self.data.is_full() || self.memory_pressure.load(Ordering::Relaxed)
+   }
+
+   /// Sets `maxmemory` (bytes, 0 = unlimited) and re-evaluates pressure now.
+   pub fn set_maxmemory(&self, bytes: usize) {
+      self.maxmemory.store(bytes, Ordering::Relaxed);
+      self.refresh_memory_pressure();
+   }
+
+   pub fn maxmemory(&self) -> usize {
+      self.maxmemory.load(Ordering::Relaxed)
+   }
+
+   /// Recomputes the pressure flag from the allocator's live byte count. Called
+   /// from the 100 ms maintenance tick (and on `CONFIG SET maxmemory`), never
+   /// per command, because `used_memory()` walks every thread's counter.
+   pub fn refresh_memory_pressure(&self) {
+      let limit = self.maxmemory();
+      let over = limit != 0 && rust_zmalloc::used_memory() > limit;
+      self.memory_pressure.store(over, Ordering::Relaxed);
+   }
+
+   pub fn memory_pressure(&self) -> bool {
+      self.memory_pressure.load(Ordering::Relaxed)
    }
 
    pub fn map_shard_slot_count(&self, shard: usize) -> usize {

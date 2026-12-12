@@ -20,7 +20,7 @@ The following commands return `OK` or fixed values without full Redis functional
 - `ACL SETUSER` returns `OK`; only one full-access user exists (`FYRODB_AUTH` is the only access control).
 - `CLIENT TRACKING` returns `OK` without sending invalidations; `CLIENT SETNAME` returns `OK` while `CLIENT GETNAME` returns `nil`; `CLIENT ID` always returns `1`.
 - `SLOWLOG GET` returns empty.
-- No `maxmemory` eviction policy exists; `FYRODB_MAX_KEYS` is the capacity limit.
+- `maxmemory` is supported with the `noeviction` policy only: over the limit, writes that grow memory return `-OOM`; reads, `DEL`, `EXPIRE` and other freeing commands still work. There is no key eviction (`volatile-lru`, `allkeys-lru`, ...), so keys are never dropped to make room. `FYRODB_MAX_KEYS` remains a separate key-count limit.
 
 ## Missing commands
 

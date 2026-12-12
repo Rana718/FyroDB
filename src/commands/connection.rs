@@ -900,8 +900,58 @@ pub fn client_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-pub fn config_cmd(parts: &[&str], out: &mut Vec<u8>) {
+/// `CONFIG GET|SET`. Only `maxmemory` and `maxmemory-policy` are real; every other
+/// parameter keeps the old behaviour (`GET` finds nothing, `SET` answers `OK`).
+/// Only the `noeviction` policy exists, so any other policy is refused.
+pub fn config_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   const POLICY_ERR: &str = "CONFIG SET failed (possibly related to argument 'maxmemory-policy') - only 'noeviction' is supported";
    match parts {
+      [_, sub, patterns @ ..] if sub.eq_ignore_ascii_case("GET") && !patterns.is_empty() => {
+         let known: [(&str, String); 2] = [
+            ("maxmemory", store.maxmemory().to_string()),
+            ("maxmemory-policy", "noeviction".to_string()),
+         ];
+         let hits: Vec<&(&str, String)> = known
+            .iter()
+            .filter(|(name, _)| {
+               patterns
+                  .iter()
+                  .any(|p| crate::utils::util::glob_match(&p.to_ascii_lowercase(), name))
+            })
+            .collect();
+         resp::write_array_header(out, hits.len() * 2);
+         for (name, value) in hits {
+            resp::write_bulk(out, name);
+            resp::write_bulk(out, value);
+         }
+      }
+      [_, sub, pairs @ ..]
+         if sub.eq_ignore_ascii_case("SET") && !pairs.is_empty() && pairs.len() % 2 == 0 =>
+      {
+         // Validate every pair before applying any, as Redis does.
+         let mut new_max = None;
+         for pair in pairs.chunks(2) {
+            if pair[0].eq_ignore_ascii_case("maxmemory") {
+               match crate::utils::util::parse_memory_size(pair[1]) {
+                  Some(bytes) => new_max = Some(bytes),
+                  None => {
+                     return resp::write_err(
+                        out,
+                        "CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value",
+                     );
+                  }
+               }
+            } else if pair[0].eq_ignore_ascii_case("maxmemory-policy")
+               && !pair[1].eq_ignore_ascii_case("noeviction")
+            {
+               return resp::write_err(out, POLICY_ERR);
+            }
+         }
+         if let Some(bytes) = new_max {
+            store.set_maxmemory(bytes);
+         }
+         resp::write_ok(out);
+      }
       [_, sub, ..] if sub.eq_ignore_ascii_case("GET") => {
          resp::write_array_header(out, 0);
       }
