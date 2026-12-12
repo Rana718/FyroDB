@@ -13,6 +13,7 @@ fn frees_memory(command: &[u8]) -> bool {
    match first.to_ascii_uppercase() {
       b'D' => {
          command.eq_ignore_ascii_case(b"DEL")
+            || command.eq_ignore_ascii_case(b"DELIFEQ")
             || command.eq_ignore_ascii_case(b"DECR")
             || command.eq_ignore_ascii_case(b"DECRBY")
       }
@@ -113,6 +114,7 @@ mod tests {
          b"EXPIRE",
          b"PERSIST",
          b"GETDEL",
+         b"DELIFEQ",
          b"HDEL",
          b"SREM",
          b"SPOP",

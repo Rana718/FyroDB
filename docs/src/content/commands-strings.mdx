@@ -7,22 +7,39 @@ order: 10
 ## SET
 
 ```
-SET key value [EX seconds] [PX milliseconds] [NX] [XX] [GET]
+SET key value [NX | XX | IFEQ comparison-value] [GET]
+    [EX seconds | PX milliseconds | EXAT unix-seconds | PXAT unix-milliseconds | KEEPTTL]
 ```
 
-| Option  | Effect                              |
-| ------- | ----------------------------------- |
-| `EX s`  | Set TTL in seconds                  |
-| `PX ms` | Set TTL in milliseconds             |
-| `NX`    | Only set if key does not exist      |
-| `XX`    | Only set if key already exists      |
-| `GET`   | Return the old value before setting |
+| Option         | Effect                                                                  |
+| -------------- | ----------------------------------------------------------------------- |
+| `EX s`         | Set TTL in seconds                                                      |
+| `PX ms`        | Set TTL in milliseconds                                                 |
+| `EXAT ts`      | Expire at an absolute Unix time in seconds                              |
+| `PXAT ts`      | Expire at an absolute Unix time in milliseconds                         |
+| `KEEPTTL`      | Keep the key's existing TTL                                             |
+| `NX`           | Only set if key does not exist                                          |
+| `XX`           | Only set if key already exists                                          |
+| `IFEQ value`   | Only set if the key holds exactly this string; a missing key is not created |
+| `GET`          | Return the old value before setting                                     |
+
+`NX`, `XX` and `IFEQ` exclude one another; `KEEPTTL`, `EX`, `PX`, `EXAT` and `PXAT` exclude one
+another. A violation is `ERR syntax error`. `IFEQ` on a non-string key is `WRONGTYPE`. With `GET`,
+the old value is returned whether or not the comparison matched.
 
 ```bash
 SET user:1 "rana"
 SET cache:item "data" EX 60
 SET lock:resource "owner" NX
 SET counter "10" XX GET
+SET idem:k "done" EX 86400 IFEQ "reserved"    # settle only our own reservation
+SET session:1 "v2" KEEPTTL
+```
+
+## DELIFEQ
+
+```bash
+DELIFEQ key value          # delete if the string equals value (1) or not (0); WRONGTYPE for non-strings
 ```
 
 ## GET / GETDEL / GETSET / GETEX
@@ -96,6 +113,6 @@ LCS key1 key2 LEN          # length only
 
 ## Compatibility notes
 
-- **Unsupported `SET` options**: `KEEPTTL`, `EXAT`, and `PXAT` are not supported on `SET` (syntax error).
+- **Valkey 9 additions**: `SET ... IFEQ` and `DELIFEQ` follow Valkey 9.x. `SET ... IFNE` and `DELEX` exist only on Valkey's unstable branch and are not supported.
 - **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `GETRANGE`, `SUBSTR`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, and `INCR` returns `ERR WRONGTYPE`.
 - **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Binary keys work for `SET`, and binary values work for strings.
