@@ -1,5 +1,6 @@
 use crate::commands::args;
 use crate::parse_int;
+use crate::storage::keys::ExpireCond;
 use crate::storage::store::Store;
 use crate::storage::value::{
    expiry_from_ms_signed, expiry_from_secs_signed, expiry_from_unix_ms, expiry_from_unix_secs,
@@ -57,14 +58,22 @@ fn run_expire_signed(
    calc: fn(i64) -> Option<u64>,
    err_msg: &'static str,
 ) {
-   let [_, key, val_str] = parts else {
+   let [_, key, val_str, opts @ ..] = parts else {
       return resp::write_wrong_args(out, cmd);
+   };
+   let cond = match ExpireCond::parse(opts) {
+      Ok(c) => c,
+      Err(e) => return resp::write_err(out, &e),
    };
    let val = parse_int!(out, val_str, i64);
    let Some(exp) = calc(val) else {
       return resp::write_err(out, err_msg);
    };
-   resp::write_boolean(out, store.expire_ms(key, exp));
+   if cond.is_none() {
+      resp::write_boolean(out, store.expire_ms(key, exp));
+   } else {
+      resp::write_boolean(out, store.expire_ms_bytes_if(key.as_bytes(), exp, cond));
+   }
 }
 
 #[inline]
@@ -76,14 +85,22 @@ fn run_expire_unsigned(
    calc: fn(u64) -> Option<u64>,
    err_msg: &'static str,
 ) {
-   let [_, key, val_str] = parts else {
+   let [_, key, val_str, opts @ ..] = parts else {
       return resp::write_wrong_args(out, cmd);
+   };
+   let cond = match ExpireCond::parse(opts) {
+      Ok(c) => c,
+      Err(e) => return resp::write_err(out, &e),
    };
    let val = parse_int!(out, val_str, u64);
    let Some(exp) = calc(val) else {
       return resp::write_err(out, err_msg);
    };
-   resp::write_boolean(out, store.expire_ms(key, exp));
+   if cond.is_none() {
+      resp::write_boolean(out, store.expire_ms(key, exp));
+   } else {
+      resp::write_boolean(out, store.expire_ms_bytes_if(key.as_bytes(), exp, cond));
+   }
 }
 
 pub fn expire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

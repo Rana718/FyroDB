@@ -4,6 +4,56 @@ use crate::utils::util::glob_match;
 use customhash::Peeked;
 use std::time::Duration;
 
+/// The `NX | XX | GT | LT` options of `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
+/// `PEXPIREAT`. `NX` excludes the others; `XX` may combine with `GT` or `LT`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ExpireCond {
+   pub nx: bool,
+   pub xx: bool,
+   pub gt: bool,
+   pub lt: bool,
+}
+
+impl ExpireCond {
+   pub fn is_none(&self) -> bool {
+      !(self.nx || self.xx || self.gt || self.lt)
+   }
+
+   /// `current` is the key's deadline in ms, 0 for none, which counts as an
+   /// infinite TTL for `GT` (never greater) and `LT` (always less).
+   pub fn allows(&self, current: u64, new: u64) -> bool {
+      (!self.nx || current == 0)
+         && (!self.xx || current != 0)
+         && (!self.gt || (current != 0 && new > current))
+         && (!self.lt || current == 0 || new < current)
+   }
+
+   /// Parses the options after `key value`. The errors are Valkey's text.
+   pub fn parse(opts: &[&str]) -> Result<Self, String> {
+      let mut c = Self::default();
+      for opt in opts {
+         if opt.eq_ignore_ascii_case("NX") {
+            c.nx = true;
+         } else if opt.eq_ignore_ascii_case("XX") {
+            c.xx = true;
+         } else if opt.eq_ignore_ascii_case("GT") {
+            c.gt = true;
+         } else if opt.eq_ignore_ascii_case("LT") {
+            c.lt = true;
+         } else {
+            return Err(format!("Unsupported option {opt}"));
+         }
+      }
+      if c.nx && (c.xx || c.gt || c.lt) {
+         return Err("NX and XX, GT or LT options at the same time are not compatible".into());
+      }
+      if c.gt && c.lt {
+         return Err("GT and LT options at the same time are not compatible".into());
+      }
+      Ok(c)
+   }
+}
+
 impl Store {
    pub fn del(&self, key: &str) -> bool {
       self.del_bytes(key.as_bytes())
@@ -107,6 +157,43 @@ impl Store {
 
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
       self.expire_ms_bytes(key.as_bytes(), abs_ms)
+   }
+
+   /// `EXPIRE`-family with the Redis 7 / Valkey `NX|XX|GT|LT` condition,
+   /// checked against the current deadline under the same entry write guard
+   /// as the update. A missing or expired key never matches. A satisfied
+   /// condition with a deadline already in the past deletes the key, as
+   /// `EXPIRE` does without options.
+   pub fn expire_ms_bytes_if(&self, key: &[u8], abs_ms: u64, cond: ExpireCond) -> bool {
+      if cond.is_none() {
+         return self.expire_ms_bytes(key, abs_ms);
+      }
+      let past = abs_ms <= now_ms();
+      let found = self.data.update_with_hinted_bytes(key, None, |val| {
+         if val.is_expired() {
+            return None;
+         }
+         let current = val.expires_ms;
+         if !cond.allows(current, abs_ms) {
+            return Some(None);
+         }
+         if past {
+            return Some(Some(false));
+         }
+         val.expires_ms = abs_ms;
+         Some(Some(current == 0))
+      });
+      match found.flatten() {
+         None | Some(None) => false,
+         Some(Some(_)) if past => self.del_bytes(key),
+         Some(Some(was_persistent)) => {
+            if was_persistent {
+               self.add_ttl();
+            }
+            self.record_current_value_bytes(key);
+            true
+         }
+      }
    }
 
    /// Bytes-key twin of `expire_ms` (audit S-2).
