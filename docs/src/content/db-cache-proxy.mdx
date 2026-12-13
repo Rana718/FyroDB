@@ -220,15 +220,69 @@ WHERE u.id = $1
 GROUP BY u.name;
 ```
 
+### Row-level security that reads a custom setting
+
+> **Warning:** If what a query returns depends on a custom setting, such as a row-level security policy on `current_setting('app.tenant')`, the proxy can serve one tenant another tenant's rows.
+
+A cached result is shared by every session with the same query, the same role and the same built-in settings (`search_path`, `TimeZone`, `DateStyle` and a few others). Custom settings are not read from PostgreSQL. The proxy tells two sessions apart by one only when each set it with a plain `SET` outside a transaction, and it forgets that again after `RESET`, a `SET` inside a transaction, `set_config()` or more than 64 `SET`s. A value from the connection's startup `options`, `ALTER ROLE` or `ALTER DATABASE` is never seen.
+
+For tables protected this way, do one of these:
+
+- Read them only inside an explicit transaction, for example `BEGIN`, `SET LOCAL app.tenant = '42'`, the `SELECT`s, `COMMIT`. Nothing read inside a transaction is served from the cache or stored in it.
+- Give each tenant its own database role and write the policy against `current_user`. The role is part of the cache key.
+- Connect that application to PostgreSQL directly.
+
+### What the cache key tells apart
+
+Two sessions share a cached result only when they run the same query with the same parameters and PostgreSQL reports the same of the following for both, as each is now and as each was when it connected (which is what `RESET`, `DISCARD ALL` and `SET ... TO DEFAULT` go back to):
+
+- who they are: `system_user` (how, and as whom, the session authenticated; PostgreSQL 16 and later), `session_user`, `current_user`, the role set with `SET ROLE` and superuser status
+- the database and `search_path`
+- `TimeZone`, `timezone_abbreviations`, `DateStyle`, `IntervalStyle`, `client_encoding`, `server_encoding`
+- `lc_numeric`, `lc_monetary`, `lc_time`, `extra_float_digits`, `bytea_output`, `xmlbinary`, `xmloption`, `quote_all_identifiers`
+- `default_text_search_config`, `standard_conforming_strings`, `transform_null_equals`, `array_nulls`, `gin_fuzzy_search_limit`, `default_transaction_isolation`, `row_security`
+
+Temporary tables are not covered. A temporary table or view hides a permanent one of the same name from its own session only, and the cache does not know it: that session can be served the permanent table's rows, and other sessions can be served the temporary ones. Read such a table only inside an explicit transaction, or connect that application to PostgreSQL directly.
+
+A row-level security policy can also read what the key does not hold. A table whose policy reads any of these, directly or through a function, can serve one session another's rows:
+
+- custom and extension settings (see above)
+- `application_name`. A pooled upstream connection also keeps the name of the client that opened it when the next client sends none
+- any other built-in setting, read with `current_setting()`
+- the upstream session: `pg_backend_pid()`, `pg_my_temp_schema()`, `currval()`, `lastval()`, `pg_prepared_statements`, `pg_cursors`, `pg_locks` or its own row in `pg_stat_activity`
+- the connection: `inet_client_addr()` and `inet_client_port()`, which describe the proxy's connection and not the client's
+- the clock or the transaction: `now()`, `CURRENT_DATE`, `txid_current()`. A result stays as it was until a write or its TTL.
+
+A view that calls `current_setting()` or one of the other functions above is not cached. `CURRENT_TIMESTAMP` and `CURRENT_DATE` are written without parentheses and are not recognised: a view using them is cached like any other.
+
 ### Writes that bypass the proxy
 
-Migrations, cron jobs, `psql` sessions and other services may write to PostgreSQL directly. The proxy finds those writes by polling PostgreSQL's per-table counters every `FYRODB_PROXY_SYNC_MS` milliseconds (default `5000`, `0` turns it off) while it has cached results. Only the tables whose counters moved are invalidated. `TRUNCATE`, table and column changes, dropped tables, redefined views, grants, row-level security being switched on or off, and partitions attached or detached are detected the same way. `ANALYZE` and `VACUUM` are ignored, except `VACUUM FULL` and `CLUSTER`, which rewrite the table and count as `TRUNCATE` does.
+Migrations, cron jobs, `psql` sessions and other services may write to PostgreSQL directly. The proxy finds those writes by polling PostgreSQL's per-table counters every `FYRODB_PROXY_SYNC_MS` milliseconds (default `5000`, `0` turns it off) while it has cached results. Only the tables whose counters moved are invalidated. These are detected the same way, without any row being written:
+
+- `TRUNCATE`, table and column changes, dropped tables, redefined views
+- grants, table owners, row-level security being switched on or off
+- a schema being renamed, granted, revoked or given a new owner
+
+`ANALYZE` and `VACUUM` leave the cache alone, except `VACUUM FULL` and `CLUSTER`, which rewrite the table and count as `TRUNCATE` does. A few rare maintenance changes look like a change to the table: `ALTER TABLE ... SET`, `SET STATISTICS`, and the first `ANALYZE` after a table loses its last child table.
+
+Any of these changes drops the results of the tables concerned and makes the proxy reload its view and function definitions.
 
 The polling uses one extra upstream connection (`application_name` `fyrodb-sync`). While results are cached it also keeps a database that suspends when idle, such as a serverless one, awake.
 
 It logs in as the upstream URL's user (`postgres` if the URL names none), with the password client logins use: a `FYRODB_PROXY_USERS` or users-file entry for that name wins over the URL's. **Make the two agree before upgrading.** An entry whose password PostgreSQL does not take stops external-write detection, and so does an empty one (`alice:`) added to refuse that user's frontend logins, wherever PostgreSQL asks for a password; the log then says `external write polling failed`. Removing such an entry lets the URL's user log in with the URL's password again, so to keep applications out of that role, put a role in the URL whose password they do not have.
 
-Some events drop the whole cache instead: the first successful poll, any sign that the counters started over (a statistics reset, a crash recovery, a restart or a failover), and a reload that finds a view now reads different tables. After the first poll or a schema change, new results are cached again only once the proxy has reloaded the view and function definitions; if that keeps failing, nothing new is cached until it succeeds.
+Some events drop the whole cache instead:
+
+- the first successful poll
+- any sign that the counters started over: a statistics reset, a crash recovery, a restart or a failover
+- any change to roles or role memberships, `ALTER ROLE` or `ALTER DATABASE` settings, row-level security policies, table inheritance or partitions, or the database itself (its owner or privileges)
+- a configuration reload, even one that changes nothing
+
+After any of the events above, every connected session also asks PostgreSQL again who it is and what its settings are before it uses the cache, and pooled upstream connections opened before are closed instead of being reused.
+
+A reload of view definitions that finds a view now reads different tables drops every result too, but leaves sessions and pooled connections as they are.
+
+After the first poll or a schema change, new results are cached again only once the proxy has reloaded the view and function definitions; if that keeps failing, nothing new is cached until it succeeds.
 
 A query on views nested more than eight deep is not cached.
 
@@ -241,7 +295,13 @@ This is **not immediate**, and there is no hard upper bound. Until a poll sees t
 
 Set a cache TTL you can live with: it is the only firm limit on staleness.
 
-Not detected: changes to functions, types, row-level security policies or role membership, and writes to foreign tables.
+Not detected:
+
+- Changes to functions, types (including enum labels), operators, casts, collations, text search configurations or extensions.
+- Sequences read as tables, writes to foreign tables, and changes to foreign servers.
+- A table created and dropped again within one poll interval. A result read from it can stay until its TTL.
+
+Role and database changes, such as new default settings, a changed password, `NOLOGIN` or a revoked `CONNECT` privilege, do not end upstream connections that are in use, as in PostgreSQL itself. Idle pooled ones are replaced once a poll has seen the change. While nothing is cached there is no poll, and a pooled connection lives on until it has been idle for `FYRODB_PROXY_UPSTREAM_IDLE_MS`.
 
 Not traced, through the proxy or around it:
 
@@ -377,7 +437,7 @@ The minimal set of variables for a production proxy-only deployment:
 
 ## Per-session context fingerprinting
 
-Session-level settings — `search_path`, `timezone`, `datestyle`, `client_encoding`, and others — are probed on connection and mixed into every cache key for that session. A query under `search_path = myschema` and the same query under `search_path = public` produce different fingerprints and are cached separately. Changing `SET search_path` mid-session is handled correctly — the fingerprint updates and the next query is treated as a miss against the new context.
+Session-level settings — `search_path`, `timezone`, `datestyle`, `client_encoding`, and others — are probed on connection, and again after a role or configuration change that the proxy detects, and mixed into every cache key for that session. See [what the cache key tells apart](#what-the-cache-key-tells-apart), and [the warning about custom settings](#row-level-security-that-reads-a-custom-setting). A query under `search_path = myschema` and the same query under `search_path = public` produce different fingerprints and are cached separately. Changing `SET search_path` mid-session is handled correctly — the fingerprint updates and the next query is treated as a miss against the new context.
 
 Fingerprints are keyed: they are computed with SipHash under a 128-bit key drawn from the operating system when the process starts. A client cannot compute or predict a fingerprint, so it cannot craft a query, parameter or `SET` statement that lands on another query's or another session's cache entry. Because the key is new for each process, cache entries left by an earlier process are never hit and expire on their TTL. The parse cache serves a stored parse only for exactly the same SQL text.
 

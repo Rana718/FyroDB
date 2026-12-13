@@ -2,6 +2,7 @@ use super::tracker::canonical_table;
 use crate::row::{DbRow, DbValue};
 use foldhash::fast::FixedState;
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -112,6 +113,11 @@ impl CatalogSnapshot {
    /// Whether `tables` already holds every base of every view in it, as a
    /// list expanded under this snapshot does.
    pub(super) fn covers(&self, tables: &[String]) -> bool {
+      let mut listed = HashSet::with_capacity_and_hasher(
+         tables.len(),
+         FixedState::with_seed(crate::keyed::table_seed()),
+      );
+      listed.extend(tables.iter().map(|table| canonical_table(table)));
       tables.iter().all(|table| {
          let bare = table.rsplit('.').next().unwrap_or(table);
          let bases = self
@@ -119,10 +125,9 @@ impl CatalogSnapshot {
             .get(table)
             .or_else(|| self.view_tables.get(bare));
          bases.is_none_or(|bases| {
-            bases.iter().all(|base| {
-               let base = canonical_table(base);
-               tables.iter().any(|listed| canonical_table(listed) == base)
-            })
+            bases
+               .iter()
+               .all(|base| listed.contains(&canonical_table(base)))
          })
       })
    }
@@ -130,12 +135,13 @@ impl CatalogSnapshot {
    /// Whether results cached under `previous` are registered against the same
    /// tables they would be under this snapshot. Row order does not matter.
    pub(super) fn same_dependencies(&self, previous: Option<&CatalogSnapshot>) -> bool {
-      let covered = |bases: &[String], by: &[String]| {
-         bases.iter().all(|base| {
-            by.iter()
-               .any(|other| canonical_table(base) == canonical_table(other))
-         })
-      };
+      // Sorted, so that a view over thousands of tables stays cheap to compare.
+      fn names(bases: &[String]) -> Vec<Cow<'_, str>> {
+         let mut names: Vec<_> = bases.iter().map(|base| canonical_table(base)).collect();
+         names.sort_unstable();
+         names.dedup();
+         names
+      }
       match previous {
          Some(previous) => {
             self.volatile_views == previous.volatile_views
@@ -144,7 +150,7 @@ impl CatalogSnapshot {
                   previous
                      .view_tables
                      .get(view)
-                     .is_some_and(|old| covered(bases, old) && covered(old, bases))
+                     .is_some_and(|old| names(bases) == names(old))
                })
          }
          None => self.view_tables.is_empty() && self.volatile_views.is_empty(),

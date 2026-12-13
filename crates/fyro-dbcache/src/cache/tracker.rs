@@ -9,7 +9,8 @@ pub struct TableCounters {
    pub inserts: u64,
    pub updates: u64,
    pub deletes: u64,
-   /// Moves on DDL and `TRUNCATE`, which leave the write counters alone.
+   /// Moves on DDL and `TRUNCATE`, which leave the write counters alone. A
+   /// change retires the view catalog.
    pub schema: u64,
 }
 
@@ -109,6 +110,12 @@ impl TableTracker {
    }
 
    pub(super) fn bump(&mut self, tables: &TableNames<'_>) {
+      // Folded before anything is inserted, so the map never holds, or grows to
+      // hold, more than the cap.
+      if self.epochs.len() + tables.len() > MAX_EPOCHS {
+         self.raise_floor();
+         return;
+      }
       self.clock += 1;
       for name in tables {
          match self.epochs.get_mut(&**name) {
@@ -117,9 +124,6 @@ impl TableTracker {
                self.epochs.insert(name.to_string(), self.clock);
             }
          }
-      }
-      if self.epochs.len() > MAX_EPOCHS {
-         self.raise_floor();
       }
    }
 
@@ -300,6 +304,23 @@ mod tests {
       tracker.bump(&names(&["orders"]));
       assert_eq!(tracker.epoch("users"), settled);
       assert_ne!(tracker.epoch("public.\"Orders\""), settled);
+   }
+
+   #[test]
+   fn one_huge_batch_does_not_grow_the_version_map() {
+      let mut tracker = TableTracker::default();
+      let small: Vec<String> = (0..1_000).map(|i| format!("small_{i}")).collect();
+      tracker.bump(&names(
+         &small.iter().map(String::as_str).collect::<Vec<_>>(),
+      ));
+      let before = tracker.epoch("small_1");
+      let capacity = tracker.epochs.capacity();
+
+      let huge: Vec<String> = (0..100_000).map(|i| format!("huge_{i}")).collect();
+      tracker.bump(&names(&huge.iter().map(String::as_str).collect::<Vec<_>>()));
+      assert_eq!(tracker.epochs.capacity(), capacity);
+      assert_ne!(tracker.epoch("small_1"), before);
+      assert_ne!(tracker.epoch("huge_1"), before);
    }
 
    #[test]

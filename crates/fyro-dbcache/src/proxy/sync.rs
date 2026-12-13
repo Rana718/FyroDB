@@ -13,18 +13,24 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// One row per relation name: write counters, plus a hash of what its results
-/// and the view catalog depend on. A parent also sums the partitions and child
+/// One row per relation name. A parent also sums the partitions and child
 /// tables a query on it would read. Names are left as they are: the proxy folds
 /// ASCII only, and `lower()` would fold more.
 ///
-/// The hash takes named catalog fields, never a row's `xmin`, which maintenance
-/// can move. It covers identity, schema, kind, file (`TRUNCATE` and rewrites),
-/// owner, grants, row security, columns, and a view's options and definition.
+/// Each row holds the write counters and a hash of the catalog rows' `xmin`:
+/// the table's, its schema's, its columns' and, for a view, its definition's.
+/// Whatever can change a result or a view's dependencies rewrites one of them
+/// (`TRUNCATE`, rewrites, renames, owners, grants, row security, options), and
+/// `xmin` never returns to an earlier value, so a change that is undone between
+/// two polls is still seen. Plain `VACUUM` and `ANALYZE` update in place and
+/// move nothing; the rarer maintenance that does not costs a catalog reload.
 ///
-/// The last row, with an empty name, hashes when the statistics last started
-/// over: a reset of the database or of one table, a crash recovery, or another
-/// server answering.
+/// The last row, with an empty name, stands for what is not about one table and
+/// drops everything when it moves: the statistics starting over (a reset, a
+/// crash recovery, another server answering), a configuration reload, the
+/// database's own row, and any change to roles, memberships, per-role or
+/// per-database settings, row security policies or inheritance, counted by their
+/// catalogs' write counters. None of these can repeat an earlier value.
 const SYNC_SQL: &str = "WITH RECURSIVE rel(leaf, node) AS (\
    SELECT c.oid, c.oid FROM pg_catalog.pg_class c \
    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -38,25 +44,30 @@ const SYNC_SQL: &str = "WITH RECURSIVE rel(leaf, node) AS (\
    pg_catalog.sum(pg_catalog.pg_stat_get_tuples_inserted(c.oid)), \
    pg_catalog.sum(pg_catalog.pg_stat_get_tuples_updated(c.oid)), \
    pg_catalog.sum(pg_catalog.pg_stat_get_tuples_deleted(c.oid)), \
-   pg_catalog.sum(pg_catalog.hashtext(pg_catalog.concat(c.oid, ':', c.relnamespace, ':', \
-      c.relkind, ':', pg_catalog.pg_relation_filenode(c.oid), ':', c.relowner, ':', \
-      c.relacl, ':', c.relrowsecurity, ':', c.relforcerowsecurity, ':', \
-      (SELECT pg_catalog.sum(pg_catalog.hashtext(pg_catalog.concat(a.attnum, ':', a.attname, \
-            ':', a.atttypid, ':', a.atttypmod, ':', a.attcollation, ':', a.attisdropped, \
-            ':', a.attacl))) \
+   pg_catalog.sum(pg_catalog.hashtext(pg_catalog.concat(c.oid, ':', c.xmin, ':', s.xmin, ':', \
+      (SELECT pg_catalog.sum(pg_catalog.hashtext(pg_catalog.concat(a.attnum, ':', a.xmin))) \
          FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0), ':', \
-      CASE WHEN c.relkind = 'v' THEN pg_catalog.concat(c.reloptions, ':', \
-         (SELECT w.xmin FROM pg_catalog.pg_rewrite w \
-            WHERE w.ev_class = c.oid AND w.rulename = '_RETURN')) END))) \
+      CASE WHEN c.relkind = 'v' THEN (SELECT w.xmin FROM pg_catalog.pg_rewrite w \
+         WHERE w.ev_class = c.oid AND w.rulename = '_RETURN') END))) \
    FROM rel r \
    JOIN pg_catalog.pg_class p ON p.oid = r.node \
    JOIN pg_catalog.pg_class c ON c.oid = r.leaf \
+   JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace \
    GROUP BY 1 \
    UNION ALL SELECT '', 0, 0, 0, pg_catalog.hashtext(pg_catalog.concat_ws(':', \
       pg_catalog.pg_stat_get_db_stat_reset_time((SELECT d.oid FROM pg_catalog.pg_database d \
          WHERE d.datname = pg_catalog.current_database())), \
       pg_catalog.pg_stat_get_bgwriter_stat_reset_time(), \
-      pg_catalog.pg_postmaster_start_time()))";
+      pg_catalog.pg_postmaster_start_time(), \
+      pg_catalog.pg_conf_load_time(), \
+      (SELECT d.xmin FROM pg_catalog.pg_database d \
+         WHERE d.datname = pg_catalog.current_database()), \
+      (SELECT pg_catalog.sum(pg_catalog.pg_stat_get_tuples_inserted(t.oid) \
+            + pg_catalog.pg_stat_get_tuples_updated(t.oid) \
+            + pg_catalog.pg_stat_get_tuples_deleted(t.oid)) \
+         FROM pg_catalog.pg_class t WHERE t.relnamespace = 'pg_catalog'::pg_catalog.regnamespace \
+            AND t.relname IN ('pg_authid', 'pg_auth_members', 'pg_db_role_setting', \
+               'pg_policy', 'pg_inherits'))))";
 
 /// The server cancels a slow poll before the client gives up on it, so an
 /// abandoned query never keeps running behind the next one.

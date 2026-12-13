@@ -95,12 +95,15 @@ impl UpstreamPool {
    }
 
    // Takes a matching idle connection (LIFO order to keep hot connections active),
-   // pinging it before handing it out if idle for too long.
+   // pinging it before handing it out if idle for too long. One opened in an
+   // earlier context epoch is closed instead: its role may have been renamed
+   // away from the key, and new defaults only reach new sessions.
    pub fn checkout(
       &self,
       key: &PoolKey,
       require_passwordless: bool,
       application_name: Option<&str>,
+      context_epoch: u64,
    ) -> Option<UpstreamConnection> {
       let preferred = pool_key_shard(key);
       loop {
@@ -121,7 +124,7 @@ impl UpstreamPool {
          let candidate = candidate?;
          let idle_since = candidate.idle_since;
          let mut connection = candidate.connection;
-         if connection.finish_reset().is_err() {
+         if connection.context_epoch() != context_epoch || connection.finish_reset().is_err() {
             continue;
          }
          if idle_since.elapsed() > Duration::from_secs(10) {

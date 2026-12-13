@@ -9,6 +9,7 @@ use crate::row::DbValue;
 use crate::upstream::{HandshakeError, RelayOutcome, ReplyStop, UpstreamConnection};
 use foldhash::fast::FixedState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -122,6 +123,9 @@ pub(super) fn handle_client_with_prefix(
       context_hash: 0,
       context_state: ContextState::Untrusted,
       context_sets: 0,
+      set_history: 0,
+      connected_as: 0,
+      context_epoch: 0,
       hot_sql_fp: 0,
       hot_parsed: None,
    };
@@ -173,9 +177,18 @@ struct Session {
    statements: HashMap<String, StatementState, FixedState>,
    portals: HashMap<String, PortalState, FixedState>,
    out: Vec<u8>,
+   // The probe of the upstream session, mixed with `set_history`.
    context_hash: u64,
    context_state: ContextState,
    context_sets: u32,
+   // The `SET`s seen since the last change that hid what they had set. A probe
+   // does not show custom settings, so re-probing must not lose these.
+   set_history: u64,
+   // The probe of the session as it connected, 0 until made. Those are the
+   // values it keeps going back to, whatever a later probe reads.
+   connected_as: u64,
+   // The epoch `context_hash` was established in.
+   context_epoch: u64,
    // Per-session hot cache: skip the global RwLock for repeated identical SQL parse.
    hot_sql_fp: u64,
    hot_parsed: Option<Arc<ParsedQuery>>,
@@ -346,10 +359,16 @@ impl Session {
                         }
                      }
 
+                     // Read before connecting, so a change during it is
+                     // noticed.
+                     let epoch = self.mgr.context_epoch();
                      let usable = if pool_eligible {
-                        self
-                           .pool
-                           .checkout(&pool_key, !self.client_authenticated, application_name)
+                        self.pool.checkout(
+                           &pool_key,
+                           !self.client_authenticated,
+                           application_name,
+                           epoch,
+                        )
                      } else {
                         None
                      };
@@ -410,6 +429,9 @@ impl Session {
                         self.pool_key = Some(pool_key);
                      } else {
                         self.upstream_poolable = false;
+                     }
+                     if let Some(upstream) = self.upstream.as_mut() {
+                        upstream.set_context_epoch(epoch);
                      }
                      self.context_state = ContextState::NeedsProbe;
                      let _ = self.probe_startup_context();
@@ -536,7 +558,9 @@ impl Session {
       self.flush_out()?;
       // Decided afresh: the catalog may have changed since `cacheable`, for
       // example while waiting for another session's fill.
-      let plan = cacheable.then(|| self.mgr.plan_fill(&parsed)).flatten();
+      let plan = cacheable
+         .then(|| self.mgr.plan_fill(&parsed, self.context_epoch))
+         .flatten();
       let buffer_tail = cacheable || parsed.writes || !self.transaction_writes.is_empty();
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
@@ -559,6 +583,8 @@ impl Session {
             self.ddl_uncommitted |= outcome.status != b'I';
          }
          self.apply_session_changes(&parsed);
+      } else if parsed.mutates_session || !parsed.session_changes.is_empty() {
+         self.distrust_context(parsed.fingerprint);
       }
       if !outcome.error && parsed.writes {
          self.invalidate_for(&parsed);
@@ -1104,7 +1130,9 @@ impl Session {
       }
       let _fill_guard = fill_guard;
 
-      let plan = wants_cache.then(|| self.mgr.plan_fill(&parsed)).flatten();
+      let plan = wants_cache
+         .then(|| self.mgr.plan_fill(&parsed, self.context_epoch))
+         .flatten();
       let execute_frame = self.reader.last_frame().to_vec();
       self.flush_out()?;
       let buffer_tail = wants_cache || parsed.kind == QueryKind::Commit;
@@ -1416,7 +1444,11 @@ impl Session {
       let Some(key) = self.pool_key.take() else {
          return;
       };
-      if !self.upstream_poolable || self.in_transaction || self.transaction_failed {
+      if !self.upstream_poolable
+         || self.in_transaction
+         || self.transaction_failed
+         || upstream.context_epoch() != self.mgr.context_epoch()
+      {
          return;
       }
       let mut upstream = upstream;
@@ -1437,7 +1469,15 @@ impl Session {
       }
    }
 
+   /// A cached result for this session. Its identity is checked again with the
+   /// result in hand: since the fingerprint was made, who it is may have
+   /// changed, and a session that is still who it was may have filled this.
    fn lookup_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
+      let entry = self.find_encoded(parsed, fingerprint)?;
+      self.context_current().then_some(entry)
+   }
+
+   fn find_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
       let primary = parsed
          .tables
          .first()
@@ -1465,12 +1505,13 @@ impl Session {
       parsed: &ParsedQuery,
       fingerprint: u64,
    ) -> Option<Arc<crate::row::DbResultSet>> {
-      self.mgr.load_stored(
+      let result = self.mgr.load_stored(
          &self.config.key_prefix,
          &parsed.tables,
          &self.mgr.expanded_tables(parsed),
          fingerprint,
-      )
+      )?;
+      self.context_current().then_some(result)
    }
 
    fn fill_cache(
@@ -1553,8 +1594,13 @@ impl Session {
       }
    }
 
+   /// Without an upstream session there is no identity to go stale.
+   fn context_current(&self) -> bool {
+      self.context_epoch == self.mgr.context_epoch() || self.upstream.is_none()
+   }
+
    fn effective_fingerprint(&self, base: u64) -> Option<u64> {
-      if self.context_state != ContextState::Trusted {
+      if self.context_state != ContextState::Trusted || !self.context_current() {
          return None;
       }
       Some(if self.context_hash == 0 {
@@ -1583,7 +1629,11 @@ impl Session {
 
    /// Probes startup context once; pooled connections restore it via `DISCARD ALL`.
    fn probe_startup_context(&mut self) -> bool {
-      if let Some(hash) = self.upstream.as_ref().and_then(|u| u.baseline_context()) {
+      if let Some(upstream) = self.upstream.as_ref()
+         && let Some(hash) = upstream.baseline_context()
+      {
+         self.context_epoch = upstream.context_epoch();
+         self.connected_as = hash;
          self.context_hash = hash;
          self.context_state = ContextState::Trusted;
          self.context_sets = 0;
@@ -1593,11 +1643,18 @@ impl Session {
       if probed && let Some(upstream) = self.upstream.as_mut() {
          upstream.set_baseline_context(Some(self.context_hash));
       }
+      if !probed {
+         // What it connected as is lost, so it is like no other session.
+         self.connected_as = RandomState::new().hash_one(0u8);
+      }
       probed
    }
 
    fn probe_context(&mut self) -> bool {
+      // Read before probing, so a change during the probe is noticed.
+      let epoch = self.mgr.context_epoch();
       let Some(upstream) = self.upstream.as_mut() else {
+         self.context_epoch = epoch;
          self.context_hash = 0;
          self.context_state = ContextState::Trusted;
          return true;
@@ -1615,10 +1672,22 @@ impl Session {
       for value in &row.values {
          hash = mix64(hash ^ value_fingerprint(value));
       }
-      let hash = mix64(hash);
+      let probe = mix64(hash);
+      if self.connected_as == 0 {
+         self.connected_as = probe;
+      }
+      // `RESET`, `DISCARD ALL` and `SET .. TO DEFAULT` go back to what the
+      // session connected as, which no later probe shows. A session that reads
+      // as it did then is keyed like a new one; any other keeps both apart.
+      let identity = if probe == self.connected_as {
+         probe
+      } else {
+         mix64(self.connected_as.rotate_left(32) ^ probe)
+      };
+      let hash = identity ^ self.set_history;
       self.context_hash = if hash == 0 { 1 } else { hash };
       self.context_state = ContextState::Trusted;
-      self.context_sets = 0;
+      self.context_epoch = epoch;
       true
    }
 
@@ -1627,32 +1696,49 @@ impl Session {
          return;
       }
       if parsed.mutates_session {
-         self.context_state = ContextState::NeedsProbe;
+         self.forget_context();
       }
       for change in &parsed.session_changes {
          match change {
             SessionChange::Set { statement, local } => {
                if *local || self.in_transaction {
-                  self.context_state = ContextState::NeedsProbe;
+                  self.forget_context();
                } else if self.context_state == ContextState::Trusted {
-                  self.context_hash = mix64(self.context_hash ^ compute_fingerprint(statement));
+                  let history = mix64(self.set_history ^ compute_fingerprint(statement));
+                  self.context_hash ^= self.set_history ^ history;
+                  self.set_history = history;
                   if self.context_hash == 0 {
                      self.context_hash = 1;
                   }
                   self.context_sets = self.context_sets.saturating_add(1);
                   if self.context_sets > MAX_CONTEXT_SETS {
-                     self.context_state = ContextState::NeedsProbe;
+                     self.forget_context();
                   }
                }
             }
-            SessionChange::Reset => self.context_state = ContextState::NeedsProbe,
+            SessionChange::Reset => self.forget_context(),
             SessionChange::DiscardAll => {
-               self.context_state = ContextState::NeedsProbe;
+               self.forget_context();
                self.statements.clear();
                self.portals.clear();
             }
          }
       }
+   }
+
+   /// Statements ahead of the one that failed may have committed. Probes the
+   /// session again, and shares with none that has not sent the same batch,
+   /// since a probe does not show all it may have set.
+   fn distrust_context(&mut self, batch: u64) {
+      self.context_state = ContextState::NeedsProbe;
+      self.set_history = mix64(self.set_history ^ batch);
+   }
+
+   /// The next probe starts over from what it can see.
+   fn forget_context(&mut self) {
+      self.context_state = ContextState::NeedsProbe;
+      self.context_sets = 0;
+      self.set_history = 0;
    }
 
    fn maintain_idle(&mut self) {
@@ -1664,11 +1750,19 @@ impl Session {
       {
          return;
       }
-      if self.context_state != ContextState::Trusted {
+      let mut queried = false;
+      if self.context_state != ContextState::Trusted || !self.context_current() {
          let _ = self.probe_context();
+         queried = true;
       }
       if self.mgr.catalog_refresh_due() {
          let _ = self.refresh_catalog();
+         queried = true;
+      }
+      // A simple query drops the upstream's unnamed statement, which the client
+      // still counts on; its next use sends it again.
+      if queried && let Some(statement) = self.statements.get_mut("") {
+         statement.forwarded = false;
       }
    }
 

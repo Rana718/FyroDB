@@ -8,10 +8,12 @@
 //!   cargo test --release -p fyro-dbcache --test external_sync -- --nocapture
 //! ```
 
-use fyro_dbcache::protocol::{encode_command_complete, encode_row_description, encode_startup};
+use fyro_dbcache::protocol::{
+   encode_command_complete, encode_row_description, encode_startup, put_message,
+};
 use fyro_dbcache::{
-   AuthUsers, CacheLimits, ColumnInfo, DbCacheConfig, DbCacheManager, DbValue, MemoryStorage,
-   UpstreamConnection, UpstreamTarget, start_proxy_listener,
+   AuthUsers, CacheLimits, ColumnInfo, DbCacheConfig, DbCacheManager, DbCacheStorage, DbValue,
+   MemoryStorage, ReplyStop, UpstreamConnection, UpstreamTarget, start_proxy_listener,
 };
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
@@ -199,6 +201,24 @@ fn serve(stream: TcpStream, state: &Upstream) {
 }
 
 fn start_proxy(upstream: &str, interval_ms: u64) -> (String, Arc<DbCacheManager>) {
+   start_proxy_with(upstream, interval_ms, |_| {})
+}
+
+fn start_proxy_with(
+   upstream: &str,
+   interval_ms: u64,
+   configure: impl FnOnce(&mut DbCacheConfig),
+) -> (String, Arc<DbCacheManager>) {
+   let storage = Arc::new(MemoryStorage::default());
+   start_proxy_on(storage, upstream, interval_ms, configure)
+}
+
+fn start_proxy_on(
+   storage: Arc<dyn DbCacheStorage>,
+   upstream: &str,
+   interval_ms: u64,
+   configure: impl FnOnce(&mut DbCacheConfig),
+) -> (String, Arc<DbCacheManager>) {
    let target = UpstreamTarget::parse(upstream);
    let (user, password) = (target.user.unwrap(), target.password.unwrap());
    let database = target.database.unwrap();
@@ -208,13 +228,13 @@ fn start_proxy(upstream: &str, interval_ms: u64) -> (String, Arc<DbCacheManager>
       .unwrap()
       .port();
    let manager = Arc::new(DbCacheManager::with_limits(
-      Arc::new(MemoryStorage::default()),
+      storage,
       CacheLimits {
          sync_interval_ms: interval_ms,
          ..CacheLimits::default()
       },
    ));
-   let config = DbCacheConfig {
+   let mut config = DbCacheConfig {
       enabled: true,
       upstream_addr: Some(upstream.to_string()),
       listen_addr: format!("127.0.0.1:{port}"),
@@ -223,6 +243,7 @@ fn start_proxy(upstream: &str, interval_ms: u64) -> (String, Arc<DbCacheManager>
       bus_path: None,
       ..DbCacheConfig::default()
    };
+   configure(&mut config);
    start_proxy_listener(config, Arc::clone(&manager)).unwrap();
    (
       format!("postgres://{user}:{password}@127.0.0.1:{port}/{database}?sslmode=disable"),
@@ -234,26 +255,45 @@ struct Client(UpstreamConnection);
 
 impl Client {
    fn connect(url: &str) -> Self {
+      Self::connect_with(url, &[])
+   }
+
+   /// With further startup parameters.
+   fn connect_with(url: &str, parameters: &[(&str, &str)]) -> Self {
       let target = UpstreamTarget::parse(url);
       let (user, password) = (target.user.unwrap(), target.password.unwrap());
-      let startup = encode_startup(&[
+      let mut startup = vec![
          ("user".to_string(), user.clone()),
          ("database".to_string(), target.database.unwrap()),
-      ]);
+      ];
+      startup.extend(
+         parameters
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string())),
+      );
+      let startup = encode_startup(&startup);
       Self(UpstreamConnection::connect_authenticated(url, &startup, &user, &password).unwrap())
    }
 
    /// The first column of every row.
    fn query(&mut self, sql: &str) -> Vec<String> {
-      let result = self.0.execute_select(sql).unwrap();
-      result
+      self
+         .try_query(sql)
+         .unwrap_or_else(|| panic!("refused: {sql}"))
+   }
+
+   /// `None` when the server answers with an error.
+   fn try_query(&mut self, sql: &str) -> Option<Vec<String>> {
+      let result = self.0.execute_select(sql).ok()?;
+      let rows = result
          .rows
          .iter()
          .map(|row| match &row.values[0] {
             DbValue::Text(text) => text.clone(),
             other => panic!("unexpected value {other:?}"),
          })
-         .collect()
+         .collect();
+      Some(rows)
    }
 }
 
@@ -482,6 +522,165 @@ fn a_statistics_reset_that_restores_the_counts_drops_the_cache() {
    });
 }
 
+/// Stands between a proxy and PostgreSQL and, while closed, holds back the
+/// poll queries, so a test decides which states the poller gets to see.
+struct Gate {
+   url: String,
+   state: Arc<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+   closed: AtomicBool,
+   /// A poll has arrived and is waiting for the gate to open.
+   held: AtomicBool,
+   /// Polls let through to PostgreSQL.
+   admitted: AtomicUsize,
+}
+
+impl Gate {
+   fn new(upstream: &str) -> Self {
+      let target = UpstreamTarget::parse(upstream);
+      let address = upstream
+         .split('@')
+         .next_back()
+         .and_then(|rest| rest.split('/').next())
+         .unwrap()
+         .to_string();
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let url = format!(
+         "postgres://{}:{}@{}/{}?sslmode=disable",
+         target.user.unwrap(),
+         target.password.unwrap(),
+         listener.local_addr().unwrap(),
+         target.database.unwrap()
+      );
+      let state = Arc::new(GateState::default());
+      let shared = Arc::clone(&state);
+      thread::spawn(move || {
+         for client in listener.incoming().flatten() {
+            let server = TcpStream::connect(&address).unwrap();
+            let (mut from_server, mut to_client) =
+               (server.try_clone().unwrap(), client.try_clone().unwrap());
+            thread::spawn(move || {
+               let _ = std::io::copy(&mut from_server, &mut to_client);
+               let _ = to_client.shutdown(std::net::Shutdown::Both);
+            });
+            let state = Arc::clone(&shared);
+            thread::spawn(move || Self::forward(client, server, &state));
+         }
+      });
+      Self { url, state }
+   }
+
+   /// Relays the client's messages one whole one at a time, however the reads
+   /// split them.
+   fn forward(client: TcpStream, mut server: TcpStream, state: &GateState) {
+      let poll = b"pg_stat_get_tuples_inserted";
+      let mut client = BufReader::new(client);
+      // The startup message has no type byte; every later one does.
+      let mut typed = false;
+      loop {
+         let mut message = vec![0; if typed { 5 } else { 4 }];
+         if client.read_exact(&mut message).is_err() {
+            break;
+         }
+         let header = message.len();
+         let length = i32::from_be_bytes(message[header - 4..].try_into().unwrap()) as usize;
+         message.resize(header + length - 4, 0);
+         if client.read_exact(&mut message[header..]).is_err() {
+            break;
+         }
+         if typed && message[0] == b'Q' && message.windows(poll.len()).any(|at| at == poll) {
+            while state.closed.load(Ordering::SeqCst) {
+               state.held.store(true, Ordering::SeqCst);
+               thread::sleep(Duration::from_millis(10));
+            }
+            state.held.store(false, Ordering::SeqCst);
+            state.admitted.fetch_add(1, Ordering::SeqCst);
+         }
+         typed = true;
+         if server.write_all(&message).is_err() {
+            break;
+         }
+      }
+      let _ = server.shutdown(std::net::Shutdown::Both);
+   }
+
+   /// Closes the gate, drops what is cached and reads `warm` until a poll is
+   /// held: every earlier one has then been applied, and everything done before
+   /// `open` happens before PostgreSQL sees the next. Returns how many polls
+   /// have been let through.
+   fn close(&self, manager: &DbCacheManager, client: &mut Client, warm: &str) -> usize {
+      self.state.closed.store(true, Ordering::SeqCst);
+      manager.flush_all("db:");
+      // A poll is due only while something is cached.
+      wait_until("a held poll", || {
+         client.query(warm);
+         self.state.held.load(Ordering::SeqCst)
+      });
+      self.state.admitted.load(Ordering::SeqCst)
+   }
+
+   /// Admits the held poll and waits until it has dropped something.
+   fn open(&self, manager: &DbCacheManager, admitted: usize) {
+      assert!(self.state.held.load(Ordering::SeqCst), "no poll is held");
+      assert_eq!(
+         self.state.admitted.load(Ordering::SeqCst),
+         admitted,
+         "a poll got through the closed gate"
+      );
+      let invalidations = || {
+         manager
+            .metrics()
+            .external_invalidations
+            .load(Ordering::Relaxed)
+      };
+      let before = invalidations();
+      self.state.closed.store(false, Ordering::SeqCst);
+      wait_until("the held poll", || invalidations() != before);
+   }
+}
+
+#[test]
+fn the_poll_gate_holds_a_poll_split_across_reads() {
+   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+   let gate = Gate::new(&format!(
+      "postgres://app:secret@{}/db?sslmode=disable",
+      listener.local_addr().unwrap()
+   ));
+   gate.state.closed.store(true, Ordering::SeqCst);
+   let address = gate.url.split(['@', '/']).nth(3).unwrap();
+   let mut client = TcpStream::connect(address).unwrap();
+   client.set_nodelay(true).unwrap();
+   let startup = encode_startup(&[("user".to_string(), "app".to_string())]);
+   client.write_all(&startup).unwrap();
+   let (mut server, _) = listener.accept().unwrap();
+   server.read_exact(&mut vec![0; startup.len()]).unwrap();
+
+   let mut poll = Vec::new();
+   put_message(&mut poll, b'Q', b"SELECT pg_stat_get_tuples_inserted(1)\0");
+   let (first, second) = poll.split_at(25);
+   client.write_all(first).unwrap();
+   thread::sleep(Duration::from_millis(50));
+   client.write_all(second).unwrap();
+   wait_until("a held poll", || gate.state.held.load(Ordering::SeqCst));
+   let mut received = vec![0; poll.len()];
+   server
+      .set_read_timeout(Some(Duration::from_millis(200)))
+      .unwrap();
+   assert!(
+      server.read(&mut received).is_err(),
+      "part of it got through"
+   );
+   gate.state.closed.store(false, Ordering::SeqCst);
+   server
+      .set_read_timeout(Some(Duration::from_secs(5)))
+      .unwrap();
+   server.read_exact(&mut received).unwrap();
+   assert_eq!(received, poll);
+}
+
 /// The database for a real-PostgreSQL test, held so that they run one at a time.
 fn postgres() -> Option<(String, std::sync::MutexGuard<'static, ()>)> {
    let Ok(url) = std::env::var("FYRODB_TEST_PG_URL") else {
@@ -504,9 +703,17 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
    let (parted, part) = (format!("{name}_p"), format!("{name}_p1"));
    let (former, child) = (format!("{name}_former"), format!("{name}_child"));
    let extra = format!("{name}_extra");
+   let (schema, renamed) = (format!("{name}_s"), format!("{name}_s2"));
+   let (role, group) = (format!("{name}_role"), format!("{name}_group"));
+   let newcomer = format!("{name}_new");
+   let target = UpstreamTarget::parse(&url);
+   let (user, database) = (target.user.unwrap(), target.database.unwrap());
    let mut direct = Client::connect(&url);
    direct.query(&format!("DROP VIEW IF EXISTS {view}"));
    direct.query(&format!("DROP TABLE IF EXISTS {table}, {parted}, {former}"));
+   direct.query(&format!(
+      "DROP SCHEMA IF EXISTS {schema}, {renamed} CASCADE"
+   ));
    for sql in [
       format!("CREATE TABLE {table} (id int PRIMARY KEY, name text)"),
       format!("INSERT INTO {table} VALUES (1, 'a')"),
@@ -517,6 +724,10 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
       format!("CREATE TABLE {former} (a int)"),
       format!("CREATE TABLE {child} () INHERITS ({former})"),
       format!("DROP TABLE {child}"),
+      format!("CREATE SCHEMA {schema}"),
+      format!("CREATE TABLE {schema}.inside (a int)"),
+      format!("CREATE ROLE {role}"),
+      format!("CREATE ROLE {group}"),
    ] {
       direct.query(&sql);
    }
@@ -551,18 +762,29 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
          - invalidated;
       (retired, invalidated)
    };
+   // Maintenance that does rewrite a catalog row costs a reload, although it
+   // says nothing new. The former parent goes first: `ANALYZE` of the whole
+   // database would rewrite it too.
+   for sql in [
+      format!("ANALYZE {former}"),
+      format!("ALTER TABLE {table} ALTER COLUMN name SET STATISTICS 100"),
+      format!("ALTER TABLE {table} SET (autovacuum_enabled = false)"),
+   ] {
+      let (retired, invalidated) = after(&sql);
+      assert!(retired && invalidated > 0, "{sql}: {retired} {invalidated}");
+   }
    for sql in [
       format!("ANALYZE {table}"),
       format!("VACUUM {table}"),
       format!("VACUUM (ANALYZE, FREEZE) {table}"),
       format!("ANALYZE {parted}"),
-      format!("ANALYZE {former}"),
       "ANALYZE".to_string(),
       "VACUUM".to_string(),
       // Changes how rows are found or kept, not what a query returns.
       format!("CREATE INDEX ON {table} (name)"),
-      format!("ALTER TABLE {table} ALTER COLUMN name SET STATISTICS 100"),
-      format!("ALTER TABLE {table} SET (autovacuum_enabled = false)"),
+      // Nothing that exists is read differently, or by anyone else.
+      format!("ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO {role}"),
+      format!("COMMENT ON TABLE {table} IS 'a comment'"),
    ] {
       assert_eq!(after(&sql), (false, 0), "{sql}");
    }
@@ -582,12 +804,1214 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
       format!("ALTER TABLE {parted} DETACH PARTITION {part}"),
       format!("CREATE TABLE {extra} (a int)"),
       format!("DROP TABLE {extra}"),
+      format!("ALTER SCHEMA {schema} RENAME TO {renamed}"),
+      format!("GRANT USAGE ON SCHEMA {renamed} TO PUBLIC"),
+      format!("ALTER SCHEMA {renamed} OWNER TO {role}"),
+      format!("CREATE POLICY everyone ON {table} USING (true)"),
+      format!("ALTER POLICY everyone ON {table} USING (id > 0)"),
+      format!("DROP POLICY everyone ON {table}"),
+      format!("GRANT {group} TO {role}"),
+      format!("REVOKE {group} FROM {role}"),
+      format!("ALTER ROLE {role} BYPASSRLS"),
+      format!("ALTER ROLE {role} NOBYPASSRLS"),
+      format!("ALTER DATABASE {database} OWNER TO {role}"),
+      format!("ALTER DATABASE {database} OWNER TO {user}"),
+      format!("ALTER TABLE {table} OWNER TO {role}"),
+      format!("ALTER TABLE {table} OWNER TO {user}"),
+      format!("ALTER ROLE {role} SUPERUSER"),
+      format!("ALTER ROLE {role} NOSUPERUSER"),
+      format!("ALTER ROLE {role} NOINHERIT"),
+      format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+      // Any change to a role drops everything, not only the changes that matter.
+      format!("CREATE ROLE {newcomer}"),
+      format!("ALTER ROLE {role} PASSWORD 'changed'"),
+      format!("ALTER ROLE {role} SET statement_timeout = 1000"),
+      "SELECT pg_catalog.pg_reload_conf()".to_string(),
    ] {
       let (retired, invalidated) = after(&sql);
       assert!(retired && invalidated > 0, "{sql}: {retired} {invalidated}");
    }
+   for change in [
+      "ALTER SYSTEM SET log_min_duration_statement = 12345",
+      "ALTER SYSTEM RESET log_min_duration_statement",
+   ] {
+      Client::connect(&url).query(change);
+      let (retired, invalidated) = after("SELECT pg_catalog.pg_reload_conf()");
+      assert!(
+         retired && invalidated > 0,
+         "{change}: {retired} {invalidated}"
+      );
+   }
    direct.query(&format!("DROP VIEW {view}"));
    direct.query(&format!("DROP TABLE {table}, {parted}, {part}, {former}"));
+   direct.query(&format!("DROP SCHEMA {renamed} CASCADE"));
+   direct.query(&format!("DROP ROLE {role}, {group}, {newcomer}"));
+}
+
+/// Reads `sql` until the proxy serves it from its cache, and proves that it does.
+fn cached_read(client: &mut Client, manager: &DbCacheManager, sql: &str) -> Vec<String> {
+   // Lets statistics settle and the catalog reload after the previous change.
+   thread::sleep(Duration::from_millis(1_500));
+   let mut rows = client.query(sql);
+   let metrics = manager.metrics();
+   wait_until("a cache hit", || {
+      // A session's thread counts its hits 64 at a time, so as many reads of a
+      // cached result must move the counter. A read that only goes upstream
+      // moves neither counter, so unchanged misses alone would prove nothing.
+      let misses = metrics.misses.load(Ordering::Relaxed);
+      let hits = metrics.hits.load(Ordering::Relaxed);
+      for _ in 0..64 {
+         rows = client.query(sql);
+      }
+      metrics.misses.load(Ordering::Relaxed) == misses
+         && metrics.hits.load(Ordering::Relaxed) >= hits + 64
+   });
+   rows
+}
+
+/// Reads `sql` over and over without one miss, so every read, the first too, is
+/// served from an entry some session had already filled.
+fn served_from_cache(client: &mut Client, manager: &DbCacheManager, sql: &str) -> Vec<String> {
+   let metrics = manager.metrics();
+   let misses = metrics.misses.load(Ordering::Relaxed);
+   let hits = metrics.hits.load(Ordering::Relaxed);
+   let mut rows = Vec::new();
+   for _ in 0..64 {
+      rows = client.query(sql);
+   }
+   assert_eq!(metrics.misses.load(Ordering::Relaxed), misses, "{sql}");
+   assert!(metrics.hits.load(Ordering::Relaxed) >= hits + 64, "{sql}");
+   rows
+}
+
+/// The server's `server_version_num`.
+fn server_version(client: &mut Client) -> u32 {
+   client.query("SHOW server_version_num")[0].parse().unwrap()
+}
+
+/// Swapping two schemas' names changes what a qualified query reads while every
+/// table keeps its identity, file, columns, grants and counters.
+#[test]
+fn postgres_swapped_and_renamed_schemas_are_followed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_swap_{}", std::process::id());
+   let (left, right) = (format!("{name}_l"), format!("{name}_r"));
+   let spare = format!("{name}_x");
+   let mut direct = Client::connect(&url);
+   direct.query(&format!(
+      "DROP SCHEMA IF EXISTS {left}, {right}, {spare} CASCADE"
+   ));
+   for (schema, row) in [(&left, "left"), (&right, "right")] {
+      direct.query(&format!("CREATE SCHEMA {schema}"));
+      direct.query(&format!("CREATE TABLE {schema}.t (name text)"));
+      Client::connect(&url).query(&format!("INSERT INTO {schema}.t VALUES ('{row}')"));
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy(&url, 250);
+   let mut client = Client::connect(&proxy);
+   let read = format!("SELECT name FROM {left}.t");
+   wait_until("the first snapshot", || {
+      client.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut client, &manager, &read), ["left"]);
+   Client::connect(&url).query(&format!(
+      "ALTER SCHEMA {left} RENAME TO {spare}; ALTER SCHEMA {right} RENAME TO {left}; \
+       ALTER SCHEMA {spare} RENAME TO {right}"
+   ));
+   wait_until("the swap", || client.query(&read) == ["right"]);
+
+   assert_eq!(cached_read(&mut client, &manager, &read), ["right"]);
+   Client::connect(&url).query(&format!("ALTER SCHEMA {left} RENAME TO {spare}"));
+   wait_until("the rename", || client.try_query(&read).is_none());
+   direct.query(&format!("DROP SCHEMA {spare}, {right} CASCADE"));
+}
+
+/// Changes that alter what a query returns, or who may run it, without writing
+/// to a table or altering one.
+#[test]
+fn postgres_changes_around_a_table_are_followed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_around_{}", std::process::id());
+   let (left, right) = (format!("{name}_l"), format!("{name}_r"));
+   let other = format!("{name}_o");
+   let (reader, group) = (format!("{name}_reader"), format!("{name}_group"));
+   let owner = UpstreamTarget::parse(&url).user.unwrap();
+   let mut direct = Client::connect(&url);
+   let mut run = |sql: &str| {
+      direct.query(sql);
+   };
+   run(&format!(
+      "DROP SCHEMA IF EXISTS {left}, {right}, {other} CASCADE"
+   ));
+   for schema in [&left, &right] {
+      run(&format!("CREATE SCHEMA {schema}"));
+      run(&format!("CREATE TABLE {schema}.t (name text)"));
+   }
+   run(&format!("CREATE SCHEMA {other}"));
+   run(&format!("CREATE TABLE {other}.pets (name text)"));
+   run(&format!("CREATE TABLE {other}.events (at timestamptz)"));
+   // One password for both, so the helpers can log in as either.
+   let password = UpstreamTarget::parse(&url).password.unwrap();
+   run(&format!("CREATE ROLE {reader} LOGIN PASSWORD '{password}'"));
+   run(&format!("CREATE ROLE {group}"));
+   Client::connect(&url).query(&format!(
+      "INSERT INTO {left}.t VALUES ('left'); INSERT INTO {right}.t VALUES ('right'); \
+       INSERT INTO {other}.pets VALUES ('cat'), ('dog'); \
+       INSERT INTO {other}.events VALUES ('2026-01-01 00:00:00+00')"
+   ));
+   run(&format!(
+      "GRANT USAGE ON SCHEMA {left}, {right}, {other} TO {reader}"
+   ));
+   run(&format!(
+      "GRANT SELECT ON {left}.t, {right}.t TO {reader}; \
+       GRANT SELECT ON {other}.pets TO {group}; GRANT {group} TO {reader}"
+   ));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let as_reader = |proxy: &str| {
+      Client::connect(&proxy.replacen(&format!("//{owner}:"), &format!("//{reader}:"), 1))
+   };
+
+   // A role's `search_path` is part of the cache key: a new upstream session
+   // reads under the new one.
+   {
+      let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+         config.pool_max_idle = 0;
+         config.auth_users.insert(&reader, &password);
+      });
+      let read = "SELECT name FROM t";
+      run(&format!("ALTER ROLE {reader} SET search_path = {left}"));
+      assert_eq!(
+         cached_read(&mut as_reader(&proxy), &manager, read),
+         ["left"]
+      );
+      run(&format!("ALTER ROLE {reader} SET search_path = {right}"));
+      assert_eq!(as_reader(&proxy).query(read), ["right"]);
+      run(&format!("ALTER ROLE {reader} RESET search_path"));
+   }
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&reader, &password);
+   });
+   let mut admin = Client::connect(&proxy);
+   let mut reading = as_reader(&proxy);
+   admin.query(&format!("SELECT name FROM {left}.t"));
+   wait_until("the first snapshot", || manager.external_baseline_ready());
+   let left_rows = format!("SELECT name FROM {left}.t");
+   let pets = format!("SELECT name FROM {other}.pets ORDER BY name");
+   let change = |client: &mut Client, read: &str, before: &[&str], sql: &str, after: &[&str]| {
+      assert_eq!(cached_read(client, &manager, read), before, "before {sql}");
+      Client::connect(&url).query(sql);
+      // An empty `after` expects the read to be refused.
+      let expected = (!after.is_empty()).then(|| after.to_vec());
+      let delay = wait_until(sql, || {
+         client
+            .try_query(read)
+            .as_ref()
+            .map(|rows| rows.iter().map(String::as_str).collect::<Vec<_>>())
+            == expected
+      });
+      eprintln!("{delay:>10.2?}  {sql}");
+   };
+
+   change(
+      &mut reading,
+      &pets,
+      &["cat", "dog"],
+      &format!("REVOKE {group} FROM {reader}"),
+      &[],
+   );
+   change(
+      &mut reading,
+      &left_rows,
+      &["left"],
+      &format!("REVOKE USAGE ON SCHEMA {left} FROM {reader}"),
+      &[],
+   );
+   // Owning the schema grants its use; handing it back takes that away.
+   run(&format!("ALTER SCHEMA {left} OWNER TO {reader}"));
+   change(
+      &mut reading,
+      &left_rows,
+      &["left"],
+      &format!("ALTER SCHEMA {left} OWNER TO {owner}"),
+      &[],
+   );
+   run(&format!(
+      "GRANT SELECT ON {other}.pets TO {reader}; \
+       ALTER TABLE {other}.pets ENABLE ROW LEVEL SECURITY; \
+       CREATE POLICY one_pet ON {other}.pets USING (name = 'cat')"
+   ));
+   change(
+      &mut reading,
+      &pets,
+      &["cat"],
+      &format!("ALTER POLICY one_pet ON {other}.pets USING (name = 'dog')"),
+      &["dog"],
+   );
+   run(&format!("ALTER ROLE {reader} BYPASSRLS"));
+   change(
+      &mut reading,
+      &pets,
+      &["cat", "dog"],
+      &format!("ALTER ROLE {reader} NOBYPASSRLS"),
+      &["dog"],
+   );
+
+   run("ALTER SYSTEM RESET timezone");
+   let events = format!("SELECT at::text FROM {other}.events");
+   assert_eq!(
+      cached_read(&mut admin, &manager, &events),
+      ["2026-01-01 00:00:00+00"]
+   );
+   run("ALTER SYSTEM SET timezone = 'Asia/Kolkata'");
+   change(
+      &mut admin,
+      &events,
+      &["2026-01-01 00:00:00+00"],
+      "SELECT pg_catalog.pg_reload_conf()",
+      &["2026-01-01 05:30:00+05:30"],
+   );
+   run("ALTER SYSTEM RESET timezone");
+   run("SELECT pg_catalog.pg_reload_conf()");
+
+   run(&format!("DROP SCHEMA {left}, {right}, {other} CASCADE"));
+   run(&format!("DROP ROLE {reader}, {group}"));
+}
+
+/// A change that is undone leaves the catalog fields as they were. If the result
+/// was cached in between, only something that cannot repeat shows it.
+#[test]
+fn postgres_changes_that_are_undone_are_still_seen() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_undo_{}", std::process::id());
+   let (reader, group) = (format!("{name}_reader"), format!("{name}_group"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP SCHEMA IF EXISTS {name} CASCADE"),
+      format!("CREATE SCHEMA {name}"),
+      format!("CREATE TABLE {name}.t (name text)"),
+      format!("CREATE TABLE {name}.parent (name text) PARTITION BY LIST (name)"),
+      format!("CREATE TABLE {name}.part (name text)"),
+      format!("CREATE ROLE {reader} LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {group}"),
+      format!("GRANT USAGE ON SCHEMA {name} TO {reader}"),
+      format!("GRANT SELECT ON {name}.t TO {group}"),
+      // Leaves an explicit grant list behind, which later revokes restore.
+      format!("GRANT SELECT ON {name}.t TO {reader}; REVOKE SELECT ON {name}.t FROM {reader}"),
+   ] {
+      direct.query(&sql);
+   }
+   Client::connect(&url).query(&format!(
+      "INSERT INTO {name}.t VALUES ('row'); INSERT INTO {name}.part VALUES ('extra')"
+   ));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let gate = Gate::new(&url);
+   let (proxy, manager) = start_proxy_with(&gate.url, 250, |config| {
+      config.auth_users.insert(&reader, &password);
+   });
+   let reader_url = proxy.replacen(&format!("//{owner}:"), &format!("//{reader}:"), 1);
+   let mut reading = Client::connect(&reader_url);
+   let mut admin = Client::connect(&proxy);
+   let read = format!("SELECT name FROM {name}.t");
+   let parts = format!("SELECT name FROM {name}.parent");
+   // Read until then: the first catalog load drops what was cached before it.
+   wait_until("the first snapshot", || {
+      admin.query(&read);
+      manager.external_baseline_ready()
+   });
+
+   for (grant, revoke) in [
+      (
+         format!("GRANT SELECT ON {name}.t TO {reader}"),
+         format!("REVOKE SELECT ON {name}.t FROM {reader}"),
+      ),
+      (
+         format!("GRANT {group} TO {reader}"),
+         format!("REVOKE {group} FROM {reader}"),
+      ),
+   ] {
+      // No poll is answered between the grant and its reversal.
+      let admitted = gate.close(&manager, &mut admin, &read);
+      Client::connect(&url).query(&grant);
+      assert_eq!(cached_read(&mut reading, &manager, &read), ["row"]);
+      Client::connect(&url).query(&revoke);
+      gate.open(&manager, admitted);
+      wait_until(&revoke, || reading.try_query(&read).is_none());
+   }
+
+   // A partition attached and detached again leaves the parent's sums as before.
+   let admitted = gate.close(&manager, &mut admin, &read);
+   let attach = format!("ALTER TABLE {name}.parent ATTACH PARTITION {name}.part DEFAULT");
+   Client::connect(&url).query(&attach);
+   assert_eq!(cached_read(&mut admin, &manager, &parts), ["extra"]);
+   Client::connect(&url).query(&format!(
+      "ALTER TABLE {name}.parent DETACH PARTITION {name}.part"
+   ));
+   gate.open(&manager, admitted);
+   wait_until("the detach", || admin.query(&parts).is_empty());
+
+   direct.query(&format!("DROP SCHEMA {name} CASCADE"));
+   direct.query(&format!("DROP ROLE {reader}, {group}"));
+}
+
+/// A catalog loaded while a table is renamed says a view reads the new name. The
+/// rename being undone must retire it, or writes to the table never reach the
+/// view's results again.
+#[test]
+fn postgres_a_catalog_loaded_during_an_undone_rename_is_retired() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_back_{}", std::process::id());
+   let (a, b, view) = (format!("{name}_a"), format!("{name}_b"), name.clone());
+   let other = format!("{name}_other");
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP VIEW IF EXISTS {view}"));
+   direct.query(&format!("DROP TABLE IF EXISTS {a}, {b}, {other}"));
+   direct.query(&format!("CREATE TABLE {other} (id text)"));
+   direct.query(&format!("CREATE TABLE {a} (id int)"));
+   direct.query(&format!("CREATE VIEW {view} AS SELECT id::text FROM {a}"));
+   Client::connect(&url).query(&format!("INSERT INTO {a} VALUES (1)"));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let gate = Gate::new(&url);
+   let (proxy, manager) = start_proxy(&gate.url, 250);
+   let mut client = Client::connect(&proxy);
+   let read = format!("SELECT id FROM {view}");
+   wait_until("the first snapshot", || {
+      client.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut client, &manager, &read), ["1"]);
+
+   let warm = format!("SELECT id FROM {other}");
+   let admitted = gate.close(&manager, &mut client, &warm);
+   Client::connect(&url).query(&format!("ALTER TABLE {a} RENAME TO {b}"));
+   // As a catalog that has just been retired, or never loaded, would.
+   manager.mark_catalog_stale();
+   assert_eq!(cached_read(&mut client, &manager, &read), ["1"]);
+   Client::connect(&url).query(&format!("ALTER TABLE {b} RENAME TO {a}"));
+   gate.open(&manager, admitted);
+
+   assert_eq!(cached_read(&mut client, &manager, &read), ["1"]);
+   Client::connect(&url).query(&format!("UPDATE {a} SET id = 2"));
+   wait_until("the write", || client.query(&read) == ["2"]);
+   direct.query(&format!("DROP VIEW {view}"));
+   direct.query(&format!("DROP TABLE {a}, {other}"));
+}
+
+/// A session keeps its role when roles are renamed, so it is someone else
+/// afterwards. Neither what it reads next nor a pooled connection it left behind
+/// may be handed to whoever now has its old name.
+#[test]
+fn postgres_sessions_are_identified_again_after_roles_are_swapped() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_who_{}", std::process::id());
+   let (alice, bob) = (format!("{name}_alice"), format!("{name}_bob"));
+   let spare = format!("{name}_x");
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {alice} LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {bob} LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{alice}', 'alice row'), ('{bob}', 'bob row')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = current_user)"),
+      format!("GRANT SELECT ON {name} TO {alice}, {bob}"),
+   ] {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+   let swap = format!(
+      "ALTER ROLE {alice} RENAME TO {spare}; ALTER ROLE {bob} RENAME TO {alice}; \
+       ALTER ROLE {spare} RENAME TO {bob}"
+   );
+   let read = format!("SELECT body FROM {name}");
+
+   // Without and with idle connections kept for the next client.
+   for pooled in [false, true] {
+      let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+         if !pooled {
+            config.pool_max_idle = 0;
+         }
+         config.auth_users.insert(&alice, &password);
+         config.auth_users.insert(&bob, &password);
+      });
+      let as_alice = proxy.replacen(&format!("//{owner}:"), &format!("//{alice}:"), 1);
+      let mut first = Client::connect(&as_alice);
+      wait_until("the first snapshot", || {
+         first.query(&read);
+         manager.external_baseline_ready()
+      });
+      assert_eq!(cached_read(&mut first, &manager, &read), ["alice row"]);
+      if pooled {
+         assert_eq!(Client::connect(&as_alice).query(&read), ["alice row"]);
+         wait_until("the pooled connection", || {
+            manager.metrics().pool_idle.load(Ordering::Relaxed) > 0
+         });
+      }
+
+      Client::connect(&url).query(&swap);
+      wait_until("the flush", || manager.tracked_key_count() == 0);
+      // `first` is still the same role, under bob's name now.
+      assert_eq!(cached_read(&mut first, &manager, &read), ["bob row"]);
+      assert_eq!(
+         Client::connect(&as_alice).query(&read),
+         ["alice row"],
+         "pooled: {pooled}"
+      );
+      Client::connect(&url).query(&swap);
+   }
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {alice}, {bob}"));
+}
+
+/// Puts `search_path` back even if the test fails, or every later test would
+/// look for its tables elsewhere.
+struct ServerSearchPath(Client);
+
+impl ServerSearchPath {
+   fn set(&mut self, change: &str) {
+      self.0.query(&format!("ALTER SYSTEM {change}"));
+      self.0.query("SELECT pg_catalog.pg_reload_conf()");
+   }
+}
+
+impl Drop for ServerSearchPath {
+   fn drop(&mut self) {
+      self.set("RESET search_path");
+   }
+}
+
+/// A reload changes the settings of the sessions already open.
+#[test]
+fn postgres_sessions_are_identified_again_after_a_reload() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_reload_{}", std::process::id());
+   let (left, right) = (format!("{name}_l"), format!("{name}_r"));
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP SCHEMA IF EXISTS {left}, {right} CASCADE"));
+   for (schema, row) in [(&left, "left"), (&right, "right")] {
+      direct.query(&format!("CREATE SCHEMA {schema}"));
+      direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
+      Client::connect(&url).query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
+   }
+   let mut server = ServerSearchPath(Client::connect(&url));
+   server.set(&format!("SET search_path = {left}"));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| config.pool_max_idle = 0);
+   let read = format!("SELECT body FROM {name}");
+   let mut open = Client::connect(&proxy);
+   wait_until("the first snapshot", || {
+      open.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut open, &manager, &read), ["left"]);
+   server.set(&format!("SET search_path = {right}"));
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert_eq!(cached_read(&mut open, &manager, &read), ["right"]);
+   let options = format!("-c search_path={left}");
+   let mut asking_left = Client::connect_with(&proxy, &[("options", &options)]);
+   assert_eq!(asking_left.query(&read), ["left"]);
+
+   drop(server);
+   direct.query(&format!("DROP SCHEMA {left}, {right} CASCADE"));
+}
+
+/// Custom settings do not show when a session is probed, so identifying it again
+/// must not lose what it set.
+#[test]
+fn postgres_identifying_a_session_again_keeps_what_it_set() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_kept_{}", std::process::id());
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {name}_role LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (tenant text, body text)"),
+      format!("INSERT INTO {name} VALUES ('one', 'secret of one')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (tenant = current_setting('app.tenant', true))"),
+      format!("GRANT SELECT ON {name} TO {name}_role"),
+   ] {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&format!("{name}_role"), &password);
+   });
+   let as_role = proxy.replacen(&format!("//{owner}:"), &format!("//{name}_role:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let mut tenant = Client::connect(&as_role);
+   tenant.query("SET app.tenant = 'one'");
+   wait_until("the first snapshot", || {
+      tenant.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut tenant, &manager, &read), ["secret of one"]);
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert_eq!(cached_read(&mut tenant, &manager, &read), ["secret of one"]);
+   assert!(Client::connect(&as_role).query(&read).is_empty());
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {name}_role"));
+}
+
+/// Drivers keep the unnamed statement from one `Sync` to the next. The proxy's
+/// own queries in between must not cost them it.
+#[test]
+fn postgres_an_unnamed_statement_survives_identifying_the_session_again() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_unnamed_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy(&url, 250);
+   let read = format!("SELECT body FROM {name}");
+   let mut reader = Client::connect(&proxy);
+   wait_until("the first snapshot", || {
+      reader.query(&read);
+      manager.external_baseline_ready()
+   });
+   cached_read(&mut reader, &manager, &read);
+
+   let mut extended = Client::connect(&proxy);
+   let mut send = |messages: &[(u8, &[u8])]| {
+      let mut frames = Vec::new();
+      for (tag, body) in messages {
+         put_message(&mut frames, *tag, body);
+      }
+      put_message(&mut frames, b'S', &[]);
+      extended.0.send_raw(&frames).unwrap();
+      extended.0.flush().unwrap();
+      let outcome = extended
+         .0
+         .relay_until(&mut Vec::new(), ReplyStop::Sync, false)
+         .unwrap();
+      assert!(!outcome.error, "the statement is gone");
+   };
+   // Not cacheable, so it is prepared upstream straight away.
+   send(&[(b'P', b"\0SELECT pg_catalog.clock_timestamp()::text\0\0\0")]);
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   send(&[(b'B', b"\0\0\0\0\0\0\0\0"), (b'E', b"\0\0\0\0\0")]);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// `SET ROLE` changes who a session acts as, not who logged in: policies still
+/// see `session_user` and `system_user`.
+#[test]
+fn postgres_logins_that_take_on_the_same_role_are_told_apart() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_as_{}", std::process::id());
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let role = |suffix: &str| format!("{name}_{suffix}");
+   let [alice, bob, one, two, reader] = ["alice", "bob", "one", "two", "reader"].map(role);
+   let (by_session, by_login) = (format!("{name}_session"), format!("{name}_login"));
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {by_session}, {by_login}"));
+   direct.query(&format!("CREATE ROLE {reader}"));
+   for (user, kind) in [
+      (&alice, ""),
+      (&bob, ""),
+      (&one, "SUPERUSER"),
+      (&two, "SUPERUSER"),
+   ] {
+      direct.query(&format!(
+         "CREATE ROLE {user} {kind} LOGIN PASSWORD '{password}'"
+      ));
+   }
+   direct.query(&format!("GRANT {reader} TO {alice}, {bob}"));
+   let has_system_user = server_version(&mut direct) >= 160_000;
+   let by_login_identity = if has_system_user {
+      "split_part(system_user, ':', 2)"
+   } else {
+      "session_user::text"
+   };
+   for (table, identity, users) in [
+      (&by_session, "session_user::text", [&alice, &bob]),
+      (&by_login, by_login_identity, [&one, &two]),
+   ] {
+      for sql in [
+         format!("CREATE TABLE {table} (owner_name text, body text)"),
+         format!(
+            "INSERT INTO {table} VALUES ('{}', 'first'), ('{}', 'second')",
+            users[0], users[1]
+         ),
+         format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+         format!("CREATE POLICY own ON {table} USING (owner_name = {identity})"),
+         format!("GRANT SELECT ON {table} TO {reader}"),
+      ] {
+         direct.query(&sql);
+      }
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      for user in [&alice, &bob, &one, &two] {
+         config.auth_users.insert(user, &password);
+      }
+   });
+   let login = |user: &str| {
+      Client::connect(&proxy.replacen(&format!("//{owner}:"), &format!("//{user}:"), 1))
+   };
+   let read = format!("SELECT body FROM {by_session}");
+   let (mut first, mut second) = (login(&alice), login(&bob));
+   first.query(&format!("SET ROLE {reader}"));
+   second.query(&format!("SET ROLE {reader}"));
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut first, &manager, &read), ["first"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["second"]);
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert_eq!(cached_read(&mut first, &manager, &read), ["first"]);
+   assert_eq!(second.query(&read), ["second"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["second"]);
+
+   // Superusers acting as the same user differ only in `system_user`.
+   if !has_system_user {
+      direct.query(&format!("DROP TABLE {by_session}, {by_login}"));
+      direct.query(&format!("DROP ROLE {alice}, {bob}, {one}, {two}, {reader}"));
+      return;
+   }
+   let read = format!("SELECT body FROM {by_login}");
+   let (mut first, mut second) = (login(&one), login(&two));
+   first.query(&format!("SET SESSION AUTHORIZATION {reader}"));
+   second.query(&format!("SET SESSION AUTHORIZATION {reader}"));
+   assert_eq!(cached_read(&mut first, &manager, &read), ["first"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["second"]);
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the second flush", || manager.tracked_key_count() == 0);
+   assert_eq!(cached_read(&mut first, &manager, &read), ["first"]);
+   assert_eq!(second.query(&read), ["second"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["second"]);
+   // The same login, not switched, shares nothing with the switched session.
+   assert_eq!(login(&one).query(&read), ["first", "second"]);
+
+   direct.query(&format!("DROP TABLE {by_session}, {by_login}"));
+   direct.query(&format!("DROP ROLE {alice}, {bob}, {one}, {two}, {reader}"));
+}
+
+/// A policy can read any built-in setting; the ones that commonly change what a
+/// query returns are part of the cache key.
+#[test]
+fn postgres_built_in_settings_are_part_of_the_key() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_set_{}", std::process::id());
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let role = format!("{name}_role");
+   let settings = [
+      ("lc_monetary", "C"),
+      ("lc_time", "POSIX"),
+      ("timezone_abbreviations", "India"),
+      ("xmlbinary", "hex"),
+      ("xmloption", "document"),
+      ("transform_null_equals", "on"),
+      ("array_nulls", "off"),
+      ("quote_all_identifiers", "on"),
+      ("gin_fuzzy_search_limit", "5"),
+   ];
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (setting text, value text)"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (value = current_setting(setting))"),
+      format!("GRANT SELECT ON {name} TO {role}"),
+   ] {
+      direct.query(&sql);
+   }
+   for (setting, value) in settings {
+      direct.query(&format!(
+         "INSERT INTO {name} VALUES ('{setting}', '{value}')"
+      ));
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&role, &password);
+   });
+   let as_role = proxy.replacen(&format!("//{owner}:"), &format!("//{role}:"), 1);
+   let read = |setting: &str| format!("SELECT value FROM {name} WHERE setting = '{setting}'");
+   let mut plain = Client::connect(&as_role);
+   wait_until("the first snapshot", || {
+      plain.query(&read("lc_time"));
+      manager.external_baseline_ready()
+   });
+   for (setting, value) in settings {
+      let read = read(setting);
+      assert!(cached_read(&mut plain, &manager, &read).is_empty());
+      let options = format!("-c {setting}={value}");
+      let mut other = Client::connect_with(&as_role, &[("options", &options)]);
+      assert_eq!(other.query(&read), [value], "{setting}");
+   }
+
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {role}"));
+}
+
+/// Storage that holds one hit after the session has made its fingerprint and
+/// before it has the entry: `is_local` is asked for first.
+#[derive(Default)]
+struct PausedLookup {
+   inner: MemoryStorage,
+   armed: AtomicBool,
+   held: AtomicBool,
+   released: AtomicBool,
+}
+
+impl DbCacheStorage for PausedLookup {
+   fn get(&self, key: &str) -> Option<String> {
+      self.inner.get(key)
+   }
+
+   fn set(&self, key: &str, value: &str, ttl_ms: u64) {
+      self.inner.set(key, value, ttl_ms);
+   }
+
+   fn del(&self, key: &str) -> bool {
+      self.inner.del(key)
+   }
+
+   fn exists(&self, key: &str) -> bool {
+      self.inner.exists(key)
+   }
+
+   fn get_with_expiry(&self, key: &str) -> Option<(String, u64)> {
+      self.inner.get_with_expiry(key)
+   }
+
+   fn scan_prefix(&self, prefix: &str) -> Vec<(String, Option<String>)> {
+      self.inner.scan_prefix(prefix)
+   }
+
+   fn is_local(&self) -> bool {
+      if self.armed.swap(false, Ordering::SeqCst) {
+         self.held.store(true, Ordering::SeqCst);
+         while !self.released.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+         }
+      }
+      false
+   }
+}
+
+/// A lookup already under way when a session stops being who it was must not
+/// take what a new session of its old name has cached since.
+#[test]
+fn postgres_a_session_is_checked_again_once_it_has_the_result() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_late_{}", std::process::id());
+   let (alice, bob) = (format!("{name}_alice"), format!("{name}_bob"));
+   let spare = format!("{name}_x");
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {alice} LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {bob} LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{alice}', 'alice row'), ('{bob}', 'bob row')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = current_user)"),
+      format!("GRANT SELECT ON {name} TO {alice}, {bob}"),
+   ] {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let storage = Arc::new(PausedLookup::default());
+   let (proxy, manager) = start_proxy_on(Arc::clone(&storage) as _, &url, 250, |config| {
+      config.pool_max_idle = 0;
+      config.auth_users.insert(&alice, &password);
+      config.auth_users.insert(&bob, &password);
+   });
+   let as_alice = proxy.replacen(&format!("//{owner}:"), &format!("//{alice}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let mut first = Client::connect(&as_alice);
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert_eq!(cached_read(&mut first, &manager, &read), ["alice row"]);
+
+   storage.armed.store(true, Ordering::SeqCst);
+   let late = {
+      let read = read.clone();
+      thread::spawn(move || first.query(&read))
+   };
+   wait_until("the lookup", || storage.held.load(Ordering::SeqCst));
+   Client::connect(&url).query(&format!(
+      "ALTER ROLE {alice} RENAME TO {spare}; ALTER ROLE {bob} RENAME TO {alice}; \
+       ALTER ROLE {spare} RENAME TO {bob}"
+   ));
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   let mut newcomer = Client::connect(&as_alice);
+   assert_eq!(cached_read(&mut newcomer, &manager, &read), ["alice row"]);
+   storage.released.store(true, Ordering::SeqCst);
+   // `first` is the same role as ever, which is now called bob.
+   assert_eq!(late.join().unwrap(), ["bob row"]);
+
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {alice}, {bob}"));
+}
+
+/// Statements ahead of a failing one may have committed, settings included.
+#[test]
+fn postgres_a_setting_committed_before_an_error_is_noticed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_part_{}", std::process::id());
+   let (left, right) = (format!("{name}_l"), format!("{name}_r"));
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP SCHEMA IF EXISTS {left}, {right} CASCADE"));
+   for (schema, row) in [(&left, "left"), (&right, "right")] {
+      direct.query(&format!("CREATE SCHEMA {schema}"));
+      direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
+      direct.query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
+   }
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let options = format!("-c search_path={left}");
+   let connect = || Client::connect_with(&proxy, &[("options", &options)]);
+   let (mut changing, mut other) = (connect(), connect());
+   let read = format!("SELECT body FROM {name}");
+   assert_eq!(cached_read(&mut other, &manager, &read), ["left"]);
+   let batch = format!("BEGIN; SET search_path = {right}; COMMIT; SELECT 1/0");
+   assert!(changing.try_query(&batch).is_none());
+   assert_eq!(changing.query(&read), ["right"]);
+   assert_eq!(cached_read(&mut changing, &manager, &read), ["right"]);
+   assert_eq!(other.query(&read), ["left"]);
+   direct.query(&format!("DROP SCHEMA {left}, {right} CASCADE"));
+}
+
+/// The server's `pg_hba.conf`, put back even if the test fails.
+struct HbaFile {
+   client: Client,
+   path: String,
+   rules: Vec<String>,
+}
+
+impl HbaFile {
+   fn open(url: &str) -> Self {
+      let mut client = Client::connect(url);
+      let path = client.query("SHOW hba_file").remove(0);
+      let contents = client
+         .query(&format!("SELECT pg_catalog.pg_read_file('{path}')"))
+         .remove(0);
+      let rules = contents
+         .lines()
+         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+         .map(|line| line.replace('\t', " "))
+         .collect();
+      Self {
+         client,
+         path,
+         rules,
+      }
+   }
+
+   /// Writes `first` ahead of the rules the server started with, and reloads.
+   fn prefer(&mut self, first: Option<&str>) {
+      let rows: Vec<String> = first
+         .into_iter()
+         .chain(self.rules.iter().map(String::as_str))
+         .map(|line| format!("('{}')", line.replace('\'', "''")))
+         .collect();
+      self.client.query(&format!(
+         "COPY (VALUES {}) TO '{}'",
+         rows.join(", "),
+         self.path
+      ));
+      self.client.query("SELECT pg_catalog.pg_reload_conf()");
+   }
+}
+
+impl Drop for HbaFile {
+   fn drop(&mut self) {
+      self.prefer(None);
+   }
+}
+
+/// Two sessions of one login need not have authenticated the same way, and a
+/// policy can read which through `system_user`.
+#[test]
+fn postgres_sessions_authenticated_differently_are_told_apart() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let mut direct = Client::connect(&url);
+   if server_version(&mut direct) < 160_000 {
+      eprintln!("skipped: `system_user` needs PostgreSQL 16");
+      return;
+   }
+   let name = format!("fyro_auth_{}", std::process::id());
+   let role = format!("{name}_role");
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (body text)"),
+      format!("INSERT INTO {name} VALUES ('secret')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY proven ON {name} USING (system_user IS NOT NULL)"),
+      format!("GRANT SELECT ON {name} TO {role}"),
+   ] {
+      direct.query(&sql);
+   }
+   let mut hba = HbaFile::open(&url);
+   hba.prefer(Some(&format!("host all {role} all trust")));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.pool_max_idle = 0;
+      config.auth_users.insert(&role, &password);
+   });
+   let as_role = proxy.replacen(&format!("//{owner}:"), &format!("//{role}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let mut trusted = Client::connect(&as_role);
+   wait_until("the first snapshot", || {
+      trusted.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert!(cached_read(&mut trusted, &manager, &read).is_empty());
+   hba.prefer(None);
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   let mut proven = Client::connect(&as_role);
+   assert_eq!(cached_read(&mut proven, &manager, &read), ["secret"]);
+   assert!(trusted.query(&read).is_empty());
+   assert!(cached_read(&mut trusted, &manager, &read).is_empty());
+
+   drop(hba);
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {role}"));
+}
+
+/// Sessions keep the defaults they connected with, which a probe of their
+/// current settings does not show and which `SET .. TO DEFAULT` brings back.
+#[test]
+fn postgres_sessions_identified_again_are_still_what_they_connected_as() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_from_{}", std::process::id());
+   let [left, right, common] = ["l", "r", "c"].map(|suffix| format!("{name}_{suffix}"));
+   let mut direct = Client::connect(&url);
+   for (schema, row) in [(&left, "left"), (&right, "right"), (&common, "common")] {
+      direct.query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+      direct.query(&format!("CREATE SCHEMA {schema}"));
+      direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
+      Client::connect(&url).query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy(&url, 250);
+   let connect = |schema: &str| {
+      let options = format!("-c search_path={schema}");
+      Client::connect_with(&proxy, &[("options", &options)])
+   };
+   let (mut one, mut two) = (connect(&left), connect(&right));
+   // Sets nothing, ever.
+   let mut idle = connect(&left);
+   let read = format!("SELECT body FROM {name}");
+   let set_common = format!("SET search_path = {common}");
+   wait_until("the first snapshot", || {
+      one.query(&read);
+      manager.external_baseline_ready()
+   });
+   one.query(&set_common);
+   two.query(&set_common);
+   assert_eq!(cached_read(&mut one, &manager, &read), ["common"]);
+   assert_eq!(cached_read(&mut two, &manager, &read), ["common"]);
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+
+   // Unchanged since it connected, so a new session shares with it.
+   assert_eq!(cached_read(&mut idle, &manager, &read), ["left"]);
+   assert_eq!(
+      served_from_cache(&mut connect(&left), &manager, &read),
+      ["left"]
+   );
+
+   assert_eq!(cached_read(&mut one, &manager, &read), ["common"]);
+   assert_eq!(cached_read(&mut two, &manager, &read), ["common"]);
+   for restore in [
+      "SET search_path TO DEFAULT",
+      "RESET search_path",
+      "DISCARD ALL",
+   ] {
+      one.query(restore);
+      two.query(restore);
+      assert_eq!(
+         cached_read(&mut one, &manager, &read),
+         ["left"],
+         "{restore}"
+      );
+      assert_eq!(two.query(&read), ["right"], "{restore}");
+      assert_eq!(
+         cached_read(&mut two, &manager, &read),
+         ["right"],
+         "{restore}"
+      );
+      one.query(&set_common);
+      two.query(&set_common);
+   }
+
+   // After `DISCARD ALL` a session reads as it connected, and shares again.
+   one.query("DISCARD ALL");
+   assert_eq!(cached_read(&mut one, &manager, &read), ["left"]);
+   assert_eq!(
+      served_from_cache(&mut connect(&left), &manager, &read),
+      ["left"]
+   );
+   direct.query(&format!("DROP SCHEMA {left}, {right}, {common} CASCADE"));
+}
+
+/// `SET SESSION AUTHORIZATION DEFAULT` goes back to whoever logged in, which two
+/// sessions acting as one user need not agree on.
+#[test]
+fn postgres_sessions_identified_again_still_know_who_logged_in() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_back_to_{}", std::process::id());
+   let [one, two, reader] = ["one", "two", "reader"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {one} SUPERUSER LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {two} SUPERUSER LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {reader}"),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{one}', 'first'), ('{two}', 'second')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = session_user::text)"),
+      format!("GRANT SELECT ON {name} TO {reader}"),
+   ] {
+      direct.query(&sql);
+   }
+   // Under `trust`, `system_user` is null for both.
+   let mut hba = HbaFile::open(&url);
+   hba.prefer(Some(&format!("host all {one},{two} all trust")));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      for user in [&one, &two] {
+         config.auth_users.insert(user, &password);
+      }
+   });
+   let login = |user: &str| {
+      Client::connect(&proxy.replacen(&format!("//{owner}:"), &format!("//{user}:"), 1))
+   };
+   let read = format!("SELECT body FROM {name}");
+   let (mut first, mut second) = (login(&one), login(&two));
+   for client in [&mut first, &mut second] {
+      client.query(&format!("SET SESSION AUTHORIZATION {reader}"));
+   }
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+
+   for client in [&mut first, &mut second] {
+      client.query("SET SESSION AUTHORIZATION DEFAULT");
+      client.query(&format!("SET ROLE {reader}"));
+   }
+   assert_eq!(cached_read(&mut first, &manager, &read), ["first"]);
+   assert_eq!(second.query(&read), ["second"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["second"]);
+
+   drop(hba);
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {one}, {two}, {reader}"));
+}
+
+/// Upstream users are usually not superusers.
+#[test]
+fn postgres_a_plain_role_can_poll() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_plain_{}", std::process::id());
+   let target = UpstreamTarget::parse(&url);
+   let password = target.password.unwrap();
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!(
+      "CREATE ROLE {name}_role LOGIN PASSWORD '{password}'"
+   ));
+   direct.query(&format!("CREATE TABLE {name} (name text)"));
+   direct.query(&format!("GRANT SELECT ON {name} TO {name}_role"));
+   Client::connect(&url).query(&format!("INSERT INTO {name} VALUES ('old')"));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let as_role = url.replacen(
+      &format!("//{}:", target.user.unwrap()),
+      &format!("//{name}_role:"),
+      1,
+   );
+   let (proxy, manager) = start_proxy(&as_role, 250);
+   let mut client = Client::connect(&proxy);
+   let read = format!("SELECT name FROM {name}");
+   client.query(&read);
+   wait_until("the first snapshot", || manager.external_baseline_ready());
+   assert_eq!(cached_read(&mut client, &manager, &read), ["old"]);
+   Client::connect(&url).query(&format!("UPDATE {name} SET name = 'new'"));
+   wait_until("the write", || client.query(&read) == ["new"]);
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {name}_role"));
 }
 
 #[test]
@@ -710,14 +2134,7 @@ fn direct_postgres_writes_are_seen_through_the_proxy() {
    wait_until("the first snapshot", || manager.external_baseline_ready());
 
    let mut check = |sql: &str, read: &str, before: &[&str], after: &[&str]| {
-      // Let the statistics of earlier statements settle, then cache the read.
-      thread::sleep(Duration::from_millis(1_500));
-      assert_eq!(client.query(read), before);
-      wait_until("a cache hit", || {
-         let misses = manager.metrics().misses.load(Ordering::Relaxed);
-         assert_eq!(client.query(read), before);
-         manager.metrics().misses.load(Ordering::Relaxed) == misses
-      });
+      assert_eq!(cached_read(&mut client, &manager, read), before);
       // A session of its own, as another application would have.
       Client::connect(&url).query(sql);
       let delay = wait_until(sql, || client.query(read) == after);

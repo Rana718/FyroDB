@@ -159,6 +159,8 @@ pub struct UpstreamConnection {
    /// Startup session-context hash; `DISCARD ALL` restores it, letting pooled
    /// reuse skip the probe round trip.
    baseline_context: Option<u64>,
+   /// The manager's context epoch when this session was opened.
+   context_epoch: u64,
 }
 
 impl UpstreamConnection {
@@ -190,6 +192,7 @@ impl UpstreamConnection {
          withhold,
          reset_pending: false,
          baseline_context: None,
+         context_epoch: 0,
       })
    }
 
@@ -411,6 +414,14 @@ impl UpstreamConnection {
          return Err(io::Error::other("upstream session reset failed"));
       }
       Ok(())
+   }
+
+   pub(crate) fn context_epoch(&self) -> u64 {
+      self.context_epoch
+   }
+
+   pub(crate) fn set_context_epoch(&mut self, epoch: u64) {
+      self.context_epoch = epoch;
    }
 
    pub fn baseline_context(&self) -> Option<u64> {

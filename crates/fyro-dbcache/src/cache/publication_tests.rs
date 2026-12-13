@@ -20,7 +20,7 @@ fn view_over(base: &str) -> CatalogSnapshot {
 fn fill(manager: &DbCacheManager, planned: bool) -> bool {
    let parsed = parse_sql("SELECT id FROM v");
    let plan = if planned {
-      manager.plan_fill(&parsed)
+      manager.plan_fill(&parsed, manager.context_epoch())
    } else {
       manager.is_cacheable(&parsed).then(|| {
          let tables = manager.expanded_tables(&parsed);
@@ -67,9 +67,14 @@ fn reload_overtaken_by_a_change(planned: bool) {
    let filler = Arc::downgrade(&manager);
    manager.on_catalog_published(move || {
       let (filler, done) = (filler.upgrade().unwrap(), done.clone());
-      std::thread::spawn(move || done.send(fill(&filler, planned)));
-      // The fill either finishes now or waits for the reload to finish.
-      std::thread::sleep(Duration::from_millis(200));
+      // While the reload holds the tracker a fill cannot be planned or accepted,
+      // so it ends after the reload. Without that, run it to the end right here,
+      // in the gap.
+      let held = filler.tracker.is_locked_exclusive();
+      let fill = std::thread::spawn(move || done.send(fill(&filler, planned)));
+      if !held {
+         fill.join().unwrap().unwrap();
+      }
    });
 
    manager.install_catalog(view_over("a"));
