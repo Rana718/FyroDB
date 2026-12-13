@@ -139,21 +139,10 @@ impl UpstreamTarget {
          SslMode::Disable
       };
 
-      if let Some(query) = parts.query {
-         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-               && k.eq_ignore_ascii_case("sslmode")
-            {
-               sslmode = match v.to_ascii_lowercase().as_str() {
-                  "disable" => SslMode::Disable,
-                  "prefer" | "allow" => SslMode::Prefer,
-                  "require" => SslMode::Require,
-                  "verify-ca" => SslMode::VerifyCa,
-                  "verify-full" => SslMode::VerifyFull,
-                  _ => SslMode::Prefer,
-               };
-            }
-         }
+      // `check_sslmode` refuses a value that names no mode; a caller that
+      // connects without it gets the strictest one.
+      for mode in parts.query.into_iter().flat_map(sslmodes) {
+         sslmode = mode.unwrap_or(SslMode::VerifyFull);
       }
 
       // Read as libpq reads it: everything from the `/` to the query, `@`,
@@ -212,6 +201,36 @@ impl UpstreamTarget {
          Some(user) if !user.is_empty() => Some(user),
          _ => self.password.as_ref().map(|_| "postgres"),
       }
+   }
+}
+
+/// Every `sslmode` in a URL's query, `None` for one that names no mode.
+fn sslmodes(query: &str) -> impl Iterator<Item = Option<SslMode>> + '_ {
+   query.split('&').filter_map(|pair| {
+      let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+      key.eq_ignore_ascii_case("sslmode").then(|| {
+         match percent_decode(value).to_ascii_lowercase().as_str() {
+            "disable" => Some(SslMode::Disable),
+            "prefer" | "allow" => Some(SslMode::Prefer),
+            "require" => Some(SslMode::Require),
+            "verify-ca" => Some(SslMode::VerifyCa),
+            "verify-full" => Some(SslMode::VerifyFull),
+            _ => None,
+         }
+      })
+   })
+}
+
+/// Refuses a URL whose `sslmode` is mistyped or empty. The value is not quoted:
+/// it may be a piece of the password.
+pub(crate) fn check_sslmode(url: &str) -> io::Result<()> {
+   match UrlParts::split(url).query {
+      Some(query) if sslmodes(query).any(|mode| mode.is_none()) => Err(io::Error::new(
+         io::ErrorKind::InvalidInput,
+         "the upstream URL's sslmode is not one of disable, allow, prefer, require, verify-ca \
+          or verify-full",
+      )),
+      _ => Ok(()),
    }
 }
 
@@ -427,6 +446,9 @@ pub struct DbCacheConfig {
    pub enabled: bool,
    pub mode: DbProxyMode,
    pub upstream_addr: Option<String>,
+   // `address:port` the proxy listens on. The address comes from
+   // FYRODB_PROXY_BIND, 0.0.0.0 when unset and refused when empty; --db-port
+   // replaces only the port.
    pub listen_addr: String,
    pub default_ttl_ms: u64,
    pub key_prefix: String,
@@ -577,6 +599,17 @@ impl DbCacheConfig {
    /// Refuses what no listener may serve.
    pub(crate) fn check(&self) -> io::Result<()> {
       let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+      // `:port`, as an empty bind variable leaves it.
+      if self
+         .listen_addr
+         .rsplit_once(':')
+         .is_some_and(|(host, _)| host.trim().is_empty())
+      {
+         return refuse(
+            "the proxy's bind address is empty: give FYRODB_PROXY_BIND (or its legacy name \
+             FYRODB_DB_BIND) an address, or unset it to listen on 0.0.0.0",
+         );
+      }
       // It may have named anyone.
       if let Some(error) = &self.auth_users.unreadable {
          return refuse(error);
@@ -612,7 +645,7 @@ impl DbCacheConfig {
              stores it",
          );
       }
-      Ok(())
+      self.upstream_addr.as_deref().map_or(Ok(()), check_sslmode)
    }
 
    // Builds configuration from environment variables.
@@ -632,6 +665,11 @@ impl DbCacheConfig {
       let is_on = |v: String| v == "1" || v.eq_ignore_ascii_case("true") || v == "yes";
       let flag = |names: &[&str]| -> Option<bool> { var(names).map(is_on) };
       let number = |names: &[&str]| -> Option<u64> { var(names).and_then(|v| v.parse().ok()) };
+      // For who gets in and where to listen, the first name that is set decides,
+      // even set to nothing: a template that filled in nothing must neither open
+      // the proxy to every name or interface nor hand over to a leftover legacy
+      // variable.
+      let given = |names: &[&str]| names.iter().find_map(|name| get(name));
 
       let upstream = var(&["FYRODB_PROXY_UPSTREAM_URL", "FYRODB_DB_UPSTREAM"]);
       let enabled =
@@ -651,8 +689,9 @@ impl DbCacheConfig {
       let port = var(&["FYRODB_PROXY_PORT", "FYRODB_DB_PORT"])
          .and_then(|p| p.parse::<u16>().ok())
          .unwrap_or(5433);
+      // An empty address stays empty, for `check` to refuse.
       let bind =
-         var(&["FYRODB_PROXY_BIND", "FYRODB_DB_BIND"]).unwrap_or_else(|| "0.0.0.0".to_string());
+         given(&["FYRODB_PROXY_BIND", "FYRODB_DB_BIND"]).unwrap_or_else(|| "0.0.0.0".to_string());
       let ttl = number(&["FYRODB_PROXY_CACHE_TTL_MS", "FYRODB_DB_TTL_MS"]).unwrap_or(60_000);
       let flush_on_start = match flag(&["FYRODB_PROXY_FLUSH_ON_START"]) {
          Some(flush) => flush,
@@ -669,11 +708,6 @@ impl DbCacheConfig {
       let pool_idle_timeout_ms =
          number(&["FYRODB_PROXY_UPSTREAM_IDLE_MS", "FYRODB_DB_POOL_IDLE_MS"]).unwrap_or(60_000);
       let key_prefix = var(&["FYRODB_PROXY_KEY_PREFIX"]).unwrap_or_else(|| "db:".to_string());
-
-      // For who gets in, the first name that is set decides, even set to
-      // nothing: a template that filled in nothing must neither open the proxy
-      // to every name nor hand over to a leftover legacy variable.
-      let given = |names: &[&str]| names.iter().find_map(|name| get(name));
 
       // The users variables only: the URL's own user and password are read from
       // `upstream_addr`, so that replacing it replaces them.
@@ -890,6 +924,105 @@ mod tests {
          }
       }
       assert!(kept > 10_000 && refused > 10_000, "{kept} {refused}");
+   }
+
+   #[test]
+   fn a_listen_address_without_a_host_is_refused() {
+      let check = |listen_addr: &str| {
+         DbCacheConfig {
+            listen_addr: listen_addr.to_string(),
+            ..DbCacheConfig::default()
+         }
+         .check()
+      };
+      assert!(check(":5433").is_err());
+      for address in ["127.0.0.1:5433", "[::1]:5433", "::1:5433", ":::5433"] {
+         assert!(check(address).is_ok(), "{address}");
+      }
+   }
+
+   #[test]
+   fn an_empty_bind_variable_is_refused_and_an_unset_one_is_not() {
+      const PROXY: &str = "FYRODB_PROXY_BIND";
+      const LEGACY: &str = "FYRODB_DB_BIND";
+      for variables in [
+         &[(PROXY, "")][..],
+         &[(LEGACY, "")],
+         &[(PROXY, " ")],
+         &[(PROXY, ""), (LEGACY, "127.0.0.1")],
+         &[(PROXY, ""), (LEGACY, "")],
+      ] {
+         assert!(config(variables).check().is_err(), "{variables:?}");
+      }
+      for (variables, listen_addr) in [
+         (&[][..], "0.0.0.0:5433"),
+         (&[(PROXY, "0.0.0.0")], "0.0.0.0:5433"),
+         (&[(PROXY, "::")], ":::5433"),
+         (&[(LEGACY, "127.0.0.1")], "127.0.0.1:5433"),
+         (&[(PROXY, "127.0.0.1"), (LEGACY, "")], "127.0.0.1:5433"),
+      ] {
+         let config = config(variables);
+         assert_eq!(config.listen_addr, listen_addr, "{variables:?}");
+         assert!(config.check().is_ok(), "{variables:?}");
+      }
+   }
+
+   #[test]
+   fn a_mistyped_sslmode_is_refused() {
+      let url = |query: &str| format!("postgres://u:hunter2@127.0.0.1:1/db?{query}");
+      for query in [
+         "sslmode=verfy-full",
+         "sslmode=required",
+         "sslmode=",
+         "sslmode",
+         "SSLMode=on",
+         "sslmode=require%20",
+         "sslmode=requre&sslmode=require",
+      ] {
+         let target = url(query);
+         let config = DbCacheConfig {
+            upstream_addr: Some(target.clone()),
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..DbCacheConfig::default()
+         };
+         for error in [
+            config.check().expect_err(query),
+            crate::UpstreamConnection::connect(&target)
+               .map(|_| ())
+               .expect_err(query),
+         ] {
+            assert_eq!(
+               error.kind(),
+               io::ErrorKind::InvalidInput,
+               "{query}: {error}"
+            );
+            assert!(error.to_string().contains("sslmode"), "{error}");
+            assert!(!error.to_string().contains("hunter2"), "{error}");
+         }
+      }
+      // A connection that skips the check must not be a weaker one.
+      let target = UpstreamTarget::parse(&url("sslmode=verfy-full"));
+      assert_eq!(target.sslmode, SslMode::VerifyFull);
+   }
+
+   #[test]
+   fn every_sslmode_is_read_as_written() {
+      for (query, mode) in [
+         ("", SslMode::Prefer),
+         ("sslmode=disable", SslMode::Disable),
+         ("sslmode=allow", SslMode::Prefer),
+         ("sslmode=prefer", SslMode::Prefer),
+         ("sslmode=require", SslMode::Require),
+         ("sslmode=verify-ca", SslMode::VerifyCa),
+         ("SSLMode=Verify-Full", SslMode::VerifyFull),
+         ("sslmode=verify%2Dfull", SslMode::VerifyFull),
+         ("channel_binding=require&sslmode=require", SslMode::Require),
+      ] {
+         let url = format!("postgres://u:p@db/app?{query}");
+         assert_eq!(UpstreamTarget::parse(&url).sslmode, mode, "{query}");
+         assert!(check_sslmode(&url).is_ok(), "{query}");
+      }
+      assert!(check_sslmode("127.0.0.1:5432").is_ok());
    }
 
    #[test]

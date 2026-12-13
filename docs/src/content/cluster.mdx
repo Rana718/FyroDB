@@ -174,7 +174,7 @@ done
 | `FYRODB_CLUSTER_FAILURE_QUORUM` | `2`                  | Reports needed to confirm a failure                    |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |
-| `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake                    |
+| `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake; set but empty stops the node |
 | `FYRODB_REPLICATION_LOG_CAPACITY` | `100000`           | Mutation log entries retained for replicas             |
 
 ## nodes.conf

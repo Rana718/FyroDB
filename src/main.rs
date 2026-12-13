@@ -325,6 +325,7 @@ struct Config {
    max_clients: usize,
    rdb_path: String,
    rdb_interval: Duration,
+   /// `None` asks for no password. Never empty.
    auth: Option<String>,
    bind: String,
    dbcache: fyro_dbcache::DbCacheConfig,
@@ -334,22 +335,28 @@ impl Config {
    fn from_env() -> Self {
       let mut workers = env_usize("FYRODB_WORKERS", 0);
       let mut port = env_u16("FYRODB_PORT", 8000);
-      let mut bind = env::var("FYRODB_UNIX_SOCKET")
-         .map(|p| format!("unix:{p}"))
-         .or_else(|_| env::var("FYRODB_BIND"))
-         .unwrap_or_else(|_| "0.0.0.0".to_string());
-      let mut auth = env::var("FYRODB_AUTH").ok().filter(|s| !s.is_empty());
+      // Set but unusable must not pass for unset, which listens on every
+      // interface and asks for no password: a value that is not UTF-8 reads as
+      // empty, and empty is refused below.
+      let set = |name| env::var_os(name).map(|v| v.into_string().unwrap_or_default());
+      let mut bind = set("FYRODB_UNIX_SOCKET")
+         .map(|path| format!("unix:{path}"))
+         .or_else(|| set("FYRODB_BIND"))
+         .unwrap_or_else(|| "0.0.0.0".to_string());
+      let mut auth = set("FYRODB_AUTH");
       let mut dbcache = fyro_dbcache::DbCacheConfig::from_env();
       let args: Vec<String> = env::args().collect();
       let mut i = 1;
       while i < args.len() {
+         // The address and password flags also count with no value after them,
+         // as an unquoted empty shell variable leaves them: it reads as empty.
          match args[i].as_str() {
-            "--bind" | "-b" if i + 1 < args.len() => {
-               bind = args[i + 1].clone();
+            "--bind" | "-b" => {
+               bind = args.get(i + 1).cloned().unwrap_or_default();
                i += 1;
             }
-            "--unix-socket" | "--unixsocket" if i + 1 < args.len() => {
-               bind = format!("unix:{}", args[i + 1]);
+            "--unix-socket" | "--unixsocket" => {
+               bind = format!("unix:{}", args.get(i + 1).map_or("", String::as_str));
                i += 1;
             }
             "--workers" | "-w" if i + 1 < args.len() => {
@@ -364,8 +371,8 @@ impl Config {
                }
                i += 1;
             }
-            "--requirepass" | "--auth" | "-a" if i + 1 < args.len() => {
-               auth = Some(args[i + 1].clone());
+            "--requirepass" | "--auth" | "-a" => {
+               auth = Some(args.get(i + 1).cloned().unwrap_or_default());
                i += 1;
             }
             "--db-upstream" if i + 1 < args.len() => {
@@ -383,8 +390,10 @@ impl Config {
             }
             "--db-port" if i + 1 < args.len() => {
                dbcache.enabled = true;
-               if let Ok(p) = args[i + 1].parse::<u16>() {
-                  let bind = env::var("FYRODB_DB_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+               // The port only: the address stays the configured one.
+               if let Ok(p) = args[i + 1].parse::<u16>()
+                  && let Some((bind, _)) = dbcache.listen_addr.rsplit_once(':')
+               {
                   dbcache.listen_addr = format!("{bind}:{p}");
                }
                i += 1;
@@ -398,6 +407,24 @@ impl Config {
             _ => {}
          }
          i += 1;
+      }
+      let address = bind
+         .strip_prefix("unix://")
+         .or_else(|| bind.strip_prefix("unix:"))
+         .unwrap_or(&bind);
+      if address.trim().is_empty() {
+         eprintln!(
+            "fyrodb: the address in FYRODB_BIND, FYRODB_UNIX_SOCKET, --bind or --unix-socket is \
+             empty or not UTF-8. Give it an address, or remove it to listen on 0.0.0.0."
+         );
+         std::process::exit(1);
+      }
+      if auth.as_deref() == Some("") {
+         eprintln!(
+            "fyrodb: the password in FYRODB_AUTH or --requirepass is empty or not UTF-8. Give it \
+             a value, or remove it to run without a password."
+         );
+         std::process::exit(1);
       }
       let workers = if workers == 0 {
          fyro_vector::pool::allowed_cores().len().max(1)

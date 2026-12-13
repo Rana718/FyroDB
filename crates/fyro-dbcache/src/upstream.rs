@@ -1,4 +1,4 @@
-use crate::config::{SslMode, UpstreamTarget, may_hold_password_pieces};
+use crate::config::{SslMode, UpstreamTarget, check_sslmode, may_hold_password_pieces};
 use crate::protocol::{self, FrameReader};
 use crate::row::{ColumnInfo, DbResultSet, DbRow, DbValue};
 use parking_lot::Mutex;
@@ -170,6 +170,7 @@ impl UpstreamConnection {
    }
 
    fn open(target: &str) -> io::Result<Self> {
+      check_sslmode(target)?;
       let withhold = may_hold_password_pieces(target);
       let transport = Self::dial(&UpstreamTarget::parse(target)).map_err(|error| {
          if !withhold {

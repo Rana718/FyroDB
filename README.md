@@ -320,12 +320,12 @@ All configuration options can be passed via command-line arguments or environmen
 | Environment Variable | CLI Option | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `FYRODB_PORT` | `-p`, `--port` | `8000` | Listening port for client connections |
-| `FYRODB_BIND` | `-b`, `--bind` | `0.0.0.0` | IP address or interface to bind |
+| `FYRODB_BIND` | `-b`, `--bind` | `0.0.0.0` | IP address or interface to bind; set but empty stops the server |
 | `FYRODB_UNIX_SOCKET` | `--unix-socket`, `--unixsocket` | *None* | Unix domain socket path for local IPC |
 | `FYRODB_WORKERS` | `-w`, `--workers` | Auto (allowed CPUs) | Number of worker event-loop threads |
 | `FYRODB_SHARDS` | *N/A* | `max(512, workers × 32)` | Hash map shards (rounded up to power of 2) |
 | `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (`8192`) | Initial slots per shard's first table (`1024` saves RSS on small keyspaces) |
-| `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`) |
+| `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`); a flag overrides the variable, and an empty password in effect stops the server |
 | `FYRODB_MAX_CLIENTS` | *N/A* | `10000` | Maximum simultaneous client connections |
 | `FYRODB_RDB_PATH` | *N/A* | `fyrodb.rdb` | Target destination file for point-in-time snapshots |
 | `FYRODB_RDB_INTERVAL` | *N/A* | `300` | Seconds between background RDB snapshots (`0` = disabled) |

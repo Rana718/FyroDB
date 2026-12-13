@@ -24,6 +24,7 @@ pub struct ClusterConfig {
    pub tombstone_window: Duration,
    pub failure_quorum: usize,
    pub max_inbound_peers: usize,
+   /// Bus password from `FYRODB_CLUSTER_AUTH`; `None` when it is unset.
    pub auth_token: Option<String>,
    pub replication_log_capacity: usize,
    pub is_replica: bool,
@@ -79,6 +80,19 @@ impl ClusterConfig {
          return Ok((Self::disabled(), None));
       }
 
+      // Set but unusable must not pass for unset: the bus would take any peer.
+      let auth_token = match std::env::var_os("FYRODB_CLUSTER_AUTH").map(|v| v.into_string()) {
+         None => None,
+         Some(Ok(token)) if !token.is_empty() => Some(token),
+         Some(_) => {
+            return Err(ClusterConfigError(
+               "FYRODB_CLUSTER_AUTH is empty or not UTF-8; give it a value, or unset it to run \
+                the cluster bus without a password"
+                  .into(),
+            ));
+         }
+      };
+
       let nodes_config_file = std::env::var("FYRODB_CLUSTER_CONFIG_FILE")
          .unwrap_or_else(|_| "fyrodb-nodes.conf".to_string());
       // Persist generated IDs and load identity/topology/admission from one
@@ -113,9 +127,6 @@ impl ClusterConfig {
       let peer_queue_capacity = env_usize("FYRODB_CLUSTER_QUEUE_CAPACITY", 1024)?.max(1);
       let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 2)?.max(1);
       let max_inbound_peers = env_usize("FYRODB_CLUSTER_MAX_INBOUND", 1024)?.max(1);
-      let auth_token = std::env::var("FYRODB_CLUSTER_AUTH")
-         .ok()
-         .filter(|v| !v.is_empty());
       let replication_log_capacity = env_usize("FYRODB_REPLICATION_LOG_CAPACITY", 100_000)?.max(1);
       if suspect_timeout <= heartbeat_interval {
          return Err(ClusterConfigError(

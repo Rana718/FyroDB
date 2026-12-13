@@ -19,6 +19,7 @@ The proxy is **off by default**. Any one of these turns it on:
 - `FYRODB_PROXY_ENABLED=true`
 
 It listens on port **5433** unless you set `FYRODB_PROXY_PORT`. The examples below that use `5432` set it explicitly.
+`--db-port <port>` also turns it on and sets the port; the bind address stays the configured one. `FYRODB_PROXY_BIND` wins over its legacy name `FYRODB_DB_BIND` when both are set, so [remove a stale one](/docs/configuration). If the one that decides is set to nothing, the proxy does not start: unset it to listen on `0.0.0.0`.
 
 The shortest working setup:
 
@@ -30,6 +31,10 @@ docker run -d \
 
 psql postgres://appuser:secret@localhost:5433/mydb
 ```
+
+### TLS to PostgreSQL
+
+The upstream URL's `sslmode` is `disable`, `allow`, `prefer` (the default for a `postgres://` URL), `require`, `verify-ca` or `verify-full`. Only the last two check the server's certificate, and `allow` behaves as `prefer`. Any other value, or an empty one, stops the proxy from starting. A misspelled parameter name (`ssl_mode`) is not noticed, like any other parameter the proxy does not read.
 
 ## Authentication
 
