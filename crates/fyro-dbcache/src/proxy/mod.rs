@@ -44,7 +44,8 @@ pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', tr
    current_setting('array_nulls', true), current_setting('quote_all_identifiers', true), \
    current_setting('gin_fuzzy_search_limit', true), \
    current_setting('standard_conforming_strings', true), \
-   current_setting('server_encoding', true), current_database())::text";
+   current_setting('server_encoding', true), current_database(), \
+   current_setting('application_name', true))::text";
 
 // Overloads share a name, which is all that is matched.
 pub(crate) const CATALOG_FUNCTIONS_SQL: &str = "SELECT DISTINCT n.nspname, p.proname FROM pg_proc p \

@@ -127,6 +127,9 @@ pub(super) fn handle_client_with_prefix(
       connected_as: 0,
       context_epoch: 0,
       may_hold_switch: false,
+      has_temporary: false,
+      cycle_dirty: false,
+      cycle_backslash: false,
       hot_sql_fp: 0,
       hot_parsed: None,
    };
@@ -142,6 +145,18 @@ struct StatementState {
    parse_frame: Vec<u8>,
    row_description: Option<Vec<u8>>,
    forwarded: bool,
+   lexed: Lexed,
+}
+
+/// How PostgreSQL read the string literals of a statement sent to it.
+#[derive(Clone, Copy, PartialEq)]
+enum Lexed {
+   /// As the parser here does.
+   Standard,
+   /// It has a backslash, and the cycle it was sent in has not ended.
+   Unreported,
+   /// It has a backslash and may have been read the legacy way.
+   Legacy,
 }
 
 struct PortalState {
@@ -151,6 +166,8 @@ struct PortalState {
    text_results: bool,
    bind_frame: Vec<u8>,
    bind_forwarded: bool,
+   /// Its statement may have been read the legacy way.
+   legacy: bool,
    cursor: usize,
    finished: bool,
    row_description: Option<Vec<u8>>,
@@ -192,6 +209,15 @@ struct Session {
    context_epoch: u64,
    // It may hold a prepared statement that switches who it is.
    may_hold_switch: bool,
+   // It may hold temporary relations, so its queries may read what no other
+   // session sees.
+   has_temporary: bool,
+   // This cycle has run something that can change a setting, which the origin
+   // reports only at the end of the cycle.
+   cycle_dirty: bool,
+   // This cycle has sent a statement with a backslash, which only the reply
+   // that ends it may show to have been read the legacy way.
+   cycle_backslash: bool,
    // Per-session hot cache: skip the global RwLock for repeated identical SQL parse.
    hot_sql_fp: u64,
    hot_parsed: Option<Arc<ParsedQuery>>,
@@ -217,6 +243,7 @@ impl Session {
             Err(e) => return Err(e),
          };
 
+         self.note_strings("");
          self.maintain_idle();
 
          match msg {
@@ -245,6 +272,8 @@ impl Session {
                return Ok(());
             }
             FrontendMessage::Unknown(_) => {
+               // A fast-path function call is one of these.
+               self.cycle_dirty = true;
                let frame = self.reader.last_frame().to_vec();
                if self.upstream.is_some() {
                   self.flush_out()?;
@@ -334,7 +363,6 @@ impl Session {
                      };
                      let pool_key = PoolKey::from_startup(params, user, &effective_db);
                      let pool_eligible = crate::pool::startup_allows_pooling(params);
-                     let application_name = crate::pool::application_name(params);
                      let password = self.config.password_for(user, &parsed_target);
                      // PostgreSQL takes no empty password, so one in the list
                      // (`alice:${UNSET}`) is nothing a client may prove. Trust
@@ -366,12 +394,9 @@ impl Session {
                      // noticed.
                      let epoch = self.mgr.context_epoch();
                      let usable = if pool_eligible {
-                        self.pool.checkout(
-                           &pool_key,
-                           !self.client_authenticated,
-                           application_name,
-                           epoch,
-                        )
+                        self
+                           .pool
+                           .checkout(&pool_key, !self.client_authenticated, epoch)
                      } else {
                         None
                      };
@@ -498,6 +523,8 @@ impl Session {
       {
          self.note_prepared(&parsed);
       }
+      self.note_temporary(&parsed);
+      self.note_strings(trimmed);
       match parsed.kind {
          QueryKind::Begin => {
             self.in_transaction = true;
@@ -566,12 +593,17 @@ impl Session {
       let _fill_guard = fill_guard;
 
       self.flush_out()?;
+      let backslash = trimmed.contains('\\');
+      let legacy = backslash && (self.strings_off() || self.cycle_dirty);
+      self.cycle_backslash |= backslash;
       // Decided afresh: the catalog may have changed since `cacheable`, for
       // example while waiting for another session's fill.
       let plan = cacheable
          .then(|| self.mgr.plan_fill(&parsed, self.context_epoch))
          .flatten();
-      let buffer_tail = cacheable || parsed.writes || !self.transaction_writes.is_empty();
+      // Held back so the client reads "ready" only after any invalidation.
+      let buffer_tail =
+         cacheable || parsed.writes || self.cycle_backslash || !self.transaction_writes.is_empty();
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
             unreachable!("upstream checked above");
@@ -587,6 +619,11 @@ impl Session {
          }
       };
       self.update_status(&outcome);
+      self.cycle_dirty = false;
+      // A COPY has yet to end the cycle.
+      if !outcome.copy_in {
+         self.settle_strings(legacy);
+      }
       if !outcome.error {
          if parsed.schema_change {
             self.flush_catalog_entries();
@@ -612,6 +649,7 @@ impl Session {
       if outcome.copy_in {
          self.flush_out()?;
          let result = self.pump_copy_in(ReplyStop::Sync);
+         self.settle_strings(legacy);
          if !self.cycle_error && parsed.writes {
             self.invalidate_for(&parsed);
          }
@@ -675,6 +713,8 @@ impl Session {
 
       let parsed = self.mgr.analyze(&sql);
       self.note_prepared(&parsed);
+      self.note_temporary(&parsed);
+      self.note_strings(&sql);
       let locally_servable = parsed.is_cacheable
          && parsed.kind == QueryKind::Select
          && !self.in_transaction
@@ -692,6 +732,7 @@ impl Session {
             parse_frame,
             row_description: None,
             forwarded: false,
+            lexed: Lexed::Standard,
          },
       );
 
@@ -719,6 +760,13 @@ impl Session {
          return Ok(true);
       }
       let frame = statement.parse_frame.clone();
+      let lexed = if !statement.sql.contains('\\') {
+         Lexed::Standard
+      } else if self.strings_off() || self.cycle_dirty {
+         Lexed::Legacy
+      } else {
+         Lexed::Unreported
+      };
 
       self.flush_out()?;
       let Some(upstream) = self.upstream.as_mut() else {
@@ -726,6 +774,10 @@ impl Session {
       };
       upstream.send_and_flush(&frame)?;
       self.cycle_forwarded = true;
+      self.cycle_backslash |= lexed != Lexed::Standard;
+      if let Some(statement) = self.statements.get_mut(name) {
+         statement.lexed = lexed;
+      }
 
       if relay_success {
          let outcome = upstream.relay_until(&mut self.client, ReplyStop::Parse, true)?;
@@ -820,6 +872,7 @@ impl Session {
             existing.bind_frame.clear();
             existing.bind_frame.extend_from_slice(frame);
             existing.bind_forwarded = false;
+            existing.legacy = false;
             existing.cursor = 0;
             existing.finished = false;
             existing.row_description = None;
@@ -831,6 +884,7 @@ impl Session {
                text_results,
                bind_frame: frame.to_vec(),
                bind_forwarded: false,
+               legacy: false,
                cursor: 0,
                finished: false,
                row_description: None,
@@ -847,6 +901,7 @@ impl Session {
          text_results,
          bind_frame: self.reader.last_frame().to_vec(),
          bind_forwarded: false,
+         legacy: false,
          cursor: 0,
          finished: false,
          row_description: None,
@@ -874,6 +929,7 @@ impl Session {
          return Ok(());
       }
       state.bind_forwarded = true;
+      state.legacy = self.read_legacy(&state.statement);
       if let Some(row_description) = outcome.row_description {
          state.row_description = Some(row_description);
       }
@@ -1028,8 +1084,13 @@ impl Session {
          self.cycle_error = true;
          return Ok(false);
       }
+      let legacy = self
+         .portals
+         .get(portal)
+         .is_some_and(|state| self.read_legacy(&state.statement));
       if let Some(state) = self.portals.get_mut(portal) {
          state.bind_forwarded = true;
+         state.legacy = legacy;
       }
       Ok(true)
    }
@@ -1152,6 +1213,18 @@ impl Session {
          .flatten();
       let execute_frame = self.reader.last_frame().to_vec();
       self.flush_out()?;
+      // A block of code reads the strings it builds as it runs.
+      let backslash = parsed.normalized.contains('\\');
+      let legacy =
+         backslash && self.strings_off() || self.portals.get(portal_name).is_some_and(|p| p.legacy);
+      self.cycle_backslash |= backslash;
+      // Anything but a cacheable read might change a setting, except opening a
+      // transaction or a savepoint. An `Execute` runs that one statement only.
+      self.cycle_dirty |= !(matches!(parsed.kind, QueryKind::Begin | QueryKind::Savepoint)
+         || parsed.is_cacheable
+            && parsed.kind == QueryKind::Select
+            && self.mgr.is_cacheable(&parsed)
+            && self.catalog_allows(&parsed));
       let buffer_tail = wants_cache || parsed.kind == QueryKind::Commit;
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
@@ -1171,6 +1244,12 @@ impl Session {
       };
       // Failed or not: a block of code can commit and then fail.
       self.note_switch(&parsed);
+      // Read the legacy way, it may write what its text does not show.
+      if legacy {
+         self.flush_catalog_entries();
+         // Even outside a transaction block it commits only at `Sync`.
+         self.ddl_uncommitted = true;
+      }
       if outcome.error {
          self.cycle_error = true;
       } else {
@@ -1334,6 +1413,7 @@ impl Session {
       let forwarded = self.cycle_forwarded;
       self.cycle_error = false;
       self.cycle_forwarded = false;
+      self.cycle_dirty = false;
 
       if forwarded {
          let frame = self.reader.last_frame().to_vec();
@@ -1345,13 +1425,14 @@ impl Session {
          upstream.send_raw(&frame)?;
          upstream.flush()?;
          // Held back so the client reads "ready" only after the invalidation.
-         if self.transaction_writes.is_empty() && !self.ddl_uncommitted {
+         if self.transaction_writes.is_empty() && !self.ddl_uncommitted && !self.cycle_backslash {
             let outcome = upstream.relay_until(&mut self.client, ReplyStop::Sync, false)?;
             self.update_status(&outcome);
          } else {
             let mut tail = Vec::new();
             let outcome = upstream.relay_until(&mut tail, ReplyStop::Sync, false)?;
             self.update_status(&outcome);
+            self.settle_strings(false);
             self.client.write_all(&tail)?;
          }
          Ok(())
@@ -1619,7 +1700,12 @@ impl Session {
    }
 
    fn effective_fingerprint(&self, base: u64) -> Option<u64> {
-      if self.context_state != ContextState::Trusted || !self.context_current() {
+      if self.context_state != ContextState::Trusted
+         || !self.context_current()
+         || self.has_temporary
+         || self.cycle_dirty
+         || self.strings_off()
+      {
          return None;
       }
       Some(if self.context_hash == 0 {
@@ -1747,6 +1833,9 @@ impl Session {
             }
             // Seen to by `note_switch`, whether the statement failed or not.
             SessionChange::Identity | SessionChange::Execute => {}
+            // Noted when the statement was sent.
+            SessionChange::Temporary => {}
+            SessionChange::DiscardedTemporary => self.has_temporary = false,
          }
       }
    }
@@ -1777,6 +1866,57 @@ impl Session {
    fn distrust_context(&mut self, batch: u64) {
       self.context_state = ContextState::NeedsProbe;
       self.set_history = mix64(self.set_history ^ batch);
+   }
+
+   /// Temporary state may come of a statement whatever its outcome says, as
+   /// part of a failed batch can commit, so sending it is enough.
+   fn note_temporary(&mut self, parsed: &ParsedQuery) {
+      if parsed.session_changes.contains(&SessionChange::Temporary) {
+         self.has_temporary = true;
+      }
+   }
+
+   fn strings_off(&self) -> bool {
+      self.upstream.as_ref().is_some_and(|u| u.strings_off())
+   }
+
+   fn read_legacy(&self, statement: &str) -> bool {
+      self
+         .statements
+         .get(statement)
+         .is_some_and(|statement| statement.lexed == Lexed::Legacy)
+   }
+
+   /// PostgreSQL has ended a cycle, so its word for the setting is in. `legacy`
+   /// says a statement of it was already known to be read the legacy way. A
+   /// setting reported off only now may have applied to what the cycle sent: a
+   /// reload is taken up between reading a message and running it.
+   fn settle_strings(&mut self, mut legacy: bool) {
+      if std::mem::take(&mut self.cycle_backslash) {
+         let off = self.strings_off();
+         let lexed = if off { Lexed::Legacy } else { Lexed::Standard };
+         for statement in self.statements.values_mut() {
+            if statement.lexed == Lexed::Unreported {
+               statement.lexed = lexed;
+            }
+         }
+         legacy |= off;
+      }
+      // Read the legacy way, it may write what its text does not show.
+      if legacy {
+         self.flush_catalog_entries();
+         self.ddl_uncommitted |= self.in_transaction;
+      }
+   }
+
+   /// With `standard_conforming_strings` off the origin reads statements in a
+   /// way the parser here does not, so what one does, temporary tables
+   /// included, can go unseen. Its word for the setting comes only at the end
+   /// of a cycle, and not at all if it was changed back within one.
+   fn note_strings(&mut self, sql: &str) {
+      if self.strings_off() || self.cycle_dirty && sql.contains('\\') {
+         self.has_temporary = true;
+      }
    }
 
    /// The next probe starts over from what it can see.

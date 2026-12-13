@@ -159,6 +159,9 @@ pub struct UpstreamConnection {
    /// Startup session-context hash; `DISCARD ALL` restores it, letting pooled
    /// reuse skip the probe round trip.
    baseline_context: Option<u64>,
+   /// `standard_conforming_strings` is off: the origin reads a backslash in a
+   /// string literal as an escape.
+   strings_off: bool,
    /// The manager's context epoch when this session was opened.
    context_epoch: u64,
 }
@@ -192,6 +195,7 @@ impl UpstreamConnection {
          withhold,
          reset_pending: false,
          baseline_context: None,
+         strings_off: false,
          context_epoch: 0,
       })
    }
@@ -358,7 +362,12 @@ impl UpstreamConnection {
                   },
                ));
             }
-            b'S' | b'K' => self.post_auth.extend_from_slice(self.reader.last_frame()),
+            b'S' | b'K' => {
+               self.post_auth.extend_from_slice(self.reader.last_frame());
+               if tag == b'S' {
+                  self.note_parameter();
+               }
+            }
             b'Z' => {
                self.post_auth.extend_from_slice(self.reader.last_frame());
                return Ok(());
@@ -416,6 +425,20 @@ impl UpstreamConnection {
       Ok(())
    }
 
+   pub(crate) fn strings_off(&self) -> bool {
+      self.strings_off
+   }
+
+   // The origin reports this setting whenever it has changed by the end of a
+   // cycle, however it was changed.
+   fn note_parameter(&mut self) {
+      let mut parts = self.reader.last_body().split(|byte| *byte == 0);
+      if parts.next() == Some(b"standard_conforming_strings".as_slice()) {
+         let off = parts.next() == Some(b"off".as_slice());
+         self.strings_off = off;
+      }
+   }
+
    pub(crate) fn context_epoch(&self) -> u64 {
       self.context_epoch
    }
@@ -430,30 +453,6 @@ impl UpstreamConnection {
 
    pub fn set_baseline_context(&mut self, hash: Option<u64>) {
       self.baseline_context = hash;
-   }
-
-   // Restores session settings that `DISCARD ALL` clears. Only settings the
-   // pool key guarantees are re-appliable are permitted to reach this path.
-   pub fn apply_session_params(&mut self, application_name: Option<&str>) -> io::Result<()> {
-      let Some(name) = application_name else {
-         return Ok(());
-      };
-      let mut escaped = String::with_capacity(name.len());
-      for ch in name.chars() {
-         if ch == '\\' || ch == '\'' {
-            escaped.push('\\');
-         }
-         escaped.push(ch);
-      }
-      let outcome = self.forward_query(
-         &format!("SET application_name = E'{escaped}'"),
-         &mut Vec::new(),
-         false,
-      )?;
-      if outcome.error || outcome.status != b'I' {
-         return Err(io::Error::other("failed to restore session settings"));
-      }
-      Ok(())
    }
 
    // Cheap liveness probe for a pooled connection.
@@ -534,6 +533,9 @@ impl UpstreamConnection {
             b'S' | b'K' => {
                post_auth.extend_from_slice(connection.reader.last_frame());
                client.write_all(connection.reader.last_frame())?;
+               if tag == b'S' {
+                  connection.note_parameter();
+               }
             }
             // A notice is server text too.
             b'N' if connection.withhold => {}
@@ -605,7 +607,11 @@ impl UpstreamConnection {
          sink.write_all(self.reader.last_frame())?;
 
          let terminal = match tag {
-            b'N' | b'A' | b'S' | b'K' => false,
+            b'S' => {
+               self.note_parameter();
+               false
+            }
+            b'N' | b'A' | b'K' => false,
             b'T' => {
                if capturing {
                   outcome.row_description = Some(self.reader.last_frame().to_vec());
@@ -693,6 +699,7 @@ impl UpstreamConnection {
          match tag {
             b'T' => columns = parse_row_description(self.reader.last_body())?,
             b'D' => rows.push(parse_data_row(self.reader.last_body())?),
+            b'S' => self.note_parameter(),
             b'E' => {
                // Drain the idle status that follows the error, otherwise the
                // next internal query would read a stale message.

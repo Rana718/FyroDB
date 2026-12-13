@@ -631,7 +631,7 @@ The proxy and KV storage engine reside in the same process memory space, enablin
 
 ### Session Context Fingerprinting
 
-Who a session is (`system_user`, `session_user`, `current_user`, `SET ROLE`) and its PostgreSQL settings (`search_path`, `timezone`, `datestyle` and others) affect what a query returns. On every new connection the proxy probes these settings from the upstream, computes `context_hash = mix64(settings)`, and XORs it into every cache key fingerprint for that session.
+Who a session is (`system_user`, `session_user`, `current_user`, `SET ROLE`) and its PostgreSQL settings (`search_path`, `timezone`, `datestyle`, `application_name` and others) affect what a query returns. On every new connection the proxy probes these settings from the upstream, computes `context_hash = mix64(settings)`, and XORs it into every cache key fingerprint for that session.
 
 ```
 effective_fingerprint = mix64(base_fingerprint ^ context_hash)

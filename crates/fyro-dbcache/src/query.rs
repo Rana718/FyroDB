@@ -22,6 +22,7 @@ pub enum QueryKind {
    Begin,
    Commit,
    Rollback,
+   Savepoint,
    Set,
    Ddl,
    Other,
@@ -42,6 +43,12 @@ pub enum SessionChange {
    Identity,
    // Runs a prepared statement, which may be one that switches.
    Execute,
+   // The session may now hold temporary relations, which hide permanent ones
+   // of their names from it alone.
+   Temporary,
+   // The query was nothing but `DISCARD ALL`, so it holds none. A `DiscardAll`
+   // found inside a longer text does not say that: it may never have run.
+   DiscardedTemporary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,6 +376,7 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
             savepoint: None, ..
          } => QueryKind::Rollback,
          Statement::Rollback { .. } => QueryKind::Other,
+         Statement::Savepoint { .. } => QueryKind::Savepoint,
          Statement::Set { .. } => QueryKind::Set,
          Statement::CreateTable { .. }
          | Statement::Drop { .. }
@@ -392,6 +400,8 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
       note_identity_changes(trimmed, &mut session_changes);
 
       let catalog_independent = is_cacheable && extractor.functions.is_empty();
+      push_temporary_change(trimmed, &mut session_changes);
+
       return ParsedQuery {
          kind,
          tables: extractor.tables,
@@ -536,6 +546,119 @@ fn note_identity_changes(sql: &str, changes: &mut Vec<SessionChange>) {
    }
 }
 
+fn push_temporary_change(sql: &str, changes: &mut Vec<SessionChange>) {
+   if is_only_discard_all(sql) {
+      changes.push(SessionChange::DiscardedTemporary);
+   } else if may_create_relations(sql) {
+      changes.push(SessionChange::Temporary);
+   }
+}
+
+// `DISCARD ALL`, with nothing around it but comments, space and semicolons.
+fn is_only_discard_all(sql: &str) -> bool {
+   if !sql.to_ascii_lowercase().contains("discard") {
+      return false;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      return false;
+   };
+   let mut words = ["discard", "all"].into_iter();
+   tokens.into_iter().all(|token| match token {
+      Token::Whitespace(_) => true,
+      // Only after both words.
+      Token::SemiColon => words.len() == 0,
+      Token::Word(word) => {
+         word.quote_style.is_none()
+            && words
+               .next()
+               .is_some_and(|expected| word.value.eq_ignore_ascii_case(expected))
+      }
+      _ => false,
+   }) && words.len() == 0
+}
+
+// Whether running `sql` may leave a relation behind in the session. A
+// temporary one needs no `TEMP` in the statement (`search_path` can put
+// `pg_temp` first), so whatever creates, selects into or runs code counts:
+// taking too many costs only that session its caching.
+fn may_create_relations(sql: &str) -> bool {
+   let lower = sql.to_ascii_lowercase();
+   let words = ["create", "into", "do", "call", "import"];
+   if !words.iter().any(|word| lower.contains(word)) {
+      return false;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      return true;
+   };
+   let mut verb = None;
+   // The two tokens before this one, and where the statement stands.
+   let (mut last, mut before) = (String::new(), String::new());
+   let (mut depth, mut selected) = (0usize, false);
+   for token in tokens {
+      let current = match token {
+         Token::Whitespace(_) => continue,
+         Token::SemiColon => {
+            (verb, depth, selected) = (None, 0, false);
+            String::new()
+         }
+         Token::LParen => {
+            depth += 1;
+            "(".to_string()
+         }
+         Token::RParen => {
+            depth = depth.saturating_sub(1);
+            ")".to_string()
+         }
+         Token::Period => ".".to_string(),
+         Token::Word(word) => {
+            // A quoted word is a name, never a keyword.
+            let word = match word.quote_style {
+               None => word.value.to_ascii_lowercase(),
+               Some(_) => "\"".to_string(),
+            };
+            // Where only a name can stand, after `AS` as a label or after
+            // `name.` as a column, `into` and `create` are just that name. `as`
+            // itself can be that column or label, ahead of a real keyword.
+            let named = match last.as_str() {
+               "as" => before != "." && before != "as",
+               "." => before.starts_with(|c: char| c.is_alphabetic() || "_\")".contains(c)),
+               _ => false,
+            };
+            let word = match word.as_str() {
+               "into" | "create" if named => "\"".to_string(),
+               _ => word,
+            };
+            let verb = verb.get_or_insert_with(|| word.clone()).as_str();
+            // `insert` and `merge` can also name a column, so their `INTO` is
+            // excused only where they can be what the statement does: opening a
+            // parenthesis, or ahead of any `SELECT` after a `WITH` list,
+            // `EXPLAIN` or `PREPARE .. AS`.
+            let writes = matches!(last.as_str(), "insert" | "merge")
+               && (before == "("
+                  || !selected
+                     && depth == 0
+                     && (matches!(before.as_str(), ")" | "explain" | "analyze" | "verbose")
+                        || before == "as" && verb == "prepare"));
+            let into = word == "into" && !writes;
+            let creates = match verb {
+               "create" | "do" | "call" | "import" => true,
+               "select" | "with" | "prepare" => into,
+               "explain" => into || word == "create",
+               _ => false,
+            };
+            if creates {
+               return true;
+            }
+            selected |= depth == 0 && word == "select";
+            word
+         }
+         _ => "?".to_string(),
+      };
+      before = std::mem::replace(&mut last, current);
+   }
+   false
+}
+
 // Locking or side-effecting SELECTs (FOR UPDATE/SHARE, data-modifying CTEs)
 // must reach the origin.
 fn is_plain_select(stmt: &Statement) -> bool {
@@ -605,11 +728,32 @@ fn is_schema_change(stmt: &Statement) -> bool {
    )
 }
 
+/// `BEGIN`, `START TRANSACTION` or `SAVEPOINT`, for the forms the parser does
+/// not read. Words are taken from the tokens, so comments change nothing.
+fn transaction_opener(sql: &str) -> Option<QueryKind> {
+   let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+   let mut words = tokens
+      .into_iter()
+      .filter(|token| !matches!(token, Token::Whitespace(_)));
+   let mut word = || match words.next()? {
+      Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_lowercase()),
+      _ => None,
+   };
+   match word()?.as_str() {
+      "begin" => Some(QueryKind::Begin),
+      "start" => (word()? == "transaction").then_some(QueryKind::Begin),
+      "savepoint" => Some(QueryKind::Savepoint),
+      _ => None,
+   }
+}
+
 // Fallback scanner for non-standard statements or custom vendor syntax.
 fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> ParsedQuery {
    let lower = trimmed.to_ascii_lowercase();
 
-   let kind = if lower.starts_with("select") || lower.starts_with("with") {
+   let kind = if let Some(kind) = transaction_opener(trimmed) {
+      kind
+   } else if lower.starts_with("select") || lower.starts_with("with") {
       QueryKind::Select
    } else if lower.starts_with("insert") {
       QueryKind::Insert
@@ -617,8 +761,6 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
       QueryKind::Update
    } else if lower.starts_with("delete") {
       QueryKind::Delete
-   } else if lower.starts_with("begin") || lower.starts_with("start transaction") {
-      QueryKind::Begin
    } else if lower.starts_with("commit") {
       QueryKind::Commit
    } else if lower.starts_with("rollback") {
@@ -640,6 +782,7 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
    ) || has_write_keyword(trimmed);
    let mut session_changes = fallback_session_changes(&normalized);
    note_identity_changes(trimmed, &mut session_changes);
+   push_temporary_change(trimmed, &mut session_changes);
 
    ParsedQuery {
       kind,

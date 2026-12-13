@@ -238,18 +238,24 @@ Two sessions share a cached result only when they run the same query with the sa
 
 - who they are: `system_user` (how, and as whom, the session authenticated; PostgreSQL 16 and later), `session_user`, `current_user`, the role set with `SET ROLE` and superuser status
 - the database and `search_path`
+- `application_name`
 - `TimeZone`, `timezone_abbreviations`, `DateStyle`, `IntervalStyle`, `client_encoding`, `server_encoding`
 - `lc_numeric`, `lc_monetary`, `lc_time`, `extra_float_digits`, `bytea_output`, `xmlbinary`, `xmloption`, `quote_all_identifiers`
 - `default_text_search_config`, `standard_conforming_strings`, `transform_null_equals`, `array_nulls`, `gin_fuzzy_search_limit`, `default_transaction_isolation`, `row_security`
 
 After a statement that can switch the role or the session authorization, the proxy asks PostgreSQL who the session is before it uses the cache again. That is one extra round trip, taken for `SET` and `RESET` of either in any spelling, `set_config()`, `DO`, `CALL`, and `EXECUTE` in a session that has prepared a statement which switches. A role switched inside a function or a trigger is not noticed. A flush received from another process, or a reconnect to it, has every session asked again too.
 
-Temporary tables are not covered. A temporary table or view hides a permanent one of the same name from its own session only, and the cache does not know it: that session can be served the permanent table's rows, and other sessions can be served the temporary ones. Read such a table only inside an explicit transaction, or connect that application to PostgreSQL directly.
+So clients that send different `application_name`s do not share results. Nor do they share pooled upstream connections: the name a connection was opened with is what `RESET` and `DISCARD ALL` go back to, so only a client sending the same one (or none) gets it.
+
+A temporary table hides a permanent one of the same name from its own session only. A session therefore stops using the cache once it sends a statement that could create a table or view (any `CREATE`, `SELECT ... INTO`, `DO`, `CALL` or `IMPORT`), until it sends a query that is nothing but `DISCARD ALL`. A temporary table created by a function or a trigger is not noticed.
+
+A session whose `standard_conforming_strings` is off, from its connection or later, neither reads nor fills the cache, because PostgreSQL then reads string literals differently from the proxy. It stays uncached after switching the setting back, until `DISCARD ALL`. While the setting is off, a statement containing a backslash drops the whole cache, since what it writes may not show. So does one that follows, in the same extended-protocol batch, a statement that may have changed the setting (`BEGIN`, `START TRANSACTION` and `SAVEPOINT` cannot), and each later run of a statement prepared then. PostgreSQL takes up a configuration reload just before running a statement and reports the new value with its reply, and the proxy drops the cache then.
+
+In an extended-protocol batch, once a statement other than a cacheable read has run, nothing more is served from or stored in the cache until `Sync`, as PostgreSQL reports a changed setting only then.
 
 A row-level security policy can also read what the key does not hold. A table whose policy reads any of these, directly or through a function, can serve one session another's rows:
 
 - custom and extension settings (see above)
-- `application_name`. A pooled upstream connection also keeps the name of the client that opened it when the next client sends none
 - any other built-in setting, read with `current_setting()`
 - the upstream session: `pg_backend_pid()`, `pg_my_temp_schema()`, `currval()`, `lastval()`, `pg_prepared_statements`, `pg_cursors`, `pg_locks` or its own row in `pg_stat_activity`
 - the connection: `inet_client_addr()` and `inet_client_port()`, which describe the proxy's connection and not the client's

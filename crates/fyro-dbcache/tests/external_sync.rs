@@ -1313,20 +1313,20 @@ fn postgres_sessions_are_identified_again_after_roles_are_swapped() {
    direct.query(&format!("DROP ROLE {alice}, {bob}"));
 }
 
-/// Puts `search_path` back even if the test fails, or every later test would
-/// look for its tables elsewhere.
-struct ServerSearchPath(Client);
+/// Changes a server-wide setting and puts it back even if the test fails, or
+/// every later test would run under it.
+struct ServerSetting(Client, &'static str);
 
-impl ServerSearchPath {
+impl ServerSetting {
    fn set(&mut self, change: &str) {
       self.0.query(&format!("ALTER SYSTEM {change}"));
       self.0.query("SELECT pg_catalog.pg_reload_conf()");
    }
 }
 
-impl Drop for ServerSearchPath {
+impl Drop for ServerSetting {
    fn drop(&mut self) {
-      self.set("RESET search_path");
+      self.set(&format!("RESET {}", self.1));
    }
 }
 
@@ -1345,7 +1345,7 @@ fn postgres_sessions_are_identified_again_after_a_reload() {
       direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
       Client::connect(&url).query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
    }
-   let mut server = ServerSearchPath(Client::connect(&url));
+   let mut server = ServerSetting(Client::connect(&url), "search_path");
    server.set(&format!("SET search_path = {left}"));
    thread::sleep(Duration::from_millis(1_500));
 
@@ -1590,7 +1590,10 @@ fn postgres_built_in_settings_are_part_of_the_key() {
    ] {
       direct.query(&sql);
    }
-   for (setting, value) in settings {
+   for (setting, value) in settings
+      .into_iter()
+      .chain([("application_name", "one"), ("application_name", "two")])
+   {
       direct.query(&format!(
          "INSERT INTO {name} VALUES ('{setting}', '{value}')"
       ));
@@ -1614,6 +1617,39 @@ fn postgres_built_in_settings_are_part_of_the_key() {
       let mut other = Client::connect_with(&as_role, &[("options", &options)]);
       assert_eq!(other.query(&read), [value], "{setting}");
    }
+
+   // Clients of different names, and of none, come and go in turn; a pooled
+   // upstream session serves only its own name.
+   let read = read("application_name");
+   drop(plain);
+   let (proxy_two, manager_two) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&role, &password);
+   });
+   let as_role_two = proxy_two.replacen(&format!("//{owner}:"), &format!("//{role}:"), 1);
+   let session = |name: Option<&str>| {
+      let parameters: Vec<_> = name
+         .iter()
+         .map(|name| ("application_name", *name))
+         .collect();
+      let mut client = Client::connect_with(&as_role_two, &parameters);
+      let rows = cached_read(&mut client, &manager_two, &read);
+      drop(client);
+      wait_until("the pooled connection", || {
+         manager_two.metrics().pool_idle.load(Ordering::Relaxed) > 0
+      });
+      rows
+   };
+   let mut opening = Client::connect_with(&as_role_two, &[("application_name", "one")]);
+   wait_until("the first snapshot", || {
+      opening.query(&read);
+      manager_two.external_baseline_ready()
+   });
+   // Opened before the first poll, so it is not kept; the next one is.
+   drop(opening);
+   assert_eq!(session(Some("one")), ["one"]);
+   assert_eq!(session(Some("two")), ["two"]);
+   assert!(session(None).is_empty());
+   assert_eq!(session(Some("one")), ["one"]);
 
    direct.query(&format!("DROP TABLE {name}"));
    direct.query(&format!("DROP ROLE {role}"));
@@ -2139,6 +2175,782 @@ fn postgres_a_reused_default_role_name_is_not_taken_for_the_role_that_had_it() {
    drop((first, second));
    direct.query(&format!("DROP TABLE {name}"));
    direct.query(&format!("DROP ROLE {login}, {role}, {old}"));
+}
+
+/// A temporary table hides the permanent one from its own session only.
+#[test]
+fn postgres_temporary_tables_are_not_shared_through_the_cache() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_temp_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   for create in [
+      format!("/* a comment */ CREATE TEMP TABLE {name} (body text)"),
+      format!("SELECT 'old'::text AS body INTO TEMP {name} UNION ALL SELECT 'other'"),
+      format!("SELECT 'old'::text AS body INTO \"pg_temp\".{name}"),
+      // `insert` is a column here, not a statement.
+      format!("SELECT 'old'::text AS body, 'x' insert INTO TEMP {name}"),
+      format!("PREPARE p AS SELECT 'old'::text AS body INTO TEMP {name}; EXECUTE p"),
+      format!("DO $$ BEGIN CREATE TEMP TABLE {name} (body text); END $$"),
+      // No `TEMP` at all: the temporary schema is where this one creates.
+      format!("SET search_path = pg_temp, public; CREATE TABLE {name} (body text)"),
+      format!("CREATE TEMP TABLE {name} (body text)"),
+      format!("CREATE TEMPORARY TABLE {name} AS SELECT 'old'::text AS body"),
+      format!("CREATE TABLE pg_temp.{name} (body text)"),
+      format!("SELECT 'old'::text AS body INTO TEMP {name}"),
+      format!("CREATE TEMP VIEW {name} AS SELECT 'old'::text AS body"),
+      format!("CREATE OR REPLACE TEMPORARY VIEW {name} AS SELECT 'old'::text AS body"),
+   ] {
+      let mut hiding = Client::connect(&proxy);
+      let mut other = Client::connect(&proxy);
+      hiding.query(&create);
+      if !create.contains("VIEW") {
+         hiding.query(&format!("DELETE FROM {name}"));
+         hiding.query(&format!("INSERT INTO {name} VALUES ('old')"));
+      }
+      // The table is gone from the cache after each statement above.
+      thread::sleep(CATALOG_PAUSE);
+      assert_eq!(hiding.query(&read), ["old"], "{create}");
+      assert_eq!(other.query(&read), ["shared"], "{create}");
+      assert_eq!(other.query(&read), ["shared"], "{create}");
+      assert_eq!(hiding.query(&read), ["old"], "{create}");
+      manager.flush_all("db:");
+   }
+
+   // Without the temporary table the session is served from the cache again.
+   let mut client = Client::connect(&proxy);
+   client.query(&format!("CREATE TEMP TABLE {name} (body text)"));
+   client.query("/* done with it */ DISCARD ALL;");
+   assert_eq!(cached_read(&mut client, &manager, &read), ["shared"]);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// An error does not undo what an earlier part of the batch committed.
+#[test]
+fn postgres_a_temporary_table_committed_by_a_failed_batch_is_not_shared() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_failed_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, _manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut hiding, mut other) = (Client::connect(&proxy), Client::connect(&proxy));
+   assert_eq!(other.query(&read), ["shared"]);
+   let batch = format!(
+      "BEGIN; CREATE TEMP TABLE {name} AS SELECT 'private'::text AS body; COMMIT; SELECT 1/0"
+   );
+   assert!(hiding.try_query(&batch).is_none());
+   thread::sleep(CATALOG_PAUSE);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   // The failed batch also gave it a key of its own. `RESET ALL` takes that
+   // back and leaves the table, so only the temporary flag keeps them apart.
+   for client in [&mut hiding, &mut other] {
+      client.query("RESET ALL");
+   }
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   direct.query(&format!("DROP TABLE public.{name}"));
+}
+
+/// A `DISCARD ALL` that is only text inside another statement never ran.
+#[test]
+fn postgres_a_discard_all_inside_other_text_does_not_restore_caching() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_said_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, _manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut hiding, mut other) = (Client::connect(&proxy), Client::connect(&proxy));
+   assert_eq!(other.query(&read), ["shared"]);
+   hiding.query(&format!(
+      "DO $$\nBEGIN\n  CREATE TEMP TABLE {name} AS SELECT 'private'::text AS body;\n  \
+       /* Example reset command: ; DISCARD ALL; */\nEND;\n$$"
+   ));
+   thread::sleep(CATALOG_PAUSE);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   direct.query(&format!("DROP TABLE public.{name}"));
+}
+
+/// Whatever resets a reused session must leave the client its own name.
+#[test]
+fn postgres_a_reset_gives_a_reused_client_its_own_application_name() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_reset_{}", std::process::id());
+   let role = format!("{name}_role");
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+      format!("CREATE TABLE {name} (audience text, body text)"),
+      format!("INSERT INTO {name} VALUES ('tenant_a', 'for a'), ('tenant_b', 'for b')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (audience = current_setting('application_name'))"),
+      format!("GRANT SELECT ON {name} TO {role}"),
+   ] {
+      direct.query(&sql);
+   }
+
+   let (proxy, manager) = start_proxy_with(&url, 0, |config| {
+      config.auth_users.insert(&role, &password);
+   });
+   let as_role = proxy.replacen(&format!("//{owner}:"), &format!("//{role}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let mut first = Client::connect_with(&as_role, &[("application_name", "tenant_a")]);
+   assert_eq!(first.query(&read), ["for a"]);
+   drop(first);
+   wait_until("the pooled connection", || {
+      manager.metrics().pool_idle.load(Ordering::Relaxed) > 0
+   });
+   let mut second = Client::connect_with(&as_role, &[("application_name", "tenant_b")]);
+   assert_eq!(second.query(&read), ["for b"]);
+   for reset in [
+      "DISCARD ALL",
+      "RESET application_name",
+      "RESET ALL",
+      "SET application_name TO DEFAULT",
+   ] {
+      second.query(reset);
+      assert_eq!(second.query(&read), ["for b"], "{reset}");
+   }
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {role}"));
+}
+
+/// The review's case: both sessions report the same `search_path`, and only one
+/// of them has a temporary schema holding the table.
+#[test]
+fn postgres_a_table_created_through_the_search_path_is_not_shared() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_path_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, _manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut hiding, mut other) = (Client::connect(&proxy), Client::connect(&proxy));
+   for client in [&mut hiding, &mut other] {
+      client.query("SET search_path = pg_temp, public");
+   }
+   hiding.query(&format!(
+      "CREATE TABLE {name} AS SELECT 'private'::text AS body"
+   ));
+   thread::sleep(CATALOG_PAUSE);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   direct.query(&format!("DROP TABLE public.{name}"));
+}
+
+/// Prepared statements create temporary tables too.
+#[test]
+fn postgres_a_temporary_table_created_by_a_prepared_statement_is_not_shared() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_prepared_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, _manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut hiding, mut other) = (Client::connect(&proxy), Client::connect(&proxy));
+   let mut frames = Vec::new();
+   let parse = format!("\0CREATE TEMP TABLE {name} AS SELECT 'private'::text AS body\0\0\0");
+   put_message(&mut frames, b'P', parse.as_bytes());
+   put_message(&mut frames, b'B', b"\0\0\0\0\0\0\0\0");
+   put_message(&mut frames, b'E', b"\0\0\0\0\0");
+   put_message(&mut frames, b'S', &[]);
+   hiding.0.send_raw(&frames).unwrap();
+   hiding.0.flush().unwrap();
+   let outcome = hiding
+      .0
+      .relay_until(&mut Vec::new(), ReplyStop::Sync, false)
+      .unwrap();
+   assert!(!outcome.error);
+   thread::sleep(CATALOG_PAUSE);
+   assert_eq!(other.query(&read), ["shared"]);
+   assert_eq!(other.query(&read), ["shared"]);
+   assert_eq!(hiding.query(&read), ["private"]);
+   direct.query(&format!("DROP TABLE public.{name}"));
+}
+
+/// A client that sends no `application_name` has the server's default for it,
+/// which a session opened by a client that sent one no longer holds.
+#[test]
+fn postgres_a_client_without_an_application_name_keeps_the_default() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_named_{}", std::process::id());
+   let role = format!("{name}_role");
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+      format!("ALTER ROLE {role} SET application_name = 'tenant_a'"),
+      format!("CREATE TABLE {name} (audience text, body text)"),
+      format!("INSERT INTO {name} VALUES ('tenant_a', 'for a'), ('', 'for nobody')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (audience = current_setting('application_name'))"),
+      format!("GRANT SELECT ON {name} TO {role}"),
+   ] {
+      direct.query(&sql);
+   }
+
+   let (proxy, manager) = start_proxy_with(&url, 0, |config| {
+      config.auth_users.insert(&role, &password);
+   });
+   let as_role = proxy.replacen(&format!("//{owner}:"), &format!("//{role}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   for parameters in [
+      // Named as the default is, then not named at all.
+      Some("tenant_a"),
+      None,
+      // And the empty name asked for is not the default.
+      Some(""),
+      None,
+   ] {
+      let parameters: Vec<_> = parameters
+         .iter()
+         .map(|name| ("application_name", *name))
+         .collect();
+      let expected = match parameters.first() {
+         Some((_, "")) => "for nobody",
+         _ => "for a",
+      };
+      let mut client = Client::connect_with(&as_role, &parameters);
+      assert_eq!(client.query(&read), [expected], "{parameters:?}");
+      drop(client);
+      wait_until("the pooled connection", || {
+         manager.metrics().pool_idle.load(Ordering::Relaxed) > 0
+      });
+   }
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {role}"));
+}
+
+/// A column may be called `into`; reading it creates nothing.
+#[test]
+fn postgres_a_column_named_into_keeps_the_session_caching() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_label_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('row')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let mut client = Client::connect(&proxy);
+   assert_eq!(
+      client.query(&format!("SELECT body AS into FROM {name}")),
+      ["row"]
+   );
+   let read = format!("SELECT body FROM {name}");
+   assert_eq!(cached_read(&mut client, &manager, &read), ["row"]);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// Reads `sql` and checks that none of it comes from the cache or goes into it.
+fn not_cached(client: &mut Client, manager: &DbCacheManager, sql: &str) -> Vec<String> {
+   let metrics = manager.metrics();
+   let misses = metrics.misses.load(Ordering::Relaxed);
+   let hits = metrics.hits.load(Ordering::Relaxed);
+   let mut rows = Vec::new();
+   for _ in 0..64 {
+      rows = client.query(sql);
+   }
+   assert_eq!(metrics.misses.load(Ordering::Relaxed), misses, "{sql}");
+   assert_eq!(metrics.hits.load(Ordering::Relaxed), hits, "{sql}");
+   rows
+}
+
+/// With `standard_conforming_strings` off PostgreSQL reads this as creating a
+/// temporary table; read the standard way, the `INTO` is inside a string.
+fn hidden_temporary_table(name: &str) -> String {
+   format!("SELECT 'O\\'Reilly' AS body INTO TEMP {name} WHERE 'D\\'Angelo' IS NOT NULL")
+}
+
+#[test]
+fn postgres_a_session_reading_strings_the_legacy_way_is_not_cached() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_legacy_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let off_at_connect =
+      || Client::connect_with(&proxy, &[("options", "-c standard_conforming_strings=off")]);
+   // However the setting comes to be off.
+   for switch in [
+      None,
+      Some("SET standard_conforming_strings = off"),
+      Some("SET \"standard_conforming_strings\" TO 'off'"),
+      Some("SELECT set_config('standard_' || 'conforming_strings', 'off', false)"),
+      Some("DO $$ BEGIN SET standard_conforming_strings = off; END $$"),
+   ] {
+      let mut other = Client::connect(&proxy);
+      assert_eq!(cached_read(&mut other, &manager, &read), ["shared"]);
+      let mut legacy = match switch {
+         Some(switch) => {
+            let mut client = Client::connect(&proxy);
+            client.query(switch);
+            client
+         }
+         None => off_at_connect(),
+      };
+      assert_eq!(not_cached(&mut legacy, &manager, &read), ["shared"]);
+      legacy.query(&hidden_temporary_table(&name));
+      assert_eq!(
+         not_cached(&mut legacy, &manager, &read),
+         ["O'Reilly"],
+         "{switch:?}"
+      );
+      assert_eq!(cached_read(&mut other, &manager, &read), ["shared"]);
+      // Switched back, it still holds what went unseen.
+      legacy.query("SET standard_conforming_strings = on");
+      assert_eq!(not_cached(&mut legacy, &manager, &read), ["O'Reilly"]);
+   }
+
+   // With nothing temporary left and the setting on again, it is served.
+   let mut client = Client::connect(&proxy);
+   client.query("SET standard_conforming_strings = off");
+   client.query("DISCARD ALL");
+   assert_eq!(cached_read(&mut client, &manager, &read), ["shared"]);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// Within a batch the setting is reported only at the end, and not at all if it
+/// is back where it was by then.
+#[test]
+fn postgres_a_batch_that_reads_strings_the_legacy_way_is_noticed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_batch_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('shared')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut hiding, mut other) = (Client::connect(&proxy), Client::connect(&proxy));
+   assert_eq!(cached_read(&mut other, &manager, &read), ["shared"]);
+   assert!(pipeline(
+      &mut hiding,
+      &[
+         "SET standard_conforming_strings = off",
+         &hidden_temporary_table(&name),
+         "SET standard_conforming_strings = on",
+      ],
+   ));
+   assert_eq!(not_cached(&mut hiding, &manager, &read), ["O'Reilly"]);
+   assert_eq!(cached_read(&mut other, &manager, &read), ["shared"]);
+
+   // After a statement that may change a setting, the rest of a batch is
+   // neither served nor stored.
+   let misses = manager.metrics().misses.load(Ordering::Relaxed);
+   let hits = manager.metrics().hits.load(Ordering::Relaxed);
+   let mut statements = vec!["SET work_mem = '8MB'"];
+   statements.extend([read.as_str(); 64]);
+   assert!(pipeline(&mut Client::connect(&proxy), &statements));
+   assert_eq!(manager.metrics().misses.load(Ordering::Relaxed), misses);
+   assert_eq!(manager.metrics().hits.load(Ordering::Relaxed), hits);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// Read the legacy way, a statement can write what the proxy takes for text.
+#[test]
+fn postgres_a_write_inside_what_looks_like_a_string_is_not_missed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_unseen_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('old')"));
+
+   // No polling: only the proxy's own reading of the statement can tell.
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let (mut reader, mut writer) = (Client::connect(&proxy), Client::connect(&proxy));
+   writer.query("SET standard_conforming_strings = off");
+   assert_eq!(cached_read(&mut reader, &manager, &read), ["old"]);
+   writer.query(&format!(
+      "SELECT 'a\\'' AS x; UPDATE {name} SET body = upper(body) --'"
+   ));
+   assert_eq!(reader.query(&read), ["OLD"]);
+
+   direct.query(&format!("UPDATE {name} SET body = 'old'"));
+   manager.flush_all("db:");
+   assert_eq!(cached_read(&mut reader, &manager, &read), ["old"]);
+   assert!(pipeline(
+      &mut writer,
+      &[&format!(
+         "WITH u AS (SELECT 'a\\'' AS x), v AS (UPDATE {name} SET body = upper(body) RETURNING 1) \
+          SELECT * FROM v --'"
+      )],
+   ));
+   assert_eq!(reader.query(&read), ["OLD"]);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// A reload is taken up before the next statement is read, and reported only
+/// with its reply, so nothing told the proxy how that statement would be read.
+#[test]
+fn postgres_the_first_statement_after_a_reload_to_legacy_strings_is_noticed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_late_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('old')"));
+   let mut server = ServerSetting(Client::connect(&url), "standard_conforming_strings");
+   // Backends take a reload up with their next message.
+   let mut reload = |value: &str| {
+      server.set(&format!("SET standard_conforming_strings = {value}"));
+      thread::sleep(Duration::from_millis(1_500));
+   };
+
+   let read = format!("SELECT body FROM {name}");
+   let hidden_write = format!("SELECT 'a\\'' AS x; UPDATE {name} SET body = upper(body) --'");
+   let hidden_in_one = format!(
+      "WITH u AS (SELECT 'a\\'' AS x), v AS (UPDATE {name} SET body = upper(body) RETURNING 1) \
+       SELECT * FROM v --'"
+   );
+   let legacy_read = format!("SELECT 'a\\\\b' FROM {name}");
+   // What the writer sends first after the reload, and whether it writes.
+   for (first, batched, writes) in [
+      (&hidden_write, false, true),
+      (&hidden_in_one, true, true),
+      (&legacy_read, false, false),
+      (&legacy_read, true, false),
+   ] {
+      reload("on");
+      direct.query(&format!("UPDATE {name} SET body = 'old'"));
+      // No polling: only what the sessions are told can do it.
+      let (proxy, manager) = start_proxy(&url, 0);
+      let (mut reader, mut writer) = (Client::connect(&proxy), Client::connect(&proxy));
+      assert_eq!(cached_read(&mut reader, &manager, &read), ["old"]);
+      reload("off");
+      if batched {
+         assert!(pipeline(&mut writer, &[first]));
+      } else {
+         writer.query(first);
+      }
+      if writes {
+         assert_eq!(direct.query(&read), ["OLD"], "not read the legacy way");
+         assert_eq!(reader.query(&read), ["OLD"], "batched: {batched}");
+      } else {
+         assert_eq!(manager.tracked_key_count(), 0, "batched: {batched}");
+      }
+   }
+
+   // A statement prepared then is still the legacy reading once the setting is
+   // back on.
+   reload("on");
+   direct.query(&format!("UPDATE {name} SET body = 'old'"));
+   let (proxy, manager) = start_proxy(&url, 0);
+   let (mut reader, mut writer) = (Client::connect(&proxy), Client::connect(&proxy));
+   assert_eq!(cached_read(&mut reader, &manager, &read), ["old"]);
+   reload("off");
+   let mut parse = b"late\0".to_vec();
+   parse.extend_from_slice(hidden_in_one.as_bytes());
+   parse.extend_from_slice(&[0, 0, 0]);
+   assert!(batch(&mut writer, &[(b'P', &parse)]));
+   reload("on");
+   assert_eq!(cached_read(&mut reader, &manager, &read), ["old"]);
+   // The writer's session hears of it too, so only the statement is left.
+   writer.query("SELECT 1");
+   assert!(batch(
+      &mut writer,
+      &[(b'B', b"\0late\0\0\0\0\0\0\0"), (b'E', &[0; 5])],
+   ));
+   assert_eq!(reader.query(&read), ["OLD"]);
+
+   drop(server);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// Once the setting is on again nothing is read the legacy way, so a backslash
+/// is no reason to drop what every other session has cached.
+#[test]
+fn postgres_strings_switched_back_stop_dropping_the_cache() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_back_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('row')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let backslash = "SELECT 'a\\b'";
+   let mut once = Client::connect(&proxy);
+   once.query("SET standard_conforming_strings = off");
+   once.query("SET standard_conforming_strings = on");
+   // Has never had it off, but sends a backslash behind a `SET` in one batch.
+   let mut batching = Client::connect(&proxy);
+   assert!(pipeline(
+      &mut batching,
+      &["SET work_mem = '8MB'", backslash]
+   ));
+
+   let mut other = Client::connect(&proxy);
+   assert_eq!(cached_read(&mut other, &manager, &read), ["row"]);
+   for session in [&mut once, &mut batching] {
+      session.query(backslash);
+      assert!(pipeline(session, &[backslash]));
+      assert_eq!(served_from_cache(&mut other, &manager, &read), ["row"]);
+   }
+   // Within the batch it may really be off.
+   assert!(pipeline(
+      &mut batching,
+      &["SET work_mem = '8MB'", backslash]
+   ));
+   assert_eq!(manager.tracked_key_count(), 0);
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// Opening a transaction or a savepoint changes no setting, so a statement
+/// prepared behind one in the same batch was read as the proxy reads it.
+#[test]
+fn postgres_opening_a_transaction_in_a_batch_is_no_reason_to_drop_the_cache() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_opens_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('row')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let read = format!("SELECT body FROM {name}");
+   let mut prepare = b"kept\0".to_vec();
+   prepare.extend_from_slice(b"SELECT 'a\\b'\0\0\0");
+   let run: [(u8, &[u8]); 2] = [(b'B', b"\0kept\0\0\0\0\0\0\0"), (b'E', &[0; 5])];
+   // Comments change nothing about what a command is. The last of them could
+   // change the setting.
+   for (first, inside, harmless) in [
+      ("BEGIN", false, true),
+      ("/* trace */ BEGIN", false, true),
+      ("-- trace\nBEGIN DEFERRABLE", false, true),
+      (
+         "START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+         false,
+         true,
+      ),
+      (
+         "START /* trace */ TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE",
+         false,
+         true,
+      ),
+      ("SAVEPOINT here", true, true),
+      ("/* trace */ SAVEPOINT here", true, true),
+      (
+         "-- trace\nSAVEPOINT/* of /* the */ request */here",
+         true,
+         true,
+      ),
+      (
+         "/* of /* the */ request */ SAVEPOINT -- here\n here",
+         true,
+         true,
+      ),
+      ("/* trace */ SET work_mem = '8MB'", false, false),
+   ] {
+      let mut writer = Client::connect(&proxy);
+      if inside {
+         writer.query("BEGIN");
+      }
+      let mut opening = vec![0];
+      opening.extend_from_slice(first.as_bytes());
+      opening.extend_from_slice(&[0, 0, 0]);
+      let mut messages: Vec<(u8, &[u8])> = vec![(b'P', &opening), (b'B', &[0; 8]), (b'E', &[0; 5])];
+      messages.push((b'P', &prepare));
+      messages.extend(run);
+      // A savepoint is refused outside a transaction, so this one is open.
+      assert!(batch(&mut writer, &messages), "{first}");
+      writer.query("COMMIT");
+
+      let mut other = Client::connect(&proxy);
+      assert_eq!(cached_read(&mut other, &manager, &read), ["row"]);
+      assert!(batch(&mut writer, &run), "{first}");
+      if harmless {
+         assert_eq!(served_from_cache(&mut other, &manager, &read), ["row"]);
+      } else {
+         assert_eq!(manager.tracked_key_count(), 0, "{first}");
+         continue;
+      }
+      if !inside {
+         // The transaction is known to be open: nothing after it in the batch
+         // comes from the cache or goes into it.
+         let metrics = manager.metrics();
+         let misses = metrics.misses.load(Ordering::Relaxed);
+         let hits = metrics.hits.load(Ordering::Relaxed);
+         let mut statements = vec![first];
+         statements.extend([read.as_str(); 64]);
+         assert!(pipeline(&mut Client::connect(&proxy), &statements));
+         assert_eq!(metrics.misses.load(Ordering::Relaxed), misses, "{first}");
+         assert_eq!(metrics.hits.load(Ordering::Relaxed), hits, "{first}");
+      }
+   }
+   direct.query(&format!("DROP TABLE {name}"));
+}
+
+/// With `standard_conforming_strings` off, a switch of role can sit inside what
+/// the proxy takes for a string, so it never learns of it. Such a session uses
+/// no cache, or it would go on reading the rows of the role it was.
+#[test]
+fn postgres_a_role_switch_hidden_by_legacy_strings_reads_no_cached_rows() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_hidden_{}", std::process::id());
+   let (login, reader) = (format!("{name}_login"), format!("{name}_reader"));
+   let target = UpstreamTarget::parse(&url);
+   let password = target.password.unwrap();
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("DROP ROLE IF EXISTS {login}, {reader}"));
+   direct.query(&format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"));
+   direct.query(&format!("CREATE ROLE {reader}"));
+   direct.query(&format!("GRANT {reader} TO {login}"));
+   direct.query(&format!("CREATE TABLE {name} (owner_name text, body text)"));
+   direct.query(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
+   direct.query(&format!(
+      "CREATE POLICY own ON {name} USING (owner_name = current_user::text)"
+   ));
+   direct.query(&format!(
+      "INSERT INTO {name} VALUES ('{login}', 'mine'), ('{reader}', 'theirs')"
+   ));
+   direct.query(&format!("GRANT SELECT ON {name} TO {login}, {reader}"));
+   let as_login = url.replacen(
+      &format!("//{}:", target.user.unwrap()),
+      &format!("//{login}:"),
+      1,
+   );
+   let mut server = ServerSetting(Client::connect(&url), "standard_conforming_strings");
+
+   let read = format!("SELECT body FROM {name}");
+   // Read the standard way, each switch is inside a string.
+   let in_one_query = format!("SELECT 'O\\'Reilly'; SET ROLE {reader}; SELECT 'D\\'Angelo'");
+   let in_one_statement = format!("SELECT 'a\\'' AS x, set_config ('role', '{reader}', false) --'");
+   for (switch, batched, reloaded) in [
+      (&in_one_query, false, false),
+      (&in_one_statement, true, false),
+      (&in_one_query, false, true),
+      (&in_one_statement, true, true),
+   ] {
+      let case = format!("batched: {batched}, reloaded: {reloaded}");
+      server.set("SET standard_conforming_strings = on");
+      thread::sleep(Duration::from_millis(1_500));
+      let (proxy, manager) = start_proxy(&as_login, 0);
+      // The sessions are alike, and these rows are cached while strings are
+      // standard.
+      let mut standard = Client::connect(&proxy);
+      assert_eq!(cached_read(&mut standard, &manager, &read), ["mine"]);
+      let connect = || {
+         if reloaded {
+            Client::connect(&proxy)
+         } else {
+            Client::connect_with(&proxy, &[("options", "-c standard_conforming_strings=off")])
+         }
+      };
+      let (mut switcher, mut unchanged) = (connect(), connect());
+      assert_eq!(unchanged.query(&read), ["mine"], "{case}");
+      assert_eq!(switcher.query(&read), ["mine"], "{case}");
+      if reloaded {
+         // Taken up with the switch itself.
+         server.set("SET standard_conforming_strings = off");
+         thread::sleep(Duration::from_millis(1_500));
+      }
+      if batched {
+         assert!(pipeline(&mut switcher, &[switch]), "{case}");
+      } else {
+         switcher.query(switch);
+      }
+      assert_eq!(switcher.query(&read), ["theirs"], "{case}");
+      assert_eq!(unchanged.query(&read), ["mine"], "{case}");
+      assert_eq!(not_cached(&mut switcher, &manager, &read), ["theirs"]);
+      // Nor once the setting is on again.
+      switcher.query("SET standard_conforming_strings = on");
+      assert_eq!(not_cached(&mut switcher, &manager, &read), ["theirs"]);
+   }
+
+   drop(server);
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {login}, {reader}"));
+}
+
+/// A column may be called `create` too.
+#[test]
+fn postgres_a_column_named_create_keeps_the_session_caching() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_explain_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}"));
+   direct.query(&format!("CREATE TABLE {name} (body text)"));
+   direct.query(&format!("INSERT INTO {name} VALUES ('row')"));
+
+   let (proxy, manager) = start_proxy(&url, 0);
+   let mut client = Client::connect(&proxy);
+   client.query(&format!("EXPLAIN SELECT body AS create FROM {name}"));
+   let read = format!("SELECT body FROM {name}");
+   assert_eq!(cached_read(&mut client, &manager, &read), ["row"]);
+   direct.query(&format!("DROP TABLE {name}"));
 }
 
 /// Upstream users are usually not superusers.
@@ -2685,14 +3497,29 @@ fn a_scheme_named_role_and_a_slash_database_reach_postgres() {
 /// Runs `statements` as one batch of the extended protocol, and says whether the
 /// server took them all.
 fn pipeline(client: &mut Client, statements: &[&str]) -> bool {
+   let parses: Vec<Vec<u8>> = statements
+      .iter()
+      .map(|sql| {
+         let mut parse = vec![0];
+         parse.extend_from_slice(sql.as_bytes());
+         parse.extend_from_slice(&[0, 0, 0]);
+         parse
+      })
+      .collect();
+   let mut messages = Vec::new();
+   for parse in &parses {
+      messages.push((b'P', parse.as_slice()));
+      messages.push((b'B', &[0; 8]));
+      messages.push((b'E', &[0; 5]));
+   }
+   batch(client, &messages)
+}
+
+/// Sends `messages` and a `Sync`, and says whether the server took them all.
+fn batch(client: &mut Client, messages: &[(u8, &[u8])]) -> bool {
    let mut frames = Vec::new();
-   for sql in statements {
-      let mut parse = vec![0];
-      parse.extend_from_slice(sql.as_bytes());
-      parse.extend_from_slice(&[0, 0, 0]);
-      put_message(&mut frames, b'P', &parse);
-      put_message(&mut frames, b'B', &[0; 8]);
-      put_message(&mut frames, b'E', &[0; 5]);
+   for (tag, body) in messages {
+      put_message(&mut frames, *tag, body);
    }
    put_message(&mut frames, b'S', &[]);
    client.0.send_raw(&frames).unwrap();
@@ -2823,8 +3650,6 @@ fn postgres_every_way_of_switching_roles_is_followed() {
          format!("SELECT set_config('role', '{reader}', false)"),
          "RESET ROLE",
       ),
-      (block.clone(), "RESET ROLE"),
-      (format!("CALL {procedure}()"), "RESET ROLE"),
       ("EXECUTE switch".to_string(), "RESET ROLE"),
    ] {
       client.query(&switch);
@@ -2840,19 +3665,25 @@ fn postgres_every_way_of_switching_roles_is_followed() {
          "{back}"
       );
    }
-   for switch in [&role, &block, &format!("CALL {procedure}()")] {
-      assert!(pipeline(&mut client, &[switch]));
-      assert_eq!(
-         served_from_cache(&mut client, &manager, &read),
-         theirs,
-         "{switch}"
-      );
-      assert!(pipeline(&mut client, &["RESET ROLE"]));
-      assert_eq!(
-         served_from_cache(&mut client, &manager, &read),
-         mine,
-         "{switch}"
-      );
+   assert!(pipeline(&mut client, &[&role]));
+   assert_eq!(served_from_cache(&mut client, &manager, &read), theirs);
+   assert!(pipeline(&mut client, &["RESET ROLE"]));
+   assert_eq!(served_from_cache(&mut client, &manager, &read), mine);
+
+   // A `DO` or `CALL` may also have left a temporary table, so after one the
+   // session is served nothing from the cache.
+   for switch in [&block, &format!("CALL {procedure}()")] {
+      for piped in [false, true] {
+         let mut coder = Client::connect(&as_app);
+         if piped {
+            assert!(pipeline(&mut coder, &[switch]));
+         } else {
+            coder.query(switch);
+         }
+         assert_eq!(not_cached(&mut coder, &manager, &read), theirs, "{switch}");
+         coder.query("RESET ROLE");
+         assert_eq!(not_cached(&mut coder, &manager, &read), mine, "{switch}");
+      }
    }
 
    // A name written with escapes may be a custom setting's, so it stays apart.
@@ -3026,7 +3857,7 @@ fn follows_the_bus(
       direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
       direct.query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
    }
-   let mut server = ServerSearchPath(Client::connect(&url));
+   let mut server = ServerSetting(Client::connect(&url), "search_path");
    server.set(&format!("SET search_path = {left}"));
    thread::sleep(Duration::from_millis(1_500));
 
