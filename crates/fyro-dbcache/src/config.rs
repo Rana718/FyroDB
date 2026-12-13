@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
+use std::io;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbProxyMode {
@@ -13,6 +14,11 @@ pub enum DbProxyMode {
 #[derive(Clone, Default)]
 pub struct AuthUsers {
    users: HashMap<String, String>,
+   // A users variable was set, if only to nothing, so naming nobody refuses
+   // everyone.
+   restricted: bool,
+   // Why the users file could not be read. No listener starts with this set.
+   unreadable: Option<String>,
 }
 
 impl AuthUsers {
@@ -42,27 +48,35 @@ impl AuthUsers {
       self.users.is_empty()
    }
 
+   /// Both are taken exactly: PostgreSQL holds `" postgres"` and `postgres` to
+   /// be different roles.
    pub fn insert(&mut self, user: &str, password: &str) {
-      let user = user.trim();
       if !user.is_empty() {
-         self
-            .users
-            .insert(user.to_string(), password.trim().to_string());
+         self.users.insert(user.to_string(), password.to_string());
       }
    }
 
    fn parse_inline(&mut self, spec: &str) {
+      self.restricted = true;
       for entry in spec.split([';', ',']) {
          if let Some((user, password)) = entry.split_once(':') {
-            self.insert(user, password);
+            self.insert(user.trim(), password.trim());
          }
       }
    }
 
    fn parse_file(&mut self, path: &str) {
-      let Ok(contents) = std::fs::read_to_string(path) else {
-         eprintln!("fyrodb: cannot read FYRODB_DB_AUTH_FILE={path}");
+      self.restricted = true;
+      if path.is_empty() {
+         self.unreadable = Some("the users file variable is set to nothing".to_string());
          return;
+      }
+      let contents = match std::fs::read_to_string(path) {
+         Ok(contents) => contents,
+         Err(error) => {
+            self.unreadable = Some(format!("cannot read the users file {path}: {error}"));
+            return;
+         }
       };
       for line in contents.lines() {
          let line = line.trim();
@@ -70,7 +84,7 @@ impl AuthUsers {
             continue;
          }
          if let Some((user, password)) = line.split_once(':') {
-            self.insert(user, password);
+            self.insert(user.trim(), password.trim());
          }
       }
    }
@@ -94,7 +108,7 @@ pub enum SslMode {
    VerifyFull,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpstreamTarget {
    pub host: String,
    pub port: u16,
@@ -104,31 +118,28 @@ pub struct UpstreamTarget {
    pub sslmode: SslMode,
 }
 
+// Host, port, user and database are left out: with a `/` or `?` unencoded in a
+// password, any of them can hold a piece of it.
+impl fmt::Debug for UpstreamTarget {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("UpstreamTarget")
+         .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+         .field("sslmode", &self.sslmode)
+         .finish_non_exhaustive()
+   }
+}
+
 impl UpstreamTarget {
    pub fn parse(input: &str) -> Self {
-      let mut s = input.trim();
-      let has_scheme = if let Some(stripped) = s.strip_prefix("postgresql://") {
-         s = stripped;
-         true
-      } else if let Some(stripped) = s.strip_prefix("postgres://") {
-         s = stripped;
-         true
-      } else {
-         false
-      };
+      let parts = UrlParts::split(input);
 
-      let mut sslmode = if has_scheme {
+      let mut sslmode = if parts.has_scheme {
          SslMode::Prefer
       } else {
          SslMode::Disable
       };
 
-      let (base, query) = match s.split_once('?') {
-         Some((b, q)) => (b, Some(q)),
-         None => (s, None),
-      };
-
-      if let Some(query) = query {
+      if let Some(query) = parts.query {
          for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                && k.eq_ignore_ascii_case("sslmode")
@@ -145,24 +156,18 @@ impl UpstreamTarget {
          }
       }
 
-      let (auth_host, database) = match base.split_once('/') {
-         Some((ah, db)) => {
-            let db = percent_decode(db.trim());
-            let db = if db.is_empty() { None } else { Some(db) };
-            (ah, db)
-         }
-         None => (base, None),
-      };
+      // Read as libpq reads it: everything from the `/` to the query, `@`,
+      // `:` and `/` included.
+      let database = parts
+         .path
+         .map(|db| percent_decode(db.trim()))
+         .filter(|db| !db.is_empty());
 
-      let (user, password, host_port) = match auth_host.rsplit_once('@') {
-         Some((user_pass, hp)) => {
-            let (u, p) = match user_pass.split_once(':') {
-               Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
-               None => (Some(percent_decode(user_pass)), None),
-            };
-            (u, p, hp)
-         }
-         None => (None, None, auth_host),
+      let (user_pass, host_port) = parts.userinfo_and_hosts();
+      let (user, password) = match user_pass.map(|both| (both, both.split_once(':'))) {
+         Some((_, Some((u, p)))) => (Some(percent_decode(u)), Some(percent_decode(p))),
+         Some((u, None)) => (Some(percent_decode(u)), None),
+         None => (None, None),
       };
 
       let (host, port) = if host_port.starts_with('[') && host_port.contains(']') {
@@ -199,6 +204,199 @@ impl UpstreamTarget {
    pub fn addr(&self) -> String {
       format!("{}:{}", self.host, self.port)
    }
+
+   /// The role the URL is for. A password without a user name is taken to be
+   /// `postgres`'s.
+   pub(crate) fn role(&self) -> Option<&str> {
+      match self.user.as_deref() {
+         Some(user) if !user.is_empty() => Some(user),
+         _ => self.password.as_ref().map(|_| "postgres"),
+      }
+   }
+}
+
+/// A URL as `UpstreamTarget::parse` cuts it. What may be printed is judged on
+/// this same cut, so that the two cannot disagree.
+struct UrlParts<'a> {
+   /// It began with `postgres://` or `postgresql://`; anything else is read as
+   /// part of the URL.
+   has_scheme: bool,
+   /// `[user[:password]@]host[:port]`, up to the first `/` or `?`.
+   authority: &'a str,
+   /// After that `/`, up to the `?`.
+   path: Option<&'a str>,
+   query: Option<&'a str>,
+}
+
+impl<'a> UrlParts<'a> {
+   fn split(url: &'a str) -> Self {
+      let url = url.trim();
+      let after_scheme = url
+         .strip_prefix("postgresql://")
+         .or_else(|| url.strip_prefix("postgres://"));
+      let rest = after_scheme.unwrap_or(url);
+      let (base, query) = match rest.split_once('?') {
+         Some((base, query)) => (base, Some(query)),
+         None => (rest, None),
+      };
+      let (authority, path) = match base.split_once('/') {
+         Some((authority, path)) => (authority, Some(path)),
+         None => (base, None),
+      };
+      Self {
+         has_scheme: after_scheme.is_some(),
+         authority,
+         path,
+         query,
+      }
+   }
+
+   fn userinfo_and_hosts(&self) -> (Option<&'a str>, &'a str) {
+      match self.authority.rsplit_once('@') {
+         Some((userinfo, hosts)) => (Some(userinfo), hosts),
+         None => (None, self.authority),
+      }
+   }
+
+   /// Whether an `@` follows the first `/` or `?`. Either one left unencoded in
+   /// a password puts the rest of it there, along with the `@` that ends it, and
+   /// the host, port and database may then all be pieces of the password. A
+   /// database name holding `@` looks the same, so such a URL is read as
+   /// written, and nothing it could have been cut into is printed or quoted.
+   fn may_hold_password_pieces(&self) -> bool {
+      [self.path, self.query]
+         .into_iter()
+         .flatten()
+         .any(|part| part.contains('@'))
+   }
+
+   /// What keeps the proxy from being sure of what this URL says. Read wrongly,
+   /// a URL can lose its user and password, and then every name gets in, so what
+   /// only looks misread is refused just where neither is given: a user that is
+   /// named is the only one let in. No reason quotes the URL.
+   fn flaw(&self) -> Option<&'static str> {
+      let (userinfo, hosts) = self.userinfo_and_hosts();
+      if !hosts.split(',').all(is_host) {
+         return Some("its scheme, host or port is not one the proxy knows");
+      }
+      // A list is read as its first host on port 5432.
+      if let Some((first, _)) = hosts.split_once(',')
+         && !first.ends_with(":5432")
+      {
+         return Some("of several hosts the proxy takes only a first one written host:5432");
+      }
+      if userinfo == Some("") {
+         return Some("it has an '@' with no user before it");
+      }
+      if [userinfo, self.path]
+         .into_iter()
+         .flatten()
+         .any(loses_characters)
+      {
+         return Some("a '%' in it is not followed by two hex digits");
+      }
+      // A user, a password or both, and a server: whatever follows is the
+      // database and settings, however odd.
+      if userinfo.is_some() {
+         return None;
+      }
+      // A `/` or `?` in a password cuts the URL short, and the `@` that ended the
+      // password is all that shows there ever was one.
+      if self.may_hold_password_pieces() {
+         return Some(
+            "it names no user or password, yet has an '@' after the host: write that \
+                      '@' as %40",
+         );
+      }
+      // What `postgres//db` and `//db` turn into.
+      let is_scheme = ["postgres", "postgresql", "jdbc"]
+         .iter()
+         .any(|scheme| hosts.eq_ignore_ascii_case(scheme));
+      if !self.has_scheme
+         && (hosts.is_empty() || is_scheme)
+         && self.path.is_some_and(|path| path.starts_with('/'))
+      {
+         return Some("it reads as a misspelt scheme");
+      }
+      let settings = self.query.into_iter().flat_map(|query| query.split('&'));
+      for pair in settings.filter(|pair| !pair.is_empty()) {
+         let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+         if name.is_empty()
+            || !name
+               .bytes()
+               .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+         {
+            return Some("its query is not a list of name=value settings");
+         }
+         // libpq reads these from the query; the proxy would ignore them.
+         if [
+            "user", "password", "passfile", "service", "host", "hostaddr", "port",
+         ]
+         .iter()
+         .any(|unread| name.eq_ignore_ascii_case(unread))
+         {
+            return Some(
+               "its query names a user, password or server, which the proxy does not read",
+            );
+         }
+      }
+      None
+   }
+}
+
+/// `name`, `name:port`, `[address]` or `[address]:port`; a name left out stands
+/// for this host.
+fn is_host(entry: &str) -> bool {
+   let (port, named) = match entry.strip_prefix('[') {
+      Some(bracketed) => {
+         let Some((address, after)) = bracketed.split_once(']') else {
+            return false;
+         };
+         let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            None => return false,
+         };
+         // IPv6, or IPv4, which libpq takes in brackets as well.
+         let named = address.parse::<std::net::Ipv4Addr>().is_ok()
+            || address.contains(':')
+               && address
+                  .chars()
+                  .all(|c| c.is_ascii_alphanumeric() || ":.%-_".contains(c));
+         (port, named)
+      }
+      None => {
+         let (name, port) = match entry.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (entry, None),
+         };
+         let named = name
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_".contains(c));
+         (port, named)
+      }
+   };
+   named
+      && port.is_none_or(|port| {
+         port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
+      })
+}
+
+/// Whether `percent_decode` would drop part of `text`: a `%` with something
+/// other than two hex digits after it.
+fn loses_characters(text: &str) -> bool {
+   let bytes = text.as_bytes();
+   bytes.iter().enumerate().any(|(at, &byte)| {
+      byte == b'%'
+         && at + 1 < bytes.len()
+         && !bytes
+            .get(at + 1..at + 3)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+   })
+}
+
+pub(crate) fn may_hold_password_pieces(url: &str) -> bool {
+   UrlParts::split(url).may_hold_password_pieces()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -220,7 +418,11 @@ fn percent_decode(s: &str) -> String {
    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[derive(Debug, Clone)]
+// PostgreSQL cuts a longer name down to this many bytes, which makes it another
+// name than the one the proxy compares.
+const MAX_NAME_BYTES: usize = 63;
+
+#[derive(Clone)]
 pub struct DbCacheConfig {
    pub enabled: bool,
    pub mode: DbProxyMode,
@@ -243,11 +445,14 @@ pub struct DbCacheConfig {
    // connections. Zero disables the pool.
    pub pool_max_idle: usize,
    pub pool_idle_timeout_ms: u64,
-   // When non-empty, the proxy terminates frontend authentication with
-   // SCRAM-SHA-256 and logs in to the origin with the same credentials.
+   // Users besides the upstream URL's. For them and for it, the proxy terminates
+   // frontend authentication with SCRAM-SHA-256 and logs in to the origin with
+   // the same credentials; a password here wins over the URL's. Once
+   // this or the upstream URL names a role, or a users variable is set, clients
+   // using any other name are refused before the origin is contacted.
    pub auth_users: AuthUsers,
    // Disables the client password check: anyone who can reach the listener
-   // queries the origin with the proxy's credentials.
+   // queries the origin with the proxy's credentials, as any configured role.
    pub trust_auth: bool,
    // Unix socket used to broadcast invalidations to sibling processes.
    pub bus_path: Option<String>,
@@ -257,6 +462,53 @@ pub struct DbCacheConfig {
    // Concurrent client connections accepted; extra clients get PostgreSQL's
    // "too many clients" error. Zero means unlimited.
    pub max_connections: usize,
+}
+
+// Written out because the upstream URL carries a password.
+impl fmt::Debug for DbCacheConfig {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let Self {
+         enabled,
+         mode,
+         upstream_addr,
+         listen_addr,
+         default_ttl_ms,
+         key_prefix,
+         flush_on_start,
+         sync_interval_ms,
+         cache_max_keys,
+         ttl_jitter_pct,
+         pool_max_idle,
+         pool_idle_timeout_ms,
+         auth_users,
+         trust_auth,
+         bus_path,
+         proxy_workers,
+         max_connections,
+      } = self;
+      f.debug_struct("DbCacheConfig")
+         .field("enabled", enabled)
+         .field("mode", mode)
+         .field(
+            "upstream_addr",
+            &upstream_addr.as_ref().map(|_| "<redacted>"),
+         )
+         .field("listen_addr", listen_addr)
+         .field("default_ttl_ms", default_ttl_ms)
+         .field("key_prefix", key_prefix)
+         .field("flush_on_start", flush_on_start)
+         .field("sync_interval_ms", sync_interval_ms)
+         .field("cache_max_keys", cache_max_keys)
+         .field("ttl_jitter_pct", ttl_jitter_pct)
+         .field("pool_max_idle", pool_max_idle)
+         .field("pool_idle_timeout_ms", pool_idle_timeout_ms)
+         .field("auth_users", auth_users)
+         .field("trust_auth", trust_auth)
+         .field("bus_path", bus_path)
+         .field("proxy_workers", proxy_workers)
+         .field("max_connections", max_connections)
+         .finish()
+   }
 }
 
 impl Default for DbCacheConfig {
@@ -284,30 +536,89 @@ impl Default for DbCacheConfig {
 }
 
 impl DbCacheConfig {
-   /// Returns a client-ready connection URL for this proxy instance.
+   /// The URL clients connect to. It is logged at startup, so it never carries
+   /// the password.
    pub fn client_url(&self) -> String {
       let port = self
          .listen_addr
          .rsplit_once(':')
          .map(|(_, p)| p)
          .unwrap_or("5433");
-      if let Some(upstream) = &self.upstream_addr {
-         let target = UpstreamTarget::parse(upstream);
-         let user = target.user.as_deref().unwrap_or("postgres");
-         let db = target.database.as_deref().unwrap_or("postgres");
-         if let Some(pass) = &target.password {
-            format!("postgres://{user}:{pass}@127.0.0.1:{port}/{db}?sslmode=disable")
-         } else {
-            format!("postgres://{user}@127.0.0.1:{port}/{db}?sslmode=disable")
-         }
+      let url = self.upstream_addr.as_deref();
+      let target = url.map(UpstreamTarget::parse);
+      let target = target.as_ref();
+      let user = target.and_then(UpstreamTarget::role).unwrap_or("postgres");
+      // Left out when it may be a piece of the password. A client then asks for
+      // the database named like its user, which the proxy swaps for the URL's.
+      let db = if url.is_some_and(may_hold_password_pieces) {
+         ""
       } else {
-         format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable")
+         target
+            .and_then(|t| t.database.as_deref())
+            .unwrap_or("postgres")
+      };
+      format!("postgres://{user}@127.0.0.1:{port}/{db}?sslmode=disable")
+   }
+
+   /// Whether a client may start a session as `user`. Once a role is configured,
+   /// in the upstream URL or in `auth_users`, or a users variable is set, every
+   /// other name is refused. Otherwise PostgreSQL authenticates the client.
+   pub(crate) fn admits_user(&self, user: &str) -> bool {
+      if self.auth_users.password(user).is_some() {
+         return true;
       }
+      let target = self.upstream_addr.as_deref().map(UpstreamTarget::parse);
+      match target.as_ref().and_then(UpstreamTarget::role) {
+         Some(role) => role == user,
+         None => !self.auth_users.restricted && self.auth_users.is_empty(),
+      }
+   }
+
+   /// Refuses what no listener may serve.
+   pub(crate) fn check(&self) -> io::Result<()> {
+      let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+      // It may have named anyone.
+      if let Some(error) = &self.auth_users.unreadable {
+         return refuse(error);
+      }
+      if let Some(url) = self.upstream_addr.as_deref() {
+         if url.trim().is_empty() {
+            return refuse("the upstream URL is blank");
+         }
+         if let Some(flaw) = UrlParts::split(url).flaw() {
+            return refuse(&format!(
+               "the upstream URL cannot be read for certain: {flaw}. Write it as \
+                postgres://user:password@host:port/database, and percent-encode any '%', '/', \
+                '?', '@' or ':' in the user and password"
+            ));
+         }
+      }
+      let target = self.upstream_addr.as_deref().map(UpstreamTarget::parse);
+      // The protocol ends a string at a NUL, so what follows one would be read
+      // as further startup parameters.
+      if let Some(target) = &target
+         && [&target.user, &target.password, &target.database]
+            .into_iter()
+            .flatten()
+            .any(|sent| sent.contains('\0'))
+      {
+         return refuse("the upstream URL holds a NUL (%00) in its user, password or database");
+      }
+      let role = target.as_ref().and_then(UpstreamTarget::role);
+      let mut roles = self.auth_users.users.keys().map(String::as_str).chain(role);
+      if roles.any(|name| name.len() > MAX_NAME_BYTES) {
+         return refuse(
+            "a user name is longer than the 63 bytes PostgreSQL keeps; give it as PostgreSQL \
+             stores it",
+         );
+      }
+      Ok(())
    }
 
    // Builds configuration from environment variables.
    pub fn from_env() -> Self {
-      Self::from_lookup(|name| env::var(name).ok())
+      // A value that is not UTF-8 must not pass for one that was never set.
+      Self::from_lookup(|name| env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
    }
 
    /// Reads config via `get`, preferring `FYRODB_PROXY_*` and falling back to
@@ -318,9 +629,8 @@ impl DbCacheConfig {
             .iter()
             .find_map(|name| get(name).filter(|value| !value.is_empty()))
       };
-      let flag = |names: &[&str]| -> Option<bool> {
-         var(names).map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v == "yes")
-      };
+      let is_on = |v: String| v == "1" || v.eq_ignore_ascii_case("true") || v == "yes";
+      let flag = |names: &[&str]| -> Option<bool> { var(names).map(is_on) };
       let number = |names: &[&str]| -> Option<u64> { var(names).and_then(|v| v.parse().ok()) };
 
       let upstream = var(&["FYRODB_PROXY_UPSTREAM_URL", "FYRODB_DB_UPSTREAM"]);
@@ -360,20 +670,27 @@ impl DbCacheConfig {
          number(&["FYRODB_PROXY_UPSTREAM_IDLE_MS", "FYRODB_DB_POOL_IDLE_MS"]).unwrap_or(60_000);
       let key_prefix = var(&["FYRODB_PROXY_KEY_PREFIX"]).unwrap_or_else(|| "db:".to_string());
 
+      // For who gets in, the first name that is set decides, even set to
+      // nothing: a template that filled in nothing must neither open the proxy
+      // to every name nor hand over to a leftover legacy variable.
+      let given = |names: &[&str]| names.iter().find_map(|name| get(name));
+
+      // The users variables only: the URL's own user and password are read from
+      // `upstream_addr`, so that replacing it replaces them.
       let mut auth_users = AuthUsers::default();
-      if let Some(ref target_str) = upstream {
-         let target = UpstreamTarget::parse(target_str);
-         if let (Some(u), Some(p)) = (&target.user, &target.password) {
-            auth_users.insert(u, p);
-         }
-      }
-      if let Some(spec) = var(&["FYRODB_PROXY_USERS", "FYRODB_DB_AUTH_USERS"]) {
+      if let Some(spec) = given(&["FYRODB_PROXY_USERS", "FYRODB_DB_AUTH_USERS"]) {
          auth_users.parse_inline(&spec);
       }
-      if let Some(path) = var(&["FYRODB_PROXY_USERS_FILE", "FYRODB_DB_AUTH_FILE"]) {
+      if let Some(path) = given(&["FYRODB_PROXY_USERS_FILE", "FYRODB_DB_AUTH_FILE"]) {
          auth_users.parse_file(&path);
       }
-      let trust_auth = flag(&["FYRODB_PROXY_TRUST_AUTH", "FYRODB_DB_TRUST"]).unwrap_or(false);
+      if auth_users.restricted && auth_users.is_empty() {
+         eprintln!(
+            "fyrodb: the dbcache users list names nobody, so it lets in nobody but the upstream \
+             URL's user"
+         );
+      }
+      let trust_auth = given(&["FYRODB_PROXY_TRUST_AUTH", "FYRODB_DB_TRUST"]).is_some_and(is_on);
 
       let bus_path = match get("FYRODB_PROXY_BUS").or_else(|| get("FYRODB_DB_BUS")) {
          Some(value)
@@ -507,6 +824,72 @@ mod tests {
       assert!(defaults.flush_on_start);
       assert_eq!(defaults.pool_max_idle, 10);
       assert_eq!(defaults.max_connections, DEFAULT_MAX_CONNECTIONS);
+   }
+
+   fn served(url: &str) -> Option<DbCacheConfig> {
+      let config = DbCacheConfig {
+         upstream_addr: Some(url.to_string()),
+         ..DbCacheConfig::default()
+      };
+      config.check().is_ok().then_some(config)
+   }
+
+   // `true`: served, for `app` alone. `false`: not served.
+   #[test]
+   fn an_unencoded_character_in_a_password_keeps_the_user_or_stops_the_proxy() {
+      for (password, kept) in [
+         ("pa/ss", false),
+         ("12/ss", false),
+         ("pa?ss", false),
+         ("12?ss", false),
+         ("5432?x=secret", false),
+         ("pa#ss", true),
+         ("12#ss", true),
+         ("pa@ss", true),
+         // Cut at the `@`: the host is wrong, the user still the only one.
+         ("pa@ss/rest", true),
+         ("pa@ss?rest", true),
+         ("pa:ss", true),
+         ("pa%ss", false),
+         ("pa%41", true),
+         ("pa%", true),
+      ] {
+         let url = format!("postgres://app:{password}@db/shop");
+         let config = served(&url);
+         assert_eq!(config.is_some(), kept, "{url}");
+         if let Some(config) = config {
+            assert!(config.admits_user("app"), "{url}");
+            assert!(!config.admits_user("mallory"), "{url}");
+         }
+      }
+   }
+
+   #[test]
+   fn no_password_can_cut_the_user_off_a_url() {
+      const PIECES: [&str; 12] = [
+         "", "a", "1", "5432", "/", "?", "#", "@", ":", "%", "=", "x=",
+      ];
+      let (mut kept, mut refused) = (0, 0);
+      for [a, b, c] in
+         (0..PIECES.len().pow(3)).map(|n| [n / 144, n / 12 % 12, n % 12].map(|at| PIECES[at]))
+      {
+         for scheme in ["postgres://", "postgresql://", ""] {
+            for server in ["db", "db:5432/shop", "[::1]/shop?sslmode=disable"] {
+               // A password with no user named is `postgres`'s.
+               for (user, role) in [("app", "app"), ("jdbc", "jdbc"), ("", "postgres")] {
+                  let url = format!("{scheme}{user}:{a}{b}{c}@{server}");
+                  let Some(config) = served(&url) else {
+                     refused += 1;
+                     continue;
+                  };
+                  kept += 1;
+                  assert!(config.admits_user(role), "{url}");
+                  assert!(!config.admits_user("mallory"), "{url}");
+               }
+            }
+         }
+      }
+      assert!(kept > 10_000 && refused > 10_000, "{kept} {refused}");
    }
 
    #[test]

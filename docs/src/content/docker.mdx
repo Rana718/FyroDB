@@ -113,7 +113,7 @@ volumes:
 
 Point your app at FyroDB's proxy port instead of directly at PostgreSQL. The first query for each pattern goes to Postgres; every subsequent identical query is served from memory — no database involved.
 
-The proxy is off by default; `FYRODB_PROXY_UPSTREAM_URL`, `--db-upstream` or `FYRODB_PROXY_ENABLED=true` turns it on. It listens on port `5433` unless `FYRODB_PROXY_PORT` says otherwise, as it does here. Clients log in with the user and password from the upstream URL.
+The proxy is off by default; `FYRODB_PROXY_UPSTREAM_URL`, `--db-upstream` or `FYRODB_PROXY_ENABLED=true` turns it on. It listens on port `5433` unless `FYRODB_PROXY_PORT` says otherwise, as it does here. Clients log in with the user and password from the upstream URL; add any other role in `FYRODB_PROXY_USERS`, or it is refused.
 
 ```yaml
 services:

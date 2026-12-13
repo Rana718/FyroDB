@@ -31,11 +31,15 @@ struct Stats {
    discards: AtomicUsize,
    password_ok: AtomicBool,
    last_set: parking_lot::Mutex<String>,
+   /// The database each session asked for, the last one winning.
+   databases: parking_lot::Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Auth {
    Cleartext,
+   /// Cleartext with a password other than `secret`.
+   Password(&'static str),
    Scram,
 }
 
@@ -74,11 +78,19 @@ impl FakePg {
    }
 }
 
+fn startup_database(payload: &[u8]) -> String {
+   let fields: Vec<&[u8]> = payload[4..].split(|byte| *byte == 0).collect();
+   let last = fields.chunks(2).rfind(|pair| pair[0] == b"database");
+   last.map_or_else(String::new, |pair| {
+      String::from_utf8_lossy(pair[1]).into_owned()
+   })
+}
+
 fn serve_conn(stream: TcpStream, stats: Arc<Stats>, auth: Auth) -> io::Result<()> {
    let mut out = stream.try_clone()?;
    let mut reader = BufReader::new(stream);
 
-   loop {
+   let startup = loop {
       let Some(payload) = read_initial(&mut reader) else {
          return Ok(());
       };
@@ -87,12 +99,17 @@ fn serve_conn(stream: TcpStream, stats: Arc<Stats>, auth: Auth) -> io::Result<()
          out.write_all(b"N")?;
          continue;
       }
-      break;
-   }
+      break payload;
+   };
+   stats.databases.lock().push(startup_database(&startup));
 
    match auth {
       // Cleartext authentication exercises the proxy's verbatim auth relay.
-      Auth::Cleartext => {
+      Auth::Cleartext | Auth::Password(_) => {
+         let expected = match auth {
+            Auth::Password(password) => password,
+            _ => "secret",
+         };
          write_msg(&mut out, b'R', &3i32.to_be_bytes())?;
          let Some((tag, body)) = read_tagged(&mut reader) else {
             return Ok(());
@@ -100,7 +117,7 @@ fn serve_conn(stream: TcpStream, stats: Arc<Stats>, auth: Auth) -> io::Result<()
          if tag != b'p' {
             return Ok(());
          }
-         if body.strip_suffix(&[0]) != Some(b"secret") {
+         if body.strip_suffix(&[0]) != Some(expected.as_bytes()) {
             write_msg(
                &mut out,
                b'E',
@@ -568,6 +585,33 @@ fn connect_scram_with_app(
    password: &str,
    application_name: Option<&str>,
 ) -> Result<Client, String> {
+   let mut params = vec![("user", user), ("database", "test")];
+   if let Some(name) = application_name {
+      params.push(("application_name", name));
+   }
+   connect_startup(port, password, &params)
+}
+
+fn connect_startup(port: u16, password: &str, params: &[(&str, &str)]) -> Result<Client, String> {
+   try_startup(port, password, params).map_err(|failure| failure.message)
+}
+
+/// Why a login failed, with the SQLSTATE of the proxy's error if it sent one.
+struct LoginFailure {
+   code: String,
+   message: String,
+}
+
+impl From<String> for LoginFailure {
+   fn from(message: String) -> Self {
+      Self {
+         code: String::new(),
+         message,
+      }
+   }
+}
+
+fn try_startup(port: u16, password: &str, params: &[(&str, &str)]) -> Result<Client, LoginFailure> {
    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
    stream.set_nodelay(true).unwrap();
    stream
@@ -575,9 +619,8 @@ fn connect_scram_with_app(
       .unwrap();
    let mut payload = Vec::new();
    payload.extend_from_slice(&PROTOCOL_VERSION_3.to_be_bytes());
-   payload.extend_from_slice(format!("user\0{user}\0database\0test\0").as_bytes());
-   if let Some(name) = application_name {
-      payload.extend_from_slice(format!("application_name\0{name}\0").as_bytes());
+   for (key, value) in params {
+      payload.extend_from_slice(format!("{key}\0{value}\0").as_bytes());
    }
    payload.push(0);
    stream
@@ -591,7 +634,7 @@ fn connect_scram_with_app(
    let mut scram: Option<ScramClient> = None;
    loop {
       let Some((tag, body)) = read_tagged(&mut reader) else {
-         return Err("proxy closed during startup".to_string());
+         return Err("proxy closed during startup".to_string().into());
       };
       match tag {
          b'R' if body.len() >= 4 => {
@@ -605,7 +648,7 @@ fn connect_scram_with_app(
                }
                10 => {
                   if !ScramClient::mechanism_supported(&body[4..]) {
-                     return Err("proxy offered no SCRAM-SHA-256".to_string());
+                     return Err("proxy offered no SCRAM-SHA-256".to_string().into());
                   }
                   let client = ScramClient::new().map_err(|error| error.to_string())?;
                   let initial = client.initial_response();
@@ -635,13 +678,18 @@ fn connect_scram_with_app(
                      .as_ref()
                      .ok_or_else(|| "unexpected SASL final".to_string())?;
                   if !client.verify_server_final(server_final) {
-                     return Err("SCRAM server signature mismatch".to_string());
+                     return Err("SCRAM server signature mismatch".to_string().into());
                   }
                }
-               other => return Err(format!("unsupported auth request {other}")),
+               other => return Err(format!("unsupported auth request {other}").into()),
             }
          }
-         b'E' => return Err(error_message(&body)),
+         b'E' => {
+            return Err(LoginFailure {
+               code: error_field(&body, b'C'),
+               message: error_message(&body),
+            });
+         }
          b'Z' => break,
          _ => {}
       }
@@ -679,6 +727,10 @@ fn parse_data_row(body: &[u8]) -> Vec<Option<String>> {
 }
 
 fn error_message(body: &[u8]) -> String {
+   error_field(body, b'M')
+}
+
+fn error_field(body: &[u8], wanted: u8) -> String {
    let mut pos = 0;
    while pos < body.len() {
       let field = body[pos];
@@ -687,7 +739,7 @@ fn error_message(body: &[u8]) -> String {
          break;
       }
       let end = body[pos..].iter().position(|&b| b == 0).unwrap_or(0);
-      if field == b'M' {
+      if field == wanted {
          return String::from_utf8_lossy(&body[pos..pos + end]).to_string();
       }
       pos += end + 1;
@@ -2035,4 +2087,1126 @@ fn invalidated_results_are_not_served_from_connection_shortcuts() {
    // Refilled entries are served again.
    fill(&manager);
    assert_eq!(client.simple(simple_sql).rows.len(), 1);
+}
+
+/// Starts `config` on the threaded listener and again on the mio one, which
+/// answers logins without an upstream on its own path.
+fn on_both_listeners(config: &DbCacheConfig, check: impl Fn(u16)) {
+   on_each_listener(config, |port, _| check(port));
+}
+
+/// `on_both_listeners`, handing each check its listener's own cache manager.
+fn on_each_listener(config: &DbCacheConfig, check: impl Fn(u16, &DbCacheManager)) {
+   for mio in [false, true] {
+      let manager = Arc::new(DbCacheManager::new(Arc::new(Store::new())));
+      let port = free_port();
+      let config = DbCacheConfig {
+         enabled: true,
+         listen_addr: format!("127.0.0.1:{port}"),
+         sync_interval_ms: 0,
+         bus_path: None,
+         proxy_workers: 1,
+         ..config.clone()
+      };
+      if mio {
+         fyro_dbcache::start_proxy_listener_mio(config, Arc::clone(&manager))
+            .expect("start mio proxy");
+      } else {
+         start_proxy_listener(config, Arc::clone(&manager)).expect("start proxy");
+      }
+      check(port, &manager);
+   }
+}
+
+fn login_error(port: u16, user: &str, password: &str) -> String {
+   match connect_scram(port, user, password) {
+      Ok(_) => panic!("{user:?} was let in"),
+      Err(error) => error,
+   }
+}
+
+fn refusal(user: &str) -> String {
+   format!("password authentication failed for user \"{user}\"")
+}
+
+// The fake origin accepts any role that knows "secret", as `trust` in
+// `pg_hba.conf` accepts any role at all.
+#[test]
+fn unknown_users_are_refused_before_the_upstream_is_contacted() {
+   for trust_auth in [false, true] {
+      let (addr, stats) = FakePg::start();
+      let config = DbCacheConfig {
+         upstream_addr: Some(format!("postgres://alice:secret@{addr}/test")),
+         auth_users: AuthUsers::from_pairs([("bob", "secret")]),
+         trust_auth,
+         ..DbCacheConfig::default()
+      };
+      on_both_listeners(&config, |port| {
+         let before = stats.connections.load(Ordering::SeqCst);
+         for user in ["mallory", "Alice", "alice ", ""] {
+            assert_eq!(login_error(port, user, "secret"), refusal(user));
+         }
+         // PostgreSQL reads `user` only, so a second spelling must not be what
+         // the proxy judges.
+         assert_eq!(
+            login_error(port, "mallory\0User\0alice", "secret"),
+            refusal("mallory")
+         );
+         if !trust_auth {
+            // A wrong password for a real name reads the same.
+            assert_eq!(login_error(port, "alice", "wrong"), refusal("alice"));
+            assert_eq!(login_error(port, "mallory", "wrong"), refusal("mallory"));
+         }
+         assert_eq!(stats.connections.load(Ordering::SeqCst), before);
+         for user in ["alice", "bob"] {
+            connect_scram(port, user, "secret").expect("a configured user");
+         }
+      });
+   }
+}
+
+#[test]
+fn a_password_without_a_user_admits_only_the_postgres_role() {
+   let (addr, stats) = FakePg::start();
+   let config = DbCacheConfig {
+      upstream_addr: Some(format!("postgres://:secret@{addr}/test")),
+      ..DbCacheConfig::default()
+   };
+   on_both_listeners(&config, |port| {
+      let before = stats.connections.load(Ordering::SeqCst);
+      assert_eq!(login_error(port, "mallory", "secret"), refusal("mallory"));
+      assert_eq!(stats.connections.load(Ordering::SeqCst), before);
+      connect_scram(port, "postgres", "secret").expect("the default role");
+   });
+}
+
+#[test]
+fn cache_only_mode_refuses_unknown_users_once_one_is_configured() {
+   let open = DbCacheConfig {
+      mode: DbProxyMode::CacheOnly,
+      ..DbCacheConfig::default()
+   };
+   on_both_listeners(&open, |port| {
+      connect_scram(port, "anyone", "").expect("no configured user, no check");
+   });
+   let configured = DbCacheConfig {
+      auth_users: AuthUsers::from_pairs([("alice", "secret")]),
+      ..open
+   };
+   on_both_listeners(&configured, |port| {
+      assert_eq!(login_error(port, "mallory", ""), refusal("mallory"));
+      connect_scram(port, "alice", "").expect("a configured user");
+   });
+}
+
+#[test]
+fn the_upstream_password_is_in_no_printable_form_of_the_config() {
+   // Encoded as it should be, and with the characters people forget to encode.
+   for password in [
+      "hunter2%21",
+      "hunt/er2",
+      "hunt?er2",
+      "hunt#er2",
+      "hu/nt?er2",
+      "hunt@er2/secret",
+      "hunt@er2?secret",
+      "hunt@er2/sec?ret",
+   ] {
+      let url = format!("postgres://app:{password}@db.internal:5432/shop");
+      let config = DbCacheConfig::from_lookup(|name| {
+         (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| url.clone())
+      });
+      let target = fyro_dbcache::UpstreamTarget::parse(&url);
+      for printed in [
+         config.client_url(),
+         format!("{config:?}"),
+         format!("{target:?}"),
+      ] {
+         for piece in ["hunt", "er2", "sec"] {
+            assert!(!printed.contains(piece), "{password}: {printed}");
+         }
+      }
+   }
+   // A `://` that does not follow one of the two schemes the parser knows is
+   // part of the URL, whatever it looks like.
+   for url in [
+      "app:hunt://er2@db.internal/shop",
+      "Postgres://app:hunt@db.internal/shop",
+      "postgresql+psycopg2://app:hunt@db.internal/shop",
+      "jdbc:postgresql://app:hunt@db.internal/shop",
+   ] {
+      let config = DbCacheConfig::from_lookup(|name| {
+         (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| url.to_string())
+      });
+      let target = fyro_dbcache::UpstreamTarget::parse(url);
+      for printed in [
+         config.client_url(),
+         format!("{config:?}"),
+         format!("{target:?}"),
+      ] {
+         for piece in ["hunt", "er2"] {
+            assert!(!printed.contains(piece), "{url}: {printed}");
+         }
+      }
+   }
+   // Cut so, with neither a port nor a database in the URL, it reads as a valid
+   // one: PostgreSQL's own library takes `er2` for the host. Nothing of it may
+   // be printed all the same.
+   let url = "postgres://app:hunt@er2/secret@db.internal".to_string();
+   let config =
+      DbCacheConfig::from_lookup(|name| (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| url.clone()));
+   let target = fyro_dbcache::UpstreamTarget::parse(&url);
+   for printed in [
+      config.client_url(),
+      format!("{config:?}"),
+      format!("{target:?}"),
+   ] {
+      for piece in ["hunt", "er2", "secret"] {
+         assert!(!printed.contains(piece), "{printed}");
+      }
+   }
+   let config = DbCacheConfig::from_lookup(|name| {
+      (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| "postgres://app:pw@db/shop".to_string())
+   });
+   assert_eq!(
+      config.client_url(),
+      "postgres://app@127.0.0.1:5433/shop?sslmode=disable"
+   );
+   let config = DbCacheConfig::from_lookup(|name| {
+      (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| "postgres://:pw@db/shop".to_string())
+   });
+   assert_eq!(
+      config.client_url(),
+      "postgres://postgres@127.0.0.1:5433/shop?sslmode=disable"
+   );
+}
+
+#[test]
+fn a_database_name_holding_an_at_sign_is_kept() {
+   for url in [
+      "postgres://alice:secret@db:5432/sales@east",
+      "postgres://alice:secret@db/sales@east?sslmode=disable",
+      "postgres://db:5432/sales@east",
+      "postgres://[::1]:5432/sales@east",
+      "postgres://db/sales%40east?application_name=me@host",
+   ] {
+      let target = fyro_dbcache::UpstreamTarget::parse(url);
+      assert_eq!(target.database.as_deref(), Some("sales@east"), "{url}");
+   }
+   // libpq reads everything from the `/` to the `?` as the name.
+   for (url, database) in [
+      (
+         "postgres://alice:secret@db:5432/sales@east:2026",
+         "sales@east:2026",
+      ),
+      (
+         "postgres://alice:secret@db/sales@east/2026",
+         "sales@east/2026",
+      ),
+      ("postgres://db/shop?application_name=me@host:123", "shop"),
+   ] {
+      let target = fyro_dbcache::UpstreamTarget::parse(url);
+      assert_eq!(target.database.as_deref(), Some(database), "{url}");
+   }
+}
+
+/// What each listener says when asked to start with `config`.
+fn start_errors(config: &DbCacheConfig) -> [Option<String>; 2] {
+   let config = |port| DbCacheConfig {
+      listen_addr: format!("127.0.0.1:{port}"),
+      sync_interval_ms: 0,
+      bus_path: None,
+      proxy_workers: 1,
+      ..config.clone()
+   };
+   let manager = || Arc::new(DbCacheManager::new(Arc::new(Store::new())));
+   [
+      start_proxy_listener(config(free_port()), manager())
+         .err()
+         .map(|error| error.to_string()),
+      fyro_dbcache::start_proxy_listener_mio(config(free_port()), manager())
+         .err()
+         .map(|error| error.to_string()),
+   ]
+}
+
+#[test]
+fn an_ambiguous_url_with_a_port_that_is_no_number_stops_the_proxy() {
+   let configured = |url: &str| DbCacheConfig {
+      upstream_addr: Some(url.to_string()),
+      ..DbCacheConfig::default()
+   };
+   for url in [
+      "postgres://app:hunt/er2@db/shop",
+      "postgres://app:hunt?er2@db:5432/shop",
+      "app:hunt://er2@db.internal/shop",
+   ] {
+      for error in start_errors(&configured(url)) {
+         let error = error.expect(url);
+         assert!(error.contains("percent-encode"), "{error}");
+         assert!(!error.contains("hunt") && !error.contains("er2"), "{error}");
+      }
+   }
+   for url in [
+      "postgres://app:pw@db:5432/sales@east:2026",
+      "postgres://h1:5432,h2:5433/sales%40east",
+      "postgres://[::1]:5432/sales%40east",
+   ] {
+      assert_eq!(start_errors(&configured(url)), [None, None], "{url}");
+   }
+}
+
+/// The listen address and nothing else in the way of starting one listener.
+fn start_one(config: &DbCacheConfig, mio: bool) -> io::Result<u16> {
+   let port = free_port();
+   let config = DbCacheConfig {
+      enabled: true,
+      listen_addr: format!("127.0.0.1:{port}"),
+      sync_interval_ms: 0,
+      bus_path: None,
+      proxy_workers: 1,
+      ..config.clone()
+   };
+   let manager = Arc::new(DbCacheManager::new(Arc::new(Store::new())));
+   if mio {
+      fyro_dbcache::start_proxy_listener_mio(config, manager)?;
+   } else {
+      start_proxy_listener(config, manager)?;
+   }
+   Ok(port)
+}
+
+/// Each upstream URL, and who it lets in if the proxy starts with it at all.
+/// `zq7` marks the text no refusal may quote.
+#[test]
+fn a_url_is_served_only_when_it_can_be_read_for_certain() {
+   const NAMES: [&str; 4] = ["app", "postgres", "jdbc", "mallory"];
+   let refused = [
+      "Postgres://app:zq7@postgres:5432/zq7db",
+      "POSTGRESQL://app:zq7@zq7host/zq7db",
+      "postgres:/app:zq7@zq7host/zq7db",
+      "postgres//app:zq7@zq7host/zq7db",
+      "postgres/app:zq7@zq7host/zq7db",
+      "postgres;//app:zq7@zq7host/zq7db",
+      "postgres:///app:zq7@zq7host/zq7db",
+      "postgres:////app:zq7@zq7host/zq7db",
+      "://app:zq7@zq7host/zq7db",
+      "//app:zq7@zq7host/zq7db",
+      "jdbc:postgresql://app:zq7@zq7host/zq7db",
+      "postgresql+psycopg2://app:zq7@zq7host/zq7db",
+      "tcp://zq7host:5432",
+      "postgres://postgres://app:zq7@zq7host/zq7db",
+      "\"postgres://app:zq7@zq7host/zq7db\"",
+      "DATABASE_URL=postgres://app:zq7@zq7host/zq7db",
+      "host=zq7host port=5432 user=app password=zq7",
+      "app:zq7://zq7@zq7host/zq7db",
+      "postgres://zq7host:/zq7db",
+      "postgres://zq7host:zq7/zq7db",
+      "postgres://zq7host:0/zq7db",
+      "postgres://zq7host:65536/zq7db",
+      "postgres://zq7host:+5432/zq7db",
+      "postgres://app:zq7/x@zq7host/zq7db",
+      "postgres://app:zq7?x@zq7host/zq7db",
+      "postgres://@zq7host/zq7db",
+      "postgres://app:zq7@zq7 host/zq7db",
+      "postgres://app:zq7@[::1/zq7db",
+      "postgres://app:zq7@[zq7host]/zq7db",
+      "postgres://zq7host,other/zq7db",
+      "postgres://zq7host:6000,other:6000/zq7db",
+      "postgres://app:zq%7@zq7host/zq7db",
+      "postgres://zq7host/zq7db?user=app&password=zq7",
+      "postgres:///zq7db?host=zq7host",
+      "postgres://zq7host/zq7db?zq7@other",
+      "postgres//zq7host/zq7db",
+      "//zq7host/zq7db",
+      // No user or password, and an '@' after the host: the end of a password
+      // that was cut, or a name that has to say %40.
+      "postgres://app:12/zq7@zq7host/zq7db",
+      "app/zq7@zq7host",
+      "app:12/zq7@zq7host/zq7db",
+      "postgres://zq7host:5432?x=zq7@zq7host/zq7db",
+      "postgres://app:12?zq7=1@zq7host/zq7db",
+      "zq7host?x=zq7@zq7host/zq7db",
+      "postgres://zq7host/zq7db@zq7",
+      "zq7host/zq7db@zq7",
+      "postgres://zq7host/zq7db?application_name=zq7@zq7host",
+      "postgres://h1:5432,h2:5433/zq7db@zq7",
+      "   ",
+      "",
+   ];
+   let any: &[&str] = &NAMES;
+   let served: &[(&str, &[&str])] = &[
+      ("postgres://app:secret@db:5432/shop", &["app"]),
+      ("postgresql://app@db/shop", &["app"]),
+      ("app:secret@db:5432/shop", &["app"]),
+      ("app@db", &["app"]),
+      ("postgres://:secret@db/shop", &["postgres"]),
+      ("postgres://app:p@ss@db/shop", &["app"]),
+      ("postgres://app:100%@db/shop", &["app"]),
+      ("postgres://app:a%2F%3F%40b@db/a/b", &["app"]),
+      ("postgres://app:secret@[::1]:5432/sales@east:2026", &["app"]),
+      ("postgres:secret@db/shop", &["postgres"]),
+      ("postgres://db/shop", any),
+      ("postgresql://db:5432", any),
+      ("db:5432", any),
+      ("db", any),
+      ("postgres://", any),
+      ("postgres:///shop", any),
+      ("postgres://:5432/shop", any),
+      ("127.0.0.1:5432/shop", any),
+      ("[::1]:5432", any),
+      ("postgres://[fe80::1%25eth0]:5432/shop", any),
+      (
+         "my_db.internal:6543/shop?sslmode=require&application_name=me%40host",
+         any,
+      ),
+      ("postgres://db:5432/sales%40east", any),
+      ("postgres://db/sales%40east:2026/q1", any),
+      ("postgres:5432/sales%40east", any),
+      ("postgres/sales%40east", any),
+      ("postgres:///sales%40east", any),
+      ("postgres://h1:5432,h2:5433/sales%40east", any),
+      ("postgres://db//sales", any),
+      ("postgres://127.0.0.1:5432//sales", any),
+      ("[127.0.0.1]:5432", any),
+      ("postgres://app:secret@[127.0.0.1]:5432/shop", &["app"]),
+      ("postgres://db/shop?application_name", any),
+      ("postgres://app:secret@db/sales@east", &["app"]),
+      ("postgres://:secret@db/sales@east", &["postgres"]),
+      // Valid `user:password`, though they may have been meant as schemes.
+      ("postgres:app@db", &["postgres"]),
+      ("postgres:app:secret@db/shop", &["postgres"]),
+      ("postgres:pa:ss@127.0.0.1:5432/shop", &["postgres"]),
+      ("postgresql:pa:ss@db/shop", &[]),
+      ("jdbc:pa:ss@db/shop", &["jdbc"]),
+      ("jdbc:postgresql:app:secret@db/shop", &["jdbc"]),
+      // With a user named, what follows the server is only database and settings.
+      ("postgres://app:secret@db//sales", &["app"]),
+      ("app:secret@db//sales", &["app"]),
+      (
+         "postgres://app@db/shop?port=6000&user=mallory&x@y",
+         &["app"],
+      ),
+   ];
+   let mut wrong = Vec::new();
+   for url in refused {
+      for (mode, mio) in [false, true]
+         .into_iter()
+         .flat_map(|mio| [(DbProxyMode::Dual, mio), (DbProxyMode::CacheOnly, mio)])
+      {
+         let config = DbCacheConfig {
+            mode,
+            upstream_addr: Some(url.to_string()),
+            ..DbCacheConfig::default()
+         };
+         match start_one(&config, mio) {
+            Ok(_) => wrong.push(format!("{url:?} started ({mode:?}, mio={mio})")),
+            Err(error) => {
+               let error = error.to_string();
+               if !error.contains("upstream URL") || error.contains("zq7") {
+                  wrong.push(format!("{url:?} said {error:?}"));
+               }
+            }
+         }
+      }
+   }
+   for &(url, admitted) in served {
+      let config = DbCacheConfig {
+         mode: DbProxyMode::CacheOnly,
+         upstream_addr: Some(url.to_string()),
+         ..DbCacheConfig::default()
+      };
+      for mio in [false, true] {
+         match start_one(&config, mio) {
+            Ok(port) => {
+               let let_in: Vec<&str> = NAMES
+                  .into_iter()
+                  .filter(|name| connect_scram(port, name, "").is_ok())
+                  .collect();
+               if let_in != admitted {
+                  wrong.push(format!("{url:?} let in {let_in:?} (mio={mio})"));
+               }
+            }
+            Err(error) => wrong.push(format!("{url:?} did not start: {error}")),
+         }
+      }
+   }
+   assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same through to the origin, with URLs a mistake leaves without
+/// credentials and ones that work.
+#[test]
+fn only_a_certain_url_carries_a_login_to_the_origin() {
+   let (addr, stats) = FakePg::start();
+   let port = addr.rsplit_once(':').unwrap().1;
+   let at = |url: &str| DbCacheConfig {
+      upstream_addr: Some(url.replace("ADDR", &addr).replace("PORT", port)),
+      ..DbCacheConfig::default()
+   };
+   let mut wrong = Vec::new();
+   for url in [
+      "ADDR//app:secret@db/shop",
+      "postgres://ADDR//app:secret@db/shop",
+      "postgres://@ADDR/test",
+      "postgres://ADDR/shop?user=app&password=secret",
+      "ADDR?app:secret@db",
+      "postgres://ADDR?x=secret@db.internal/shop",
+      "ADDR?x=secret@db/shop",
+      "ADDR/secret@db",
+      "postgres://ADDR/er2@db/shop",
+   ] {
+      for mio in [false, true] {
+         let Ok(port) = start_one(&at(url), mio) else {
+            continue;
+         };
+         if connect_scram(port, "mallory", "secret").is_ok() {
+            wrong.push(format!("{url} let mallory through (mio={mio})"));
+         }
+      }
+   }
+   assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+
+   for (url, others) in [
+      ("postgres://app:secret@ADDR/test", false),
+      ("postgresql://app:secret@ADDR/sales@east:2026", false),
+      ("app:secret@ADDR/test", false),
+      ("postgres://app:secret@[::ffff:127.0.0.1]:PORT/test", false),
+      ("postgres://ADDR/test", true),
+      ("ADDR", true),
+      ("postgres://[127.0.0.1]:PORT//sales", true),
+   ] {
+      on_both_listeners(&at(url), |port| {
+         connect_scram(port, "app", "secret").expect(url);
+         let other = connect_scram(port, "mallory", "secret");
+         assert_eq!(other.is_ok(), others, "{url}");
+      });
+   }
+}
+
+#[test]
+fn an_at_sign_with_no_user_or_password_has_to_be_written_as_40() {
+   for url in [
+      "postgres://app:12/er2@db/shop",
+      "app/secret@db",
+      "postgres://db:5432?x=secret@db.internal/shop",
+   ] {
+      let config = DbCacheConfig {
+         upstream_addr: Some(url.to_string()),
+         ..DbCacheConfig::default()
+      };
+      for mode in [DbProxyMode::Dual, DbProxyMode::CacheOnly] {
+         let config = DbCacheConfig {
+            mode,
+            ..config.clone()
+         };
+         for error in start_errors(&config) {
+            let error = error.expect(url);
+            assert!(error.contains("%40"), "{error}");
+            assert!(
+               !["er2", "secret", "shop", "internal"]
+                  .iter()
+                  .any(|piece| error.contains(piece)),
+               "{error}"
+            );
+         }
+      }
+   }
+   // Written so, the same database is opened.
+   for url in ["postgres://ADDR/sales%40east", "ADDR/sales%40east"] {
+      let (addr, stats) = FakePg::start();
+      let config = DbCacheConfig {
+         upstream_addr: Some(url.replace("ADDR", &addr)),
+         ..DbCacheConfig::default()
+      };
+      on_both_listeners(&config, |port| {
+         let params = [("user", "app"), ("database", "app")];
+         let mut client = connect_startup(port, "secret", &params).expect(url);
+         let sql = "select id, username from users where id = 1";
+         assert_eq!(client.simple(sql).rows, expected_rows(), "{url}");
+      });
+      assert_eq!(*stats.databases.lock(), ["sales@east", "sales@east"]);
+   }
+}
+
+/// `--db-upstream` takes the place of the URL in the environment, and of the one
+/// before it, user and all. The users variables stay.
+#[test]
+fn a_replaced_upstream_url_takes_its_user_with_it() {
+   let (addr, _stats) = FakePg::start();
+   let dir = std::env::temp_dir().join(format!("fyrodb-flag-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let port = free_port();
+   let mut server = server_command(&dir, port)
+      .env(
+         "FYRODB_PROXY_UPSTREAM_URL",
+         format!("postgres://postgres:secret@{addr}/test"),
+      )
+      .env("FYRODB_PROXY_USERS", "bob:secret")
+      .args([
+         "--db-upstream",
+         &format!("postgres://first:secret@{addr}/test"),
+      ])
+      .args([
+         "--db-upstream",
+         &format!("postgres://app:secret@{addr}/test"),
+      ])
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .expect("start the server");
+   let deadline = Instant::now() + Duration::from_secs(10);
+   while TcpStream::connect(("127.0.0.1", port)).is_err() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(20));
+   }
+   let let_in: Vec<&str> = ["app", "bob", "first", "postgres"]
+      .into_iter()
+      .filter(|name| connect_scram(port, name, "secret").is_ok())
+      .collect();
+   let _ = server.kill();
+   let _ = server.wait();
+   let _ = std::fs::remove_dir_all(&dir);
+   assert_eq!(let_in, ["app", "bob"]);
+}
+
+/// Setups that worked before any of these checks, through to the origin.
+#[test]
+fn a_role_named_like_a_scheme_and_a_database_starting_with_a_slash_log_in() {
+   for (url, user, password, database, opened) in [
+      (
+         "postgres:pa:ss@ADDR/shop",
+         "postgres",
+         "pa:ss",
+         "shop",
+         "shop",
+      ),
+      (
+         "postgresql:pa:ss@ADDR/shop",
+         "postgresql",
+         "pa:ss",
+         "shop",
+         "shop",
+      ),
+      ("jdbc:pa:ss@ADDR/shop", "jdbc", "pa:ss", "shop", "shop"),
+      // Asking for the database named like the user gets the URL's.
+      (
+         "postgres://alice:secret@ADDR//sales?sslmode=disable",
+         "alice",
+         "secret",
+         "alice",
+         "/sales",
+      ),
+      (
+         "alice:secret@ADDR//sales",
+         "alice",
+         "secret",
+         "alice",
+         "/sales",
+      ),
+   ] {
+      let (addr, stats) = FakePg::start_with_auth(Auth::Password(password));
+      let config = DbCacheConfig {
+         upstream_addr: Some(url.replace("ADDR", &addr)),
+         ..DbCacheConfig::default()
+      };
+      on_both_listeners(&config, |port| {
+         let params = [("user", user), ("database", database)];
+         let mut client = connect_startup(port, password, &params).expect(url);
+         let sql = "select id, username from users where id = 1";
+         assert_eq!(client.simple(sql).rows, expected_rows(), "{url}");
+         assert!(login_error(port, "mallory", password).contains("mallory"));
+      });
+      assert_eq!(*stats.databases.lock(), [opened, opened], "{url}");
+   }
+}
+
+#[test]
+fn a_role_name_postgres_would_cut_stops_the_proxy_from_starting() {
+   let kept = "r".repeat(63);
+   let cut = "r".repeat(64);
+   let listed = |name: &str| {
+      users_config(
+         "127.0.0.1:1",
+         "FYRODB_PROXY_USERS",
+         &format!("{name}:secret"),
+      )
+   };
+   let in_url = DbCacheConfig {
+      upstream_addr: Some(format!("postgres://{cut}:secret@127.0.0.1:1/test")),
+      ..DbCacheConfig::default()
+   };
+   for config in [listed(&cut), in_url] {
+      for error in start_errors(&config) {
+         let error = error.expect("started with a name PostgreSQL would cut");
+         assert!(error.contains("63 bytes"), "{error}");
+      }
+   }
+   assert_eq!(start_errors(&listed(&kept)), [None, None]);
+}
+
+#[test]
+fn an_empty_users_variable_lets_nobody_in() {
+   let (addr, stats) = FakePg::start();
+   for name in ["FYRODB_PROXY_USERS", "FYRODB_DB_AUTH_USERS"] {
+      for mode in [DbProxyMode::Dual, DbProxyMode::CacheOnly] {
+         let config = DbCacheConfig {
+            mode,
+            ..users_config(&addr, name, "")
+         };
+         on_both_listeners(&config, |port| {
+            assert_eq!(login_error(port, "postgres", "secret"), refusal("postgres"));
+         });
+      }
+   }
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+}
+
+/// The variables of a proxy in front of `addr`, with `vars` set.
+fn config_with(addr: &str, vars: &[(&str, &str)]) -> DbCacheConfig {
+   DbCacheConfig::from_lookup(|wanted| match wanted {
+      "FYRODB_PROXY_UPSTREAM_URL" => Some(format!("postgres://{addr}/test")),
+      wanted => vars
+         .iter()
+         .find(|(name, _)| *name == wanted)
+         .map(|(_, value)| value.to_string()),
+   })
+}
+
+#[test]
+fn a_variable_set_to_nothing_does_not_hand_over_to_its_legacy_name() {
+   let (addr, stats) = FakePg::start();
+   let config = config_with(
+      &addr,
+      &[
+         ("FYRODB_PROXY_USERS", ""),
+         ("FYRODB_DB_AUTH_USERS", "postgres:secret"),
+      ],
+   );
+   on_both_listeners(&config, |port| {
+      assert_eq!(login_error(port, "postgres", "secret"), refusal("postgres"));
+   });
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+
+   let file = std::env::temp_dir().join(format!("fyrodb-legacy-{}", std::process::id()));
+   std::fs::write(&file, "postgres:secret\n").unwrap();
+   let config = config_with(
+      &addr,
+      &[
+         ("FYRODB_PROXY_USERS_FILE", ""),
+         ("FYRODB_DB_AUTH_FILE", file.to_str().unwrap()),
+      ],
+   );
+   let errors = start_errors(&config);
+   std::fs::remove_file(&file).unwrap();
+   for error in errors {
+      let error = error.expect("started from the legacy file");
+      assert!(error.contains("set to nothing"), "{error}");
+   }
+
+   let config = config_with(
+      &addr,
+      &[("FYRODB_PROXY_TRUST_AUTH", ""), ("FYRODB_DB_TRUST", "true")],
+   );
+   assert!(!config.trust_auth, "the password check stays on");
+}
+
+#[test]
+fn a_nul_in_the_upstream_url_stops_the_proxy() {
+   for url in [
+      "postgres://alice:secret@db/tenant%00user%00postgres",
+      "postgres://alice%00x:secret@db/tenant",
+      "postgres://alice:se%00cret@db/tenant",
+   ] {
+      let config = DbCacheConfig {
+         upstream_addr: Some(url.to_string()),
+         ..DbCacheConfig::default()
+      };
+      for error in start_errors(&config) {
+         let error = error.expect("started with a NUL in a protocol string");
+         assert!(error.contains("%00"), "{error}");
+         assert!(!error.contains("secret"), "{error}");
+      }
+   }
+}
+
+/// A client's driver reads the SQLSTATE field, not the message.
+#[test]
+fn the_origins_sqlstate_reaches_a_client_the_proxy_authenticated() {
+   let addr = quoting_pg();
+   for database in ["shop", "sales@east"] {
+      let config = DbCacheConfig {
+         upstream_addr: Some(format!("postgres://app:hunt@{addr}/{database}")),
+         ..DbCacheConfig::default()
+      };
+      on_both_listeners(&config, |port| {
+         let params = [("user", "app"), ("database", "app")];
+         let Err(failure) = try_startup(port, "hunt", &params) else {
+            panic!("let in");
+         };
+         assert_eq!(failure.code, "3D000", "{}", failure.message);
+      });
+   }
+}
+
+#[test]
+fn a_user_listed_with_an_empty_password_cannot_prove_it() {
+   let (addr, stats) = FakePg::start();
+   let in_url = DbCacheConfig {
+      upstream_addr: Some(format!("postgres://alice:@{addr}/test")),
+      ..DbCacheConfig::default()
+   };
+   for config in [users_config(&addr, "FYRODB_PROXY_USERS", "alice:"), in_url] {
+      on_both_listeners(&config, |port| {
+         assert_eq!(login_error(port, "alice", ""), refusal("alice"));
+      });
+      assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+   }
+   // Trust auth asks for no password, so the listed name still gets through to
+   // PostgreSQL, which here refuses the empty one.
+   let trusting = DbCacheConfig {
+      trust_auth: true,
+      ..users_config(&addr, "FYRODB_PROXY_USERS", "alice:")
+   };
+   on_both_listeners(&trusting, |port| {
+      let error = login_error(port, "alice", "");
+      assert!(error.contains("upstream"), "{error}");
+   });
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_repeated_database_parameter_cannot_mix_up_pooled_sessions() {
+   let (addr, stats) = FakePg::start();
+   let config = DbCacheConfig {
+      upstream_addr: Some(format!("postgres://alice:secret@{addr}/tenant_a")),
+      ..DbCacheConfig::default()
+   };
+   on_each_listener(&config, |port, manager| {
+      let before = stats.connections.load(Ordering::SeqCst);
+      let params = [
+         ("user", "alice"),
+         ("database", "ignored"),
+         ("database", "alice"),
+      ];
+      let mut first = connect_startup(port, "secret", &params).expect("first login");
+      first.send(b'X', &[]);
+      drop(first);
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while manager.metrics().pool_idle.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+         thread::sleep(Duration::from_millis(10));
+      }
+      let params = [("user", "alice"), ("database", "tenant_a")];
+      let _second = connect_startup(port, "secret", &params).expect("pooled login");
+      assert_eq!(
+         stats.connections.load(Ordering::SeqCst),
+         before + 1,
+         "reused"
+      );
+   });
+   assert_eq!(*stats.databases.lock(), ["tenant_a", "tenant_a"]);
+}
+
+/// An origin that lets no session start: after the authentication exchange it
+/// sends a notice and an error, both quoting the database it was asked for.
+fn quoting_pg() -> String {
+   let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake pg");
+   let addr = listener.local_addr().unwrap().to_string();
+   thread::spawn(move || {
+      for stream in listener.incoming() {
+         let Ok(stream) = stream else { break };
+         thread::spawn(move || {
+            let mut out = stream.try_clone()?;
+            let mut reader = BufReader::new(stream);
+            let startup = loop {
+               let Some(payload) = read_initial(&mut reader) else {
+                  return Ok(());
+               };
+               if payload[..4] == SSL_REQUEST_CODE.to_be_bytes() {
+                  out.write_all(b"N")?;
+                  continue;
+               }
+               break payload;
+            };
+            let database = startup_database(&startup);
+            write_msg(&mut out, b'R', &0i32.to_be_bytes())?;
+            let notice = format!("SNOTICE\0C00000\0Mabout \"{database}\"\0\0");
+            write_msg(&mut out, b'N', notice.as_bytes())?;
+            let error = format!("SFATAL\0C3D000\0Mdatabase \"{database}\" does not exist\0\0");
+            write_msg(&mut out, b'E', error.as_bytes())?;
+            io::Result::Ok(())
+         });
+      }
+   });
+   addr
+}
+
+/// Everything the proxy sends a client it asks for no password of its own.
+fn relayed_refusal(port: u16) -> String {
+   let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect proxy");
+   stream
+      .set_read_timeout(Some(Duration::from_secs(5)))
+      .unwrap();
+   let mut payload = PROTOCOL_VERSION_3.to_be_bytes().to_vec();
+   payload.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+   stream
+      .write_all(&((payload.len() + 4) as i32).to_be_bytes())
+      .unwrap();
+   stream.write_all(&payload).unwrap();
+   let mut reply = Vec::new();
+   let _ = stream.read_to_end(&mut reply);
+   String::from_utf8_lossy(&reply).into_owned()
+}
+
+#[test]
+fn upstream_errors_cannot_quote_a_password_cut_into_the_database_name() {
+   let addr = quoting_pg();
+   let configured = |url: String| DbCacheConfig {
+      upstream_addr: Some(url),
+      ..DbCacheConfig::default()
+   };
+   // The password was meant to be `hunt@er2/secret`.
+   let held = format!("postgres://app:hunt@{addr}/secret@db.internal");
+   on_both_listeners(&configured(held.clone()), |port| {
+      let params = [("user", "app"), ("database", "app")];
+      let Err(error) = connect_startup(port, "hunt", &params) else {
+         panic!("let in");
+      };
+      assert!(error.contains("SQLSTATE 3D000"), "{error}");
+      assert!(!error.contains("secret"), "{error}");
+   });
+   // What the external write poller logs.
+   let startup = fyro_dbcache::protocol::encode_startup(&[
+      ("user".to_string(), "app".to_string()),
+      ("database".to_string(), "secret@db.internal".to_string()),
+   ]);
+   let Err(error) =
+      fyro_dbcache::UpstreamConnection::connect_authenticated(&held, &startup, "app", "hunt")
+   else {
+      panic!("let in");
+   };
+   assert!(error.to_string().contains("3D000"), "{error}");
+   assert!(!error.to_string().contains("secret"), "{error}");
+   // With no password held, PostgreSQL's reply is relayed to the client.
+   let relayed = configured(format!("postgres://postgres@{addr}/secret@db.internal"));
+   on_both_listeners(&relayed, |port| {
+      let reply = relayed_refusal(port);
+      assert!(reply.contains("3D000"), "{reply}");
+      assert!(!reply.contains("secret"), "{reply}");
+   });
+   // A URL that can only be read one way keeps PostgreSQL's own words, which
+   // writing an `@` as `%40` gets back.
+   for database in ["shop", "sales%40east"] {
+      let plain = configured(format!("postgres://{addr}/{database}"));
+      on_both_listeners(&plain, |port| {
+         let reply = relayed_refusal(port);
+         assert!(reply.contains("does not exist"), "{reply}");
+      });
+   }
+}
+
+/// The variables of a proxy in front of `addr`, with `name` set to `value`.
+fn users_config(addr: &str, name: &str, value: &str) -> DbCacheConfig {
+   DbCacheConfig::from_lookup(|wanted| match wanted {
+      "FYRODB_PROXY_UPSTREAM_URL" => Some(format!("postgres://{addr}/test")),
+      wanted => (wanted == name).then(|| value.to_string()),
+   })
+}
+
+#[test]
+fn a_users_list_naming_nobody_lets_nobody_in() {
+   let (addr, stats) = FakePg::start();
+   let dir = std::env::temp_dir().join(format!("fyrodb-users-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut configs = vec![users_config(&addr, "FYRODB_PROXY_USERS", "postgres")];
+   for (file, contents) in [
+      ("empty", ""),
+      ("comments", "# postgres:secret\n\n"),
+      ("no-colon", "postgres\n:secret\n"),
+   ] {
+      let path = dir.join(file);
+      std::fs::write(&path, contents).unwrap();
+      let path = path.to_str().unwrap();
+      configs.push(users_config(&addr, "FYRODB_PROXY_USERS_FILE", path));
+   }
+   for config in &configs {
+      for mode in [DbProxyMode::Dual, DbProxyMode::CacheOnly] {
+         let config = DbCacheConfig {
+            mode,
+            ..config.clone()
+         };
+         on_both_listeners(&config, |port| {
+            assert_eq!(login_error(port, "postgres", "secret"), refusal("postgres"));
+         });
+      }
+   }
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+   std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_users_file_that_cannot_be_read_stops_the_proxy_from_starting() {
+   for (path, why) in [("/no/such/file", "/no/such/file"), ("", "set to nothing")] {
+      let config = users_config("127.0.0.1:1", "FYRODB_PROXY_USERS_FILE", path);
+      for error in start_errors(&config) {
+         let error = error.expect("started without its users");
+         assert!(error.contains(why), "{error}");
+      }
+   }
+}
+
+#[test]
+fn a_url_user_is_taken_as_written() {
+   for (encoded, role) in [("%20postgres", " postgres"), ("postgres%09", "postgres\t")] {
+      let (addr, stats) = FakePg::start();
+      let url = format!("postgres://{encoded}:secret@{addr}/test");
+      let config = DbCacheConfig::from_lookup(|name| {
+         (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| url.clone())
+      });
+      on_both_listeners(&config, |port| {
+         let before = stats.connections.load(Ordering::SeqCst);
+         assert_eq!(login_error(port, "postgres", "secret"), refusal("postgres"));
+         assert_eq!(stats.connections.load(Ordering::SeqCst), before);
+         connect_scram(port, role, "secret").expect("the configured role");
+      });
+   }
+}
+
+#[test]
+fn replication_asked_for_by_a_later_parameter_is_refused() {
+   let (addr, stats) = FakePg::start();
+   let config = DbCacheConfig {
+      upstream_addr: Some(format!("postgres://alice:secret@{addr}/test")),
+      ..DbCacheConfig::default()
+   };
+   on_both_listeners(&config, |port| {
+      let error = login_error(
+         port,
+         "alice\0replication\0false\0replication\0database",
+         "secret",
+      );
+      assert!(error.contains("replication connections"), "{error}");
+   });
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+}
+
+/// The server binary with a proxy on `proxy_port` and no other `FYRODB_*`.
+fn server_command(dir: &std::path::Path, proxy_port: u16) -> std::process::Command {
+   let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fyro_db"));
+   for (name, _) in std::env::vars() {
+      if name.starts_with("FYRODB_") {
+         command.env_remove(name);
+      }
+   }
+   command
+      .env("FYRODB_BIND", "127.0.0.1")
+      .env("FYRODB_PORT", free_port().to_string())
+      .env("FYRODB_WORKERS", "1")
+      .env("FYRODB_RDB_PATH", dir.join("dump.rdb"))
+      .env("FYRODB_RDB_INTERVAL", "0")
+      .env("FYRODB_PROXY_BIND", "127.0.0.1")
+      .env("FYRODB_PROXY_PORT", proxy_port.to_string())
+      .env("FYRODB_PROXY_BUS", "off")
+      .current_dir(dir);
+   command
+}
+
+#[cfg(unix)]
+#[test]
+fn a_users_variable_that_is_not_utf8_still_counts() {
+   use std::os::unix::ffi::OsStrExt;
+   let (addr, stats) = FakePg::start();
+   let dir = std::env::temp_dir().join(format!("fyrodb-utf8-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let port = free_port();
+   let mut server = server_command(&dir, port)
+      .env(
+         "FYRODB_PROXY_UPSTREAM_URL",
+         format!("postgres://{addr}/test"),
+      )
+      .env("FYRODB_PROXY_USERS", std::ffi::OsStr::from_bytes(b"\xff"))
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .expect("start the server");
+   let deadline = Instant::now() + Duration::from_secs(10);
+   while TcpStream::connect(("127.0.0.1", port)).is_err() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(20));
+   }
+   let login = connect_scram(port, "postgres", "secret").map(|_| ());
+   let _ = server.kill();
+   let _ = server.wait();
+   let _ = std::fs::remove_dir_all(&dir);
+   assert_eq!(login, Err(refusal("postgres")));
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_server_does_not_log_the_upstream_password() {
+   for (url, said) in [
+      (
+         "postgres://app:hunter2@127.0.0.1:1/shop",
+         "proxy_url=postgres://app@",
+      ),
+      (
+         "app:hunter2://zq7@127.0.0.1:1/shop",
+         "failed to start dbcache proxy",
+      ),
+      (
+         "Postgres://app:hunter2@127.0.0.1:1/shop",
+         "failed to start dbcache proxy",
+      ),
+   ] {
+      let log = startup_log(url);
+      assert!(log.contains(said), "{url}: {log}");
+      for piece in ["hunter2", "zq7"] {
+         assert!(!log.contains(piece), "{url}: {log}");
+      }
+   }
+}
+
+/// What the server prints about its proxy as it starts with `url`.
+fn startup_log(url: &str) -> String {
+   let dir = std::env::temp_dir().join(format!("fyrodb-log-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = server_command(&dir, free_port())
+      .env("FYRODB_PROXY_UPSTREAM_URL", url)
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::piped())
+      .spawn()
+      .expect("start the server");
+
+   let (lines, printed) = std::sync::mpsc::channel();
+   let pipes: [Box<dyn Read + Send>; 2] = [
+      Box::new(server.stdout.take().unwrap()),
+      Box::new(server.stderr.take().unwrap()),
+   ];
+   for pipe in pipes {
+      let lines = lines.clone();
+      thread::spawn(move || {
+         for line in io::BufRead::lines(BufReader::new(pipe)) {
+            let Ok(line) = line else { break };
+            let _ = lines.send(line);
+         }
+      });
+   }
+   drop(lines);
+   let mut log = Vec::new();
+   // The line after `proxy_url`, or the failure to start, is the last one about
+   // the proxy.
+   while !log
+      .iter()
+      .any(|line: &String| line.contains("auth_users=") || line.contains("failed to start"))
+   {
+      let Ok(line) = printed.recv_timeout(Duration::from_secs(10)) else {
+         break;
+      };
+      log.push(line);
+   }
+   let _ = server.kill();
+   let _ = server.wait();
+   log.extend(printed.iter());
+   let _ = std::fs::remove_dir_all(&dir);
+
+   log.join("\n")
 }

@@ -126,6 +126,7 @@ pub fn start_proxy_listener(
    config: DbCacheConfig,
    cache_mgr: Arc<DbCacheManager>,
 ) -> io::Result<thread::JoinHandle<()>> {
+   config.check()?;
    let listener = TcpListener::bind(&config.listen_addr)?;
    let listen_addr = config.listen_addr.clone();
 
@@ -227,6 +228,8 @@ pub fn start_proxy_listener_mio(
    cache_mgr: Arc<DbCacheManager>,
 ) -> io::Result<Vec<thread::JoinHandle<()>>> {
    use socket2::{Domain, Protocol, Socket, Type};
+
+   config.check()?;
 
    let n_workers = if config.proxy_workers == 0 {
       std::thread::available_parallelism()

@@ -173,7 +173,7 @@ struct Poller {
 impl Poller {
    fn new(target: String, config: &DbCacheConfig) -> Self {
       let parsed = UpstreamTarget::parse(&target);
-      let user = parsed.user.unwrap_or_else(|| "postgres".to_string());
+      let user = parsed.role().unwrap_or("postgres").to_string();
       let password = parsed
          .password
          .or_else(|| config.auth_users.password(&user).map(str::to_string))
@@ -268,6 +268,14 @@ mod tests {
       poller.join().unwrap();
       assert!(started.elapsed() < Duration::from_secs(5));
       assert_eq!(Arc::strong_count(&mgr), 1);
+   }
+
+   #[test]
+   fn a_url_with_only_a_password_polls_as_postgres() {
+      let target = "postgres://:secret@db/mydb".to_string();
+      let poller = Poller::new(target, &DbCacheConfig::default());
+      assert_eq!(poller.user, "postgres");
+      assert_eq!(poller.password, "secret");
    }
 
    #[test]

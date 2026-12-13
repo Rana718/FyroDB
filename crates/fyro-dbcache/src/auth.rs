@@ -25,6 +25,25 @@ impl From<io::Error> for ClientAuthError {
    }
 }
 
+/// The exchange a user with a stored password would see, against one nobody
+/// knows, so that a refused name reads like a wrong password. A URL user without
+/// a password is authenticated by PostgreSQL, whose exchange may differ, and
+/// with trust auth a configured name gets in while others are refused.
+pub(crate) fn reject_client<R: Read, W: Write>(
+   reader: &mut FrameReader<R>,
+   writer: &mut W,
+) -> Result<(), ClientAuthError> {
+   authenticate_client(reader, writer, &random_b64(SCRAM_NONCE_LEN)?)
+}
+
+pub(crate) fn write_auth_failure<W: Write>(writer: &mut W, user: &str) -> io::Result<()> {
+   crate::protocol::write_fatal_response(
+      writer,
+      "28P01",
+      &format!("password authentication failed for user \"{user}\""),
+   )
+}
+
 // Authenticates frontend with SCRAM-SHA-256 using stored password.
 pub fn authenticate_client<R: Read, W: Write>(
    reader: &mut FrameReader<R>,

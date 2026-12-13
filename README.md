@@ -283,7 +283,7 @@ FYRODB_PROXY_PORT=6432 \
 psql postgres://user:pass@127.0.0.1:6432/mydb
 ```
 
-Clients log in with the user and password from the upstream URL. `FYRODB_PROXY_TRUST_AUTH=true` or `--db-trust` **disables that password check**; do not use it on a port others can reach.
+Clients log in with the user and password from the upstream URL; other names are refused unless listed in `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`. `FYRODB_PROXY_TRUST_AUTH=true` or `--db-trust` **disables that password check**; do not use it on a port others can reach.
 
 ---
 

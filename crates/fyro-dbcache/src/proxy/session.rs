@@ -274,16 +274,22 @@ impl Session {
                ref database,
                ref params,
             } => {
-               if let Some((_, value)) = params
-                  .iter()
-                  .find(|(key, _)| key.eq_ignore_ascii_case("replication"))
-                  && !matches!(value.as_str(), "false" | "0" | "off")
-               {
+               // PostgreSQL acts on the last `replication` it reads, so any
+               // one that asks for it refuses the connection.
+               if params.iter().any(|(key, value)| {
+                  key.eq_ignore_ascii_case("replication")
+                     && !matches!(value.as_str(), "false" | "0" | "off")
+               }) {
                   protocol::write_fatal_response(
                      &mut self.client,
                      "0A000",
                      "replication connections are not supported through the dbcache proxy",
                   )?;
+                  return Ok(false);
+               }
+
+               if !self.config.admits_user(user) {
+                  self.refuse_user(user)?;
                   return Ok(false);
                }
 
@@ -300,15 +306,12 @@ impl Session {
                         database.clone()
                      };
                      let startup_frame = if effective_db != *database {
+                        // PostgreSQL takes the last `database` it reads, so
+                        // every one the client sent goes: the pool is keyed on
+                        // the name put in here.
                         let mut updated = params.clone();
-                        if let Some(db_entry) = updated
-                           .iter_mut()
-                           .find(|(k, _)| k.eq_ignore_ascii_case("database"))
-                        {
-                           db_entry.1 = effective_db.clone();
-                        } else {
-                           updated.push(("database".to_string(), effective_db.clone()));
-                        }
+                        updated.retain(|(key, _)| key != "database");
+                        updated.push(("database".to_string(), effective_db.clone()));
                         protocol::encode_startup(&updated)
                      } else {
                         self.reader.last_frame().to_vec()
@@ -321,7 +324,17 @@ impl Session {
                         .auth_users
                         .password(user)
                         .map(str::to_string)
-                        .or_else(|| parsed_target.password.clone());
+                        .or_else(|| {
+                           let password = parsed_target.password.clone();
+                           password.filter(|_| parsed_target.role() == Some(user))
+                        });
+                     // PostgreSQL takes no empty password, so one in the list
+                     // (`alice:${UNSET}`) is nothing a client may prove. Trust
+                     // auth, which asks for none, still lets the name in.
+                     if password.as_deref() == Some("") && !self.config.trust_auth {
+                        self.refuse_user(user)?;
+                        return Ok(false);
+                     }
                      self.client_authenticated = password.is_some();
                      if self.config.trust_auth && self.client_authenticated {
                         self.client.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0])?;
@@ -334,11 +347,7 @@ impl Session {
                         ) {
                            Ok(()) => {}
                            Err(ClientAuthError::Rejected) => {
-                              protocol::write_fatal_response(
-                                 &mut self.client,
-                                 "28P01",
-                                 &format!("password authentication failed for user \"{user}\""),
-                              )?;
+                              auth::write_auth_failure(&mut self.client, user)?;
                               return Ok(false);
                            }
                            Err(ClientAuthError::Io(e)) => return Err(e),
@@ -376,7 +385,7 @@ impl Session {
                            Err(error) => {
                               protocol::write_fatal_response(
                                  &mut self.client,
-                                 "08006",
+                                 crate::upstream::failure_code(&error),
                                  &format!("could not authenticate to upstream database: {error}"),
                               )?;
                               return Ok(false);
@@ -433,6 +442,18 @@ impl Session {
             }
          }
       }
+   }
+
+   /// Answers a name that is not configured as a wrong password is answered,
+   /// without contacting the upstream.
+   fn refuse_user(&mut self, user: &str) -> io::Result<()> {
+      if self.upstream_target().is_some() && !self.config.trust_auth {
+         match auth::reject_client(&mut self.reader, &mut self.client) {
+            Ok(()) | Err(ClientAuthError::Rejected) => {}
+            Err(ClientAuthError::Io(e)) => return Err(e),
+         }
+      }
+      auth::write_auth_failure(&mut self.client, user)
    }
 
    fn handle_query(&mut self, sql: &str) -> io::Result<()> {

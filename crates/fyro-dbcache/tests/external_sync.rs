@@ -801,3 +801,303 @@ fn direct_postgres_writes_are_seen_through_the_proxy() {
    statistics_reset_is_seen(&url, &mut direct, &format!("{table}_equal"));
    direct.query(&format!("DROP TABLE {table}, {parent}, {other}"));
 }
+
+/// With the upstream URL's password, or with trust, a client must not be able to
+/// log in as a role the proxy was not given.
+#[test]
+fn postgres_roles_the_proxy_does_not_know_are_refused() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let target = UpstreamTarget::parse(&url);
+   let (user, password) = (target.user.unwrap(), target.password.unwrap());
+   let database = target.database.unwrap();
+   let other = format!("fyro_other_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP ROLE IF EXISTS {other}"));
+   // The same password stands in for `trust` in `pg_hba.conf`: PostgreSQL itself
+   // lets the proxy log in as this role.
+   direct.query(&format!(
+      "CREATE ROLE {other} LOGIN SUPERUSER PASSWORD '{password}'"
+   ));
+
+   for trust in ["false", "true"] {
+      let port = TcpListener::bind("127.0.0.1:0")
+         .unwrap()
+         .local_addr()
+         .unwrap()
+         .port();
+      let config = DbCacheConfig::from_lookup(|name| match name {
+         "FYRODB_PROXY_UPSTREAM_URL" => Some(url.clone()),
+         "FYRODB_PROXY_BIND" => Some("127.0.0.1".to_string()),
+         "FYRODB_PROXY_PORT" => Some(port.to_string()),
+         "FYRODB_PROXY_TRUST_AUTH" => Some(trust.to_string()),
+         "FYRODB_PROXY_SYNC_MS" => Some("0".to_string()),
+         "FYRODB_PROXY_BUS" => Some("off".to_string()),
+         _ => None,
+      });
+      let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+      start_proxy_listener(config, manager).unwrap();
+      let proxy =
+         format!("postgres://{user}:{password}@127.0.0.1:{port}/{database}?sslmode=disable");
+      let login = |params: &[(&str, &str)]| {
+         let mut startup: Vec<(String, String)> = params
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+         startup.push(("database".to_string(), database.clone()));
+         UpstreamConnection::connect_authenticated(
+            &proxy,
+            &encode_startup(&startup),
+            params[0].1,
+            &password,
+         )
+      };
+
+      for params in [
+         vec![("user", other.as_str())],
+         vec![("user", other.as_str()), ("User", user.as_str())],
+         vec![("user", "no_such_role")],
+      ] {
+         let Err(error) = login(&params) else {
+            panic!("trust={trust}: {params:?} was let in");
+         };
+         // The client wraps the server's message in its own words.
+         let refusal = format!(
+            "password authentication failed for user \"{}\"",
+            params[0].1
+         );
+         assert!(
+            error.to_string().ends_with(&refusal),
+            "trust={trust}: {error}"
+         );
+      }
+
+      let mut known = Client(login(&[("user", &user)]).unwrap());
+      assert_eq!(
+         known.query("SELECT current_user"),
+         std::slice::from_ref(&user)
+      );
+   }
+   direct.query(&format!("DROP ROLE {other}"));
+}
+
+/// PostgreSQL takes the last `database` it reads, and quotes in its errors a
+/// database name that does not exist.
+#[test]
+fn postgres_opens_the_database_the_pool_is_keyed_on() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let target = UpstreamTarget::parse(&url);
+   let addr = target.addr();
+   let (user, password) = (target.user.unwrap(), target.password.unwrap());
+   let database = target.database.unwrap();
+   // A name holding `@` and `:`, which libpq takes as it stands.
+   let tenant = format!("fyro_sales@east:{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP DATABASE IF EXISTS \"{tenant}\""));
+   direct.query(&format!("CREATE DATABASE \"{tenant}\""));
+
+   let proxy = |upstream_database: &str| {
+      let port = TcpListener::bind("127.0.0.1:0")
+         .unwrap()
+         .local_addr()
+         .unwrap()
+         .port();
+      let config = DbCacheConfig {
+         enabled: true,
+         upstream_addr: Some(format!(
+            "postgres://{user}:{password}@{addr}/{upstream_database}?sslmode=disable"
+         )),
+         listen_addr: format!("127.0.0.1:{port}"),
+         sync_interval_ms: 0,
+         bus_path: None,
+         ..DbCacheConfig::default()
+      };
+      let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+      start_proxy_listener(config, Arc::clone(&manager)).unwrap();
+      let url = format!("postgres://{user}:{password}@127.0.0.1:{port}/{database}?sslmode=disable");
+      (url, manager)
+   };
+   let login = |proxy: &str, databases: &[&str]| {
+      let mut params = vec![("user".to_string(), user.clone())];
+      params.extend(
+         databases
+            .iter()
+            .map(|database| ("database".to_string(), database.to_string())),
+      );
+      UpstreamConnection::connect_authenticated(proxy, &encode_startup(&params), &user, &password)
+   };
+   let session = |connection: UpstreamConnection| {
+      let mut client = Client(connection);
+      (
+         client.query("SELECT current_database()"),
+         client.query("SELECT pg_backend_pid()::text"),
+      )
+   };
+
+   let (shared, manager) = proxy(&tenant);
+   let (database_one, backend_one) = session(login(&shared, &["ignored", &user]).unwrap());
+   assert_eq!(database_one, std::slice::from_ref(&tenant));
+   wait_until("the check-in", || {
+      manager
+         .metrics()
+         .pool_idle
+         .load(std::sync::atomic::Ordering::Relaxed)
+         > 0
+   });
+   let (database_two, backend_two) = session(login(&shared, &[&tenant]).unwrap());
+   assert_eq!(database_two, std::slice::from_ref(&tenant));
+   assert_eq!(backend_one, backend_two, "the pooled session");
+
+   // A database name that is really the end of a password.
+   let (cut, _) = proxy("secret@db.internal");
+   let Err(error) = login(&cut, &[&user]) else {
+      panic!("let in");
+   };
+   let error = error.to_string();
+   assert!(error.contains("SQLSTATE 3D000"), "{error}");
+   assert!(!error.contains("secret"), "{error}");
+
+   // The proxy's pooled sessions would block a plain drop.
+   direct.query(&format!("DROP DATABASE \"{tenant}\" WITH (FORCE)"));
+}
+
+/// The ways of writing the upstream URL that must go on working.
+#[test]
+fn every_form_of_upstream_url_reaches_postgres() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let target = UpstreamTarget::parse(&url);
+   let port = target.port;
+   let addr = target.addr();
+   let (user, password) = (target.user.unwrap(), target.password.unwrap());
+   let database = target.database.unwrap();
+   let odd = format!("fyro_a@b:{}/c", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP DATABASE IF EXISTS \"{odd}\""));
+   direct.query(&format!("CREATE DATABASE \"{odd}\""));
+
+   for (upstream, expected) in [
+      (
+         format!("postgres://{user}:{password}@{addr}/{odd}?sslmode=disable"),
+         &odd,
+      ),
+      (format!("postgresql://{user}:{password}@{addr}/{odd}"), &odd),
+      (format!("{user}:{password}@{addr}/{odd}"), &odd),
+      (
+         format!("postgres://{user}:{password}@[::ffff:127.0.0.1]:{port}/{odd}"),
+         &odd,
+      ),
+      // With no user or password, an `@` has to say `%40`.
+      (
+         format!("postgres://{addr}/{}", odd.replace('@', "%40")),
+         &odd,
+      ),
+      (format!("{addr}/{}", odd.replace('@', "%40")), &odd),
+      (addr.clone(), &user),
+      (
+         format!("postgres://{user}:{password}@[127.0.0.1]:{port}/{odd}"),
+         &odd,
+      ),
+   ] {
+      let listen = TcpListener::bind("127.0.0.1:0")
+         .unwrap()
+         .local_addr()
+         .unwrap()
+         .port();
+      let config = DbCacheConfig {
+         enabled: true,
+         upstream_addr: Some(upstream.clone()),
+         listen_addr: format!("127.0.0.1:{listen}"),
+         sync_interval_ms: 0,
+         bus_path: None,
+         ..DbCacheConfig::default()
+      };
+      let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+      start_proxy_listener(config, manager).unwrap_or_else(|error| panic!("{upstream}: {error}"));
+      let proxy =
+         format!("postgres://{user}:{password}@127.0.0.1:{listen}/{database}?sslmode=disable");
+      // Asking for the database named like the user gets the URL's, if it has one.
+      let startup = encode_startup(&[
+         ("user".to_string(), user.clone()),
+         ("database".to_string(), user.clone()),
+      ]);
+      let connection =
+         UpstreamConnection::connect_authenticated(&proxy, &startup, &user, &password)
+            .unwrap_or_else(|error| panic!("{upstream}: {error}"));
+      assert_eq!(
+         Client(connection).query("SELECT current_database()"),
+         std::slice::from_ref(expected),
+         "{upstream}"
+      );
+   }
+   direct.query(&format!("DROP DATABASE \"{odd}\" WITH (FORCE)"));
+}
+
+/// A role named like a URL scheme, with a `:` in its password, and a database
+/// whose name starts with `/`, on both listeners.
+#[test]
+fn a_scheme_named_role_and_a_slash_database_reach_postgres() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let addr = UpstreamTarget::parse(&url).addr();
+   let database = format!("/fyro_sales_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   // Only a role this test made is dropped.
+   if !direct
+      .query("SELECT rolname FROM pg_roles WHERE rolname = 'jdbc'")
+      .is_empty()
+   {
+      eprintln!("skipped: this server already has a role named jdbc");
+      return;
+   }
+   direct.query("CREATE ROLE jdbc LOGIN PASSWORD 'pa:ss'");
+   direct.query(&format!("CREATE DATABASE \"{database}\" OWNER jdbc"));
+
+   for upstream in [
+      format!("jdbc:pa:ss@{addr}/{database}"),
+      format!("postgres://jdbc:pa:ss@{addr}/{database}?sslmode=disable"),
+   ] {
+      for mio in [false, true] {
+         let listen = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+         let config = DbCacheConfig {
+            enabled: true,
+            upstream_addr: Some(upstream.clone()),
+            listen_addr: format!("127.0.0.1:{listen}"),
+            sync_interval_ms: 0,
+            bus_path: None,
+            proxy_workers: 1,
+            ..DbCacheConfig::default()
+         };
+         let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+         if mio {
+            fyro_dbcache::start_proxy_listener_mio(config, manager).expect(&upstream);
+         } else {
+            start_proxy_listener(config, manager).expect(&upstream);
+         }
+         let proxy = format!("postgres://127.0.0.1:{listen}/jdbc?sslmode=disable");
+         let startup = encode_startup(&[
+            ("user".to_string(), "jdbc".to_string()),
+            ("database".to_string(), "jdbc".to_string()),
+         ]);
+         let connection =
+            UpstreamConnection::connect_authenticated(&proxy, &startup, "jdbc", "pa:ss")
+               .unwrap_or_else(|error| panic!("{upstream} mio={mio}: {error}"));
+         assert_eq!(
+            Client(connection).query("SELECT current_database() || ' ' || current_user"),
+            [format!("{database} jdbc")],
+            "{upstream} mio={mio}"
+         );
+      }
+   }
+   direct.query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"));
+   direct.query("DROP ROLE jdbc");
+}

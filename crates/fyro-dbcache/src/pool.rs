@@ -18,11 +18,9 @@ impl PoolKey {
       let mut joined = String::new();
       for (key, value) in params {
          // application_name is re-applied per checkout, so it never splits
-         // otherwise-identical sessions across pool slots.
-         if key.eq_ignore_ascii_case("user")
-            || key.eq_ignore_ascii_case("database")
-            || key.eq_ignore_ascii_case("application_name")
-         {
+         // otherwise-identical sessions across pool slots. PostgreSQL reads
+         // `user` and `database` exactly, and any other spelling as a setting.
+         if key == "user" || key == "database" || key.eq_ignore_ascii_case("application_name") {
             continue;
          }
          joined.push_str(key);
@@ -39,18 +37,17 @@ impl PoolKey {
 }
 
 pub fn application_name(params: &[(String, String)]) -> Option<&str> {
+   // The last one wins, as PostgreSQL applies settings in order.
    params
       .iter()
-      .find(|(key, _)| key.eq_ignore_ascii_case("application_name"))
+      .rfind(|(key, _)| key.eq_ignore_ascii_case("application_name"))
       .map(|(_, value)| value.as_str())
 }
 
 // Validates that session parameters can be restored before pooling.
 pub fn startup_allows_pooling(params: &[(String, String)]) -> bool {
    params.iter().all(|(key, _)| {
-      key.eq_ignore_ascii_case("user")
-         || key.eq_ignore_ascii_case("database")
-         || key.eq_ignore_ascii_case("application_name")
+      key == "user" || key == "database" || key.eq_ignore_ascii_case("application_name")
    })
 }
 
@@ -206,6 +203,20 @@ mod tests {
          ("user", "u"),
          ("client_encoding", "LATIN1")
       ])));
+   }
+
+   #[test]
+   fn startup_parameters_are_read_as_postgres_reads_them() {
+      let twice = startup(&[("application_name", "one"), ("Application_Name", "two")]);
+      assert_eq!(application_name(&twice), Some("two"));
+      // `Database` is no parameter to PostgreSQL, so it must not share a session
+      // that was opened without it.
+      let spelled = startup(&[("user", "u"), ("Database", "d")]);
+      assert!(!startup_allows_pooling(&spelled));
+      assert_ne!(
+         PoolKey::from_startup(&spelled, "u", "d"),
+         PoolKey::from_startup(&startup(&[("user", "u")]), "u", "d")
+      );
    }
 
    #[test]

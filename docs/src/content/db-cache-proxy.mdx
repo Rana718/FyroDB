@@ -33,11 +33,46 @@ psql postgres://appuser:secret@localhost:5433/mydb
 
 ## Authentication
 
-When the upstream URL carries a user and password, the proxy asks every client for that password (SCRAM-SHA-256), so your application keeps the same credentials. Add more users with `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`; each one must exist in PostgreSQL with the same password.
+When the upstream URL carries a user and password, the proxy asks clients logging in as that user for that password (SCRAM-SHA-256), so your application keeps the same credentials.
 
-> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**. Anyone who can reach the proxy port can then run queries with the upstream credentials. The proxy listens on `0.0.0.0` by default, so leave this unset unless nothing untrusted can reach the port.
+### Which users may connect
 
-In `cache-only` mode, or with no upstream URL, there is no password to check against and the proxy accepts every client. Do not expose that port to untrusted networks.
+Only users the proxy was given may connect. They are:
+
+- the user in the upstream URL (`postgres` if the URL has a password but no user). `--db-upstream` replaces the URL from the environment, and its user with it; a password for the same name in the users variables wins over the URL's,
+- every `user:password` in `FYRODB_PROXY_USERS` (comma or semicolon separated),
+- every `user:password` line in the file named by `FYRODB_PROXY_USERS_FILE`.
+
+Any other name is refused with `password authentication failed`, before the proxy contacts PostgreSQL. This holds with `FYRODB_PROXY_TRUST_AUTH` on and in `cache-only` mode too. Names are case sensitive.
+
+If your applications log in with more than one PostgreSQL role, list each of them with its password:
+
+```bash
+FYRODB_PROXY_UPSTREAM_URL=postgres://appuser:secret@your-db:5432/mydb
+FYRODB_PROXY_USERS=reporting:their-password,worker:another-password
+```
+
+Each one must exist in PostgreSQL with the same password. A password here cannot contain `,` or `;` (put such a user in the users file instead). Earlier versions let any role through that PostgreSQL accepted with the upstream URL's password, so an application that connects as a role missing from this list stops working until you add it.
+
+With no user anywhere (a URL such as `postgres://db:5432/mydb` and neither variable set), the proxy passes each client's login to PostgreSQL, which decides.
+
+Once either variable is set, even to nothing, the list counts: one that names nobody lets in only the URL's user. For these two, and for `FYRODB_PROXY_TRUST_AUTH`, a `FYRODB_PROXY_*` variable set to nothing still takes the place of its legacy `FYRODB_DB_*` one. Spaces around names and passwords are trimmed in both variables' lists, but not in the URL, where they are part of the value. A name listed with an empty password (`alice:`) cannot log in unless `FYRODB_PROXY_TRUST_AUTH` is on.
+
+The proxy does not start, and the server logs why and runs without it, when the users file cannot be read (a variable set to nothing counts), when a user name is longer than the 63 bytes PostgreSQL keeps, or when the upstream URL cannot be read for certain (below).
+
+### The upstream URL
+
+Write it as `postgres://user:password@host:port/database`; every part but the host may be left out, `postgresql://` works too, and so does no scheme at all. An IPv6 address goes in brackets. The database name may hold `:` and `/` as they are, and `@` too when the URL has a user or a password.
+
+**A URL with no user or password must write every `@` after the host as `%40`**, in the database (`postgres://db/sales%40east`) and in the query (`?application_name=me%40host`), or the proxy does not start. A `/` or `?` in a password that was not percent-encoded cuts the URL short, and that `@` is then all that shows there was a password; served as written, such a URL would let every name in.
+
+A URL the proxy would have to guess at stops it from starting, because a misread URL can look like one that names no user, which lets every name in. That covers another or misspelt scheme (`Postgres://`, `postgres:/`, `jdbc:postgresql://`, `postgresql+psycopg2://`), quotes left around the value, `key=value` settings, an empty or non-numeric port, characters no host name has, an `@` with no user before it, a `%` in the user, password or database that is not followed by two hex digits (one at the very end is kept as it is), a `%00`, and, of several hosts, a first one not written `host:5432` (only that one is used). A URL with no user or password is also refused when its query holds `user`, `password`, `host` or something that is neither a name nor `name=value`.
+
+Percent-encode `%`, `/`, `?`, `@` and `:` in the URL's password (`%2F`, `%3F`, `%40`). The `proxy_url` line printed at startup leaves the password out. In a URL with a user or password, an `@` after a `/` or `?` could still be the end of a password that was not encoded, so for such a URL the proxy keeps the user it read, leaves the database out of `proxy_url`, and replaces PostgreSQL's and the network's text in connection errors with the error code. The error code stays PostgreSQL's own. If the `@` belongs to a database name or a query value, write it as `%40` to get the full errors back.
+
+> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**. Anyone who can reach the proxy port and name a configured user can then run queries as that user. The proxy listens on `0.0.0.0` by default, so leave this unset unless nothing untrusted can reach the port.
+
+In `cache-only` mode, or with no upstream URL, no password is checked. The proxy accepts every client, or, once a user or either users variable is configured, only a client that names a configured user. Do not expose that port to untrusted networks.
 
 ## How it works
 

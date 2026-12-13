@@ -1145,6 +1145,16 @@ fn handle_startup_event(conn: &mut ProxyConn, shared: &WorkerShared) -> Next {
          return Next::Offload(frame);
       }
 
+      let user = match protocol::FrameReader::new(&frame[..]).read_frontend(true) {
+         Ok(protocol::FrontendMessage::Startup { user, .. }) => user,
+         _ => String::new(),
+      };
+      if !shared.config.admits_user(&user) {
+         let _ = crate::auth::write_auth_failure(&mut conn.wbuf.buf, &user);
+         let _ = conn.wbuf.flush_to(&mut conn.stream);
+         return Next::Close;
+      }
+
       // No upstream: send AuthOk + params + ReadyForQuery inline.
       if protocol::write_startup_ok(&mut conn.wbuf.buf).is_err() {
          return Next::Close;

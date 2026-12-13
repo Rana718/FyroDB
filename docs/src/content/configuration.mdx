@@ -87,7 +87,9 @@ Supported command-line flags are:
 
 The proxy engine speaks the full PostgreSQL wire protocol and caches SELECT results in memory. It runs alongside the KV engine and is **off by default**: set `FYRODB_PROXY_UPSTREAM_URL`, pass `--db-upstream`, or set `FYRODB_PROXY_ENABLED=true` to turn it on.
 
-> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**: anyone who can reach the proxy port can query the database with the upstream credentials.
+> **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` (or `--db-trust`) **disables the password check**: anyone who can reach the proxy port and name a configured user can query the database as that user.
+
+Clients may only log in as the upstream URL's user or a user from `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`; see [which users may connect](/docs/db-cache-proxy).
 
 | Variable                       | Default        | Description                                                                          |
 | ------------------------------ | -------------- | ------------------------------------------------------------------------------------ |

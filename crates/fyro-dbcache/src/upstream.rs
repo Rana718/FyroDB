@@ -1,4 +1,4 @@
-use crate::config::{SslMode, UpstreamTarget};
+use crate::config::{SslMode, UpstreamTarget, may_hold_password_pieces};
 use crate::protocol::{self, FrameReader};
 use crate::row::{ColumnInfo, DbResultSet, DbRow, DbValue};
 use parking_lot::Mutex;
@@ -10,6 +10,36 @@ use std::time::Duration;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CAPTURE_BYTES: usize = 4 << 20;
+
+// Said in place of an error that could quote pieces of the upstream password.
+const WITHHELD: &str = "details withheld: the upstream URL has an '@' after a '/' or '?', so they \
+   could quote its password (write a wanted '@' as %40)";
+
+/// The origin turned the proxy's own login down.
+#[derive(Debug)]
+struct Refusal {
+   /// The origin's SQLSTATE.
+   code: String,
+   message: String,
+}
+
+impl std::fmt::Display for Refusal {
+   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.message)
+   }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The SQLSTATE to pass on for a session that could not be opened: the origin's
+/// own if it answered, so a client can tell a missing database from a network
+/// failure.
+pub(crate) fn failure_code(error: &io::Error) -> &str {
+   error
+      .get_ref()
+      .and_then(|inner| inner.downcast_ref::<Refusal>())
+      .map_or("08006", |refusal| &refusal.code)
+}
 
 #[derive(Debug)]
 pub enum HandshakeError {
@@ -121,6 +151,9 @@ pub struct UpstreamConnection {
    auth_ok: Vec<u8>,
    post_auth: Vec<u8>,
    required_password: bool,
+   /// The URL's host or database may be pieces of the password, so no failure
+   /// to open the session quotes them.
+   withhold: bool,
    /// A `DISCARD ALL` was sent at check-in and its reply not yet read.
    reset_pending: bool,
    /// Startup session-context hash; `DISCARD ALL` restores it, letting pooled
@@ -137,7 +170,29 @@ impl UpstreamConnection {
    }
 
    fn open(target: &str) -> io::Result<Self> {
-      let parsed = UpstreamTarget::parse(target);
+      let withhold = may_hold_password_pieces(target);
+      let transport = Self::dial(&UpstreamTarget::parse(target)).map_err(|error| {
+         if !withhold {
+            return error;
+         }
+         let kind = error.kind();
+         io::Error::new(kind, format!("{kind}, {WITHHELD}"))
+      })?;
+      let shared = SharedTransport(Arc::new(Mutex::new(transport)));
+      let reader = FrameReader::new(BufReader::with_capacity(32 * 1024, shared.clone()));
+      Ok(Self {
+         writer: shared,
+         reader,
+         auth_ok: Vec::new(),
+         post_auth: Vec::new(),
+         required_password: false,
+         withhold,
+         reset_pending: false,
+         baseline_context: None,
+      })
+   }
+
+   fn dial(parsed: &UpstreamTarget) -> io::Result<TransportStream> {
       let socket_addr = parsed
          .addr()
          .to_socket_addrs()?
@@ -185,18 +240,7 @@ impl UpstreamConnection {
       } else {
          TransportStream::Plain(tcp)
       };
-
-      let shared = SharedTransport(Arc::new(Mutex::new(transport)));
-      let reader = FrameReader::new(BufReader::with_capacity(32 * 1024, shared.clone()));
-      Ok(Self {
-         writer: shared,
-         reader,
-         auth_ok: Vec::new(),
-         post_auth: Vec::new(),
-         required_password: false,
-         reset_pending: false,
-         baseline_context: None,
-      })
+      Ok(transport)
    }
 
    // Opens a session with the proxy's own credentials instead of relaying a
@@ -296,10 +340,18 @@ impl UpstreamConnection {
                }
             }
             b'E' => {
-               let message = error_message(self.reader.last_body());
+               let body = self.reader.last_body();
+               let message = if self.withhold {
+                  format!("SQLSTATE {}, {WITHHELD}", sqlstate(body))
+               } else {
+                  error_message(body)
+               };
                return Err(io::Error::new(
                   io::ErrorKind::PermissionDenied,
-                  format!("upstream rejected the proxy credentials: {message}"),
+                  Refusal {
+                     code: sqlstate(body).to_string(),
+                     message: format!("upstream rejected the proxy credentials: {message}"),
+                  },
                ));
             }
             b'S' | b'K' => self.post_auth.extend_from_slice(self.reader.last_frame()),
@@ -445,8 +497,16 @@ impl UpstreamConnection {
                }
             }
             b'E' => {
-               client.write_all(connection.reader.last_frame())?;
-               client.flush()?;
+               if connection.withhold {
+                  protocol::write_fatal_response(
+                     client,
+                     sqlstate(connection.reader.last_body()),
+                     &format!("upstream database refused the connection, {WITHHELD}"),
+                  )?;
+               } else {
+                  client.write_all(connection.reader.last_frame())?;
+                  client.flush()?;
+               }
                return Err(HandshakeError::Rejected);
             }
             b'Z' => {
@@ -463,6 +523,8 @@ impl UpstreamConnection {
                post_auth.extend_from_slice(connection.reader.last_frame());
                client.write_all(connection.reader.last_frame())?;
             }
+            // A notice is server text too.
+            b'N' if connection.withhold => {}
             _ => {
                client.write_all(connection.reader.last_frame())?;
             }
@@ -671,6 +733,17 @@ fn put_frontend<W: Write>(writer: &mut W, tag: u8, body: &[u8]) -> io::Result<()
 }
 
 fn error_message(body: &[u8]) -> String {
+   error_field(body, b'M').unwrap_or("").to_string()
+}
+
+/// The error's code, the one part of it that cannot quote what was sent.
+fn sqlstate(body: &[u8]) -> &str {
+   error_field(body, b'C')
+      .filter(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+      .unwrap_or("08006")
+}
+
+fn error_field(body: &[u8], wanted: u8) -> Option<&str> {
    let mut pos = 0;
    while pos < body.len() {
       let field = body[pos];
@@ -678,17 +751,13 @@ fn error_message(body: &[u8]) -> String {
       if field == 0 {
          break;
       }
-      let Some(end) = body[pos..].iter().position(|byte| *byte == 0) else {
-         break;
-      };
-      if field == b'M' {
-         return std::str::from_utf8(&body[pos..pos + end])
-            .unwrap_or("")
-            .to_string();
+      let end = body[pos..].iter().position(|byte| *byte == 0)?;
+      if field == wanted {
+         return std::str::from_utf8(&body[pos..pos + end]).ok();
       }
       pos += end + 1;
    }
-   String::new()
+   None
 }
 
 pub fn parse_row_description(data: &[u8]) -> io::Result<Vec<ColumnInfo>> {

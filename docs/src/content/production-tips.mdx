@@ -170,7 +170,7 @@ FYRODB_PROXY_CACHE_TTL_JITTER=10    # 10% jitter to spread expiry
 
 ### Client authentication
 
-Keep the password check on. With a user and password in `FYRODB_PROXY_UPSTREAM_URL`, clients log in with those same credentials.
+Keep the password check on. With a user and password in `FYRODB_PROXY_UPSTREAM_URL`, clients log in with those same credentials. Other roles must be listed in `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`; names not configured are refused.
 
 > **Warning:** `FYRODB_PROXY_TRUST_AUTH=true` **disables the password check**. Anyone who can reach the proxy port can then query the database with the upstream credentials. A container network is not enough on its own if the port is also published on the host.
 
