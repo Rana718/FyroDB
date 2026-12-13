@@ -1093,41 +1093,6 @@ mod tests {
    use super::*;
 
    #[test]
-   fn nodes_conf_round_trip() {
-      let topology = Topology::new(
-         3,
-         vec![
-            NodeInfo {
-               id: "node-a".into(),
-               address: "10.0.0.1:8000".into(),
-               cluster_address: "10.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 3,
-               slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-            },
-            NodeInfo {
-               id: "node-b".into(),
-               address: "10.0.0.2:8000".into(),
-               cluster_address: "10.0.0.2:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 3,
-               slots: vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
-            },
-         ],
-      );
-      let path =
-         std::env::temp_dir().join(format!("fyrodb-test-nodes-{}.conf", std::process::id()));
-      let path = path.to_str().unwrap();
-      save_nodes_conf(path, &topology, "node-a").unwrap();
-      let loaded = load_nodes_conf(path, "node-a").unwrap();
-      assert_eq!(loaded.nodes.len(), 2);
-      assert!(loaded.is_complete());
-      let _ = std::fs::remove_file(path);
-   }
-
-   #[test]
    fn nodes_conf_round_trips_pending_handshake_flag() {
       let topology = Topology::new(
          2,

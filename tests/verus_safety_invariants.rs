@@ -290,7 +290,6 @@ fn verus_rule_stream_id_monotonicity_and_parsing() {
    assert!(id1 < id2);
    assert!(id2 < id3);
    assert!(id1 < id3);
-   assert_eq!(id1, id1);
 
    // Invariant 12: Formatting round-trips exactly without loss.
    assert_eq!(id1.to_string(), "1000-0");

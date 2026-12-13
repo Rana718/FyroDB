@@ -340,9 +340,28 @@ fn cmp_covers_all_operators() {
       (Cmp::Le, "<="),
       (Cmp::Ge, ">="),
    ];
-   for _ in ops {
-      // The enum exists to support `@field:[< 5]` style bounds; presence of
-      // all four variants is asserted here so a dropped variant surfaces.
+   for (cmp, expected) in ops {
+      let mapped = match cmp {
+         Cmp::Lt => "<",
+         Cmp::Gt => ">",
+         Cmp::Le => "<=",
+         Cmp::Ge => ">=",
+      };
+      assert_eq!(mapped, expected);
+      let roundtrip = match mapped {
+         "<" => Cmp::Lt,
+         ">" => Cmp::Gt,
+         "<=" => Cmp::Le,
+         ">=" => Cmp::Ge,
+         other => panic!("unexpected operator: {other}"),
+      };
+      assert_eq!(roundtrip, cmp);
+   }
+   for i in 0..ops.len() {
+      for j in (i + 1)..ops.len() {
+         assert_ne!(ops[i].0, ops[j].0);
+         assert_ne!(ops[i].1, ops[j].1);
+      }
    }
 }
 

@@ -629,33 +629,6 @@ fn quantized_graph_accepts_incremental_inserts() {
 }
 
 #[test]
-#[ignore = "perf probe: cargo test --release -- --ignored --nocapture probe_quant_speed"]
-fn probe_quant_speed() {
-   for dims in [128usize, 768] {
-      let n = if dims == 128 { 50_000 } else { 20_000 };
-      let mut data = clustered(n + 200, dims, 64, 3);
-      let queries = data.split_off(n);
-      for quant in [Quant::None, Quant::Int8] {
-         let g = HnswGraph::with_quant(DistanceMetric::L2, dims, 16, 200, quant);
-         for (i, x) in data.iter().enumerate() {
-            g.prepare(i, x);
-         }
-         let ids: Vec<usize> = (0..n).collect();
-         g.build_links(&ids, 12, &mut |_| {});
-         for ef in [40usize, 160] {
-            let t = std::time::Instant::now();
-            let mut visited = 0usize;
-            for q in &queries {
-               visited += g.search(q, 10, ef).len();
-            }
-            let us = t.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
-            eprintln!("dims={dims} {quant:?} ef={ef}: {us:.1} µs/q ({visited})");
-         }
-      }
-   }
-}
-
-#[test]
 fn acorn_and_traverse_filters_return_only_members_with_high_recall() {
    let mut data = clustered(20_100, 32, 32, 41);
    let queries = data.split_off(20_000);
@@ -752,35 +725,6 @@ fn reordered_graph_preserves_vectors_links_and_exact_results_through_the_id_map(
          })
          .collect();
       assert_eq!(a, b);
-   }
-}
-
-#[test]
-#[ignore = "perf probe: cargo test --release -- --ignored --nocapture probe_reorder_speed"]
-fn probe_reorder_speed() {
-   let n = 200_000;
-   let dims = 128;
-   let mut data: Vec<Vec<f32>> = clustered(n + 500, dims, 256, 3);
-   // Shuffle so storage order carries no locality of its own.
-   let mut s = 7u64;
-   for i in (1..data.len()).rev() {
-      s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-      data.swap(i, (s >> 33) as usize % (i + 1));
-   }
-   let queries = data.split_off(n);
-   let g = build(DistanceMetric::L2, &data, 16, 100);
-   let (r, _) = g.reordered();
-   for (name, graph) in [("original", &g), ("reordered", &r)] {
-      let t = std::time::Instant::now();
-      for _ in 0..3 {
-         for q in &queries {
-            std::hint::black_box(graph.search(q, 10, 64));
-         }
-      }
-      eprintln!(
-         "{name}: {:.1} µs/q",
-         t.elapsed().as_secs_f64() * 1e6 / (3 * queries.len()) as f64
-      );
    }
 }
 

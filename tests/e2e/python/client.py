@@ -1,7 +1,56 @@
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import socket
+import subprocess
+import time
 
 PORT = int(os.environ.get("FYRODB_PORT", "8000"))
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@contextmanager
+def start_server(binary, work_dir, *, port=None, extra_env=None, cwd=None, kill_on_exit=False):
+    port = free_port() if port is None else port
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FYRODB_")}
+    env.update(
+        FYRODB_BIND="127.0.0.1",
+        FYRODB_PORT=str(port),
+        FYRODB_WORKERS="2",
+        FYRODB_RDB_INTERVAL="0",
+        FYRODB_RDB_PATH=str(work / "dump.rdb"),
+    )
+    if extra_env:
+        env.update(extra_env)
+    with (work / "server.log").open("ab") as log:
+        proc = subprocess.Popen([binary], cwd=cwd, env=env, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    with Client(port=port, timeout=1) as c:
+                        if c.call("PING") == "PONG":
+                            break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError(f"server failed to start on port {port}")
+            yield proc, port
+        finally:
+            if proc.poll() is None:
+                proc.kill() if kill_on_exit else proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
 class Client:
     def __init__(self, *, port=None, timeout=None, binary=False):
