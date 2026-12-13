@@ -596,6 +596,17 @@ impl DbCacheConfig {
       }
    }
 
+   /// The password held for `user`: the users list's, or the URL's if `user` is
+   /// the URL's. Client logins and the poller both ask here, so they agree.
+   pub(crate) fn password_for(&self, user: &str, target: &UpstreamTarget) -> Option<String> {
+      let listed = self.auth_users.password(user);
+      let in_url = target
+         .password
+         .as_deref()
+         .filter(|_| target.role() == Some(user));
+      listed.or(in_url).map(str::to_string)
+   }
+
    /// Refuses what no listener may serve.
    pub(crate) fn check(&self) -> io::Result<()> {
       let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why));

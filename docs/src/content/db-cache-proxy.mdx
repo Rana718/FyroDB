@@ -61,7 +61,7 @@ Each one must exist in PostgreSQL with the same password. A password here cannot
 
 With no user anywhere (a URL such as `postgres://db:5432/mydb` and neither variable set), the proxy passes each client's login to PostgreSQL, which decides.
 
-Once either variable is set, even to nothing, the list counts: one that names nobody lets in only the URL's user. For these two, and for `FYRODB_PROXY_TRUST_AUTH`, a `FYRODB_PROXY_*` variable set to nothing still takes the place of its legacy `FYRODB_DB_*` one. Spaces around names and passwords are trimmed in both variables' lists, but not in the URL, where they are part of the value. A name listed with an empty password (`alice:`) cannot log in unless `FYRODB_PROXY_TRUST_AUTH` is on.
+Once either variable is set, even to nothing, the list counts: one that names nobody lets in only the URL's user. For these two, and for `FYRODB_PROXY_TRUST_AUTH`, a `FYRODB_PROXY_*` variable set to nothing still takes the place of its legacy `FYRODB_DB_*` one. Spaces around names and passwords are trimmed in both variables' lists, but not in the URL, where they are part of the value. With an upstream, a name listed with an empty password (`alice:`) cannot log in unless `FYRODB_PROXY_TRUST_AUTH` is on; `cache-only` mode checks no password, so the name is let in there.
 
 The proxy does not start, and the server logs why and runs without it, when the users file cannot be read (a variable set to nothing counts), when a user name is longer than the 63 bytes PostgreSQL keeps, or when the upstream URL cannot be read for certain (below).
 
@@ -225,6 +225,8 @@ GROUP BY u.name;
 Migrations, cron jobs, `psql` sessions and other services may write to PostgreSQL directly. The proxy finds those writes by polling PostgreSQL's per-table counters every `FYRODB_PROXY_SYNC_MS` milliseconds (default `5000`, `0` turns it off) while it has cached results. Only the tables whose counters moved are invalidated. `TRUNCATE`, table and column changes, dropped tables, redefined views, grants, row-level security being switched on or off, and partitions attached or detached are detected the same way. `ANALYZE` and `VACUUM` are ignored, except `VACUUM FULL` and `CLUSTER`, which rewrite the table and count as `TRUNCATE` does.
 
 The polling uses one extra upstream connection (`application_name` `fyrodb-sync`). While results are cached it also keeps a database that suspends when idle, such as a serverless one, awake.
+
+It logs in as the upstream URL's user (`postgres` if the URL names none), with the password client logins use: a `FYRODB_PROXY_USERS` or users-file entry for that name wins over the URL's. **Make the two agree before upgrading.** An entry whose password PostgreSQL does not take stops external-write detection, and so does an empty one (`alice:`) added to refuse that user's frontend logins, wherever PostgreSQL asks for a password; the log then says `external write polling failed`. Removing such an entry lets the URL's user log in with the URL's password again, so to keep applications out of that role, put a role in the URL whose password they do not have.
 
 Some events drop the whole cache instead: the first successful poll, any sign that the counters started over (a statistics reset, a crash recovery, a restart or a failover), and a reload that finds a view now reads different tables. After the first poll or a schema change, new results are cached again only once the proxy has reloaded the view and function definitions; if that keeps failing, nothing new is cached until it succeeds.
 

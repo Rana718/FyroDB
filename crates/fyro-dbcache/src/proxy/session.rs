@@ -319,15 +319,7 @@ impl Session {
                      let pool_key = PoolKey::from_startup(params, user, &effective_db);
                      let pool_eligible = crate::pool::startup_allows_pooling(params);
                      let application_name = crate::pool::application_name(params);
-                     let password = self
-                        .config
-                        .auth_users
-                        .password(user)
-                        .map(str::to_string)
-                        .or_else(|| {
-                           let password = parsed_target.password.clone();
-                           password.filter(|_| parsed_target.role() == Some(user))
-                        });
+                     let password = self.config.password_for(user, &parsed_target);
                      // PostgreSQL takes no empty password, so one in the list
                      // (`alice:${UNSET}`) is nothing a client may prove. Trust
                      // auth, which asks for none, still lets the name in.

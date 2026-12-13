@@ -174,10 +174,7 @@ impl Poller {
    fn new(target: String, config: &DbCacheConfig) -> Self {
       let parsed = UpstreamTarget::parse(&target);
       let user = parsed.role().unwrap_or("postgres").to_string();
-      let password = parsed
-         .password
-         .or_else(|| config.auth_users.password(&user).map(str::to_string))
-         .unwrap_or_default();
+      let password = config.password_for(&user, &parsed).unwrap_or_default();
       let database = parsed.database.unwrap_or_else(|| user.clone());
       let startup = crate::protocol::encode_startup(&[
          ("user".to_string(), user.clone()),
@@ -276,6 +273,17 @@ mod tests {
       let poller = Poller::new(target, &DbCacheConfig::default());
       assert_eq!(poller.user, "postgres");
       assert_eq!(poller.password, "secret");
+   }
+
+   #[test]
+   fn the_poller_takes_the_password_client_logins_take() {
+      // The role's password was changed, and the users list says so.
+      let config = DbCacheConfig {
+         auth_users: crate::config::AuthUsers::from_pairs([("alice", "newsecret")]),
+         ..DbCacheConfig::default()
+      };
+      let target = "postgres://alice:oldsecret@db/shop".to_string();
+      assert_eq!(Poller::new(target, &config).password, "newsecret");
    }
 
    #[test]
