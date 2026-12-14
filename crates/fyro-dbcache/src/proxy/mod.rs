@@ -21,10 +21,15 @@ use std::time::Duration;
 /// `system_user` is a keyword from PostgreSQL 16 on. Older servers, which have
 /// no such thing, read the column of that name instead.
 ///
+/// A role's name can pass to another role while a session keeps the one it had,
+/// by OID, to go back to, so both roles come with their OIDs too.
+///
 /// All but the first come as one row value, which keeps `NULL` apart from the
 /// empty string. A column each would grow every session thread's read buffers.
 pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', true), ROW(current_user, \
    session_user, current_setting('role', true), \
+   pg_catalog.to_regrole(pg_catalog.quote_ident(session_user))::pg_catalog.oid, \
+   pg_catalog.to_regrole(pg_catalog.quote_ident(current_user))::pg_catalog.oid, \
    (SELECT system_user FROM (SELECT NULL::text AS system_user) AS older), \
    current_setting('is_superuser', true), current_setting('row_security', true), \
    current_setting('default_transaction_isolation', true), \

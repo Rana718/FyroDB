@@ -1978,6 +1978,139 @@ fn postgres_sessions_identified_again_still_know_who_logged_in() {
    direct.query(&format!("DROP ROLE {one}, {two}, {reader}"));
 }
 
+/// A session goes back to the role it logged in as, which by then may have
+/// another name, while its old name is a new role's.
+#[test]
+fn postgres_a_reused_login_name_is_not_taken_for_the_role_that_had_it() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_reuse_{}", std::process::id());
+   let [app, old, reader] = ["app", "old", "reader"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let create_app = format!("CREATE ROLE {app} SUPERUSER LOGIN PASSWORD '{password}'");
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {reader}"),
+      create_app.clone(),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{app}', 'new'), ('{old}', 'old')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = session_user::text)"),
+      format!("GRANT SELECT ON {name} TO {reader}"),
+   ] {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.pool_max_idle = 0;
+      config.auth_users.insert(&app, &password);
+   });
+   let as_app = proxy.replacen(&format!("//{owner}:"), &format!("//{app}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let mut first = Client::connect(&as_app);
+   direct.query(&format!("ALTER ROLE {app} RENAME TO {old}"));
+   direct.query(&create_app);
+   let mut second = Client::connect(&as_app);
+   for client in [&mut first, &mut second] {
+      client.query(&format!("SET SESSION AUTHORIZATION {reader}"));
+   }
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+
+   for client in [&mut first, &mut second] {
+      client.query("SET SESSION AUTHORIZATION DEFAULT");
+      client.query(&format!("SET ROLE {reader}"));
+   }
+   assert_eq!(cached_read(&mut first, &manager, &read), ["old"]);
+   assert_eq!(second.query(&read), ["new"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["new"]);
+
+   drop((first, second));
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {app}, {old}, {reader}"));
+}
+
+/// So does a session whose `role` was set for it when it connected.
+#[test]
+fn postgres_a_reused_default_role_name_is_not_taken_for_the_role_that_had_it() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_rdef_{}", std::process::id());
+   let [login, role, old] = ["login", "role", "old"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let create_role = [
+      format!("CREATE ROLE {role}"),
+      format!("GRANT {role} TO {login}"),
+      format!("GRANT SELECT ON {name} TO {role}"),
+   ];
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{role}', 'new'), ('{old}', 'old')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = current_user::text)"),
+      format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"),
+      format!("GRANT SELECT ON {name} TO {login}"),
+   ]
+   .into_iter()
+   .chain(create_role.clone())
+   {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&login, &password);
+   });
+   let as_login = proxy.replacen(&format!("//{owner}:"), &format!("//{login}:"), 1);
+   let options = format!("-c role={role}");
+   let connect = || Client::connect_with(&as_login, &[("options", &options)]);
+   let read = format!("SELECT body FROM {name}");
+   let mut first = connect();
+   direct.query(&format!("ALTER ROLE {role} RENAME TO {old}"));
+   for sql in &create_role {
+      direct.query(sql);
+   }
+   let mut second = connect();
+   for client in [&mut first, &mut second] {
+      client.query("SET ROLE NONE");
+   }
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   Client::connect(&url).query("SELECT pg_catalog.pg_reload_conf()");
+   wait_until("the flush", || manager.tracked_key_count() == 0);
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+
+   for client in [&mut first, &mut second] {
+      client.query("SET \"role\" TO DEFAULT");
+   }
+   assert_eq!(cached_read(&mut first, &manager, &read), ["old"]);
+   assert_eq!(second.query(&read), ["new"]);
+   assert_eq!(cached_read(&mut second, &manager, &read), ["new"]);
+
+   drop((first, second));
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {login}, {role}, {old}"));
+}
+
 /// Upstream users are usually not superusers.
 #[test]
 fn postgres_a_plain_role_can_poll() {

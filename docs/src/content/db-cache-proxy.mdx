@@ -234,7 +234,7 @@ For tables protected this way, do one of these:
 
 ### What the cache key tells apart
 
-Two sessions share a cached result only when they run the same query with the same parameters and PostgreSQL reports the same of the following for both, as each is now and as each was when it connected (which is what `RESET`, `DISCARD ALL` and `SET ... TO DEFAULT` go back to):
+Two sessions share a cached result only when they run the same query with the same parameters and PostgreSQL reports the same of the following for both, as each is now and as each was when it connected, down to which roles those were and not only their names (which is what `RESET`, `DISCARD ALL` and `SET ... TO DEFAULT` go back to):
 
 - who they are: `system_user` (how, and as whom, the session authenticated; PostgreSQL 16 and later), `session_user`, `current_user`, the role set with `SET ROLE` and superuser status
 - the database and `search_path`
