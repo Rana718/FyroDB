@@ -1240,6 +1240,38 @@ fn test_bus_propagates_invalidations_between_managers() {
    drop((bus_a, bus_b));
 }
 
+/// Sessions and pooled connections may predate a change that a broker relayed
+/// before this process could join it, whether or not anything is cached.
+#[cfg(unix)]
+#[test]
+fn test_a_first_join_of_the_bus_moves_the_context_epoch() {
+   use std::os::unix::net::UnixListener;
+   use std::time::Duration;
+
+   let directory = std::env::temp_dir().join(format!("fyrodb-late-{}", std::process::id()));
+   let staging = directory.with_extension("staging");
+   let _ = std::fs::remove_dir_all(&directory);
+   let _ = std::fs::remove_dir_all(&staging);
+   let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+   let epoch = manager.context_epoch();
+   // Nothing can be reached or bound until the directory exists.
+   let path = directory.join("bus.sock");
+   let _bus = fyro_dbcache::bus::start(
+      path.to_str().unwrap(),
+      Arc::clone(&manager),
+      "db:".to_string(),
+   )
+   .expect("start bus");
+
+   std::fs::create_dir(&staging).unwrap();
+   let _broker = UnixListener::bind(staging.join("bus.sock")).unwrap();
+   std::fs::rename(&staging, &directory).unwrap();
+   assert!(wait_until(Duration::from_secs(5), || {
+      manager.context_epoch() != epoch
+   }));
+   std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn test_parse_cache_same_arc_on_repeated_calls() {
    let cache = ParsedQueryCache::default();

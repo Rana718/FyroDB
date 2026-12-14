@@ -18,6 +18,7 @@ use fyro_dbcache::{
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2955,18 +2956,35 @@ fn postgres_switching_roles_keeps_what_else_a_session_set() {
 
 /// The test as the invalidation bus's broker: what the proxy publishes goes
 /// nowhere, and it hears what the test says.
+#[cfg(unix)]
 struct Broker {
    listener: UnixListener,
    path: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl Broker {
-   fn new(tag: &str) -> Self {
-      let path = std::env::temp_dir().join(format!("fyro_{tag}_{}.sock", std::process::id()));
-      let _ = std::fs::remove_file(&path);
-      let listener = UnixListener::bind(&path).unwrap();
+   /// In a directory of its own, so that until there is a broker the proxy can
+   /// neither reach one nor become one.
+   fn path(tag: &str) -> std::path::PathBuf {
+      let directory = std::env::temp_dir().join(format!("fyro_{tag}_{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&directory);
+      directory.join("bus.sock")
+   }
+
+   /// Appears at `path` already listening.
+   fn new(path: &std::path::Path) -> Self {
+      let directory = path.parent().unwrap();
+      let staging = directory.with_extension("staging");
+      let _ = std::fs::remove_dir_all(&staging);
+      std::fs::create_dir(&staging).unwrap();
+      let listener = UnixListener::bind(staging.join("bus.sock")).unwrap();
       listener.set_nonblocking(true).unwrap();
-      Self { listener, path }
+      std::fs::rename(&staging, directory).unwrap();
+      Self {
+         listener,
+         path: path.to_path_buf(),
+      }
    }
 
    /// The proxy's next connection.
@@ -2980,15 +2998,22 @@ impl Broker {
    }
 }
 
+#[cfg(unix)]
 impl Drop for Broker {
    fn drop(&mut self) {
-      let _ = std::fs::remove_file(&self.path);
+      let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
    }
 }
 
 /// Changes a server setting of the sessions already open, has the proxy told of
-/// it by the bus alone, and expects it to identify them all again.
-fn follows_the_bus(tag: &str, tell: impl FnOnce(&Broker, UnixStream) -> UnixStream) {
+/// it by the bus alone, and expects it to identify them all again. With `late`,
+/// there is no broker to join until after the change.
+#[cfg(unix)]
+fn follows_the_bus(
+   tag: &str,
+   late: bool,
+   tell: impl FnOnce(&std::path::Path, Option<(Broker, UnixStream)>) -> (Broker, UnixStream),
+) {
    let Some((url, _alone)) = postgres() else {
       return;
    };
@@ -3005,12 +3030,16 @@ fn follows_the_bus(tag: &str, tell: impl FnOnce(&Broker, UnixStream) -> UnixStre
    server.set(&format!("SET search_path = {left}"));
    thread::sleep(Duration::from_millis(1_500));
 
-   let broker = Broker::new(tag);
+   let path = Broker::path(tag);
+   let broker = (!late).then(|| Broker::new(&path));
    // No polling: only the bus can tell.
    let (proxy, manager) = start_proxy_with(&url, 0, |config| {
-      config.bus_path = Some(broker.path.to_str().unwrap().to_string());
+      config.bus_path = Some(path.to_str().unwrap().to_string());
    });
-   let stream = broker.accept();
+   let joined = broker.map(|broker| {
+      let stream = broker.accept();
+      (broker, stream)
+   });
    let read = format!("SELECT body FROM {name}");
    let mut open = Client::connect(&proxy);
    assert_eq!(cached_read(&mut open, &manager, &read), ["left"]);
@@ -3027,7 +3056,7 @@ fn follows_the_bus(tag: &str, tell: impl FnOnce(&Broker, UnixStream) -> UnixStre
 
    server.set(&format!("SET search_path = {right}"));
    let epoch = manager.context_epoch();
-   let _stream = tell(&broker, stream);
+   let _bus = tell(&path, joined);
    wait_until("the epoch", || manager.context_epoch() != epoch);
    assert_eq!(cached_read(&mut open, &manager, &read), ["right"]);
    let options = format!("-c search_path={left}");
@@ -3039,18 +3068,33 @@ fn follows_the_bus(tag: &str, tell: impl FnOnce(&Broker, UnixStream) -> UnixStre
    direct.query(&format!("DROP SCHEMA {left}, {right} CASCADE"));
 }
 
+#[cfg(unix)]
 #[test]
 fn postgres_a_flush_from_the_bus_identifies_sessions_again() {
-   follows_the_bus("busflush", |_, mut stream| {
+   follows_the_bus("busflush", false, |_, joined| {
+      let (broker, mut stream) = joined.unwrap();
       stream.write_all(b"{\"flush\":true}\n").unwrap();
-      stream
+      (broker, stream)
    });
 }
 
+#[cfg(unix)]
 #[test]
 fn postgres_rejoining_the_bus_identifies_sessions_again() {
-   follows_the_bus("busjoin", |broker, stream| {
+   follows_the_bus("busjoin", false, |_, joined| {
+      let (broker, stream) = joined.unwrap();
       drop(stream);
-      broker.accept()
+      let stream = broker.accept();
+      (broker, stream)
+   });
+}
+
+#[cfg(unix)]
+#[test]
+fn postgres_joining_the_bus_late_identifies_sessions_again() {
+   follows_the_bus("buslate", true, |path, _| {
+      let broker = Broker::new(path);
+      let stream = broker.accept();
+      (broker, stream)
    });
 }

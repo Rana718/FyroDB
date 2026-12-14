@@ -158,15 +158,10 @@ impl InvalidationBus {
       loop {
          if let Ok(stream) = UnixStream::connect(&self.path) {
             let rejoined = ever_connected;
-            if rejoined {
-               self.recover();
-            }
-            // Joining a broker that outlived a previous run means entries in
-            // this process may have missed invalidations while it was down.
-            if !ever_connected && self.manager.tracked_key_count() > 0 {
-               self.manager.mark_catalog_stale();
-               self.manager.flush_all(&self.prefix);
-            }
+            // A broker already there may have relayed what this process was
+            // not listening for, whether it was down or could not yet join:
+            // entries it holds, and sessions already open.
+            self.recover();
             ever_connected = true;
             self.serve_client(stream, rejoined);
          } else if let Some(listener) = self.bind_broker() {
