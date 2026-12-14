@@ -50,7 +50,7 @@ smallvec = { version = "1.16", features = ["union"] }
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 foldhash = "0.2"
-hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "raw-entry"] }
 parking_lot = { version = "0.13", features = ["arc_lock"] }
 shuttle = { version = "0.9", optional = true }
 turmoil = { version = "0.7", optional = true }

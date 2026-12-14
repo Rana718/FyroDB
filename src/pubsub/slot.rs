@@ -1,10 +1,10 @@
 use arc_swap::ArcSwapOption;
 use crossbeam_queue::SegQueue;
 use foldhash::fast::RandomState;
+use hashbrown::HashMap;
 use mio::Waker;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -92,8 +92,12 @@ impl Subscriptions {
       }
    }
 
+   fn hash_name(&self, name: &str) -> u64 {
+      std::hash::BuildHasher::hash_one(&self.hasher, name)
+   }
+
    fn shard_of(&self, name: &str) -> usize {
-      std::hash::BuildHasher::hash_one(&self.hasher, name) as usize % SUB_SHARDS
+      self.hash_name(name) as usize % SUB_SHARDS
    }
 
    pub(crate) fn get(&self, name: &str) -> Option<&Members> {
@@ -101,11 +105,33 @@ impl Subscriptions {
    }
 
    fn get_mut(&mut self, name: &str) -> Option<&mut Members> {
-      let index = self.shard_of(name);
-      if !self.shards[index].contains_key(name) {
+      let hash = self.hash_name(name);
+      let shard = hash as usize % SUB_SHARDS;
+      let matches_name = |key: &Arc<str>| key.as_ref() == name;
+
+      if Arc::strong_count(&self.shards[shard]) == 1 && Arc::weak_count(&self.shards[shard]) == 0 {
+         let map = Arc::get_mut(&mut self.shards[shard]).unwrap();
+         return match map.raw_entry_mut().from_hash(hash, matches_name) {
+            hashbrown::hash_map::RawEntryMut::Occupied(entry) => Some(entry.into_mut()),
+            hashbrown::hash_map::RawEntryMut::Vacant(_) => None,
+         };
+      }
+
+      if self.shards[shard]
+         .raw_entry()
+         .from_hash(hash, matches_name)
+         .is_none()
+      {
          return None;
       }
-      Arc::make_mut(&mut self.shards[index]).get_mut(name)
+
+      match Arc::make_mut(&mut self.shards[shard])
+         .raw_entry_mut()
+         .from_hash(hash, |key| key.as_ref() == name)
+      {
+         hashbrown::hash_map::RawEntryMut::Occupied(entry) => Some(entry.into_mut()),
+         hashbrown::hash_map::RawEntryMut::Vacant(_) => None,
+      }
    }
 
    fn entry_or_default(&mut self, name: Arc<str>) -> &mut Members {
@@ -113,8 +139,8 @@ impl Subscriptions {
       let shards = &mut self.shards;
       let len = &mut self.len;
       match Arc::make_mut(&mut shards[index]).entry(name) {
-         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-         std::collections::hash_map::Entry::Vacant(entry) => {
+         hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+         hashbrown::hash_map::Entry::Vacant(entry) => {
             *len += 1;
             entry.insert(Members::new())
          }
@@ -663,6 +689,19 @@ mod tests {
       )
    }
 
+   fn same_shard_names(subscriptions: &Subscriptions) -> (Arc<str>, Arc<str>) {
+      let mut names_by_shard: [Option<Arc<str>>; SUB_SHARDS] = std::array::from_fn(|_| None);
+      for index in 0..=SUB_SHARDS {
+         let name: Arc<str> = Arc::from(format!("shard-collision:{index}"));
+         let shard = subscriptions.shard_of(&name);
+         if let Some(existing) = names_by_shard[shard].as_ref() {
+            return (Arc::clone(existing), name);
+         }
+         names_by_shard[shard] = Some(name);
+      }
+      unreachable!()
+   }
+
    #[test]
    fn subscriber_backlogs_are_bounded_in_bytes_and_release_references() {
       let slot = SubSlot::new(1, notifier());
@@ -780,6 +819,84 @@ mod tests {
    }
 
    #[test]
+   fn sharded_get_mut_handles_unique_and_shared_hits_and_misses() {
+      let mut unique = Subscriptions::new();
+      let (existing, missing) = same_shard_names(&unique);
+      unique
+         .entry_or_default(Arc::clone(&existing))
+         .push(Subscriber {
+            token: 1,
+            generation: 1,
+         });
+      let shard = unique.shard_of(&existing);
+      assert_eq!(Arc::strong_count(&unique.shards[shard]), 1);
+
+      assert!(unique.get_mut(&missing).is_none());
+      assert_eq!(Arc::strong_count(&unique.shards[shard]), 1);
+      unique.get_mut(&existing).unwrap().push(Subscriber {
+         token: 2,
+         generation: 2,
+      });
+      assert_eq!(unique.get(&existing).unwrap().len(), 2);
+
+      let mut shared = Subscriptions::new();
+      shared
+         .entry_or_default(Arc::clone(&existing))
+         .push(Subscriber {
+            token: 3,
+            generation: 3,
+         });
+      let snapshot = shared.clone();
+      let shard = shared.shard_of(&existing);
+      let shared_shard = Arc::as_ptr(&shared.shards[shard]);
+
+      assert!(shared.get_mut(&missing).is_none());
+      assert_eq!(Arc::as_ptr(&shared.shards[shard]), shared_shard);
+      shared.get_mut(&existing).unwrap().push(Subscriber {
+         token: 4,
+         generation: 4,
+      });
+      assert!(!Arc::ptr_eq(&shared.shards[shard], &snapshot.shards[shard]));
+      assert_eq!(snapshot.get(&existing).unwrap().len(), 1);
+      assert_eq!(shared.get(&existing).unwrap().len(), 2);
+   }
+
+   #[test]
+   fn sharded_get_mut_handles_keys_sharing_a_shard() {
+      let mut subscriptions = Subscriptions::new();
+      let (first, second) = same_shard_names(&subscriptions);
+      assert_eq!(
+         subscriptions.shard_of(&first),
+         subscriptions.shard_of(&second)
+      );
+
+      subscriptions
+         .entry_or_default(Arc::clone(&first))
+         .push(Subscriber {
+            token: 1,
+            generation: 1,
+         });
+      subscriptions
+         .entry_or_default(Arc::clone(&second))
+         .push(Subscriber {
+            token: 2,
+            generation: 2,
+         });
+
+      subscriptions.get_mut(&first).unwrap().push(Subscriber {
+         token: 3,
+         generation: 3,
+      });
+      subscriptions.get_mut(&second).unwrap().push(Subscriber {
+         token: 4,
+         generation: 4,
+      });
+
+      assert_eq!(subscriptions.get(&first).unwrap()[1].token, 3);
+      assert_eq!(subscriptions.get(&second).unwrap()[1].token, 4);
+   }
+
+   #[test]
    fn missing_keys_and_members_do_not_clone_shared_subscription_maps() {
       let mut small = LocalSubscriptionMap::new();
       small.entry(Arc::from("small:existing")).push(Subscriber {
@@ -818,8 +935,8 @@ mod tests {
       let LocalSubscriptionMap::Sharded(sharded_map) = &sharded else {
          panic!("expected a sharded map");
       };
-      let missing_index = sharded_map.shard_for("sharded:missing");
-      let existing_index = sharded_map.shard_for("sharded:0");
+      let missing_index = sharded_map.shard_of("sharded:missing");
+      let existing_index = sharded_map.shard_of("sharded:0");
       let shared_shard = Arc::clone(&sharded_map.shards[missing_index]);
       let shared_existing_shard = Arc::clone(&sharded_map.shards[existing_index]);
 
