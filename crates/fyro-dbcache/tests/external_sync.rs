@@ -16,6 +16,8 @@ use fyro_dbcache::{
    MemoryStorage, ReplyStop, UpstreamConnection, UpstreamTarget, start_proxy_listener,
 };
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::BufRead;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -424,6 +426,63 @@ fn a_lone_set_role_leaves_execute_without_a_probe() {
       1
    );
    assert_eq!(probed_by("EXECUTE kept"), 1);
+}
+
+/// A process relying on another's polling keeps its own view definitions, so it
+/// must hear that they changed and not only which tables did.
+#[cfg(unix)]
+#[test]
+fn a_view_redefined_outside_is_retired_by_every_process_on_the_bus() {
+   let (url, upstream) = fake_postgres();
+   let path = Broker::path("busview");
+   std::fs::create_dir(path.parent().unwrap()).unwrap();
+   let on_the_bus = |interval_ms: u64| {
+      let (proxy, manager) = start_proxy_with(&url, interval_ms, |config| {
+         config.bus_path = Some(path.to_str().unwrap().to_string());
+      });
+      wait_until("the bus", || {
+         manager.metrics().bus_connected.load(Ordering::Relaxed)
+      });
+      (Client::connect(&proxy), manager)
+   };
+   let (mut polling, polling_manager) = on_the_bus(INTERVAL_MS);
+   // No polling of its own: only the bus can tell it.
+   let (mut listening, listening_manager) = on_the_bus(0);
+   // Hears what a process from before the change would.
+   let older = UnixStream::connect(&path).unwrap();
+   older
+      .set_read_timeout(Some(Duration::from_secs(10)))
+      .unwrap();
+   let mut older = BufReader::new(older);
+
+   // Something cached keeps the other polling.
+   polling.query("SELECT name FROM users");
+   wait_until("the first snapshot", || {
+      polling_manager.external_baseline_ready()
+   });
+   cache(&mut polling, &upstream, "SELECT name FROM users");
+   let read = "SELECT name FROM v";
+   assert_eq!(cache(&mut listening, &upstream, read), ["old"]);
+
+   *upstream.view_base.lock().unwrap() = "b".to_string();
+   upstream.view_version.store(1, Ordering::SeqCst);
+   wait_until("the redefinition", || {
+      listening_manager.tracked_key_count() == 0
+   });
+   let mut line = String::new();
+   while !line.contains("\"v\"") {
+      line.clear();
+      assert_ne!(older.read_line(&mut line).unwrap(), 0);
+   }
+   // Which it reads as a flush, retiring its definitions too.
+   assert!(line.contains("\"flush\":true"), "{line}");
+
+   assert_eq!(cache(&mut listening, &upstream, read), ["old"]);
+   external_write(&upstream, "b", "new");
+   wait_until("a write to the new base", || {
+      listening.query(read) == ["new"]
+   });
+   std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]

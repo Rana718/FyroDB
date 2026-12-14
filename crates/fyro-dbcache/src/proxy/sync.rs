@@ -163,10 +163,12 @@ fn apply(mgr: &DbCacheManager, bus: Option<&InvalidationBus>, rows: Vec<(String,
       mgr.invalidate_all();
       return;
    }
-   let changed = mgr.apply_external_counters(rows);
+   let (changed, redefined) = mgr.apply_external_poll(rows);
    if let Some(bus) = bus {
       if changed.iter().any(String::is_empty) {
          bus.flush();
+      } else if redefined {
+         bus.redefined(&changed);
       } else {
          bus.invalidate(&changed);
       }

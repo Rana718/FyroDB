@@ -58,6 +58,14 @@ impl InvalidationBus {
       self.publish(FLUSH_LINE);
    }
 
+   /// The definitions of `tables` changed, so what views read may have too: a
+   /// peer retires its catalog along with their results. A process from before
+   /// this message reads only its `flush`, which retires the catalog as well.
+   pub(crate) fn redefined(&self, tables: &[String]) {
+      let message = serde_json::json!({ "flush": true, "schema": tables });
+      self.publish(&format!("{message}\n"));
+   }
+
    #[cfg(unix)]
    fn publish(&self, line: &str) {
       let mut guard = self.writer.lock();
@@ -397,14 +405,16 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
       return;
    };
    let metrics = manager.metrics();
-   if message.get("flush").and_then(|value| value.as_bool()) == Some(true) {
+   let redefined = message.get("schema");
+   if redefined.is_none() && message.get("flush").and_then(|value| value.as_bool()) == Some(true) {
       metrics
          .bus_messages_received
          .fetch_add(1, Ordering::Relaxed);
       apply_flush(manager, prefix);
       return;
    }
-   let Some(tables) = message.get("inv").and_then(|value| value.as_array()) else {
+   let named = redefined.or_else(|| message.get("inv"));
+   let Some(tables) = named.and_then(|value| value.as_array()) else {
       return;
    };
    let tables: Vec<String> = tables
@@ -417,5 +427,9 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
    metrics
       .bus_messages_received
       .fetch_add(1, Ordering::Relaxed);
+   // First, so that nothing is cached against the old definitions after.
+   if redefined.is_some() {
+      manager.mark_catalog_stale();
+   }
    manager.invalidate_tables(&tables);
 }

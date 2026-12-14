@@ -882,6 +882,15 @@ impl DbCacheManager {
    /// changes they were reset or lost, equal counts prove nothing, and every
    /// result is dropped.
    pub fn apply_external_counters(&self, rows: Vec<(String, TableCounters)>) -> Vec<String> {
+      self.apply_external_poll(rows).0
+   }
+
+   /// `apply_external_counters`, saying too whether a definition changed, which
+   /// retires the view catalog.
+   pub(crate) fn apply_external_poll(
+      &self,
+      rows: Vec<(String, TableCounters)>,
+   ) -> (Vec<String>, bool) {
       let mut next = HashMap::with_capacity_and_hasher(
          rows.len(),
          FixedState::with_seed(crate::keyed::table_seed()),
@@ -910,7 +919,7 @@ impl DbCacheManager {
       }
       self.sync.in_progress.store(false, Ordering::Release);
       if changed.is_empty() {
-         return changed;
+         return (changed, false);
       }
       // View dependencies may have moved with the definitions.
       if schema_changed {
@@ -924,7 +933,7 @@ impl DbCacheManager {
          .external_invalidations
          .fetch_add(changed.len() as u64, Ordering::Relaxed);
       self.invalidate_tables(&changed);
-      changed
+      (changed, schema_changed)
    }
 
    pub fn begin_fill(&self, key: &str) -> Option<FillGuard> {
