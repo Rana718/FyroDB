@@ -126,6 +126,7 @@ pub(super) fn handle_client_with_prefix(
       set_history: 0,
       connected_as: 0,
       context_epoch: 0,
+      may_hold_switch: false,
       hot_sql_fp: 0,
       hot_parsed: None,
    };
@@ -189,6 +190,8 @@ struct Session {
    connected_as: u64,
    // The epoch `context_hash` was established in.
    context_epoch: u64,
+   // It may hold a prepared statement that switches who it is.
+   may_hold_switch: bool,
    // Per-session hot cache: skip the global RwLock for repeated identical SQL parse.
    hot_sql_fp: u64,
    hot_parsed: Option<Arc<ParsedQuery>>,
@@ -488,6 +491,13 @@ impl Session {
             p
          }
       };
+      // A lone `SET` prepares nothing. A statement that switches is prepared by
+      // `Parse`, or by a query that does more.
+      if parsed.kind != QueryKind::Set
+         || parsed.normalized.trim_end_matches([';', ' ']).contains(';')
+      {
+         self.note_prepared(&parsed);
+      }
       match parsed.kind {
          QueryKind::Begin => {
             self.in_transaction = true;
@@ -583,9 +593,15 @@ impl Session {
             self.ddl_uncommitted |= outcome.status != b'I';
          }
          self.apply_session_changes(&parsed);
-      } else if parsed.mutates_session || !parsed.session_changes.is_empty() {
+      } else if parsed.mutates_session
+         || parsed
+            .session_changes
+            .iter()
+            .any(|change| !matches!(change, SessionChange::Identity | SessionChange::Execute))
+      {
          self.distrust_context(parsed.fingerprint);
       }
+      self.note_switch(&parsed);
       if !outcome.error && parsed.writes {
          self.invalidate_for(&parsed);
       }
@@ -658,6 +674,7 @@ impl Session {
       }
 
       let parsed = self.mgr.analyze(&sql);
+      self.note_prepared(&parsed);
       let locally_servable = parsed.is_cacheable
          && parsed.kind == QueryKind::Select
          && !self.in_transaction
@@ -1152,6 +1169,8 @@ impl Session {
             upstream.relay_until(&mut self.client, ReplyStop::Execute, true)?
          }
       };
+      // Failed or not: a block of code can commit and then fail.
+      self.note_switch(&parsed);
       if outcome.error {
          self.cycle_error = true;
       } else {
@@ -1703,13 +1722,16 @@ impl Session {
             SessionChange::Set { statement, local } => {
                if *local || self.in_transaction {
                   self.forget_context();
-               } else if self.context_state == ContextState::Trusted {
+               } else {
+                  // Kept while a probe is pending too, which mixes it in.
                   let history = mix64(self.set_history ^ compute_fingerprint(statement));
-                  self.context_hash ^= self.set_history ^ history;
-                  self.set_history = history;
-                  if self.context_hash == 0 {
-                     self.context_hash = 1;
+                  if self.context_state == ContextState::Trusted {
+                     self.context_hash ^= self.set_history ^ history;
+                     if self.context_hash == 0 {
+                        self.context_hash = 1;
+                     }
                   }
+                  self.set_history = history;
                   self.context_sets = self.context_sets.saturating_add(1);
                   if self.context_sets > MAX_CONTEXT_SETS {
                      self.forget_context();
@@ -1721,8 +1743,31 @@ impl Session {
                self.forget_context();
                self.statements.clear();
                self.portals.clear();
+               self.may_hold_switch = false;
             }
+            // Seen to by `note_switch`, whether the statement failed or not.
+            SessionChange::Identity | SessionChange::Execute => {}
          }
+      }
+   }
+
+   /// A prepared statement outlives a failed batch, so sending it is enough.
+   fn note_prepared(&mut self, parsed: &ParsedQuery) {
+      if parsed.mutates_session || parsed.session_changes.contains(&SessionChange::Identity) {
+         self.may_hold_switch = true;
+      }
+   }
+
+   /// After a statement that may have switched who the session is, it uses no
+   /// cache until PostgreSQL has said who it is now.
+   fn note_switch(&mut self, parsed: &ParsedQuery) {
+      let switched = parsed.session_changes.iter().any(|change| match change {
+         SessionChange::Identity => true,
+         SessionChange::Execute => self.may_hold_switch,
+         _ => false,
+      });
+      if switched && self.upstream.is_some() {
+         self.context_state = ContextState::NeedsProbe;
       }
    }
 

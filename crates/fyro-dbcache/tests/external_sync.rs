@@ -18,6 +18,7 @@ use fyro_dbcache::{
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,6 +48,8 @@ struct Upstream {
    view_version: AtomicU64,
    statistics_epoch: AtomicU64,
    selects: AtomicUsize,
+   /// How often a session was asked who it is.
+   probes: AtomicUsize,
    polls: AtomicUsize,
    poll_mode: AtomicU8,
 }
@@ -163,6 +166,7 @@ fn serve(stream: TcpStream, state: &Upstream) {
          let value = state.value.lock().unwrap().clone();
          rows(&mut reply, &[vec![value]], 1);
       } else if sql.starts_with("select current_setting") {
+         state.probes.fetch_add(1, Ordering::SeqCst);
          rows(&mut reply, &[vec!["public".to_string()]], 1);
       } else if sql.contains("from pg_rewrite r") {
          let mut base = state.view_base.lock().unwrap().clone();
@@ -394,6 +398,31 @@ fn a_catalog_reloaded_before_a_ddl_commit_is_reloaded_again() {
    *upstream.value.lock().unwrap() = "new".to_string();
    reader.query("UPDATE b SET name = 'new'");
    assert_eq!(reader.query(read), ["new"]);
+}
+
+/// `EXECUTE` is a reason to ask who the session is only once it may hold a
+/// prepared statement that switches, and a simple `SET` prepares none.
+#[test]
+fn a_lone_set_role_leaves_execute_without_a_probe() {
+   let (url, upstream) = fake_postgres();
+   let (proxy, _) = start_proxy(&url, 0);
+   let mut client = Client::connect(&proxy);
+   // The proxy asks as the session starts, after the client may be on its way.
+   client.query("SELECT name FROM users");
+   // The next message is when the session is asked again.
+   let mut probed_by = |sql: &str| {
+      let before = upstream.probes.load(Ordering::SeqCst);
+      client.query(sql);
+      client.query("SELECT name FROM users");
+      upstream.probes.load(Ordering::SeqCst) - before
+   };
+   assert_eq!(probed_by("SET ROLE reader"), 1);
+   assert_eq!(probed_by("EXECUTE kept"), 0);
+   assert_eq!(
+      probed_by("PREPARE kept AS SELECT set_config('role', 'reader', false)"),
+      1
+   );
+   assert_eq!(probed_by("EXECUTE kept"), 1);
 }
 
 #[test]
@@ -2650,4 +2679,378 @@ fn a_scheme_named_role_and_a_slash_database_reach_postgres() {
    }
    direct.query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"));
    direct.query("DROP ROLE jdbc");
+}
+
+/// Runs `statements` as one batch of the extended protocol, and says whether the
+/// server took them all.
+fn pipeline(client: &mut Client, statements: &[&str]) -> bool {
+   let mut frames = Vec::new();
+   for sql in statements {
+      let mut parse = vec![0];
+      parse.extend_from_slice(sql.as_bytes());
+      parse.extend_from_slice(&[0, 0, 0]);
+      put_message(&mut frames, b'P', &parse);
+      put_message(&mut frames, b'B', &[0; 8]);
+      put_message(&mut frames, b'E', &[0; 5]);
+   }
+   put_message(&mut frames, b'S', &[]);
+   client.0.send_raw(&frames).unwrap();
+   client.0.flush().unwrap();
+   let outcome = client
+      .0
+      .relay_until(&mut Vec::new(), ReplyStop::Sync, false)
+      .unwrap();
+   !outcome.error
+}
+
+/// PostgreSQL remembers whether a login was a superuser when it logged in, and
+/// `SET ROLE NONE` brings that back, so sessions that probe alike until then can
+/// differ after it.
+#[test]
+fn postgres_a_role_switched_back_is_read_not_assumed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_flag_{}", std::process::id());
+   let [app, reader] = ["app", "reader"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {app} SUPERUSER LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {reader}"),
+      format!("GRANT {reader} TO {app}"),
+      format!("CREATE TABLE {name} (body text)"),
+      format!("INSERT INTO {name} VALUES ('secret')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY supers ON {name} USING (current_setting('is_superuser') = 'on')"),
+      format!("GRANT SELECT ON {name} TO {app}, {reader}"),
+   ] {
+      direct.query(&sql);
+   }
+   thread::sleep(Duration::from_millis(1_500));
+
+   let (proxy, manager) = start_proxy_with(&url, 250, |config| {
+      config.auth_users.insert(&app, &password);
+   });
+   let as_app = proxy.replacen(&format!("//{owner}:"), &format!("//{app}:"), 1);
+   let options = format!("-c role={reader}");
+   let connect = || Client::connect_with(&as_app, &[("options", &options)]);
+   let read = format!("SELECT body FROM {name}");
+   let mut first = connect();
+   wait_until("the first snapshot", || {
+      first.query(&read);
+      manager.external_baseline_ready()
+   });
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   let epoch = manager.context_epoch();
+   direct.query(&format!("ALTER ROLE {app} NOSUPERUSER"));
+   wait_until("the role change", || manager.context_epoch() != epoch);
+   let mut second = connect();
+   assert!(cached_read(&mut first, &manager, &read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+
+   first.query("SET ROLE NONE");
+   second.query("SET ROLE NONE");
+   assert_eq!(cached_read(&mut first, &manager, &read), ["secret"]);
+   assert!(second.query(&read).is_empty());
+   assert!(cached_read(&mut second, &manager, &read).is_empty());
+
+   drop((first, second));
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {app}, {reader}"));
+}
+
+#[test]
+fn postgres_every_way_of_switching_roles_is_followed() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_switch_{}", std::process::id());
+   let [app, reader, procedure] =
+      ["app", "reader", "proc"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {app} SUPERUSER LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {reader}"),
+      format!("CREATE TABLE {name} (owner_name text, body text)"),
+      format!("INSERT INTO {name} VALUES ('{app}', 'mine'), ('{reader}', 'theirs')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (owner_name = current_user::text)"),
+      format!("GRANT SELECT ON {name} TO {reader}"),
+      format!(
+         "CREATE PROCEDURE {procedure}() LANGUAGE plpgsql AS \
+          $$ BEGIN EXECUTE 'SET RO' || 'LE {reader}'; END $$"
+      ),
+   ] {
+      direct.query(&sql);
+   }
+
+   let (proxy, manager) = start_proxy_with(&url, 0, |config| {
+      config.auth_users.insert(&app, &password);
+   });
+   let as_app = proxy.replacen(&format!("//{owner}:"), &format!("//{app}:"), 1);
+   let read = format!("SELECT body FROM {name} ORDER BY 1");
+   let (mine, theirs) = (vec!["mine", "theirs"], vec!["theirs"]);
+   let mut client = Client::connect(&as_app);
+   assert_eq!(cached_read(&mut client, &manager, &read), mine);
+   let role = format!("SET ROLE {reader}");
+   client.query(&role);
+   assert_eq!(cached_read(&mut client, &manager, &read), theirs);
+   client.query("RESET ROLE");
+
+   // Each of these ends as `SET ROLE` does, so what that session filled serves.
+   let block = format!("DO $$ BEGIN SET ROLE {reader}; END $$");
+   let prepare = format!("PREPARE switch AS SELECT set_config('role', '{reader}', false)");
+   client.query(&prepare);
+   for (switch, back) in [
+      (role.clone(), "RESET ROLE"),
+      (format!("SET role TO {reader}"), "SET \"role\" TO DEFAULT"),
+      (
+         format!("/* a */ SeT sEsSiOn RoLe '{reader}'"),
+         "SET ROLE NONE",
+      ),
+      (
+         format!("BEGIN; SET ROLE {reader}; COMMIT"),
+         "RESET \"Role\"",
+      ),
+      (
+         format!("SELECT set_config('role', '{reader}', false)"),
+         "RESET ROLE",
+      ),
+      (block.clone(), "RESET ROLE"),
+      (format!("CALL {procedure}()"), "RESET ROLE"),
+      ("EXECUTE switch".to_string(), "RESET ROLE"),
+   ] {
+      client.query(&switch);
+      assert_eq!(
+         served_from_cache(&mut client, &manager, &read),
+         theirs,
+         "{switch}"
+      );
+      client.query(back);
+      assert_eq!(
+         served_from_cache(&mut client, &manager, &read),
+         mine,
+         "{back}"
+      );
+   }
+   for switch in [&role, &block, &format!("CALL {procedure}()")] {
+      assert!(pipeline(&mut client, &[switch]));
+      assert_eq!(
+         served_from_cache(&mut client, &manager, &read),
+         theirs,
+         "{switch}"
+      );
+      assert!(pipeline(&mut client, &["RESET ROLE"]));
+      assert_eq!(
+         served_from_cache(&mut client, &manager, &read),
+         mine,
+         "{switch}"
+      );
+   }
+
+   // A name written with escapes may be a custom setting's, so it stays apart.
+   client.query(&format!("SET U&\"r\\006Fle\" = '{reader}'"));
+   assert_eq!(client.query(&read), theirs);
+   assert_eq!(cached_read(&mut client, &manager, &read), theirs);
+   client.query("RESET ROLE");
+
+   // A block can commit the switch and then fail.
+   let failing = format!("DO $$ BEGIN SET ROLE {reader}; COMMIT; RAISE 'late'; END $$");
+   assert_eq!(client.try_query(&failing), None);
+   assert_eq!(client.query(&read), theirs);
+   client.query("RESET ROLE");
+   assert_eq!(client.query(&read), mine);
+   assert!(!pipeline(&mut client, &[&failing]));
+   assert_eq!(client.query(&read), theirs);
+   client.query("RESET ROLE");
+
+   let mut other = Client::connect(&as_app);
+   let authorization = format!("SET SESSION AUTHORIZATION {reader}");
+   other.query(&authorization);
+   assert_eq!(cached_read(&mut other, &manager, &read), theirs);
+   other.query("RESET SESSION AUTHORIZATION");
+   assert_eq!(served_from_cache(&mut other, &manager, &read), mine);
+   for (switch, back) in [
+      (
+         format!("SET session_authorization = '{reader}'"),
+         "SET SESSION AUTHORIZATION DEFAULT",
+      ),
+      (authorization.clone(), "RESET session_authorization"),
+   ] {
+      other.query(&switch);
+      assert_eq!(
+         served_from_cache(&mut other, &manager, &read),
+         theirs,
+         "{switch}"
+      );
+      other.query(back);
+      assert_eq!(
+         served_from_cache(&mut other, &manager, &read),
+         mine,
+         "{back}"
+      );
+   }
+   assert!(pipeline(&mut other, &[&authorization]));
+   assert_eq!(served_from_cache(&mut other, &manager, &read), theirs);
+
+   drop((client, other));
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP PROCEDURE {procedure}"));
+   direct.query(&format!("DROP ROLE {app}, {reader}"));
+}
+
+/// Custom settings do not show in a probe, so probing after a role switch must
+/// not lose what else the session set.
+#[test]
+fn postgres_switching_roles_keeps_what_else_a_session_set() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_tenant_{}", std::process::id());
+   let [login, reader] = ["login", "reader"].map(|suffix| format!("{name}_{suffix}"));
+   let target = UpstreamTarget::parse(&url);
+   let (owner, password) = (target.user.unwrap(), target.password.unwrap());
+   let mut direct = Client::connect(&url);
+   for sql in [
+      format!("DROP TABLE IF EXISTS {name}"),
+      format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"),
+      format!("CREATE ROLE {reader}"),
+      format!("GRANT {reader} TO {login}"),
+      format!("CREATE TABLE {name} (tenant text, body text)"),
+      format!("INSERT INTO {name} VALUES ('a', 'one'), ('b', 'two')"),
+      format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+      format!("CREATE POLICY own ON {name} USING (tenant = current_setting('app.tenant', true))"),
+      format!("GRANT SELECT ON {name} TO {login}, {reader}"),
+   ] {
+      direct.query(&sql);
+   }
+
+   let (proxy, manager) = start_proxy_with(&url, 0, |config| {
+      config.auth_users.insert(&login, &password);
+   });
+   let as_login = proxy.replacen(&format!("//{owner}:"), &format!("//{login}:"), 1);
+   let read = format!("SELECT body FROM {name}");
+   let role = format!("SET ROLE {reader}");
+   for (tenant, row) in [("a", "one"), ("b", "two")] {
+      let set = format!("SET app.tenant = '{tenant}'");
+      let mut after = Client::connect(&as_login);
+      assert!(pipeline(&mut after, &[&role, &set]));
+      assert_eq!(cached_read(&mut after, &manager, &read), [row], "{tenant}");
+
+      let mut before = Client::connect(&as_login);
+      before.query(&set);
+      before.query("RESET ROLE");
+      assert_eq!(cached_read(&mut before, &manager, &read), [row], "{tenant}");
+   }
+
+   direct.query(&format!("DROP TABLE {name}"));
+   direct.query(&format!("DROP ROLE {login}, {reader}"));
+}
+
+/// The test as the invalidation bus's broker: what the proxy publishes goes
+/// nowhere, and it hears what the test says.
+struct Broker {
+   listener: UnixListener,
+   path: std::path::PathBuf,
+}
+
+impl Broker {
+   fn new(tag: &str) -> Self {
+      let path = std::env::temp_dir().join(format!("fyro_{tag}_{}.sock", std::process::id()));
+      let _ = std::fs::remove_file(&path);
+      let listener = UnixListener::bind(&path).unwrap();
+      listener.set_nonblocking(true).unwrap();
+      Self { listener, path }
+   }
+
+   /// The proxy's next connection.
+   fn accept(&self) -> UnixStream {
+      let mut stream = None;
+      wait_until("the proxy on the bus", || {
+         stream = self.listener.accept().ok();
+         stream.is_some()
+      });
+      stream.unwrap().0
+   }
+}
+
+impl Drop for Broker {
+   fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.path);
+   }
+}
+
+/// Changes a server setting of the sessions already open, has the proxy told of
+/// it by the bus alone, and expects it to identify them all again.
+fn follows_the_bus(tag: &str, tell: impl FnOnce(&Broker, UnixStream) -> UnixStream) {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_{tag}_{}", std::process::id());
+   let (left, right) = (format!("{name}_l"), format!("{name}_r"));
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP SCHEMA IF EXISTS {left}, {right} CASCADE"));
+   for (schema, row) in [(&left, "left"), (&right, "right")] {
+      direct.query(&format!("CREATE SCHEMA {schema}"));
+      direct.query(&format!("CREATE TABLE {schema}.{name} (body text)"));
+      direct.query(&format!("INSERT INTO {schema}.{name} VALUES ('{row}')"));
+   }
+   let mut server = ServerSearchPath(Client::connect(&url));
+   server.set(&format!("SET search_path = {left}"));
+   thread::sleep(Duration::from_millis(1_500));
+
+   let broker = Broker::new(tag);
+   // No polling: only the bus can tell.
+   let (proxy, manager) = start_proxy_with(&url, 0, |config| {
+      config.bus_path = Some(broker.path.to_str().unwrap().to_string());
+   });
+   let stream = broker.accept();
+   let read = format!("SELECT body FROM {name}");
+   let mut open = Client::connect(&proxy);
+   assert_eq!(cached_read(&mut open, &manager, &read), ["left"]);
+   let backend = || {
+      let mut client = Client::connect(&proxy);
+      let pid = client.query("SELECT pg_catalog.pg_backend_pid()::text");
+      drop(client);
+      // For it to reach the pool.
+      thread::sleep(Duration::from_millis(200));
+      pid
+   };
+   let pooled = backend();
+   assert_eq!(backend(), pooled, "not pooled");
+
+   server.set(&format!("SET search_path = {right}"));
+   let epoch = manager.context_epoch();
+   let _stream = tell(&broker, stream);
+   wait_until("the epoch", || manager.context_epoch() != epoch);
+   assert_eq!(cached_read(&mut open, &manager, &read), ["right"]);
+   let options = format!("-c search_path={left}");
+   let mut asking_left = Client::connect_with(&proxy, &[("options", &options)]);
+   assert_eq!(cached_read(&mut asking_left, &manager, &read), ["left"]);
+   assert_ne!(backend(), pooled);
+
+   drop(server);
+   direct.query(&format!("DROP SCHEMA {left}, {right} CASCADE"));
+}
+
+#[test]
+fn postgres_a_flush_from_the_bus_identifies_sessions_again() {
+   follows_the_bus("busflush", |_, mut stream| {
+      stream.write_all(b"{\"flush\":true}\n").unwrap();
+      stream
+   });
+}
+
+#[test]
+fn postgres_rejoining_the_bus_identifies_sessions_again() {
+   follows_the_bus("busjoin", |broker, stream| {
+      drop(stream);
+      broker.accept()
+   });
 }

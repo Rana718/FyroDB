@@ -224,7 +224,7 @@ GROUP BY u.name;
 
 > **Warning:** If what a query returns depends on a custom setting, such as a row-level security policy on `current_setting('app.tenant')`, the proxy can serve one tenant another tenant's rows.
 
-A cached result is shared by every session with the same query, the same role and the same built-in settings (`search_path`, `TimeZone`, `DateStyle` and a few others). Custom settings are not read from PostgreSQL. The proxy tells two sessions apart by one only when each set it with a plain `SET` outside a transaction, and it forgets that again after `RESET`, a `SET` inside a transaction, `set_config()` or more than 64 `SET`s. A value from the connection's startup `options`, `ALTER ROLE` or `ALTER DATABASE` is never seen.
+A cached result is shared by every session with the same query, the same role and the same built-in settings (`search_path`, `TimeZone`, `DateStyle` and a few others). Custom settings are not read from PostgreSQL. The proxy tells two sessions apart by one only when each set it with a plain `SET` outside a transaction, and it forgets that again after `RESET` (other than `RESET ROLE` and `RESET SESSION AUTHORIZATION`), a `SET` inside a transaction, `set_config()` or more than 64 `SET`s. A value from the connection's startup `options`, `ALTER ROLE` or `ALTER DATABASE` is never seen.
 
 For tables protected this way, do one of these:
 
@@ -241,6 +241,8 @@ Two sessions share a cached result only when they run the same query with the sa
 - `TimeZone`, `timezone_abbreviations`, `DateStyle`, `IntervalStyle`, `client_encoding`, `server_encoding`
 - `lc_numeric`, `lc_monetary`, `lc_time`, `extra_float_digits`, `bytea_output`, `xmlbinary`, `xmloption`, `quote_all_identifiers`
 - `default_text_search_config`, `standard_conforming_strings`, `transform_null_equals`, `array_nulls`, `gin_fuzzy_search_limit`, `default_transaction_isolation`, `row_security`
+
+After a statement that can switch the role or the session authorization, the proxy asks PostgreSQL who the session is before it uses the cache again. That is one extra round trip, taken for `SET` and `RESET` of either in any spelling, `set_config()`, `DO`, `CALL`, and `EXECUTE` in a session that has prepared a statement which switches. A role switched inside a function or a trigger is not noticed. A flush received from another process, or a reconnect to it, has every session asked again too.
 
 Temporary tables are not covered. A temporary table or view hides a permanent one of the same name from its own session only, and the cache does not know it: that session can be served the permanent table's rows, and other sessions can be served the temporary ones. Read such a table only inside an explicit transaction, or connect that application to PostgreSQL directly.
 

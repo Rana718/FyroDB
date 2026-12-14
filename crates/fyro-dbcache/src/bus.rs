@@ -186,8 +186,7 @@ impl InvalidationBus {
    }
 
    fn recover(&self) {
-      self.manager.mark_catalog_stale();
-      self.manager.flush_all(&self.prefix);
+      apply_flush(&self.manager, &self.prefix);
    }
 
    fn serve_client(&self, stream: UnixStream, rejoined: bool) {
@@ -386,6 +385,17 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> io::Result<usize>
    Ok(count)
 }
 
+/// What was flushed elsewhere, or missed, may have changed roles or settings:
+/// as after such a change seen here, sessions and pooled connections are
+/// identified again.
+#[cfg(unix)]
+fn apply_flush(manager: &DbCacheManager, prefix: &str) {
+   manager.mark_catalog_stale();
+   manager.invalidate_all();
+   // Also what is stored and not tracked.
+   manager.flush_all(prefix);
+}
+
 #[cfg(unix)]
 fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
    let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -396,8 +406,7 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
       metrics
          .bus_messages_received
          .fetch_add(1, Ordering::Relaxed);
-      manager.mark_catalog_stale();
-      manager.flush_all(prefix);
+      apply_flush(manager, prefix);
       return;
    }
    let Some(tables) = message.get("inv").and_then(|value| value.as_array()) else {

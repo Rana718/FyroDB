@@ -37,6 +37,11 @@ pub enum SessionChange {
    Reset,
    // DISCARD ALL drops prepared statements and resets every setting.
    DiscardAll,
+   // May switch the role or session authorization, which PostgreSQL alone can
+   // say the outcome of, so the session is probed again.
+   Identity,
+   // Runs a prepared statement, which may be one that switches.
+   Execute,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +389,8 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
             .any(|table| is_system_relation(table) || table.starts_with("u&\""));
       let writes = extractor.has_writes;
 
+      note_identity_changes(trimmed, &mut session_changes);
+
       let catalog_independent = is_cacheable && extractor.functions.is_empty();
       return ParsedQuery {
          kind,
@@ -436,6 +443,96 @@ fn session_change_for(statement: &Statement, normalized: &str) -> Option<Session
          object_type: DiscardObject::ALL,
       } => Some(SessionChange::DiscardAll),
       _ => None,
+   }
+}
+
+/// Adds what a text may do to who the session is. It reads tokens, so it holds
+/// for every spelling, and for statements the parser does not know.
+fn note_identity_changes(sql: &str, changes: &mut Vec<SessionChange>) {
+   let lower = sql.to_ascii_lowercase();
+   let words = [
+      "role",
+      "authorization",
+      "set_config",
+      "do",
+      "call",
+      "execute",
+      "u&",
+   ];
+   if !words.iter().any(|word| lower.contains(word)) {
+      return;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      changes.extend([SessionChange::Identity, SessionChange::Execute]);
+      return;
+   };
+
+   let (mut switches, mut executes) = (false, false);
+   let (mut other_set, mut other_reset) = (false, false);
+   // Words in lower case, quoted ones with a leading quote.
+   let mut statement: Vec<String> = Vec::new();
+   for token in tokens.into_iter().chain([Token::SemiColon]) {
+      match token {
+         Token::Whitespace(_) => {}
+         Token::Word(word) => {
+            let mut text = word.value.to_ascii_lowercase();
+            if word.quote_style.is_some() {
+               text.insert(0, '"');
+            }
+            statement.push(text);
+         }
+         Token::Period => statement.push(".".to_string()),
+         Token::Ampersand => statement.push("&".to_string()),
+         Token::SemiColon => {
+            // A `U&"..."` name arrives undecoded, so it may be any name.
+            let escaped = statement
+               .windows(3)
+               .any(|w| w[0] == "u" && w[1] == "&" && w[2].starts_with('"'));
+            switches |= escaped
+               || statement
+                  .iter()
+                  .any(|word| word.trim_start_matches('"') == "set_config");
+            executes |= statement.iter().any(|word| word == "execute");
+            match statement.first().map(String::as_str) {
+               Some("do" | "call") => switches = true,
+               Some(verb @ ("set" | "reset")) => {
+                  let mut rest = statement[1..]
+                     .iter()
+                     .skip_while(|word| matches!(word.as_str(), "session" | "local"));
+                  let name = rest.next().map(|word| word.trim_start_matches('"'));
+                  // With a period it is a custom setting of that prefix.
+                  let identity = matches!(
+                     name,
+                     Some("role" | "authorization" | "session_authorization")
+                  ) && rest.next().is_none_or(|word| word != ".");
+                  switches |= identity;
+                  if !identity {
+                     if verb == "set" {
+                        other_set = true;
+                     } else {
+                        other_reset = true;
+                     }
+                  }
+               }
+               _ => {}
+            }
+            statement.clear();
+         }
+         _ => statement.push("?".to_string()),
+      }
+   }
+
+   if switches {
+      // The probe shows what these did, so they need no mark in the history.
+      changes.retain(|change| match change {
+         SessionChange::Set { .. } => other_set,
+         SessionChange::Reset => other_reset,
+         _ => true,
+      });
+      changes.push(SessionChange::Identity);
+   }
+   if executes {
+      changes.push(SessionChange::Execute);
    }
 }
 
@@ -541,7 +638,8 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
       kind,
       QueryKind::Insert | QueryKind::Update | QueryKind::Delete | QueryKind::Ddl
    ) || has_write_keyword(trimmed);
-   let session_changes = fallback_session_changes(&normalized);
+   let mut session_changes = fallback_session_changes(&normalized);
+   note_identity_changes(trimmed, &mut session_changes);
 
    ParsedQuery {
       kind,

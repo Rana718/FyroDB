@@ -1856,3 +1856,86 @@ fn test_invalidation_retires_connection_copies_before_deleting() {
       "a copy taken before the invalidation still validated while entries were being deleted"
    );
 }
+
+/// What can switch the role or session authorization is probed again, however it
+/// is written; other statements are not.
+#[test]
+fn every_spelling_of_a_role_switch_is_probed_again() {
+   for sql in [
+      "SET ROLE reader",
+      "set role 'reader'",
+      "SET ROLE NONE",
+      "SET SESSION ROLE reader",
+      "SET LOCAL ROLE reader",
+      "SET role = reader",
+      "SET role TO DEFAULT",
+      "SET \"role\" TO DEFAULT",
+      "SET \"ROLE\" = 'reader'",
+      "/* a */ SeT /* b /* c */ */ -- d\n RoLe reader",
+      "SET SESSION AUTHORIZATION reader",
+      "SET SESSION AUTHORIZATION DEFAULT",
+      "SET LOCAL SESSION AUTHORIZATION reader",
+      "SET SESSION SESSION AUTHORIZATION reader",
+      "SET session_authorization = 'reader'",
+      "SET U&\"r\\006Fle\" = 'reader'",
+      "RESET ROLE",
+      "RESET \"Role\"",
+      "RESET SESSION AUTHORIZATION",
+      "RESET session_authorization",
+      "BEGIN; SET ROLE reader; COMMIT",
+      "SELECT 1; SET ROLE reader",
+      "DO $$ BEGIN SET ROLE reader; END $$",
+      "CALL switch_roles()",
+      "SELECT \"set_config\" ('role', 'reader', false)",
+      "SELECT U&\"set\\005Fconfig\"('role', 'reader', false)",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   // A switch alone leaves the history alone: the probe shows what it did.
+   for sql in ["SET ROLE reader", "RESET SESSION AUTHORIZATION"] {
+      assert_eq!(
+         parse_sql(sql).session_changes,
+         [SessionChange::Identity],
+         "{sql}"
+      );
+   }
+   let both = parse_sql("SET ROLE reader; SET app.tenant = 'a'");
+   assert!(matches!(both.session_changes[0], SessionChange::Set { .. }));
+   assert_eq!(both.session_changes.last(), Some(&SessionChange::Identity));
+
+   for sql in [
+      "SET search_path = role",
+      "SET timezone = 'UTC'",
+      "SET role.name = 'custom'",
+      "SET app.role = 'x'",
+      "RESET ALL",
+      "RESET search_path",
+      "SELECT role FROM users",
+      "UPDATE users SET role = 'reader'",
+      "SELECT body FROM docs WHERE body = 'SET ROLE reader'",
+      "DISCARD ALL",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         !parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   for sql in [
+      "EXECUTE p",
+      "CREATE TABLE t AS EXECUTE p",
+      "EXPLAIN ANALYZE EXECUTE p",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Execute),
+         "{sql}"
+      );
+   }
+}
