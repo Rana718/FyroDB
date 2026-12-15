@@ -391,15 +391,28 @@ impl Session {
                      }
 
                      // Read before connecting, so a change during it is
-                     // noticed.
+                     // noticed. It labels a session opened here, and is never
+                     // what a pooled one is judged by: that is the epoch as it
+                     // stands when it is taken, and again as it is handed over.
                      let epoch = self.mgr.context_epoch();
+                     #[cfg(test)]
+                     super::startup_race_tests::after_epoch_sample();
                      let usable = if pool_eligible {
                         self
                            .pool
-                           .checkout(&pool_key, !self.client_authenticated, epoch)
+                           .checkout(&pool_key, !self.client_authenticated, || {
+                              self.mgr.context_epoch()
+                           })
+                           // A last look before the frontend is told it has a
+                           // session: the poll may have moved the epoch while
+                           // the connection was being reset. A session opened
+                           // before it is closed, and a new one opened below
+                           // under the login that was asked for.
+                           .filter(|upstream| upstream.context_epoch() == self.mgr.context_epoch())
                      } else {
                         None
                      };
+                     let pooled = usable.is_some();
                      self.mgr.metrics().pool_idle.store(
                         self.pool.idle_count() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -458,7 +471,9 @@ impl Session {
                      } else {
                         self.upstream_poolable = false;
                      }
-                     if let Some(upstream) = self.upstream.as_mut() {
+                     // A session opened here is as old as the epoch read before
+                     // it; a pooled one keeps the epoch it was judged by.
+                     if !pooled && let Some(upstream) = self.upstream.as_mut() {
                         upstream.set_context_epoch(epoch);
                      }
                      self.context_state = ContextState::NeedsProbe;

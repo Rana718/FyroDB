@@ -98,11 +98,16 @@ impl UpstreamPool {
    // pinging it before handing it out if idle for too long. One opened in an
    // earlier context epoch is closed instead: its role may have been renamed
    // away from the key, and new defaults only reach new sessions.
+   //
+   // The epoch is asked for as late as there is to ask, after the connection has
+   // been reset and pinged, since the poll that finds a role renamed advances it
+   // at any time: one read earlier would let a connection through that the
+   // detection has since condemned.
    pub fn checkout(
       &self,
       key: &PoolKey,
       require_passwordless: bool,
-      context_epoch: u64,
+      live_epoch: impl Fn() -> u64,
    ) -> Option<UpstreamConnection> {
       loop {
          let candidate = {
@@ -117,7 +122,7 @@ impl UpstreamPool {
          };
          let idle_since = candidate.idle_since;
          let mut connection = candidate.connection;
-         if connection.context_epoch() != context_epoch || connection.finish_reset().is_err() {
+         if connection.context_epoch() != live_epoch() || connection.finish_reset().is_err() {
             continue;
          }
          if idle_since.elapsed() > Duration::from_secs(10) {
@@ -127,6 +132,10 @@ impl UpstreamPool {
             if connection.ping().is_err() {
                continue;
             }
+         }
+         // After the reset and the ping, which take as long as the server does.
+         if connection.context_epoch() != live_epoch() {
+            continue;
          }
          return Some(connection);
       }
@@ -239,8 +248,8 @@ mod tests {
          assert!(pool.idle_count() <= 3, "{}", pool.idle_count());
       }
       // The ones that came back last are the ones kept.
-      assert!(pool.checkout(&key(0), false, 0).is_none());
-      assert!(pool.checkout(&key(39), false, 0).is_some());
+      assert!(pool.checkout(&key(0), false, || 0).is_none());
+      assert!(pool.checkout(&key(39), false, || 0).is_some());
       assert_eq!(pool.idle_count(), 2);
    }
 

@@ -1,5 +1,7 @@
 pub(crate) mod mio_worker;
 mod session;
+#[cfg(test)]
+mod startup_race_tests;
 mod sync;
 mod threads;
 
