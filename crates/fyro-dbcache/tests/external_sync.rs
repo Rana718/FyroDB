@@ -605,6 +605,105 @@ fn two_pollers_on_one_bus_do_not_flush_each_other_in_turn() {
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+/// A bus whose directory does not exist yet: the process can neither reach a
+/// broker nor become one. Another process's broker appears there when `release`
+/// moves its directory in.
+#[cfg(unix)]
+struct HeldBus {
+   /// Where the held process will look.
+   path: std::path::PathBuf,
+   /// Where the other process, which hosts the bus, is.
+   hosted: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl HeldBus {
+   fn new(tag: &str) -> Self {
+      let hosted = Broker::path(&format!("{tag}b"));
+      std::fs::create_dir(hosted.parent().unwrap()).unwrap();
+      Self {
+         path: Broker::path(&format!("{tag}a")),
+         hosted,
+      }
+   }
+
+   /// What the process hosting the bus listens on.
+   fn hosting(&self) -> String {
+      self.hosted.to_str().unwrap().to_string()
+   }
+
+   /// What the held process is configured with.
+   fn holding(&self) -> String {
+      self.path.to_str().unwrap().to_string()
+   }
+
+   /// The held process's path now reaches the broker.
+   fn release(&self) {
+      std::fs::rename(self.hosted.parent().unwrap(), self.path.parent().unwrap()).unwrap();
+   }
+}
+
+/// The poller's first snapshot, taken while it cannot yet reach the bus, is
+/// not lost: the flush it could not send goes out when it joins, once, without
+/// any further change in the database.
+#[cfg(unix)]
+#[test]
+fn a_first_snapshot_flush_that_cannot_be_sent_goes_out_at_the_first_join() {
+   let (url, upstream) = fake_postgres();
+   let bus = HeldBus::new("holdfake");
+   let (proxy_b, manager_b) = start_proxy_with(&url, 0, |config| {
+      config.bus_path = Some(bus.hosting());
+   });
+   wait_until("the bus", || {
+      manager_b.metrics().bus_connected.load(Ordering::Relaxed)
+   });
+   let (proxy_a, manager_a) = start_proxy_with(&url, INTERVAL_MS, |config| {
+      config.bus_path = Some(bus.holding());
+   });
+   let mut peer = Client::connect(&proxy_b);
+   let mut poller = Client::connect(&proxy_a);
+   let users = "SELECT name FROM users";
+   let read = "SELECT name FROM v";
+   assert_eq!(cache(&mut peer, &upstream, read), ["old"]);
+
+   // Redefined before the poller's first poll, which starts with something cached.
+   *upstream.view_base.lock().unwrap() = "b".to_string();
+   upstream.view_version.store(1, Ordering::SeqCst);
+   poller.query(users);
+   wait_until("the first snapshot", || manager_a.external_baseline_ready());
+   // It is not on the bus, and the peer has heard nothing.
+   assert!(!manager_a.metrics().bus_connected.load(Ordering::Relaxed));
+   assert!(manager_b.tracked_key_count() > 0);
+
+   bus.release();
+   wait_until("the poller to join", || {
+      manager_a.metrics().bus_connected.load(Ordering::Relaxed)
+   });
+   // Without another change: its result goes, and its definitions with it.
+   wait_until("the old result to go", || {
+      manager_b.tracked_key_count() == 0
+   });
+   let received = || {
+      manager_b
+         .metrics()
+         .bus_messages_received
+         .load(Ordering::Relaxed)
+   };
+   assert_eq!(received(), 1);
+   // Joining flushed the poller's own caches too (it identifies its sessions
+   // again), and it polls only while it holds something.
+   cache(&mut poller, &upstream, users);
+   let polls = upstream.polls.load(Ordering::SeqCst);
+   wait_until("more polls", || {
+      upstream.polls.load(Ordering::SeqCst) >= polls + 8
+   });
+   assert_eq!(received(), 1, "the flush was sent again");
+   assert_eq!(cache(&mut peer, &upstream, read), ["old"]);
+   external_write(&upstream, "b", "new");
+   wait_until("a write to the new base", || peer.query(read) == ["new"]);
+   std::fs::remove_dir_all(bus.path.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn a_write_that_bypasses_the_proxy_reaches_the_next_select() {
    let (url, upstream) = fake_postgres();
@@ -1201,6 +1300,126 @@ fn postgres_a_privilege_revoked_before_the_first_poll_reaches_a_peer_on_the_bus(
    direct.query(&format!("DROP TABLE {name}_t, {name}_c"));
    direct.query(&format!("DROP ROLE {login}"));
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// The poller's first snapshot, taken before it can reach the bus, is
+/// delivered when it joins: a view redefined before it reaches the peer without
+/// any further change.
+#[cfg(unix)]
+#[test]
+fn postgres_a_first_snapshot_before_the_join_reaches_the_peer_at_the_join() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_hj_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!(
+      "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}_a, {name}_b, {name}_c"
+   ));
+   for (table, value) in [("a", "from a"), ("b", "from b"), ("c", "other")] {
+      direct.query(&format!("CREATE TABLE {name}_{table} (id int, body text)"));
+      direct.query(&format!("INSERT INTO {name}_{table} VALUES (1, '{value}')"));
+   }
+   direct.query(&format!(
+      "CREATE VIEW {name}_v AS SELECT id, body FROM {name}_a"
+   ));
+   let bus = HeldBus::new("pgholdv");
+   let (proxy_b, manager_b) = start_proxy_with(&url, 0, |config| {
+      config.bus_path = Some(bus.hosting());
+   });
+   wait_until("the bus", || {
+      manager_b.metrics().bus_connected.load(Ordering::Relaxed)
+   });
+   let (proxy_a, manager_a) = start_proxy_with(&url, INTERVAL_MS, |config| {
+      config.bus_path = Some(bus.holding());
+   });
+   let mut peer = Client::connect(&proxy_b);
+   let mut poller = Client::connect(&proxy_a);
+   let read = format!("SELECT body FROM {name}_v WHERE id = 1");
+   let other = format!("SELECT body FROM {name}_c");
+   assert_eq!(cached_read(&mut peer, &manager_b, &read), ["from a"]);
+
+   direct.query(&format!(
+      "CREATE OR REPLACE VIEW {name}_v AS SELECT id, body FROM {name}_b"
+   ));
+   assert_eq!(cached_read(&mut poller, &manager_a, &other), ["other"]);
+   wait_until("the first snapshot", || manager_a.external_baseline_ready());
+   assert!(!manager_a.metrics().bus_connected.load(Ordering::Relaxed));
+   assert!(manager_b.tracked_key_count() > 0);
+
+   bus.release();
+   wait_until("the old result to go", || {
+      manager_b.tracked_key_count() == 0
+   });
+   // The poller flushed its own caches as it joined; it polls while it holds something.
+   assert_eq!(cached_read(&mut poller, &manager_a, &other), ["other"]);
+   assert_eq!(cached_read(&mut peer, &manager_b, &read), ["from b"]);
+   direct.query(&format!("UPDATE {name}_b SET body = 'from b again'"));
+   wait_until("a write to the new base", || {
+      peer.query(&read) == ["from b again"]
+   });
+   direct.query(&format!(
+      "DROP VIEW {name}_v; DROP TABLE {name}_a, {name}_b, {name}_c"
+   ));
+   std::fs::remove_dir_all(bus.path.parent().unwrap()).unwrap();
+}
+
+/// The same for a privilege revoked before the first snapshot.
+#[cfg(unix)]
+#[test]
+fn postgres_a_revoke_before_the_first_snapshot_and_the_join_reaches_the_peer() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_hr_{}", std::process::id());
+   let login = format!("{name}_login");
+   let target = UpstreamTarget::parse(&url);
+   let password = target.password.clone().unwrap();
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}_t, {name}_c"));
+   direct.query(&format!("DROP ROLE IF EXISTS {login}"));
+   direct.query(&format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"));
+   for (table, value) in [("t", "secret"), ("c", "other")] {
+      direct.query(&format!("CREATE TABLE {name}_{table} (id int, body text)"));
+      direct.query(&format!("INSERT INTO {name}_{table} VALUES (1, '{value}')"));
+      direct.query(&format!("GRANT SELECT ON {name}_{table} TO {login}"));
+   }
+   let as_login = url.replacen(
+      &format!("//{}:", target.user.clone().unwrap()),
+      &format!("//{login}:"),
+      1,
+   );
+   let bus = HeldBus::new("pgholdr");
+   let (proxy_b, manager_b) = start_proxy_with(&as_login, 0, |config| {
+      config.bus_path = Some(bus.hosting());
+   });
+   wait_until("the bus", || {
+      manager_b.metrics().bus_connected.load(Ordering::Relaxed)
+   });
+   let (proxy_a, manager_a) = start_proxy_with(&as_login, INTERVAL_MS, |config| {
+      config.bus_path = Some(bus.holding());
+   });
+   let mut peer = Client::connect(&proxy_b);
+   let mut poller = Client::connect(&proxy_a);
+   let read = format!("SELECT body FROM {name}_t WHERE id = 1");
+   assert_eq!(cached_read(&mut peer, &manager_b, &read), ["secret"]);
+   assert_eq!(served_from_cache(&mut peer, &manager_b, &read), ["secret"]);
+
+   direct.query(&format!("REVOKE SELECT ON {name}_t FROM {login}"));
+   let other = format!("SELECT body FROM {name}_c");
+   assert_eq!(cached_read(&mut poller, &manager_a, &other), ["other"]);
+   wait_until("the first snapshot", || manager_a.external_baseline_ready());
+   assert!(!manager_a.metrics().bus_connected.load(Ordering::Relaxed));
+   // Still served: nothing has told it.
+   assert_eq!(served_from_cache(&mut peer, &manager_b, &read), ["secret"]);
+
+   bus.release();
+   wait_until("the permitted result to go", || {
+      peer.try_query(&read).is_none()
+   });
+   direct.query(&format!("DROP TABLE {name}_t, {name}_c"));
+   direct.query(&format!("DROP ROLE {login}"));
+   std::fs::remove_dir_all(bus.path.parent().unwrap()).unwrap();
 }
 
 /// Reads `sql` until the proxy serves it from its cache, and proves that it does.

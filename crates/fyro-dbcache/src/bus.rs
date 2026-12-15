@@ -43,6 +43,12 @@ pub struct InvalidationBus {
    /// connection to its own listener, which nothing else would reopen.
    #[cfg(unix)]
    broker: AtomicBool,
+   /// A message was dropped because there was no connection to send it on, so
+   /// peers are owed one flush: the first connection sends it. One flag, not a
+   /// queue: whatever was dropped, a flush covers it, and a received message
+   /// never sets it, so two processes cannot flush each other in turn.
+   #[cfg(unix)]
+   owed: AtomicBool,
 }
 
 impl InvalidationBus {
@@ -70,6 +76,9 @@ impl InvalidationBus {
    fn publish(&self, line: &str) {
       let mut guard = self.writer.lock();
       if guard.is_none() && !self.reopen_local(&mut guard) {
+         // Not joined yet, or between two joins: it goes with the flush that
+         // the next connection sends.
+         self.owed.store(true, Ordering::Release);
          return;
       }
       let Some(stream) = guard.as_mut() else {
@@ -84,7 +93,9 @@ impl InvalidationBus {
          *guard = None;
          // A client process reconnects from `run` and flushes everyone then.
          // The broker reconnects here; the flush it sends covers this line.
-         self.reopen_local(&mut guard);
+         if !self.reopen_local(&mut guard) {
+            self.owed.store(true, Ordering::Release);
+         }
          return;
       }
       self
@@ -140,6 +151,7 @@ pub fn start(
       path: PathBuf::from(path),
       writer: Mutex::new(None),
       broker: AtomicBool::new(false),
+      owed: AtomicBool::new(false),
    });
    let worker = Arc::clone(&bus);
    thread::Builder::new()
@@ -201,8 +213,11 @@ impl InvalidationBus {
       }
       *self.writer.lock() = Some(write_half);
       self.set_connected(true);
-      // Flush peers to reconcile invalidations missed while disconnected.
-      if rejoined {
+      // Flush peers to reconcile invalidations missed while disconnected, or
+      // dropped before there was a connection (the first poll's flush among
+      // them). Once: the flag is cleared as it is read.
+      let owed = self.owed.swap(false, Ordering::AcqRel);
+      if rejoined || owed {
          self.publish(FLUSH_LINE);
       }
       let mut reader = BufReader::new(stream);
@@ -266,6 +281,9 @@ impl InvalidationBus {
          self.set_connected(true);
       }
       self.broker.store(true, Ordering::Release);
+      // What was dropped before this had nobody to hear it: a peer that joins
+      // later flushes its own caches as it joins.
+      self.owed.store(false, Ordering::Release);
 
       for incoming in listener.incoming() {
          let Ok(stream) = incoming else {
