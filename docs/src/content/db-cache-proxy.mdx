@@ -283,7 +283,7 @@ It logs in as the upstream URL's user (`postgres` if the URL names none), with t
 
 Some events drop the whole cache instead:
 
-- the first successful poll
+- the first successful poll, which also tells every process on the invalidation bus to drop its results and view definitions: a view redefined or a privilege revoked before it is not a change that a later poll would report
 - any sign that the counters started over: a statistics reset, a crash recovery, a restart or a failover
 - any change to roles or role memberships, `ALTER ROLE` or `ALTER DATABASE` settings, row-level security policies, table inheritance or partitions, or the database itself (its owner or privileges)
 - a configuration reload, even one that changes nothing
