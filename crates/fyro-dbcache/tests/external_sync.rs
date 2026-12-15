@@ -533,19 +533,75 @@ fn the_first_snapshot_reconciles_a_peer_on_the_bus_once() {
          .load(Ordering::Relaxed)
    };
    assert_eq!(received(), 1);
-   // And only that: the polls that follow, which find nothing new, say nothing.
-   thread::sleep(Duration::from_millis(INTERVAL_MS * 12));
+   // And only that. The poller dropped its own results at the first snapshot,
+   // and polls again only while it holds something, so it caches again, and
+   // the polls that follow, which find nothing new, say nothing.
+   cache(&mut polling, &upstream, "SELECT name FROM users");
+   assert!(polling_manager.tracked_key_count() > 0);
+   let polls = upstream.polls.load(Ordering::SeqCst);
+   wait_until("more polls", || {
+      upstream.polls.load(Ordering::SeqCst) >= polls + 8
+   });
    assert_eq!(received(), 1, "an unchanged poll flushed the bus");
 
    // Its definitions were retired too: a refill reads the new base, so a write
-   // there reaches it. (The poller dropped its own results at the first
-   // snapshot, and polls again only once it caches something.)
-   cache(&mut polling, &upstream, "SELECT name FROM users");
+   // there reaches it.
    assert_eq!(cache(&mut listening, &upstream, read), ["old"]);
    external_write(&upstream, "b", "new");
    wait_until("a write to the new base", || {
       listening.query(read) == ["new"]
    });
+   std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// Two processes that both poll each flush once at their own first snapshot
+/// and hear each other's: the flush they receive does not make them flush again.
+#[cfg(unix)]
+#[test]
+fn two_pollers_on_one_bus_do_not_flush_each_other_in_turn() {
+   let (url, upstream) = fake_postgres();
+   let path = Broker::path("bustwo");
+   std::fs::create_dir(path.parent().unwrap()).unwrap();
+   let on_the_bus = || {
+      let (proxy, manager) = start_proxy_with(&url, INTERVAL_MS, |config| {
+         config.bus_path = Some(path.to_str().unwrap().to_string());
+      });
+      wait_until("the bus", || {
+         manager.metrics().bus_connected.load(Ordering::Relaxed)
+      });
+      (Client::connect(&proxy), manager)
+   };
+   let (mut first, first_manager) = on_the_bus();
+   let (mut second, second_manager) = on_the_bus();
+   let users = "SELECT name FROM users";
+   // Each flush the other sends drops what it holds, and it polls only while it
+   // holds something: both keep caching until both have taken their snapshot.
+   wait_until("both first snapshots", || {
+      first.query(users);
+      second.query(users);
+      first_manager.external_baseline_ready() && second_manager.external_baseline_ready()
+   });
+   // Both have to hold something to keep polling, after the flushes.
+   thread::sleep(CATALOG_PAUSE);
+   cache(&mut first, &upstream, users);
+   cache(&mut second, &upstream, users);
+   let received = |manager: &DbCacheManager| {
+      manager
+         .metrics()
+         .bus_messages_received
+         .load(Ordering::Relaxed)
+   };
+   let settled = (received(&first_manager), received(&second_manager));
+   assert!(settled.0 <= 1 && settled.1 <= 1, "{settled:?}");
+   let polls = upstream.polls.load(Ordering::SeqCst);
+   wait_until("many more polls", || {
+      upstream.polls.load(Ordering::SeqCst) >= polls + 12
+   });
+   assert_eq!(
+      (received(&first_manager), received(&second_manager)),
+      settled,
+      "the flushes went round again"
+   );
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
