@@ -161,6 +161,14 @@ fn apply(mgr: &DbCacheManager, bus: Option<&InvalidationBus>, rows: Vec<(String,
       mgr.apply_external_counters(rows);
       mgr.mark_catalog_stale();
       mgr.invalidate_all();
+      // A peer that relies on this poller has the same stale view definitions
+      // and results, and nothing here can say which of them: this snapshot is
+      // the first look, so a redefinition or a revoked privilege from before
+      // it is not a change that a later poll would report. Once per baseline,
+      // as `external_baseline_ready` holds for every poll after it.
+      if let Some(bus) = bus {
+         bus.flush();
+      }
       return;
    }
    let (changed, redefined) = mgr.apply_external_poll(rows);

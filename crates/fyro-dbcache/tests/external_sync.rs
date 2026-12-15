@@ -485,6 +485,70 @@ fn a_view_redefined_outside_is_retired_by_every_process_on_the_bus() {
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+/// A snapshot taken after a view was redefined shows nothing to report: it is
+/// the first look. The poller says so on the bus once, so a process that relies
+/// on it drops what it cached against the old definitions, and not at the polls
+/// that find nothing new.
+#[cfg(unix)]
+#[test]
+fn the_first_snapshot_reconciles_a_peer_on_the_bus_once() {
+   let (url, upstream) = fake_postgres();
+   // No poll succeeds until the redefinition has committed.
+   upstream.poll_mode.store(FAIL, Ordering::SeqCst);
+   let path = Broker::path("busfirst");
+   std::fs::create_dir(path.parent().unwrap()).unwrap();
+   let on_the_bus = |interval_ms: u64| {
+      let (proxy, manager) = start_proxy_with(&url, interval_ms, |config| {
+         config.bus_path = Some(path.to_str().unwrap().to_string());
+      });
+      wait_until("the bus", || {
+         manager.metrics().bus_connected.load(Ordering::Relaxed)
+      });
+      (Client::connect(&proxy), manager)
+   };
+   let (mut polling, polling_manager) = on_the_bus(INTERVAL_MS);
+   // No polling of its own: only the bus can tell it.
+   let (mut listening, listening_manager) = on_the_bus(0);
+
+   polling.query("SELECT name FROM users");
+   let read = "SELECT name FROM v";
+   assert_eq!(cache(&mut listening, &upstream, read), ["old"]);
+   assert!(listening_manager.tracked_key_count() > 0);
+   assert!(!polling_manager.external_baseline_ready());
+
+   *upstream.view_base.lock().unwrap() = "b".to_string();
+   upstream.view_version.store(1, Ordering::SeqCst);
+   upstream.poll_mode.store(ANSWER, Ordering::SeqCst);
+   wait_until("the first snapshot", || {
+      polling_manager.external_baseline_ready()
+   });
+   // What it cached against the old definition goes.
+   wait_until("the old result to go", || {
+      listening_manager.tracked_key_count() == 0
+   });
+   let received = || {
+      listening_manager
+         .metrics()
+         .bus_messages_received
+         .load(Ordering::Relaxed)
+   };
+   assert_eq!(received(), 1);
+   // And only that: the polls that follow, which find nothing new, say nothing.
+   thread::sleep(Duration::from_millis(INTERVAL_MS * 12));
+   assert_eq!(received(), 1, "an unchanged poll flushed the bus");
+
+   // Its definitions were retired too: a refill reads the new base, so a write
+   // there reaches it. (The poller dropped its own results at the first
+   // snapshot, and polls again only once it caches something.)
+   cache(&mut polling, &upstream, "SELECT name FROM users");
+   assert_eq!(cache(&mut listening, &upstream, read), ["old"]);
+   external_write(&upstream, "b", "new");
+   wait_until("a write to the new base", || {
+      listening.query(read) == ["new"]
+   });
+   std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn a_write_that_bypasses_the_proxy_reaches_the_next_select() {
    let (url, upstream) = fake_postgres();
@@ -935,6 +999,152 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
    direct.query(&format!("DROP TABLE {table}, {parted}, {part}, {former}"));
    direct.query(&format!("DROP SCHEMA {renamed} CASCADE"));
    direct.query(&format!("DROP ROLE {role}, {group}, {newcomer}"));
+}
+
+#[cfg(unix)]
+type ProxyOnBus = (String, Arc<DbCacheManager>);
+
+/// Two processes on one bus, one of them polling: the first snapshot the poller
+/// takes is the first look at changes made before it, and the other process must
+/// hear of them.
+#[cfg(unix)]
+fn two_on_a_bus(
+   url: &str,
+   other_url: &str,
+   tag: &str,
+) -> (ProxyOnBus, ProxyOnBus, std::path::PathBuf) {
+   let path = Broker::path(tag);
+   std::fs::create_dir(path.parent().unwrap()).unwrap();
+   let on_the_bus = |upstream: &str, interval_ms: u64| {
+      let (proxy, manager) = start_proxy_with(upstream, interval_ms, |config| {
+         config.bus_path = Some(path.to_str().unwrap().to_string());
+      });
+      wait_until("the bus", || {
+         manager.metrics().bus_connected.load(Ordering::Relaxed)
+      });
+      (proxy, manager)
+   };
+   // The listener has no polling of its own; the poller starts to poll once
+   // something is cached with it.
+   let listening = on_the_bus(url, 0);
+   let polling = on_the_bus(other_url, INTERVAL_MS);
+   (listening, polling, path)
+}
+
+/// A view redefined before the first poll: a process that relies on the poller
+/// drops what it cached against the old definition, and a write to the new base
+/// reaches what it caches next.
+#[cfg(unix)]
+#[test]
+fn postgres_a_view_redefined_before_the_first_poll_reaches_a_peer_on_the_bus() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_fp_{}", std::process::id());
+   let mut direct = Client::connect(&url);
+   direct.query(&format!(
+      "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}_a, {name}_b, {name}_c"
+   ));
+   for (table, value) in [("a", "from a"), ("b", "from b"), ("c", "other")] {
+      direct.query(&format!("CREATE TABLE {name}_{table} (id int, body text)"));
+      direct.query(&format!("INSERT INTO {name}_{table} VALUES (1, '{value}')"));
+   }
+   direct.query(&format!(
+      "CREATE VIEW {name}_v AS SELECT id, body FROM {name}_a"
+   ));
+   let (listening, polling, path) = two_on_a_bus(&url, &url, "pgfirst");
+   let mut peer = Client::connect(&listening.0);
+   let mut poller = Client::connect(&polling.0);
+   let read = format!("SELECT body FROM {name}_v WHERE id = 1");
+   assert_eq!(cached_read(&mut peer, &listening.1, &read), ["from a"]);
+   assert!(!polling.1.external_baseline_ready());
+
+   // Redefined directly, before the poller's first snapshot, which is taken
+   // only when something is cached with it.
+   direct.query(&format!(
+      "CREATE OR REPLACE VIEW {name}_v AS SELECT id, body FROM {name}_b"
+   ));
+   assert_eq!(
+      cached_read(
+         &mut poller,
+         &polling.1,
+         &format!("SELECT body FROM {name}_c")
+      ),
+      ["other"]
+   );
+   wait_until("the first snapshot", || polling.1.external_baseline_ready());
+   wait_until("the old result to go", || {
+      listening.1.tracked_key_count() == 0
+   });
+   // The poller dropped its own results at the first snapshot, and polls again
+   // only once it caches something.
+   let other = format!("SELECT body FROM {name}_c");
+   assert_eq!(cached_read(&mut poller, &polling.1, &other), ["other"]);
+   assert_eq!(cached_read(&mut peer, &listening.1, &read), ["from b"]);
+   // The refill is registered against the new base, which the poller sees written.
+   direct.query(&format!("UPDATE {name}_b SET body = 'from b again'"));
+   wait_until("a write to the new base", || {
+      peer.query(&read) == ["from b again"]
+   });
+   direct.query(&format!(
+      "DROP VIEW {name}_v; DROP TABLE {name}_a, {name}_b, {name}_c"
+   ));
+   std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A privilege revoked before the first poll: what a process that relies on the
+/// poller cached for the role it had is not served again.
+#[cfg(unix)]
+#[test]
+fn postgres_a_privilege_revoked_before_the_first_poll_reaches_a_peer_on_the_bus() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let name = format!("fyro_rv_{}", std::process::id());
+   let login = format!("{name}_login");
+   let target = UpstreamTarget::parse(&url);
+   let password = target.password.clone().unwrap();
+   let mut direct = Client::connect(&url);
+   direct.query(&format!("DROP TABLE IF EXISTS {name}_t, {name}_c"));
+   direct.query(&format!("DROP ROLE IF EXISTS {login}"));
+   direct.query(&format!("CREATE ROLE {login} LOGIN PASSWORD '{password}'"));
+   for (table, value) in [("t", "secret"), ("c", "other")] {
+      direct.query(&format!("CREATE TABLE {name}_{table} (id int, body text)"));
+      direct.query(&format!("INSERT INTO {name}_{table} VALUES (1, '{value}')"));
+      direct.query(&format!("GRANT SELECT ON {name}_{table} TO {login}"));
+   }
+   let as_login = url.replacen(
+      &format!("//{}:", target.user.clone().unwrap()),
+      &format!("//{login}:"),
+      1,
+   );
+   let (listening, polling, path) = two_on_a_bus(&as_login, &as_login, "pgrevoke");
+   let mut peer = Client::connect(&listening.0);
+   let mut poller = Client::connect(&polling.0);
+   let read = format!("SELECT body FROM {name}_t WHERE id = 1");
+   assert_eq!(cached_read(&mut peer, &listening.1, &read), ["secret"]);
+   assert_eq!(
+      served_from_cache(&mut peer, &listening.1, &read),
+      ["secret"]
+   );
+   assert!(!polling.1.external_baseline_ready());
+
+   direct.query(&format!("REVOKE SELECT ON {name}_t FROM {login}"));
+   assert_eq!(
+      cached_read(
+         &mut poller,
+         &polling.1,
+         &format!("SELECT body FROM {name}_c")
+      ),
+      ["other"]
+   );
+   wait_until("the first snapshot", || polling.1.external_baseline_ready());
+   wait_until("the permitted result to go", || {
+      peer.try_query(&read).is_none()
+   });
+   direct.query(&format!("DROP TABLE {name}_t, {name}_c"));
+   direct.query(&format!("DROP ROLE {login}"));
+   std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 /// Reads `sql` until the proxy serves it from its cache, and proves that it does.
