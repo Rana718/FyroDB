@@ -243,11 +243,13 @@ Two sessions share a cached result only when they run the same query with the sa
 - `lc_numeric`, `lc_monetary`, `lc_time`, `extra_float_digits`, `bytea_output`, `xmlbinary`, `xmloption`, `quote_all_identifiers`
 - `default_text_search_config`, `standard_conforming_strings`, `transform_null_equals`, `array_nulls`, `gin_fuzzy_search_limit`, `default_transaction_isolation`, `row_security`
 
-After a statement that can switch the role or the session authorization, the proxy asks PostgreSQL who the session is before it uses the cache again. That is one extra round trip, taken for `SET` and `RESET` of either in any spelling, `set_config()`, `DO`, `CALL`, and `EXECUTE` in a session that has prepared a statement which switches. A role switched inside a function or a trigger is not noticed. A flush received from another process, or a reconnect to it, has every session asked again too.
+After a statement that can switch the role or the session authorization, the proxy asks PostgreSQL who the session is before it uses the cache again. That is one extra round trip, taken for `SET` and `RESET` of either (with comments, quotes or other spellings between its words, as the SQL parser's tokenizer reads them), `set_config()`, `DO`, `CALL`, and `EXECUTE` in a session that has prepared a statement which switches. A role switched inside a function or a trigger is not noticed. A flush received from another process, or a reconnect to it, has every session asked again too.
 
 So clients that send different `application_name`s do not share results. Nor do they share pooled upstream connections: the name a connection was opened with is what `RESET` and `DISCARD ALL` go back to, so only a client sending the same one (or none) gets it.
 
 A temporary table hides a permanent one of the same name from its own session only. A session therefore stops using the cache once it sends a statement that could create a table or view (any `CREATE`, `SELECT ... INTO`, `DO`, `CALL` or `IMPORT`), until it sends a query that is nothing but `DISCARD ALL`. A temporary table created by a function or a trigger is not noticed.
+
+**Limit of how statements are read.** The proxy reads the text of a statement with its SQL parser's tokenizer, not with PostgreSQL's lexer. Where the two read the same text differently, a role switch, a table creation or a write can be hidden from the proxy: for example after a string literal continued over a line break (`'a'` newline `'b'`), or an escape string whose segments continue each other (`E''` newline `'\' ...`). The proxy then neither asks the session who it is, nor stops using the cache for it, nor invalidates what the statement wrote. Do not run, through the proxy, SQL assembled from text you do not control.
 
 A session whose `standard_conforming_strings` is off, from its connection or later, neither reads nor fills the cache, because PostgreSQL then reads string literals differently from the proxy. It stays uncached after switching the setting back, until `DISCARD ALL`. While the setting is off, a statement containing a backslash drops the whole cache, since what it writes may not show. So does one that follows, in the same extended-protocol batch, a statement that may have changed the setting (`BEGIN`, `START TRANSACTION` and `SAVEPOINT` cannot), and each later run of a statement prepared then. PostgreSQL takes up a configuration reload just before running a statement and reports the new value with its reply, and the proxy drops the cache then.
 
@@ -292,6 +294,8 @@ A reload of view definitions that finds a view now reads different tables drops 
 
 After the first poll or a schema change, new results are cached again only once the proxy has reloaded the view and function definitions; if that keeps failing, nothing new is cached until it succeeds.
 
+Proxies that share an invalidation bus should be upgraded together. If a non-polling receiver relies on an older polling proxy's bus messages, an external view redefinition still invalidates the view's old rows without retiring the receiver's view definitions.
+
 A query on views nested more than eight deep is not cached.
 
 This is **not immediate**, and there is no hard upper bound. Until a poll sees the change, cached results are served as they are.
@@ -329,13 +333,7 @@ Requirements:
 
 FyroDB fully supports the PostgreSQL extended protocol — the binary protocol used by prepared statements and parameterized queries. Parameters are part of the cache key fingerprint, so each unique combination is cached independently:
 
-```sql
--- Cached as two separate entries — different parameter values
-PREPARE get_user AS SELECT id, name FROM users WHERE id = $1;
-EXECUTE get_user(42);   -- cached under fingerprint for param=42
-EXECUTE get_user(43);   -- cached under fingerprint for param=43
-EXECUTE get_user(42);   -- cache hit — no DB call
-```
+Statements prepared with the driver's own API (the protocol's `Parse`, `Bind` and `Execute`) are cached this way, each parameter combination as its own entry. SQL-level `PREPARE` and `EXECUTE` are forwarded and never cached.
 
 Batch pipelines (sending many `Parse → Bind → Execute → Sync` cycles in one TCP write) are coalesced by the proxy: cache-hit replies for a pipelined batch leave in one write, so pipeline throughput is preserved.
 
