@@ -315,7 +315,7 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
       ComdType::AUTH => connection::auth(parts, out),
       ComdType::RESET => connection::reset(out),
       ComdType::CLIENT => connection::client_cmd(parts, out),
-      ComdType::CONFIG => connection::config_cmd(parts, out),
+      ComdType::CONFIG => connection::config_cmd(parts, store, out),
       ComdType::SLOWLOG => connection::slowlog_cmd(parts, out),
       ComdType::ACL => connection::acl_cmd(parts, out),
       ComdType::OBJECT => connection::object_cmd(parts, store, out),

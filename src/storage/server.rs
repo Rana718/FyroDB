@@ -171,6 +171,10 @@ impl Store {
              used_memory_cgroup:{cgroup}\r\n\
              used_memory_cgroup_human:{cgroup_human}\r\n\
              mem_fragmentation_ratio:{frag_ratio:.2}\r\n\
+             maxmemory:{maxmemory}\r\n\
+             maxmemory_human:{maxmemory_human}\r\n\
+             maxmemory_policy:noeviction\r\n\
+             memory_pressure:{pressure}\r\n\
              mem_allocator:mimalloc\r\n\
              \r\n\
              # Stats\r\n\
@@ -181,6 +185,9 @@ impl Store {
          version = env!("CARGO_PKG_VERSION"),
          peak_human = format_bytes(peak_rss),
          allocated = allocated,
+         maxmemory = self.maxmemory(),
+         maxmemory_human = format_bytes(self.maxmemory()),
+         pressure = u8::from(self.memory_pressure()),
          allocated_human = format_bytes(allocated),
          peak_allocated_human = format_bytes(peak_allocated),
          cgroup_human = format_bytes(cgroup),

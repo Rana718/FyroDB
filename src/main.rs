@@ -1,3 +1,4 @@
+use fyro_db::utils::util::parse_memory_size;
 use fyro_db::{
    pubsub::PubSub,
    storage::{
@@ -99,6 +100,7 @@ fn main() {
       config.workers,
       config.shard_capacity,
    ));
+   store.set_maxmemory(config.maxmemory);
    let pubsub = PubSub::new();
 
    set_max_clients(config.max_clients);
@@ -163,6 +165,14 @@ fn main() {
          config.bind, config.port
       );
    }
+   println!(
+      "  maxmemory={} (policy noeviction)",
+      if config.maxmemory == 0 {
+         "unlimited".to_owned()
+      } else {
+         config.maxmemory.to_string()
+      }
+   );
    println!(
       "  max_keys={} shards={} max_clients={} rdb_path={} rdb_interval={}s",
       if config.max_keys == usize::MAX {
@@ -322,6 +332,7 @@ struct Config {
    shards: usize,
    shard_capacity: Option<usize>,
    max_keys: usize,
+   maxmemory: usize,
    max_clients: usize,
    rdb_path: String,
    rdb_interval: Duration,
@@ -418,12 +429,32 @@ impl Config {
          configured => configured,
       };
 
+      let mut maxmemory = match env::var("FYRODB_MAXMEMORY") {
+         Ok(v) => parse_memory_size(&v).unwrap_or_else(|| {
+            eprintln!("fyrodb: invalid FYRODB_MAXMEMORY {v:?}");
+            std::process::exit(1)
+         }),
+         Err(_) => 0,
+      };
+      let mut i = 1;
+      while i < args.len() {
+         if args[i] == "--maxmemory" && i + 1 < args.len() {
+            maxmemory = parse_memory_size(&args[i + 1]).unwrap_or_else(|| {
+               eprintln!("fyrodb: invalid --maxmemory {:?}", args[i + 1]);
+               std::process::exit(1)
+            });
+            i += 1;
+         }
+         i += 1;
+      }
+
       Config {
          port,
          workers,
          shards,
          shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
+         maxmemory,
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),
          rdb_interval: Duration::from_secs(env_u64("FYRODB_RDB_INTERVAL", 300)),
@@ -587,6 +618,7 @@ fn expiry_loop(store: &Arc<Store>) {
       tick += 1;
       rust_zmalloc::maybe_reserve_arenas();
       store.background_maintenance(tick);
+      store.refresh_memory_pressure();
       if tick.is_multiple_of(10) {
          customhash::force_collect();
          rust_zmalloc::purge();
