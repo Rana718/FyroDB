@@ -493,10 +493,15 @@ mod set_ifeq_keepttl_exat {
          &["IFEQ"],
          &["KEEPTTL", "EX", "5"],
          &["EX", "5", "KEEPTTL"],
+         &["KEEPTTL", "PXAT", "4102444800000"],
+         &["PXAT", "4102444800000", "KEEPTTL"],
          &["EX", "5", "PX", "5"],
+         &["PX", "5", "EX", "5"],
          &["EXAT", "100", "PXAT", "100"],
+         &["PXAT", "100", "EXAT", "100"],
          &["EX"],
          &["PXAT"],
+         &["EX", "5", "EX"],
          &["NX", "XX"],
          &["BOGUS"],
       ] {
@@ -509,6 +514,46 @@ mod set_ifeq_keepttl_exat {
       assert_eq!(run(&["SET", "a", "2", "GET", "GET"]), "$1\r\n1\r\n");
       assert_eq!(run(&["SET", "a", "3", "KEEPTTL", "KEEPTTL"]), OK);
       assert_eq!(run(&["SET", "a", "4", "nx", "NX"]), NIL);
+   }
+
+   #[test]
+   fn repeated_expiry_options_use_the_last_value() {
+      let s = std::sync::Arc::new(store());
+      let run = runner(&s);
+      for (first, first_value, last, last_value, query, min, max) in [
+         ("EX", "10", "ex", "600", "PTTL", 590_000, 600_000),
+         ("PX", "10", "px", "600000", "PTTL", 590_000, 600_000),
+         (
+            "EXAT",
+            "1",
+            "exat",
+            "4102444800",
+            "PEXPIRETIME",
+            4_102_444_800_000,
+            4_102_444_800_000,
+         ),
+         (
+            "PXAT",
+            "1",
+            "pxat",
+            "4102444800123",
+            "PEXPIRETIME",
+            4_102_444_800_123,
+            4_102_444_800_123,
+         ),
+      ] {
+         assert_eq!(
+            run(&["SET", "k", "v", first, first_value, last, last_value]),
+            OK,
+            "{first}"
+         );
+         let expiry: i64 = run(&[query, "k"])
+            .trim_start_matches(':')
+            .trim()
+            .parse()
+            .unwrap();
+         assert!((min..=max).contains(&expiry), "{first}: {query} = {expiry}");
+      }
    }
 
    #[test]

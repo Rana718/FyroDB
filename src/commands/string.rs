@@ -11,9 +11,9 @@ use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
 
 /// `SET key value [NX | XX | IFEQ cmp] [GET] [EX s | PX ms | EXAT ts | PXAT ms-ts | KEEPTTL]`,
-/// with Valkey's exclusion rules: `NX`, `XX` and `IFEQ` exclude one another, and
-/// `KEEPTTL` excludes every expiry option, which exclude one another. A repeated
-/// `GET`, `NX` or `XX`, `KEEPTTL` is accepted. A violation is `syntax error`.
+/// with Valkey's exclusion rules: `NX`, `XX` and `IFEQ` exclude one another.
+/// Distinct expiry options are mutually exclusive; repeats of the same option
+/// use the last value. Repeated `GET`, `NX`, `XX` or `KEEPTTL` are accepted.
 pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, value, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "set");
@@ -22,10 +22,7 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    #[derive(PartialEq, Clone, Copy)]
    enum Expiry {
       None,
-      Ex,
-      Px,
-      Exat,
-      Pxat,
+      Timed(args::TimeUnit),
       KeepTtl,
    }
 
@@ -54,23 +51,12 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          && matches!(expiry, Expiry::None | Expiry::KeepTtl)
       {
          expiry = Expiry::KeepTtl;
-      } else if matches!(expiry, Expiry::None)
-         && next.is_some()
-         && (opt.eq_ignore_ascii_case(b"EX")
-            || opt.eq_ignore_ascii_case(b"PX")
-            || opt.eq_ignore_ascii_case(b"EXAT")
-            || opt.eq_ignore_ascii_case(b"PXAT"))
+      } else if let Some(arg) = next
+         && let Some(unit) = args::TimeUnit::from_option(rest[i])
+         && (expiry == Expiry::None || expiry == Expiry::Timed(unit))
       {
-         expiry = if opt.eq_ignore_ascii_case(b"EX") {
-            Expiry::Ex
-         } else if opt.eq_ignore_ascii_case(b"PX") {
-            Expiry::Px
-         } else if opt.eq_ignore_ascii_case(b"EXAT") {
-            Expiry::Exat
-         } else {
-            Expiry::Pxat
-         };
-         expire_arg = next.unwrap_or("");
+         expiry = Expiry::Timed(unit);
+         expire_arg = arg;
          i += 1;
       } else {
          return resp::write_err(out, "syntax error");
@@ -79,16 +65,16 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    let mut expires_ms: u64 = 0;
-   if !matches!(expiry, Expiry::None | Expiry::KeepTtl) {
+   if let Expiry::Timed(unit) = expiry {
       let n = parse_int!(out, expire_arg, i64);
       let deadline = u64::try_from(n)
          .ok()
          .filter(|&n| n > 0)
-         .and_then(|n| match expiry {
-            Expiry::Ex => expiry_from_secs(n),
-            Expiry::Px => expiry_from_ms(n),
-            Expiry::Exat => expiry_from_unix_secs(n),
-            _ => expiry_from_unix_ms(n),
+         .and_then(|n| match unit {
+            args::TimeUnit::Seconds => expiry_from_secs(n),
+            args::TimeUnit::Millis => expiry_from_ms(n),
+            args::TimeUnit::UnixSeconds => expiry_from_unix_secs(n),
+            args::TimeUnit::UnixMillis => expiry_from_unix_ms(n),
          });
       // Valkey rejects a deadline past i64::MAX (its clock is a signed ms count).
       let deadline = deadline.filter(|&d| i64::try_from(d).is_ok());
