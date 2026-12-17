@@ -4,6 +4,56 @@ use crate::utils::util::glob_match;
 use customhash::Peeked;
 use std::time::Duration;
 
+/// The `NX | XX | GT | LT` options of `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
+/// `PEXPIREAT`. `NX` excludes the others; `XX` may combine with `GT` or `LT`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ExpireCond {
+   pub nx: bool,
+   pub xx: bool,
+   pub gt: bool,
+   pub lt: bool,
+}
+
+impl ExpireCond {
+   pub fn is_none(&self) -> bool {
+      !(self.nx || self.xx || self.gt || self.lt)
+   }
+
+   /// `current` is the key's deadline in ms, 0 for none, which counts as an
+   /// infinite TTL for `GT` (never greater) and `LT` (always less).
+   pub fn allows(&self, current: u64, new: u64) -> bool {
+      (!self.nx || current == 0)
+         && (!self.xx || current != 0)
+         && (!self.gt || (current != 0 && new > current))
+         && (!self.lt || current == 0 || new < current)
+   }
+
+   /// Parses the options after `key value`. The errors are Valkey's text.
+   pub fn parse(opts: &[&str]) -> Result<Self, String> {
+      let mut c = Self::default();
+      for opt in opts {
+         if opt.eq_ignore_ascii_case("NX") {
+            c.nx = true;
+         } else if opt.eq_ignore_ascii_case("XX") {
+            c.xx = true;
+         } else if opt.eq_ignore_ascii_case("GT") {
+            c.gt = true;
+         } else if opt.eq_ignore_ascii_case("LT") {
+            c.lt = true;
+         } else {
+            return Err(format!("Unsupported option {opt}"));
+         }
+      }
+      if c.nx && (c.xx || c.gt || c.lt) {
+         return Err("NX and XX, GT or LT options at the same time are not compatible".into());
+      }
+      if c.gt && c.lt {
+         return Err("GT and LT options at the same time are not compatible".into());
+      }
+      Ok(c)
+   }
+}
+
 impl Store {
    pub fn del(&self, key: &str) -> bool {
       self.del_bytes(key.as_bytes())
@@ -18,19 +68,23 @@ impl Store {
          true
       });
       if removed {
-         // Logs the post-removal state (a delete unless a concurrent writer
-         // re-created the key, in which case that value is what survives).
-         self.record_current_value_bytes(key);
-         if let Ok(key_str) = std::str::from_utf8(key) {
-            if !self.hash_field_index().is_empty() {
-               self.hash_field_index().track(key_str, None);
-            }
-            if let Some(mgr) = self.dbcache_manager() {
-               mgr.invalidate_key(key_str);
-            }
-         }
+         self.record_removal_bytes(key);
       }
       removed && live
+   }
+
+   fn record_removal_bytes(&self, key: &[u8]) {
+      // Logs the post-removal state (a delete unless a concurrent writer
+      // re-created the key, in which case that value is what survives).
+      self.record_current_value_bytes(key);
+      if let Ok(key_str) = std::str::from_utf8(key) {
+         if !self.hash_field_index().is_empty() {
+            self.hash_field_index().track(key_str, None);
+         }
+         if let Some(mgr) = self.dbcache_manager() {
+            mgr.invalidate_key(key_str);
+         }
+      }
    }
 
    /// Runs `f` on the value of `key`, and deletes the key if that emptied it.
@@ -107,6 +161,45 @@ impl Store {
 
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
       self.expire_ms_bytes(key.as_bytes(), abs_ms)
+   }
+
+   /// `EXPIRE`-family with the Redis 7 / Valkey `NX|XX|GT|LT` condition,
+   /// checked against the current deadline under the same entry write guard
+   /// as the update. A missing or expired key never matches. A satisfied
+   /// condition with a deadline already in the past deletes the key, as
+   /// `EXPIRE` does without options.
+   pub fn expire_ms_bytes_if(&self, key: &[u8], abs_ms: u64, cond: ExpireCond) -> bool {
+      if cond.is_none() {
+         return self.expire_ms_bytes(key, abs_ms);
+      }
+      let now = now_ms();
+      let matches = |val: &StoreValue| {
+         !val.is_expired_at(now)
+            && !val.value.is_drained_collection()
+            && cond.allows(val.expires_ms, abs_ms)
+      };
+      if abs_ms <= now {
+         if !self.data.remove_if_bytes(key, matches) {
+            return false;
+         }
+         self.record_removal_bytes(key);
+         return true;
+      }
+      let updated = self
+         .data
+         .update_with_hinted_bytes_if(key, None, matches, |val| {
+            let was_persistent = val.expires_ms == 0;
+            val.expires_ms = abs_ms;
+            was_persistent
+         });
+      let Some(was_persistent) = updated else {
+         return false;
+      };
+      if was_persistent {
+         self.add_ttl();
+      }
+      self.record_current_value_bytes(key);
+      true
    }
 
    /// Bytes-key twin of `expire_ms` (audit S-2).

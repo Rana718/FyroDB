@@ -839,7 +839,20 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       &self,
       key: &[u8],
       hash: Option<u64>,
-      mut f: impl FnMut(&mut V) -> R,
+      f: impl FnMut(&mut V) -> R,
+   ) -> Option<R> {
+      self.update_with_hinted_bytes_if(key, hash, |_| true, f)
+   }
+
+   /// Runs `f` only if the predicate matches under the entry lock. A rejected
+   /// update neither mutates the entry nor notifies observers.
+   #[inline]
+   pub fn update_with_hinted_bytes_if<R>(
+      &self,
+      key: &[u8],
+      hash: Option<u64>,
+      predicate: impl FnOnce(&V) -> bool,
+      f: impl FnOnce(&mut V) -> R,
    ) -> Option<R> {
       let _write_epoch = self.write_epoch();
       let (h, idx) = match hash {
@@ -854,7 +867,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       };
 
       state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
+      if !state_occupied(&entry.state, Ordering::Relaxed)
+         || !predicate(unsafe { (*entry.value.get()).assume_init_ref() })
+      {
          state_unlock(&entry.state);
          return None;
       }
