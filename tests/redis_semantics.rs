@@ -19,10 +19,15 @@ fn spawn_server() -> u16 {
 }
 
 fn frame(command: &str) -> Vec<u8> {
-   let parts: Vec<&str> = command.split(' ').collect();
+   frame_bytes(&command.split(' ').map(str::as_bytes).collect::<Vec<_>>())
+}
+
+fn frame_bytes(parts: &[&[u8]]) -> Vec<u8> {
    let mut out = format!("*{}\r\n", parts.len()).into_bytes();
    for part in parts {
-      out.extend_from_slice(format!("${}\r\n{part}\r\n", part.len()).as_bytes());
+      out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+      out.extend_from_slice(part);
+      out.extend_from_slice(b"\r\n");
    }
    out
 }
@@ -98,6 +103,70 @@ fn watch_then_set_in_one_pipeline_aborts_exec() {
          ("GET missing", "+QUEUED\r\n"),
          ("EXEC", "*-1\r\n"),
       ],
+   );
+}
+
+#[test]
+fn watch_survives_denied_set_ifne_but_aborts_after_an_applied_write() {
+   let port = spawn_server();
+   for (command, reply) in [
+      ("SET k after IFNE before", NIL),
+      ("SET k after IFNE before GET", "$6\r\nbefore\r\n"),
+   ] {
+      check(
+         port,
+         &[
+            ("SET k before", OK),
+            ("WATCH k", OK),
+            (command, reply),
+            ("MULTI", OK),
+            ("GET k", "+QUEUED\r\n"),
+            ("EXEC", "*1\r\n$6\r\nbefore\r\n"),
+         ],
+      );
+   }
+   check(
+      port,
+      &[
+         ("SET k before", OK),
+         ("WATCH k", OK),
+         ("SET k after IFNE other GET", "$6\r\nbefore\r\n"),
+         ("MULTI", OK),
+         ("GET k", "+QUEUED\r\n"),
+         ("EXEC", "*-1\r\n"),
+      ],
+   );
+}
+
+#[test]
+fn set_accepts_binary_comparison_operands_over_resp() {
+   let port = spawn_server();
+   let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+   s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+   let commands: &[&[&[u8]]] = &[
+      &[b"SET", b"k", b"\xff\0"],
+      &[b"SET", b"k", b"x", b"iFnE", b"\xff\0"],
+      &[b"SET", b"k", b"x", b"IFEQ", b"\xff\x01"],
+      &[b"SET", b"k", b"\xff\x02", b"ifEq", b"\xff\0"],
+      &[b"SET", b"k", b"y", b"IFNE", b"\xff\x01"],
+      &[b"SET", b"k", b"z", b"IFNE", b"IFNE"],
+      &[b"SET", b"k", b"x", b"IFNE", b"IFNE", b"\xff"],
+      &[b"SET", b"k", b"x", b"PX", b"IFNE", b"\xff"],
+      &[b"GET", b"k"],
+      &[b"ECHO", b"~done~"],
+   ];
+   let pipeline: Vec<u8> = commands
+      .iter()
+      .flat_map(|parts| frame_bytes(parts))
+      .collect();
+   s.write_all(&pipeline).unwrap();
+   assert_eq!(
+      read_until(&mut s, b"$6\r\n~done~\r\n"),
+      concat!(
+         "+OK\r\n$-1\r\n$-1\r\n+OK\r\n+OK\r\n+OK\r\n",
+         "-ERR invalid UTF-8 in request\r\n-ERR invalid UTF-8 in request\r\n",
+         "$1\r\nz\r\n$6\r\n~done~\r\n"
+      )
    );
 }
 

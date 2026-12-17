@@ -2088,9 +2088,35 @@ fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
       2 if command(&[b"SET", b"SETNX", b"GETSET", b"APPEND"]) => true,
       3 if command(&[b"SETEX", b"PSETEX", b"SETRANGE"]) => true,
       4 if command(&[b"AI.CACHE.STORE"]) => true,
+      _ if command(&[b"SET"]) => is_set_comparison_operand(raw, i),
       _ if i.is_multiple_of(2) && command(&[b"MSET", b"MSETNX"]) => true,
       _ => command(&[b"VADD", b"VSIM", b"VQUERY"]) && is(raw[i - 1], b"FP32"),
    }
+}
+
+fn is_set_comparison_operand(raw: &[(*const u8, usize)], i: usize) -> bool {
+   use crate::commands::string::SetComparison;
+
+   // Visit only option positions: an operand may itself spell `IFEQ` or `IFNE`.
+   let mut option = 3;
+   while option < i {
+      let bytes = unsafe { part_bytes(raw[option]) };
+      if SetComparison::from_option(bytes).is_some() {
+         if option + 1 == i {
+            return true;
+         }
+         option += 2;
+      } else if std::str::from_utf8(bytes)
+         .ok()
+         .and_then(args::TimeUnit::from_option)
+         .is_some()
+      {
+         option += 2;
+      } else {
+         option += 1;
+      }
+   }
+   false
 }
 
 #[inline]

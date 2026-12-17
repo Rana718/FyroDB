@@ -455,6 +455,115 @@ mod set_ifeq_keepttl_exat {
    }
 
    #[test]
+   fn ifne_sets_only_when_the_live_string_differs() {
+      let s = store();
+      let run = runner(&s);
+      assert_eq!(run(&["SET", "k", "old"]), OK);
+      assert_eq!(run(&["SET", "k", "new", "iFnE", "old"]), NIL);
+      assert_eq!(run(&["GET", "k"]), "$3\r\nold\r\n");
+      assert_eq!(run(&["SET", "k", "new", "IFNE", "new"]), OK);
+      assert_eq!(run(&["GET", "k"]), "$3\r\nnew\r\n");
+   }
+
+   #[test]
+   fn ifne_creates_missing_and_expired_keys_even_if_new_value_matches() {
+      let s = store();
+      let run = runner(&s);
+      s.set(
+         "expired",
+         StoreValue {
+            expires_ms: 1,
+            ..StoreValue::string_str("v")
+         },
+      );
+      for key in ["missing", "expired"] {
+         assert_eq!(run(&["SET", key, "v", "IFNE", "v", "KEEPTTL"]), OK);
+         assert_eq!(run(&["GET", key]), "$1\r\nv\r\n");
+         assert_eq!(run(&["PTTL", key]), ":-1\r\n");
+      }
+   }
+
+   #[test]
+   fn ifne_with_get_returns_the_previous_live_string() {
+      let s = store();
+      let run = runner(&s);
+      assert_eq!(run(&["SET", "k", "old", "GET", "IFNE", "old"]), NIL);
+      assert_eq!(
+         run(&["SET", "k", "new", "IFNE", "old", "GET"]),
+         "$3\r\nold\r\n"
+      );
+      assert_eq!(run(&["GET", "k"]), "$3\r\nold\r\n");
+      assert_eq!(
+         run(&["SET", "k", "new", "GET", "IFNE", "new"]),
+         "$3\r\nold\r\n"
+      );
+      assert_eq!(run(&["GET", "k"]), "$3\r\nnew\r\n");
+   }
+
+   #[test]
+   fn ifne_compares_raw_bytes_and_accepts_an_empty_operand() {
+      use fyro_db::commands::{args::Blobs, execute};
+
+      let s = store();
+      let run = runner(&s);
+      let mut blobs = Blobs::begin();
+      let original = blobs.add(b"\xff\0old").unwrap();
+      let different = blobs.add(b"\xff\0new").unwrap();
+      assert_eq!(run(&["SET", "k", original]), OK);
+      assert_eq!(run(&["SET", "k", different, "IFNE", original]), NIL);
+      assert_eq!(run(&["SET", "k", different, "IFNE", ""]), OK);
+      let mut out = Vec::new();
+      execute(&["GET", "k"], &s, &mut out);
+      assert_eq!(out, b"$5\r\n\xff\0new\r\n");
+   }
+
+   #[test]
+   fn ifne_rejects_non_string_keys() {
+      let s = store();
+      let run = runner(&s);
+      assert_eq!(run(&["HSET", "k", "f", "v"]), ":1\r\n");
+      assert_eq!(run(&["SET", "k", "new", "IFNE", "old"]), WRONGTYPE);
+      assert_eq!(run(&["SET", "k", "new", "IFNE", "old", "GET"]), WRONGTYPE);
+      assert_eq!(run(&["HGET", "k", "f"]), "$1\r\nv\r\n");
+   }
+
+   #[test]
+   fn ifne_accepts_keepttl_and_does_not_change_expiry_when_denied() {
+      let s = store();
+      let run = runner(&s);
+      assert_eq!(run(&["SET", "k", "old", "PXAT", "4102444800000"]), OK);
+      assert_eq!(run(&["SET", "k", "new", "IFNE", "old", "PX", "1"]), NIL);
+      assert_eq!(run(&["PEXPIRETIME", "k"]), ":4102444800000\r\n");
+      assert_eq!(run(&["SET", "k", "new", "KEEPTTL", "IFNE", "new"]), OK);
+      assert_eq!(run(&["PEXPIRETIME", "k"]), ":4102444800000\r\n");
+      assert_eq!(run(&["SET", "k", "new", "IFNE", "old"]), OK);
+      assert_eq!(run(&["PEXPIRETIME", "k"]), ":-1\r\n");
+   }
+
+   #[test]
+   fn ifne_cannot_be_repeated_or_combined_with_other_conditions() {
+      let s = store();
+      let run = runner(&s);
+      // A flag-looking argument is consumed as the comparison value.
+      assert_eq!(run(&["SET", "k", "old", "IFNE", "NX"]), OK);
+      for opts in [
+         &["IFNE"][..],
+         &["IFNE", "old", "IFNE", "old"],
+         &["IFNE", "old", "IFEQ", "old"],
+         &["IFEQ", "old", "IFNE", "old"],
+         &["IFNE", "old", "NX"],
+         &["NX", "IFNE", "old"],
+         &["IFNE", "old", "XX"],
+         &["XX", "IFNE", "old"],
+      ] {
+         let mut cmd = vec!["SET", "k", "new"];
+         cmd.extend_from_slice(opts);
+         assert_eq!(run(&cmd), SYNTAX, "{opts:?}");
+      }
+      assert_eq!(run(&["GET", "k"]), "$3\r\nold\r\n");
+   }
+
+   #[test]
    fn ifeq_compares_bytes_including_empty_and_get_lookalike() {
       let s = std::sync::Arc::new(store());
       let run = runner(&s);

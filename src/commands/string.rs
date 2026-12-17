@@ -10,8 +10,25 @@ use crate::storage::{
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
 
-/// `SET key value [NX | XX | IFEQ cmp] [GET] [EX s | PX ms | EXAT ts | PXAT ms-ts | KEEPTTL]`,
-/// with Valkey's exclusion rules: `NX`, `XX` and `IFEQ` exclude one another.
+pub(crate) enum SetComparison {
+   Equal,
+   NotEqual,
+}
+
+impl SetComparison {
+   pub(crate) fn from_option(opt: &[u8]) -> Option<Self> {
+      if opt.eq_ignore_ascii_case(b"IFEQ") {
+         Some(Self::Equal)
+      } else if opt.eq_ignore_ascii_case(b"IFNE") {
+         Some(Self::NotEqual)
+      } else {
+         None
+      }
+   }
+}
+
+/// `SET key value [NX | XX | IFEQ cmp | IFNE cmp] [GET] [EX s | PX ms | EXAT ts | PXAT ms-ts | KEEPTTL]`.
+/// The existence and value conditions are mutually exclusive.
 /// Distinct expiry options are mutually exclusive; repeats of the same option
 /// use the last value. Repeated `GET`, `NX`, `XX` or `KEEPTTL` are accepted.
 pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -28,22 +45,26 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    let mut expiry = Expiry::None;
    let mut expire_arg = "";
-   let mut nx = false;
-   let mut xx = false;
-   let mut if_eq: Option<&[u8]> = None;
+   let mut cond = SetCond::Always;
    let mut get = false;
 
    let mut i = 0;
    while i < rest.len() {
       let opt = rest[i].as_bytes();
       let next = rest.get(i + 1).copied();
-      if opt.eq_ignore_ascii_case(b"NX") && !xx && if_eq.is_none() {
-         nx = true;
-      } else if opt.eq_ignore_ascii_case(b"XX") && !nx && if_eq.is_none() {
-         xx = true;
-      } else if opt.eq_ignore_ascii_case(b"IFEQ") && !nx && !xx && if_eq.is_none() && next.is_some()
+      if opt.eq_ignore_ascii_case(b"NX") && matches!(cond, SetCond::Always | SetCond::Nx) {
+         cond = SetCond::Nx;
+      } else if opt.eq_ignore_ascii_case(b"XX") && matches!(cond, SetCond::Always | SetCond::Xx) {
+         cond = SetCond::Xx;
+      } else if cond == SetCond::Always
+         && let Some(cmp) = next
+         && let Some(comparison) = SetComparison::from_option(opt)
       {
-         if_eq = next.map(args::bytes);
+         let cmp = args::bytes(cmp);
+         cond = match comparison {
+            SetComparison::Equal => SetCond::IfEq(cmp),
+            SetComparison::NotEqual => SetCond::IfNe(cmp),
+         };
          i += 1;
       } else if opt.eq_ignore_ascii_case(b"GET") {
          get = true;
@@ -85,12 +106,6 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    let value = args::bytes(value);
-   let cond = match (if_eq, nx, xx) {
-      (Some(cmp), _, _) => SetCond::IfEq(cmp),
-      (None, true, _) => SetCond::Nx,
-      (None, _, true) => SetCond::Xx,
-      _ => SetCond::Always,
-   };
    let keep_ttl = expiry == Expiry::KeepTtl;
    if cond != SetCond::Always || get || keep_ttl {
       let (stored, old) = wt!(

@@ -7,25 +7,28 @@ order: 10
 ## SET
 
 ```
-SET key value [NX | XX | IFEQ comparison-value] [GET]
+SET key value [NX | XX | IFEQ comparison-value | IFNE comparison-value] [GET]
     [EX seconds | PX milliseconds | EXAT unix-seconds | PXAT unix-milliseconds | KEEPTTL]
 ```
 
-| Option         | Effect                                                                  |
-| -------------- | ----------------------------------------------------------------------- |
-| `EX s`         | Set TTL in seconds                                                      |
-| `PX ms`        | Set TTL in milliseconds                                                 |
-| `EXAT ts`      | Expire at an absolute Unix time in seconds                              |
-| `PXAT ts`      | Expire at an absolute Unix time in milliseconds                         |
-| `KEEPTTL`      | Keep the key's existing TTL                                             |
-| `NX`           | Only set if key does not exist                                          |
-| `XX`           | Only set if key already exists                                          |
-| `IFEQ value`   | Only set if the key holds exactly this string; a missing key is not created |
-| `GET`          | Return the old value before setting                                     |
+| Option       | Effect                                                                        |
+| ------------ | ----------------------------------------------------------------------------- |
+| `EX s`       | Set TTL in seconds                                                            |
+| `PX ms`      | Set TTL in milliseconds                                                       |
+| `EXAT ts`    | Expire at an absolute Unix time in seconds                                    |
+| `PXAT ts`    | Expire at an absolute Unix time in milliseconds                               |
+| `KEEPTTL`    | Keep the key's existing TTL                                                   |
+| `NX`         | Only set if the key does not exist                                            |
+| `XX`         | Only set if the key already exists                                            |
+| `IFEQ value` | Only set if the key holds exactly these bytes; do not create a missing key    |
+| `IFNE value` | Set if the stored string differs byte for byte; also create a missing or expired key |
+| `GET`        | Return the previous string, or nil if there was no live key                    |
 
-`NX`, `XX` and `IFEQ` exclude one another; `KEEPTTL`, `EX`, `PX`, `EXAT` and `PXAT` exclude one
-another. A violation is `ERR syntax error`. `IFEQ` on a non-string key is `WRONGTYPE`. With `GET`,
-the old value is returned whether or not the comparison matched.
+`NX`, `XX`, `IFEQ` and `IFNE` exclude one another; `KEEPTTL`, `EX`, `PX`, `EXAT` and `PXAT` exclude one
+another. Combining different options within either group or repeating `IFEQ` or `IFNE` returns
+`ERR syntax error`. `IFEQ` and `IFNE` both return `WRONGTYPE` for a live non-string key.
+With `GET`, the old string is returned even if the condition prevents the write. Without `GET`,
+a condition that prevents the write returns nil.
 
 ```bash
 SET user:1 "rana"
@@ -113,6 +116,6 @@ LCS key1 key2 LEN          # length only
 
 ## Compatibility notes
 
-- **Valkey 9 additions**: `SET ... IFEQ` and `DELIFEQ` follow Valkey 9.x. `SET ... IFNE` and `DELEX` exist only on Valkey's unstable branch and are not supported.
+- **Valkey 9 additions**: `SET ... IFEQ` and `DELIFEQ` follow Valkey 9.1. `SET ... IFNE` was added in Valkey 9.2. `DELEX` is not supported.
 - **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `GETRANGE`, `SUBSTR`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, and `INCR` returns `ERR WRONGTYPE`.
 - **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Binary keys work for `SET`, and binary values work for strings.

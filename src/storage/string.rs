@@ -6,19 +6,20 @@ use customhash::{Full, Peeked};
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
-/// The existence/value condition of `SET`: none, `NX`, `XX`, or `IFEQ <value>`
-/// (Valkey 9: set only when the key holds that exact string).
+/// The existence/value condition of `SET`, including exact byte comparisons
+/// with `IFEQ` and `IFNE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetCond<'a> {
    Always,
    Nx,
    Xx,
    IfEq(&'a [u8]),
+   IfNe(&'a [u8]),
 }
 
 impl SetCond<'_> {
-   /// Whether a live key in this state may be overwritten. `IfEq` on a non-string
-   /// is `WRONGTYPE`.
+   /// Whether a live key may be overwritten. A value comparison on a
+   /// non-string is `WRONGTYPE`.
    fn admits(&self, current: &StoreValue) -> Result<bool, &'static str> {
       match self {
          Self::Always | Self::Xx => Ok(true),
@@ -28,12 +29,17 @@ impl SetCond<'_> {
             .as_string()
             .map(|s| s.as_bytes() == *expect)
             .ok_or("WRONGTYPE"),
+         Self::IfNe(expect) => current
+            .value
+            .as_string()
+            .map(|s| s.as_bytes() != *expect)
+            .ok_or("WRONGTYPE"),
       }
    }
 
-   /// Whether the key may be created: `NX` and plain `SET` only. `IfEq` never creates.
+   /// A missing or expired key passes `IFNE`, but not `IFEQ`.
    fn admits_missing(&self) -> bool {
-      matches!(self, Self::Always | Self::Nx)
+      matches!(self, Self::Always | Self::Nx | Self::IfNe(_))
    }
 }
 
@@ -1018,7 +1024,7 @@ impl Store {
    /// Conditional `SET`: stores `value` when `cond` admits the key's current state.
    /// Returns whether it was stored and, with `get`, the previous string. With
    /// `keep_ttl` an existing key keeps its deadline instead of taking `expires_ms`.
-   /// `IfEq` against a non-string key is `WRONGTYPE`, as is `get`.
+   /// A value comparison or `get` against a live non-string key is `WRONGTYPE`.
    pub fn set_if(
       &self,
       key: &str,
@@ -1033,38 +1039,56 @@ impl Store {
          expires_ms,
       };
       loop {
-         let mut had_ttl = false;
-         let mut new_expires_ms = expires_ms;
-         let result = self.data.update_with(key, |current| {
+         // A rejected write must not touch the entry (including WATCH and snapshot
+         // tracking). Distinguish a rejected update from a physically missing key.
+         let mut rejected = None;
+         let result = self.data.try_update(key, |current| {
             let exists = !current.is_expired();
             let old = if exists && get {
-               Some(current.value.as_string().cloned().ok_or("WRONGTYPE")?)
+               let Some(old) = current.value.as_string().cloned() else {
+                  rejected = Some(Err("WRONGTYPE"));
+                  return None;
+               };
+               Some(old)
             } else {
                None
             };
             let admitted = if exists {
-               cond.admits(current)?
+               cond.admits(current)
             } else {
-               cond.admits_missing()
+               Ok(cond.admits_missing())
             };
-            if !admitted {
-               return Ok::<(bool, Option<SmallStr>), &'static str>((false, old));
+            match admitted {
+               Ok(true) => {}
+               Ok(false) => {
+                  rejected = Some(Ok((false, old)));
+                  return None;
+               }
+               Err(error) => {
+                  rejected = Some(Err(error));
+                  return None;
+               }
             }
-            had_ttl = current.expires_ms != 0;
-            if keep_ttl && exists {
-               new_expires_ms = current.expires_ms;
-            }
-            *current = fresh(new_expires_ms);
-            Ok((true, old))
+            let new_expires_ms = if keep_ttl && exists {
+               current.expires_ms
+            } else {
+               expires_ms
+            };
+            Some((
+               fresh(new_expires_ms),
+               (old, current.expires_ms != 0, new_expires_ms != 0),
+            ))
          });
-         if let Some(outcome) = result {
-            let (stored, old) = outcome?;
-            match (stored && had_ttl, stored && new_expires_ms != 0) {
+         if let Some((old, had_ttl, has_ttl)) = result {
+            match (had_ttl, has_ttl) {
                (false, true) => self.add_ttl(),
                (true, false) => self.sub_ttl(),
                _ => {}
             }
-            return Ok((stored, old));
+            return Ok((true, old));
+         }
+         if let Some(outcome) = rejected {
+            return outcome;
          }
          if !cond.admits_missing() {
             return Ok((false, None));
