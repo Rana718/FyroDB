@@ -1,64 +1,117 @@
 use crate::commands::args;
 use crate::storage::{
    store::Store,
-   value::{FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
+   string::SetCond,
+   value::{
+      FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs, expiry_from_unix_ms,
+      expiry_from_unix_secs,
+   },
 };
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
 
+pub(crate) enum SetComparison {
+   Equal,
+   NotEqual,
+}
+
+impl SetComparison {
+   pub(crate) fn from_option(opt: &[u8]) -> Option<Self> {
+      if opt.eq_ignore_ascii_case(b"IFEQ") {
+         Some(Self::Equal)
+      } else if opt.eq_ignore_ascii_case(b"IFNE") {
+         Some(Self::NotEqual)
+      } else {
+         None
+      }
+   }
+}
+
+/// `SET key value [NX | XX | IFEQ cmp | IFNE cmp] [GET] [EX s | PX ms | EXAT ts | PXAT ms-ts | KEEPTTL]`.
+/// The existence and value conditions are mutually exclusive.
+/// Distinct expiry options are mutually exclusive; repeats of the same option
+/// use the last value. Repeated `GET`, `NX`, `XX` or `KEEPTTL` are accepted.
 pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, value, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "set");
    };
 
-   let mut expires_ms: u64 = 0;
-   let mut nx = false;
-   let mut xx = false;
+   #[derive(PartialEq, Clone, Copy)]
+   enum Expiry {
+      None,
+      Timed(args::TimeUnit),
+      KeepTtl,
+   }
+
+   let mut expiry = Expiry::None;
+   let mut expire_arg = "";
+   let mut cond = SetCond::Always;
    let mut get = false;
 
    let mut i = 0;
    while i < rest.len() {
       let opt = rest[i].as_bytes();
-      if opt.eq_ignore_ascii_case(b"EX") {
-         i += 1;
-         let s = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if s == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         }
-         let Some(exp) = expiry_from_secs(s) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
+      let next = rest.get(i + 1).copied();
+      if opt.eq_ignore_ascii_case(b"NX") && matches!(cond, SetCond::Always | SetCond::Nx) {
+         cond = SetCond::Nx;
+      } else if opt.eq_ignore_ascii_case(b"XX") && matches!(cond, SetCond::Always | SetCond::Xx) {
+         cond = SetCond::Xx;
+      } else if cond == SetCond::Always
+         && let Some(cmp) = next
+         && let Some(comparison) = SetComparison::from_option(opt)
+      {
+         let cmp = args::bytes(cmp);
+         cond = match comparison {
+            SetComparison::Equal => SetCond::IfEq(cmp),
+            SetComparison::NotEqual => SetCond::IfNe(cmp),
          };
-         expires_ms = exp;
-      } else if opt.eq_ignore_ascii_case(b"PX") {
          i += 1;
-         let ms = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if ms == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         }
-         let Some(exp) = expiry_from_ms(ms) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         };
-         expires_ms = exp;
-      } else if opt.eq_ignore_ascii_case(b"NX") {
-         nx = true;
-      } else if opt.eq_ignore_ascii_case(b"XX") {
-         xx = true;
       } else if opt.eq_ignore_ascii_case(b"GET") {
          get = true;
+      } else if opt.eq_ignore_ascii_case(b"KEEPTTL")
+         && matches!(expiry, Expiry::None | Expiry::KeepTtl)
+      {
+         expiry = Expiry::KeepTtl;
+      } else if let Some(arg) = next
+         && let Some(unit) = args::TimeUnit::from_option(rest[i])
+         && (expiry == Expiry::None || expiry == Expiry::Timed(unit))
+      {
+         expiry = Expiry::Timed(unit);
+         expire_arg = arg;
+         i += 1;
       } else {
-         resp::write_err(out, "syntax error");
-         return;
+         return resp::write_err(out, "syntax error");
       }
       i += 1;
    }
 
+   let mut expires_ms: u64 = 0;
+   if let Expiry::Timed(unit) = expiry {
+      let n = parse_int!(out, expire_arg, i64);
+      let deadline = u64::try_from(n)
+         .ok()
+         .filter(|&n| n > 0)
+         .and_then(|n| match unit {
+            args::TimeUnit::Seconds => expiry_from_secs(n),
+            args::TimeUnit::Millis => expiry_from_ms(n),
+            args::TimeUnit::UnixSeconds => expiry_from_unix_secs(n),
+            args::TimeUnit::UnixMillis => expiry_from_unix_ms(n),
+         });
+      // Valkey rejects a deadline past i64::MAX (its clock is a signed ms count).
+      let deadline = deadline.filter(|&d| i64::try_from(d).is_ok());
+      let Some(deadline) = deadline else {
+         return resp::write_err(out, "invalid expire time in 'set' command");
+      };
+      expires_ms = deadline;
+   }
+
    let value = args::bytes(value);
-   if nx || xx || get {
-      if nx && xx {
-         return resp::write_err(out, "syntax error");
-      }
-      let may_set = |exists| if exists { !nx } else { !xx };
-      let (stored, old) = wt!(out, store.set_if(key, value, expires_ms, get, may_set));
+   let keep_ttl = expiry == Expiry::KeepTtl;
+   if cond != SetCond::Always || get || keep_ttl {
+      let (stored, old) = wt!(
+         out,
+         store.set_if(key, value, expires_ms, keep_ttl, get, cond)
+      );
       match (get, old) {
          (true, Some(old)) => old.write_resp(out),
          (false, _) if stored => resp::write_ok(out),
@@ -74,6 +127,17 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match store.try_set_value(key, fresh) {
       Ok(_) => resp::write_ok(out),
       Err(e) => resp::write_err(out, &e.to_string()),
+   }
+}
+
+/// `DELIFEQ key value` (Valkey 9): atomic delete when the string equals `value`.
+pub fn delifeq(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   match parts {
+      [_, key, expect] => {
+         let removed = wt!(out, store.delifeq(key, args::bytes(expect)));
+         resp::write_boolean(out, removed);
+      }
+      _ => resp::write_wrong_args(out, "delifeq"),
    }
 }
 

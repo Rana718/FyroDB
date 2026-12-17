@@ -6,6 +6,43 @@ use customhash::{Full, Peeked};
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
+/// The existence/value condition of `SET`, including exact byte comparisons
+/// with `IFEQ` and `IFNE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetCond<'a> {
+   Always,
+   Nx,
+   Xx,
+   IfEq(&'a [u8]),
+   IfNe(&'a [u8]),
+}
+
+impl SetCond<'_> {
+   /// Whether a live key may be overwritten. A value comparison on a
+   /// non-string is `WRONGTYPE`.
+   fn admits(&self, current: &StoreValue) -> Result<bool, &'static str> {
+      match self {
+         Self::Always | Self::Xx => Ok(true),
+         Self::Nx => Ok(false),
+         Self::IfEq(expect) => current
+            .value
+            .as_string()
+            .map(|s| s.as_bytes() == *expect)
+            .ok_or("WRONGTYPE"),
+         Self::IfNe(expect) => current
+            .value
+            .as_string()
+            .map(|s| s.as_bytes() != *expect)
+            .ok_or("WRONGTYPE"),
+      }
+   }
+
+   /// A missing or expired key passes `IFNE`, but not `IFEQ`.
+   fn admits_missing(&self) -> bool {
+      matches!(self, Self::Always | Self::Nx | Self::IfNe(_))
+   }
+}
+
 fn lcs_last_row(a: &[u8], b: &[u8]) -> Vec<u16> {
    let n = b.len();
    let mut prev = vec![0u16; n + 1];
@@ -984,49 +1021,79 @@ impl Store {
       result
    }
 
-   /// Conditional `SET`: stores `value` when `may_set(key exists)` agrees. Returns
-   /// whether it was stored and, with `get`, the previous string.
+   /// Conditional `SET`: stores `value` when `cond` admits the key's current state.
+   /// Returns whether it was stored and, with `get`, the previous string. With
+   /// `keep_ttl` an existing key keeps its deadline instead of taking `expires_ms`.
+   /// A value comparison or `get` against a live non-string key is `WRONGTYPE`.
    pub fn set_if(
       &self,
       key: &str,
       value: &[u8],
       expires_ms: u64,
+      keep_ttl: bool,
       get: bool,
-      may_set: impl Fn(bool) -> bool,
+      cond: SetCond<'_>,
    ) -> Result<(bool, Option<SmallStr>), &'static str> {
-      let fresh = || StoreValue {
+      let fresh = |expires_ms| StoreValue {
          value: FyroDB::String(SmallStr::from_slice(value)),
          expires_ms,
       };
       loop {
-         let mut had_ttl = false;
-         let result = self.data.update_with(key, |current| {
+         // A rejected write must not touch the entry (including WATCH and snapshot
+         // tracking). Distinguish a rejected update from a physically missing key.
+         let mut rejected = None;
+         let result = self.data.try_update(key, |current| {
             let exists = !current.is_expired();
             let old = if exists && get {
-               Some(current.value.as_string().cloned().ok_or("WRONGTYPE")?)
+               let Some(old) = current.value.as_string().cloned() else {
+                  rejected = Some(Err("WRONGTYPE"));
+                  return None;
+               };
+               Some(old)
             } else {
                None
             };
-            if !may_set(exists) {
-               return Ok::<(bool, Option<SmallStr>), &'static str>((false, old));
+            let admitted = if exists {
+               cond.admits(current)
+            } else {
+               Ok(cond.admits_missing())
+            };
+            match admitted {
+               Ok(true) => {}
+               Ok(false) => {
+                  rejected = Some(Ok((false, old)));
+                  return None;
+               }
+               Err(error) => {
+                  rejected = Some(Err(error));
+                  return None;
+               }
             }
-            had_ttl = current.expires_ms != 0;
-            *current = fresh();
-            Ok((true, old))
+            let new_expires_ms = if keep_ttl && exists {
+               current.expires_ms
+            } else {
+               expires_ms
+            };
+            Some((
+               fresh(new_expires_ms),
+               (old, current.expires_ms != 0, new_expires_ms != 0),
+            ))
          });
-         if let Some(outcome) = result {
-            let (stored, old) = outcome?;
-            match (stored && had_ttl, stored && expires_ms != 0) {
+         if let Some((old, had_ttl, has_ttl)) = result {
+            match (had_ttl, has_ttl) {
                (false, true) => self.add_ttl(),
                (true, false) => self.sub_ttl(),
                _ => {}
             }
-            return Ok((stored, old));
+            return Ok((true, old));
          }
-         if !may_set(false) {
+         if let Some(outcome) = rejected {
+            return outcome;
+         }
+         if !cond.admits_missing() {
             return Ok((false, None));
          }
-         if self.data.insert_if_absent_str(key, fresh()) {
+         if self.data.insert_if_absent_str(key, fresh(expires_ms)) {
             if expires_ms != 0 {
                self.add_ttl();
             }
@@ -1035,8 +1102,42 @@ impl Store {
       }
    }
 
+   /// `DELIFEQ key value`: deletes the key when it holds exactly the string `expect`.
+   /// A missing or expired key and a different value are `Ok(false)`; a non-string key
+   /// is `WRONGTYPE`. Compare and delete happen under one entry guard.
+   pub fn delifeq(&self, key: &str, expect: &[u8]) -> Result<bool, &'static str> {
+      let mut wrong_type = false;
+      let mut had_ttl = false;
+      let removed = self.data.remove_if(key, |val| {
+         if val.is_expired() || val.value.is_drained_collection() {
+            return false;
+         }
+         match val.value.as_string() {
+            None => {
+               wrong_type = true;
+               false
+            }
+            Some(s) if s.as_bytes() == expect => {
+               had_ttl = val.expires_ms != 0;
+               true
+            }
+            Some(_) => false,
+         }
+      });
+      if wrong_type {
+         return Err("WRONGTYPE");
+      }
+      if removed {
+         if had_ttl {
+            self.sub_ttl();
+         }
+         self.record_current_value(key);
+      }
+      Ok(removed)
+   }
+
    pub fn setnx(&self, key: &str, value: impl AsRef<[u8]>) -> bool {
-      let outcome = self.set_if(key, value.as_ref(), 0, false, |exists| !exists);
+      let outcome = self.set_if(key, value.as_ref(), 0, false, false, SetCond::Nx);
       outcome.is_ok_and(|(stored, _)| stored)
    }
 
