@@ -12,13 +12,20 @@ UNLINK key [key ...]
 EXISTS key [key ...]
 ```
 
-## EXPIRE / PEXPIRE / EXPIREAT
+## EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT
 
 ```bash
-EXPIRE key 60
-PEXPIRE key 5000
-EXPIREAT key 1700000000
+EXPIRE key seconds [NX | XX [GT | LT] | GT | LT]
+PEXPIRE key milliseconds [NX | XX [GT | LT] | GT | LT]
+EXPIREAT key unix-seconds [NX | XX [GT | LT] | GT | LT]
+PEXPIREAT key unix-milliseconds [NX | XX [GT | LT] | GT | LT]
 ```
+
+- `NX`: set a deadline only if the key has no expiry.
+- `XX`: set a deadline only if the key already has an expiry.
+- `GT` / `LT`: set a deadline only if it is strictly later / earlier than the current deadline. A persistent key is treated as having an infinite deadline: `GT` does not match it, but `LT` alone does.
+
+`NX` cannot be combined with another option, and `GT` and `LT` cannot be combined with each other. `XX` can be combined with either `GT` or `LT`, in either order. A missing key or a rejected condition returns `0` without changing the key. A successful command returns `1`; a deadline at or before the current time deletes the key.
 
 ## EXPIRETIME / PEXPIRETIME
 
@@ -90,7 +97,6 @@ OBJECT FREQ key
 
 ## Compatibility notes
 
-- **Unsupported `EXPIRE` options**: `NX`, `XX`, `GT`, `LT` are not supported (wrong number of arguments).
 - **Unsupported `SCAN` / `KEYS` features**: `SCAN ... TYPE` returns a syntax error.
 - **Single database**: Only database `0` exists (`SELECT 1` returns an error).
 - **Missing commands**: `DUMP`, `RESTORE`, `MOVE`, `SWAPDB`, `SORT_RO`, `WAIT`.

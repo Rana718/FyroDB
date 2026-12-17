@@ -102,6 +102,36 @@ fn watch_then_set_in_one_pipeline_aborts_exec() {
 }
 
 #[test]
+fn rejected_expire_does_not_abort_watch() {
+   let port = spawn_server();
+   check(
+      port,
+      &[
+         ("SET k v", OK),
+         ("WATCH k", OK),
+         ("EXPIRE k 60 XX", ZERO),
+         ("EXPIRE k 0 XX", ZERO),
+         ("MULTI", OK),
+         ("GET k", "+QUEUED\r\n"),
+         ("EXEC", "*1\r\n$1\r\nv\r\n"),
+      ],
+   );
+   for deadline in ["EXPIRE k 60 NX", "EXPIRE k 0 NX"] {
+      check(
+         port,
+         &[
+            ("SET k v", OK),
+            ("WATCH k", OK),
+            (deadline, ONE),
+            ("MULTI", OK),
+            ("GET k", "+QUEUED\r\n"),
+            ("EXEC", "*-1\r\n"),
+         ],
+      );
+   }
+}
+
+#[test]
 fn an_emptied_collection_is_deleted() {
    let port = spawn_server();
    check(

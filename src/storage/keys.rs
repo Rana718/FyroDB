@@ -68,19 +68,23 @@ impl Store {
          true
       });
       if removed {
-         // Logs the post-removal state (a delete unless a concurrent writer
-         // re-created the key, in which case that value is what survives).
-         self.record_current_value_bytes(key);
-         if let Ok(key_str) = std::str::from_utf8(key) {
-            if !self.hash_field_index().is_empty() {
-               self.hash_field_index().track(key_str, None);
-            }
-            if let Some(mgr) = self.dbcache_manager() {
-               mgr.invalidate_key(key_str);
-            }
-         }
+         self.record_removal_bytes(key);
       }
       removed && live
+   }
+
+   fn record_removal_bytes(&self, key: &[u8]) {
+      // Logs the post-removal state (a delete unless a concurrent writer
+      // re-created the key, in which case that value is what survives).
+      self.record_current_value_bytes(key);
+      if let Ok(key_str) = std::str::from_utf8(key) {
+         if !self.hash_field_index().is_empty() {
+            self.hash_field_index().track(key_str, None);
+         }
+         if let Some(mgr) = self.dbcache_manager() {
+            mgr.invalidate_key(key_str);
+         }
+      }
    }
 
    /// Runs `f` on the value of `key`, and deletes the key if that emptied it.
@@ -168,32 +172,34 @@ impl Store {
       if cond.is_none() {
          return self.expire_ms_bytes(key, abs_ms);
       }
-      let past = abs_ms <= now_ms();
-      let found = self.data.update_with_hinted_bytes(key, None, |val| {
-         if val.is_expired() {
-            return None;
+      let now = now_ms();
+      let matches = |val: &StoreValue| {
+         !val.is_expired_at(now)
+            && !val.value.is_drained_collection()
+            && cond.allows(val.expires_ms, abs_ms)
+      };
+      if abs_ms <= now {
+         if !self.data.remove_if_bytes(key, matches) {
+            return false;
          }
-         let current = val.expires_ms;
-         if !cond.allows(current, abs_ms) {
-            return Some(None);
-         }
-         if past {
-            return Some(Some(false));
-         }
-         val.expires_ms = abs_ms;
-         Some(Some(current == 0))
-      });
-      match found.flatten() {
-         None | Some(None) => false,
-         Some(Some(_)) if past => self.del_bytes(key),
-         Some(Some(was_persistent)) => {
-            if was_persistent {
-               self.add_ttl();
-            }
-            self.record_current_value_bytes(key);
-            true
-         }
+         self.record_removal_bytes(key);
+         return true;
       }
+      let updated = self
+         .data
+         .update_with_hinted_bytes_if(key, None, matches, |val| {
+            let was_persistent = val.expires_ms == 0;
+            val.expires_ms = abs_ms;
+            was_persistent
+         });
+      let Some(was_persistent) = updated else {
+         return false;
+      };
+      if was_persistent {
+         self.add_ttl();
+      }
+      self.record_current_value_bytes(key);
+      true
    }
 
    /// Bytes-key twin of `expire_ms` (audit S-2).

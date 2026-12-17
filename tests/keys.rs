@@ -325,4 +325,35 @@ mod expire_cond {
          .sum();
       assert_eq!(wins, 1);
    }
+
+   #[test]
+   fn past_and_future_nx_cannot_both_succeed() {
+      use std::{sync::Barrier, thread};
+
+      let s = store();
+      let start = Barrier::new(2);
+      let finish = Barrier::new(2);
+      let nx = cond(&["NX"]);
+      let mut past_wins = vec![false; 4096];
+      let mut future_wins = vec![false; past_wins.len()];
+      let future = deadline_in(120);
+      thread::scope(|scope| {
+         scope.spawn(|| {
+            for won in &mut past_wins {
+               start.wait();
+               *won = s.expire_ms_bytes_if(b"k", 1, nx);
+               finish.wait();
+            }
+         });
+         for won in &mut future_wins {
+            set_str(&s, "k", "v");
+            start.wait();
+            *won = s.expire_ms_bytes_if(b"k", future, nx);
+            finish.wait();
+         }
+      });
+      for (round, (past, future)) in past_wins.into_iter().zip(future_wins).enumerate() {
+         assert_ne!(past, future, "round {round}: past={past}, future={future}");
+      }
+   }
 }
