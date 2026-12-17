@@ -11,11 +11,7 @@ fn frees_memory(command: &[u8]) -> bool {
       return false;
    };
    match first.to_ascii_uppercase() {
-      b'D' => {
-         command.eq_ignore_ascii_case(b"DEL")
-            || command.eq_ignore_ascii_case(b"DECR")
-            || command.eq_ignore_ascii_case(b"DECRBY")
-      }
+      b'D' => command.eq_ignore_ascii_case(b"DEL"),
       b'U' => command.eq_ignore_ascii_case(b"UNLINK"),
       b'F' => command.eq_ignore_ascii_case(b"FLUSHDB") || command.eq_ignore_ascii_case(b"FLUSHALL"),
       b'E' => command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"EXPIREAT"),

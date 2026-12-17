@@ -85,6 +85,32 @@ impl Drop for Server {
 const BAD: &[u8] = b"\xff\xfe";
 
 #[test]
+fn maxmemory_noeviction_rejects_decrements_that_can_create_keys() {
+   let s = Server::start();
+   assert_eq!(
+      s.pipeline(&[
+         &[b"SET", b"existing", b"1"],
+         &[b"CONFIG", b"SET", b"maxmemory", b"1"],
+      ]),
+      "+OK|+OK|"
+   );
+
+   assert_eq!(
+      s.pipeline(&[
+         &[b"DECR", b"missing-decr"],
+         &[b"DECRBY", b"missing-decrby", b"2"],
+         &[b"EXISTS", b"missing-decr", b"missing-decrby"],
+         &[b"DEL", b"existing"],
+      ]),
+      concat!(
+         "-OOM command not allowed when used memory > 'maxmemory'.|",
+         "-OOM command not allowed when used memory > 'maxmemory'.|",
+         ":0|:1|"
+      )
+   );
+}
+
+#[test]
 fn runs_match_single_commands_even_when_one_fails() {
    let s = Server::start();
    let get = |key: &[u8]| s.pipeline(&[&[b"JSON.GET", key, b"$"]]);
