@@ -165,14 +165,9 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "getex");
    };
-   if rest.is_empty() {
-      if !store.get_to_buf(key, out) {
-         resp::write_nil(out);
-      }
-      return;
-   }
-   let expires_ms: u64 = match rest {
-      [opt] if opt.eq_ignore_ascii_case("PERSIST") => 0,
+   let expires_ms = match rest {
+      [] => None,
+      [opt] if opt.eq_ignore_ascii_case("PERSIST") => Some(0),
       [opt, secs] if opt.eq_ignore_ascii_case("EX") => {
          let s = parse_int!(out, secs, u64);
          if s == 0 {
@@ -181,7 +176,7 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          let Some(exp) = expiry_from_secs(s) else {
             return resp::write_err(out, "invalid expire time in 'getex' command");
          };
-         exp
+         Some(exp)
       }
       [opt, ms] if opt.eq_ignore_ascii_case("PX") => {
          let m = parse_int!(out, ms, u64);
@@ -191,16 +186,20 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          let Some(exp) = expiry_from_ms(m) else {
             return resp::write_err(out, "invalid expire time in 'getex' command");
          };
-         exp
+         Some(exp)
       }
       _ => {
          resp::write_err(out, "syntax error");
          return;
       }
    };
-   match store.getex_ms(key, expires_ms) {
-      Some(s) => s.write_resp(out),
-      None => resp::write_nil(out),
+   if wt!(
+      out,
+      store.getex_with(key, expires_ms, |s| s.write_resp(out))
+   )
+   .is_none()
+   {
+      resp::write_nil(out);
    }
 }
 
@@ -378,8 +377,10 @@ pub fn lcs(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key1, key2, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "lcs");
    };
-   let len_only = rest.iter().any(|r| r.eq_ignore_ascii_case("LEN"));
-   if len_only {
+   if !rest.iter().all(|r| r.eq_ignore_ascii_case("LEN")) {
+      return resp::write_err(out, "syntax error");
+   }
+   if !rest.is_empty() {
       match store.lcs_len(key1, key2) {
          Ok(n) => resp::write_integer(out, n as i64),
          Err(e) => resp::write_store_err(out, e),

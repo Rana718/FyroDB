@@ -404,3 +404,18 @@ fn getrange_wrong_type_returns_wrongtype() {
    );
    assert_eq!(run(&["GETRANGE", "missing", "0", "1"]), "$0\r\n\r\n");
 }
+
+#[test]
+fn lcs_handles_long_matches_and_unequal_inputs() {
+   let s = store();
+   let long = "x".repeat(65536);
+   set_str(&s, "a", &long);
+   set_str(&s, "b", &long);
+   assert_eq!(s.lcs_len("a", "b"), Ok(long.len()));
+   assert_eq!(s.lcs("a", "b"), Ok(long));
+   set_str(&s, "a", "abcdef");
+   set_str(&s, "b", "azbdcef");
+   assert_eq!(s.lcs_len("a", "b"), Ok(5));
+   assert_eq!(s.lcs_len("b", "a"), Ok(5));
+   assert_eq!(s.lcs("a", "b").unwrap().len(), 5);
+}

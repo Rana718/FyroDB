@@ -19,144 +19,49 @@ pub struct ZAddOptions {
 type ZSetRef<'a> = customhash::ValueRef<'a, StoreValue>;
 
 impl Store {
-   /// Executes ZADD writing per-command `:1\r\n` / `:0\r\n` directly into `out`.
+   fn write_zset<R>(
+      &self,
+      key: &str,
+      count: usize,
+      write: impl Fn(&mut ZSetData) -> Result<R, &'static str>,
+   ) -> Result<R, &'static str> {
+      let reply = self.upsert_collection(
+         key,
+         || FyroDB::ZSet(Box::new(ZSetData::with_capacity(count))),
+         |value| {
+            let z = value.as_zset_mut().ok_or("WRONGTYPE")?;
+            z.reserve(count);
+            write(z)
+         },
+      )?;
+      self.blocking.signal(key);
+      Ok(reply)
+   }
+
    pub fn zadd_added_flags_into(
       &self,
       key: &str,
       members: &[(f64, &str)],
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      let r = self.zadd_added_flags_into_impl(key, members, out);
-      if r.is_ok() {
-         self.blocking.signal(key);
+      let flags: smallvec::SmallVec<[bool; 32]> = self.write_zset(key, members.len(), |z| {
+         Ok(members.iter().map(|(s, m)| z.insert(*s, m)).collect())
+      })?;
+      out.reserve(flags.len() * 4);
+      for added in flags {
+         crate::utils::resp::write_boolean(out, added);
       }
-      r
+      Ok(())
    }
 
-   fn zadd_added_flags_into_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-      out: &mut Vec<u8>,
-   ) -> Result<(), &'static str> {
-      // Collect flags under lock and serialize after to shorten critical section.
-      let mut flags = smallvec::SmallVec::<[bool; 32]>::new();
-      flags.reserve(members.len());
-      out.reserve(members.len() * 4);
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            for (s, m) in members {
-               let added = z.insert(*s, m);
-               flags.push(added);
-            }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(());
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               for (s, m) in members {
-                  let added = z.insert(*s, m);
-                  flags.push(added);
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => {
-            if r.is_ok() {
-               for added in flags.iter() {
-                  out.extend_from_slice(if *added { b":1\r\n" } else { b":0\r\n" });
-               }
-            }
-            r
-         }
-         None => {
-            let mut z = ZSetData::with_capacity(members.len());
-            for (s, m) in members {
-               let added = z.insert(*s, m);
-               flags.push(added);
-            }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::ZSet(Box::new(z)),
-                  expires_ms: 0,
-               },
-            );
-            for added in flags.iter() {
-               out.extend_from_slice(if *added { b":1\r\n" } else { b":0\r\n" });
-            }
-            Ok(())
-         }
-      }
-   }
-
-   /// Executes ZADD returning per-command added flags, waking any blocked connections.
    pub fn zadd_added_flags(
       &self,
       key: &str,
       members: &[(f64, &str)],
    ) -> Result<Vec<bool>, &'static str> {
-      let r = self.zadd_added_flags_impl(key, members);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zadd_added_flags_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-   ) -> Result<Vec<bool>, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut flags = Vec::with_capacity(members.len());
-            for (s, m) in members {
-               flags.push(z.insert(*s, m));
-            }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(flags);
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               let mut flags = Vec::with_capacity(members.len());
-               for (s, m) in members {
-                  flags.push(z.insert(*s, m));
-               }
-               Ok(flags)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut flags = Vec::with_capacity(members.len());
-            for (s, m) in members {
-               flags.push(z.insert(*s, m));
-            }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::ZSet(Box::new(z)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(flags)
-         }
-      }
+      self.write_zset(key, members.len(), |z| {
+         Ok(members.iter().map(|(s, m)| z.insert(*s, m)).collect())
+      })
    }
 
    /// Wakes connections blocked on `key` after a successful write.
@@ -166,97 +71,26 @@ impl Store {
       members: &[(f64, &str)],
       opts: ZAddOptions,
    ) -> Result<usize, &'static str> {
-      let r = self.zadd_impl(key, members, opts);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zadd_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-      opts: ZAddOptions,
-   ) -> Result<usize, &'static str> {
       let ZAddOptions { nx, xx, gt, lt, ch } = opts;
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut added = 0;
-            for (score, member) in members {
-               added += (!xx && z.insert(*score, member)) as usize;
+      self.write_zset(key, members.len(), |z| {
+         let mut count = 0;
+         for &(score, member) in members {
+            if !(nx || xx || gt || lt || ch) {
+               count += z.insert(score, member) as usize;
+               continue;
             }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               let mut added = 0usize;
-               let mut changed = 0usize;
-               for (score, member) in members {
-                  if nx || xx || gt || lt {
-                     let existing = z.get_score(member);
-                     match existing {
-                        Some(old) => {
-                           if nx {
-                              continue;
-                           }
-                           let should_update = if gt && lt {
-                              *score != old
-                           } else if gt {
-                              *score > old
-                           } else if lt {
-                              *score < old
-                           } else {
-                              true
-                           };
-                           if should_update {
-                              z.insert(*score, member);
-                              changed += (*score != old) as usize;
-                           }
-                        }
-                        None => {
-                           if xx {
-                              continue;
-                           }
-                           z.insert(*score, member);
-                           added += 1;
-                        }
-                     }
-                  } else {
-                     let old = if ch { z.get_score(member) } else { None };
-                     if z.insert(*score, member) {
-                        added += 1;
-                     } else if old != Some(*score) {
-                        changed += 1;
-                     }
-                  }
+            match z.get_score(member) {
+               Some(old) if nx || old == score || (gt && score <= old) || (lt && score >= old) => {
+                  continue;
                }
-               Ok(if ch { added + changed } else { added })
+               Some(_) => count += ch as usize,
+               None if xx => continue,
+               None => count += 1,
             }
-            None => Err("WRONGTYPE"),
+            z.insert(score, member);
          }
-      });
-
-      match result {
-         Some(Ok(v)) => Ok(v),
-         Some(Err(e)) => Err(e),
-         None => {
-            if xx {
-               return Ok(0);
-            }
-            let mut z = ZSetData::new();
-            let mut added = 0;
-            for (score, member) in members {
-               added += z.insert(*score, member) as usize;
-            }
-            self.data.insert_str(key, StoreValue::zset(z));
-            Ok(added)
-         }
-      }
+         Ok(count)
+      })
    }
 
    pub fn zrem(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
@@ -379,48 +213,16 @@ impl Store {
 
    /// Wakes connections blocked on `key` after a successful write.
    pub fn zincrby(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
-      let r = self.zincrby_impl(key, increment, member);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zincrby_impl(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
-      if increment.is_nan() {
-         return Err("resulting score is not a number (NaN)");
-      }
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::new();
-            z.insert(increment, member);
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(increment);
+      self.write_zset(key, 1, |z| {
+         if increment.is_nan()
+            || z
+               .get_score(member)
+               .is_some_and(|old| (old + increment).is_nan())
+         {
+            return Err("resulting score is not a number (NaN)");
          }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               if let Some(old) = z.get_score(member)
-                  && (old + increment).is_nan()
-               {
-                  return Err("resulting score is not a number (NaN)");
-               }
-               Ok(z.incr(member, increment))
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(Ok(v)) => Ok(v),
-         Some(Err(e)) => Err(e),
-         None => {
-            let mut z = ZSetData::new();
-            z.insert(increment, member);
-            self.data.insert_str(key, StoreValue::zset(z));
-            Ok(increment)
-         }
-      }
+         Ok(z.incr(member, increment))
+      })
    }
 
    fn with_zset_or_empty(

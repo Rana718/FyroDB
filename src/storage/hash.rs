@@ -2,42 +2,37 @@ use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, HashInner, SmallStr, StoreValue};
 
 impl Store {
-   /// Single-field HSET run under one lock, per-command added flags;
-   /// hset cannot recover per-command flags from a total.
+   #[inline]
+   fn write_hash<R>(
+      &self,
+      key: &str,
+      count: usize,
+      write: impl Fn(&mut HashInner) -> R,
+   ) -> Result<R, &'static str> {
+      self.upsert_collection(
+         key,
+         || FyroDB::Hash(Box::new(HashInner::with_capacity(count))),
+         |value| {
+            let h = value.as_hash_mut().ok_or("WRONGTYPE")?;
+            let had_ttls = h.has_field_ttls();
+            let reply = write(h);
+            if had_ttls {
+               h.normalize();
+               self.hash_field_index().track(key, h.next_field_deadline());
+            }
+            Ok(reply)
+         },
+      )
+   }
+
    pub fn hset_added_flags(
       &self,
       key: &str,
       fields: &[(&str, &str)],
    ) -> Result<Vec<bool>, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut h = HashInner::new();
-            let flags: Vec<bool> = fields.iter().map(|(f, v)| h.insert_ref(f, v)).collect();
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            return Ok(flags);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => Ok(fields.iter().map(|(f, v)| h.insert_ref(f, v)).collect()),
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::new();
-            let flags: Vec<bool> = fields.iter().map(|(f, v)| h.insert_ref(f, v)).collect();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(flags)
-         }
-      }
+      self.write_hash(key, fields.len(), |h| {
+         fields.iter().map(|(f, v)| h.insert_ref(f, v)).collect()
+      })
    }
 
    pub fn hset_bytes_raw(
@@ -50,105 +45,21 @@ impl Store {
             return Err("invalid field name encoding");
          }
       }
-
-      let insert_and_count = |h: &mut HashInner| {
-         let mut added = 0;
-         for &(f, v) in fields {
-            // SAFETY: validated above
-            let name = unsafe { std::str::from_utf8_unchecked(f) };
-            if h.insert_bytes(name, v) {
-               added += 1;
-            }
-         }
-         added
-      };
-
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               let had_ttls = h.has_field_ttls();
-               let added = insert_and_count(h);
-               if had_ttls {
-                  h.normalize();
-                  self.hash_field_index().track(key, h.next_field_deadline());
-               }
-               Ok(added)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(added)
-         }
-      }
+      self.write_hash(key, fields.len(), |h| {
+         fields
+            .iter()
+            .filter(|(f, v)| {
+               // SAFETY: all field names were validated before mutation.
+               h.insert_bytes(unsafe { std::str::from_utf8_unchecked(f) }, v)
+            })
+            .count()
+      })
    }
 
    pub fn hset_bytes(&self, key: &str, fields: &[(&str, &[u8])]) -> Result<usize, &'static str> {
-      let insert_and_count = |h: &mut HashInner| {
-         let mut added = 0;
-         for &(f, v) in fields {
-            if h.insert_bytes(f, v) {
-               added += 1;
-            }
-         }
-         added
-      };
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               let had_ttls = h.has_field_ttls();
-               let added = insert_and_count(h);
-               if had_ttls {
-                  h.normalize();
-                  self.hash_field_index().track(key, h.next_field_deadline());
-               }
-               Ok(added)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(added)
-         }
-      }
+      self.write_hash(key, fields.len(), |h| {
+         fields.iter().filter(|(f, v)| h.insert_bytes(f, v)).count()
+      })
    }
 
    pub fn hset_bytes_added_flags(
@@ -156,197 +67,28 @@ impl Store {
       key: &str,
       fields: &[(&str, &[u8])],
    ) -> Result<smallvec::SmallVec<[bool; 32]>, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            if val.expires_ms != 0 {
-               self.sub_ttl();
-            }
-            let mut h = HashInner::new();
-            let flags: smallvec::SmallVec<[bool; 32]> =
-               fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect();
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            self.hash_field_index().track(key, None);
-            return Ok(flags);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               let had_ttls = h.has_field_ttls();
-               let flags: smallvec::SmallVec<[bool; 32]> =
-                  fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect();
-               if had_ttls {
-                  h.normalize();
-                  self.hash_field_index().track(key, h.next_field_deadline());
-               }
-               Ok(flags)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::new();
-            let flags: smallvec::SmallVec<[bool; 32]> =
-               fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(flags)
-         }
-      }
+      self.write_hash(key, fields.len(), |h| {
+         fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect()
+      })
    }
+
    pub fn hset_flat(&self, key: &str, pairs: &[&str]) -> Result<usize, &'static str> {
       let (chunks, _) = pairs.as_chunks::<2>();
-      let insert_and_count = |h: &mut HashInner| {
-         let mut added = 0;
-         for &[f, v] in chunks {
-            if h.insert_ref(f, v) {
-               added += 1;
-            }
-         }
-         added
-      };
-
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut h = HashInner::with_capacity(chunks.len());
-            let added = insert_and_count(&mut h);
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               let had_ttls = h.has_field_ttls();
-               let added = insert_and_count(h);
-               if had_ttls {
-                  h.normalize();
-                  self.hash_field_index().track(key, h.next_field_deadline());
-               }
-               Ok(added)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::with_capacity(chunks.len());
-            let added = insert_and_count(&mut h);
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(added)
-         }
-      }
+      self.write_hash(key, chunks.len(), |h| {
+         chunks.iter().filter(|[f, v]| h.insert_ref(f, v)).count()
+      })
    }
 
    pub fn hset(&self, key: &str, fields: &[(&str, &str)]) -> Result<usize, &'static str> {
-      let insert_and_count = |h: &mut HashInner| {
-         let mut added = 0;
-         for &(f, v) in fields {
-            if h.insert_ref(f, v) {
-               added += 1;
-            }
-         }
-         added
-      };
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               let had_ttls = h.has_field_ttls();
-               let added = insert_and_count(h);
-               if had_ttls {
-                  h.normalize();
-                  self.hash_field_index().track(key, h.next_field_deadline());
-               }
-               Ok(added)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::with_capacity(fields.len());
-            let added = insert_and_count(&mut h);
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(added)
-         }
-      }
+      self.write_hash(key, fields.len(), |h| {
+         fields.iter().filter(|(f, v)| h.insert_ref(f, v)).count()
+      })
    }
 
    pub fn hsetnx(&self, key: &str, field: &str, value: &str) -> Result<bool, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            if val.expires_ms != 0 {
-               self.sub_ttl();
-            }
-            let mut h = HashInner::with_capacity(1);
-            h.insert_ref(field, value);
-            val.value = FyroDB::Hash(Box::new(h));
-            val.expires_ms = 0;
-            self.hash_field_index().track(key, None);
-            return Ok(true);
-         }
-         match val.value.as_hash_mut() {
-            Some(h) => {
-               if h.get(field).is_some() {
-                  Ok(false)
-               } else {
-                  let had_ttls = h.has_field_ttls();
-                  h.insert_ref(field, value);
-                  if had_ttls {
-                     h.normalize();
-                     self.hash_field_index().track(key, h.next_field_deadline());
-                  }
-                  Ok(true)
-               }
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut h = HashInner::with_capacity(1);
-            h.insert_ref(field, value);
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Hash(Box::new(h)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(true)
-         }
-      }
+      self.write_hash(key, 1, |h| {
+         h.get(field).is_none() && h.insert_ref(field, value)
+      })
    }
 
    #[inline]

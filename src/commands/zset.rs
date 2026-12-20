@@ -44,6 +44,13 @@ pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_err(out, "XX and NX options at the same time are not compatible");
    }
 
+   if (gt && lt) || (nx && (gt || lt)) {
+      return resp::write_err(
+         out,
+         "GT, LT, and/or NX options at the same time are not compatible",
+      );
+   }
+
    let score_members = &rest[i..];
    if score_members.is_empty() || score_members.len() % 2 != 0 {
       return resp::write_wrong_args(out, "zadd");
@@ -158,14 +165,10 @@ pub fn zrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrange");
    };
-   let mut withscores = false;
-   for opt in rest {
-      if opt.eq_ignore_ascii_case("WITHSCORES") {
-         withscores = true;
-      } else {
-         return resp::write_err(out, "syntax error");
-      }
+   if !rest.iter().all(|r| r.eq_ignore_ascii_case("WITHSCORES")) {
+      return resp::write_err(out, "syntax error");
    }
+   let withscores = !rest.is_empty();
    let s = parse_int!(out, start);
    let e = parse_int!(out, stop);
    wt!(out, store.zrange_to_buf(key, s, e, withscores, out));
@@ -177,7 +180,10 @@ pub fn zrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let s = parse_int!(out, start);
    let e = parse_int!(out, stop);
-   let withscores = rest.iter().any(|r| r.eq_ignore_ascii_case("WITHSCORES"));
+   if !rest.iter().all(|r| r.eq_ignore_ascii_case("WITHSCORES")) {
+      return resp::write_err(out, "syntax error");
+   }
+   let withscores = !rest.is_empty();
    wt!(out, store.zrevrange_to_buf(key, s, e, withscores, out));
 }
 

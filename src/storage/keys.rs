@@ -52,6 +52,44 @@ impl Store {
       result
    }
 
+   /// A competing first writer can win the insert. Only publish the winning attempt's reply.
+   #[inline]
+   pub(crate) fn upsert_collection<R>(
+      &self,
+      key: &str,
+      empty: impl Fn() -> FyroDB,
+      apply: impl Fn(&mut FyroDB) -> Result<R, &'static str>,
+   ) -> Result<R, &'static str> {
+      loop {
+         if let Some(result) = self.update_collection(key, |val| {
+            if val.is_expired() {
+               self.sub_ttl();
+               if matches!(val.value, FyroDB::Hash(_)) {
+                  self.hash_field_index().track(key, None);
+               }
+               val.value = empty();
+               val.expires_ms = 0;
+            }
+            apply(&mut val.value)
+         }) {
+            return result;
+         }
+         let mut value = empty();
+         let reply = apply(&mut value)?;
+         if value.is_drained_collection()
+            || self.data.insert_if_absent_str(
+               key,
+               StoreValue {
+                  value,
+                  expires_ms: 0,
+               },
+            )
+         {
+            return Ok(reply);
+         }
+      }
+   }
+
    pub(crate) fn drop_if_empty(&self, key: &str) {
       let (mut had_ttl, mut is_hash) = (false, false);
       let dropped = self.data.remove_if(key, |v| {
@@ -217,6 +255,9 @@ impl Store {
    }
 
    pub fn copy(&self, src: &str, dst: &str, replace: bool) -> bool {
+      if !replace && self.exists(dst) {
+         return false;
+      }
       let vref = match self.data.get_ref(src) {
          Some(e) if !e.is_expired() => e,
          _ => return false,
@@ -224,6 +265,7 @@ impl Store {
       let entry: crate::storage::value::StoreValue = (*vref).clone();
       drop(vref);
       let dl = entry.value.as_hash().and_then(|h| h.next_field_deadline());
+      let has_ttl = entry.expires_ms != 0;
       let copied = if replace {
          self.data.insert_str(dst, entry);
          true
@@ -231,6 +273,9 @@ impl Store {
          self.data.remove_if(dst, |v| v.is_expired_precise());
          self.data.insert_if_absent_str(dst, entry)
       };
+      if copied && has_ttl {
+         self.add_ttl();
+      }
       if copied && (!self.hash_field_index().is_empty() || dl.is_some()) {
          self.hash_field_index().track(dst, dl);
       }

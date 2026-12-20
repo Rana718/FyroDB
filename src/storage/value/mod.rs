@@ -242,25 +242,26 @@ pub fn tick_clock() {
 
 #[inline]
 pub fn expiry_from_secs(secs: u64) -> Option<u64> {
-   approx_now_ms().checked_add(secs.checked_mul(1000)?)
+   expiry_from_ms(secs.checked_mul(1000)?)
 }
 
 /// EXPIRE-family semantics: negative deltas place deadline in past to delete key.
 #[inline]
 pub fn expiry_from_secs_signed(secs: i64) -> Option<u64> {
-   let deadline = (approx_now_ms() as i64).saturating_add(secs.saturating_mul(1000));
-   Some(deadline.max(1) as u64)
+   expiry_from_ms_signed(secs.checked_mul(1000)?)
 }
 
 #[inline]
 pub fn expiry_from_ms_signed(ms: i64) -> Option<u64> {
-   let deadline = (approx_now_ms() as i64).saturating_add(ms);
+   let deadline = (approx_now_ms() as i64).checked_add(ms)?;
    Some(deadline.max(1) as u64)
 }
 
 #[inline]
 pub fn expiry_from_ms(ms: u64) -> Option<u64> {
-   approx_now_ms().checked_add(ms)
+   approx_now_ms()
+      .checked_add(ms)
+      .filter(|&deadline| deadline <= i64::MAX as u64)
 }
 
 #[inline]

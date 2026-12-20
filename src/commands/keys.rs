@@ -1,9 +1,7 @@
 use crate::commands::args;
 use crate::parse_int;
 use crate::storage::store::Store;
-use crate::storage::value::{
-   expiry_from_ms_signed, expiry_from_secs_signed, expiry_from_unix_ms, expiry_from_unix_secs,
-};
+use crate::storage::value::{expiry_from_ms_signed, expiry_from_secs_signed};
 use crate::utils::resp;
 
 pub fn del(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -49,7 +47,7 @@ pub fn pttl_check(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn run_expire_signed(
+fn run_expire(
    parts: &[&str],
    store: &Store,
    out: &mut Vec<u8>,
@@ -67,27 +65,8 @@ fn run_expire_signed(
    resp::write_boolean(out, store.expire_ms(key, exp));
 }
 
-#[inline]
-fn run_expire_unsigned(
-   parts: &[&str],
-   store: &Store,
-   out: &mut Vec<u8>,
-   cmd: &'static str,
-   calc: fn(u64) -> Option<u64>,
-   err_msg: &'static str,
-) {
-   let [_, key, val_str] = parts else {
-      return resp::write_wrong_args(out, cmd);
-   };
-   let val = parse_int!(out, val_str, u64);
-   let Some(exp) = calc(val) else {
-      return resp::write_err(out, err_msg);
-   };
-   resp::write_boolean(out, store.expire_ms(key, exp));
-}
-
 pub fn expire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   run_expire_signed(
+   run_expire(
       parts,
       store,
       out,
@@ -98,7 +77,7 @@ pub fn expire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn pexpire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   run_expire_signed(
+   run_expire(
       parts,
       store,
       out,
@@ -109,23 +88,23 @@ pub fn pexpire(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn pexpireat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   run_expire_unsigned(
+   run_expire(
       parts,
       store,
       out,
       "pexpireat",
-      expiry_from_unix_ms,
+      |ms| Some(ms.max(0) as u64),
       "invalid expire time in 'pexpireat' command",
    );
 }
 
 pub fn expireat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   run_expire_unsigned(
+   run_expire(
       parts,
       store,
       out,
       "expireat",
-      expiry_from_unix_secs,
+      |secs| secs.checked_mul(1000).map(|ms| ms.max(0) as u64),
       "invalid expire time in 'expireat' command",
    );
 }
@@ -157,17 +136,36 @@ pub fn renamenx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn copy(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let replace = parts.iter().any(|p| p.eq_ignore_ascii_case("REPLACE"));
-   match parts {
-      [_, src, dst, ..] if src == dst => {
-         resp::write_err(out, "source and destination objects are the same")
+   let [_, src, dst, options @ ..] = parts else {
+      return resp::write_wrong_args(out, "copy");
+   };
+   let mut options = options;
+   let mut replace = false;
+   while let [option, rest @ ..] = options {
+      if option.eq_ignore_ascii_case("REPLACE") {
+         replace = true;
+         options = rest;
+      } else if let [db, tail @ ..] = rest
+         && option.eq_ignore_ascii_case("DB")
+      {
+         if parse_int!(out, db, i64) != 0 {
+            return resp::write_err(out, "FyroDB only supports DB 0");
+         }
+         options = tail;
+      } else {
+         return resp::write_err(out, "syntax error");
       }
-      [_, src, dst, ..] => resp::write_boolean(out, store.copy(src, dst, replace)),
-      _ => resp::write_wrong_args(out, "copy"),
    }
+   if src == dst {
+      return resp::write_err(out, "source and destination objects are the same");
+   }
+   resp::write_boolean(out, store.copy(src, dst, replace));
 }
 
-pub fn randomkey(_parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+pub fn randomkey(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   if parts.len() != 1 {
+      return resp::write_wrong_args(out, "randomkey");
+   }
    resp::write_opt_bulk(out, store.randomkey());
 }
 

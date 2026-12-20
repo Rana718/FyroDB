@@ -20,89 +20,31 @@ impl Store {
       members: &[&str],
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      out.reserve(members.len() * 4);
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut set = SetInner::with_capacity(members.len());
-            for m in members {
-               let added = set.insert_str(m);
-               out.extend_from_slice(if added { b":1\r\n" } else { b":0\r\n" });
-            }
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
-            return Ok(());
-         }
-         match val.value.as_set_mut() {
-            Some(s) => {
-               s.reserve(members.len());
-               for m in members {
-                  let added = s.insert_str(m);
-                  out.extend_from_slice(if added { b":1\r\n" } else { b":0\r\n" });
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut set = SetInner::with_capacity(members.len());
-            for m in members {
-               let added = set.insert_str(m);
-               out.extend_from_slice(if added { b":1\r\n" } else { b":0\r\n" });
-            }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(())
-         }
+      let flags: smallvec::SmallVec<[bool; 32]> = self.upsert_collection(
+         key,
+         || FyroDB::Set(Box::default()),
+         |value| {
+            let set = value.as_set_mut().ok_or("WRONGTYPE")?;
+            set.reserve(members.len());
+            Ok(members.iter().map(|m| set.insert_str(m)).collect())
+         },
+      )?;
+      out.reserve(flags.len() * 4);
+      for added in flags {
+         crate::utils::resp::write_boolean(out, added);
       }
+      Ok(())
    }
 
    pub fn sadd(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut set = SetInner::new();
-            let added = members.iter().filter(|m| set.insert_str(m)).count();
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_set_mut() {
-            Some(s) => {
-               let mut added = 0;
-               for m in members {
-                  if s.insert_str(m) {
-                     added += 1;
-                  }
-               }
-               Ok(added)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut set = SetInner::new();
-            let added = members.iter().filter(|m| set.insert_str(m)).count();
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(added)
-         }
-      }
+      self.upsert_collection(
+         key,
+         || FyroDB::Set(Box::default()),
+         |value| {
+            let set = value.as_set_mut().ok_or("WRONGTYPE")?;
+            Ok(members.iter().filter(|m| set.insert_str(m)).count())
+         },
+      )
    }
 
    pub fn srem(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
@@ -364,39 +306,8 @@ impl Store {
          None => return Ok(false),
       }
 
-      let add_result = self.update_collection(dst, |val| {
-         if val.is_expired() {
-            let mut set = SetInner::new();
-            set.insert_str(member);
-            val.value = FyroDB::Set(Box::new(set));
-            val.expires_ms = 0;
-            return Ok(());
-         }
-         match val.value.as_set_mut() {
-            Some(s) => {
-               s.insert_str(member);
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match add_result {
-         Some(Ok(())) => Ok(true),
-         Some(Err(e)) => Err(e),
-         None => {
-            let mut set = SetInner::new();
-            set.insert_str(member);
-            self.data.insert_str(
-               dst,
-               StoreValue {
-                  value: FyroDB::Set(Box::new(set)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(true)
-         }
-      }
+      self.sadd(dst, &[member])?;
+      Ok(true)
    }
 
    pub fn sunion_inner(&self, keys: &[&str]) -> Result<HashSet<SmallStr>, &'static str> {
@@ -530,14 +441,15 @@ impl Store {
    }
 
    pub fn sunionstore(&self, dst: &str, keys: &[&str]) -> Result<usize, &'static str> {
-      let set = self.sunion_inner(keys)?;
-      let count = set.len();
-      let mut inner = SetInner::with_capacity(count);
-      for m in set {
-         inner.insert_small(m);
+      let mut result = SetInner::new();
+      for &key in keys {
+         self.with_set_ref(key, (), |set| {
+            for member in set.iter() {
+               result.insert_small(member.to_small_str());
+            }
+         })?;
       }
-      self.store_collection(dst, StoreValue::set_inner(inner));
-      Ok(count)
+      Ok(self.store_set(dst, result))
    }
 
    pub fn sinterstore(&self, dst: &str, keys: &[&str]) -> Result<usize, &'static str> {
@@ -561,6 +473,10 @@ impl Store {
    }
 
    pub fn sintercard(&self, keys: &[&str], limit: usize) -> Result<usize, &'static str> {
+      if let [key] = keys {
+         let len = self.scard(key)?;
+         return Ok(if limit == 0 { len } else { len.min(limit) });
+      }
       let mut count = 0;
       self.intersect(keys, |_| {
          count += 1;

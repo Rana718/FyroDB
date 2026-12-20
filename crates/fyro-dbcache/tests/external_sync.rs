@@ -3047,6 +3047,35 @@ fn not_cached(client: &mut Client, manager: &DbCacheManager, sql: &str) -> Vec<S
    rows
 }
 
+fn legacy_strings_server() -> Option<(String, std::sync::MutexGuard<'static, ()>)> {
+   let (url, alone) = postgres()?;
+   if server_version(&mut Client::connect(&url)) >= 190_000 {
+      return None;
+   }
+   Some((url, alone))
+}
+
+#[test]
+fn postgres_19_rejects_legacy_strings_through_the_proxy() {
+   let Some((url, _alone)) = postgres() else {
+      return;
+   };
+   let mut direct = Client::connect(&url);
+   if server_version(&mut direct) < 190_000 {
+      return;
+   }
+   let (proxy, _manager) = start_proxy(&url, 0);
+   let mut client = Client::connect(&proxy);
+   for session in [&mut direct, &mut client] {
+      assert!(
+         session
+            .try_query("SET standard_conforming_strings = off")
+            .is_none()
+      );
+      assert_eq!(session.query("SHOW standard_conforming_strings"), ["on"]);
+   }
+}
+
 /// With `standard_conforming_strings` off PostgreSQL reads this as creating a
 /// temporary table; read the standard way, the `INTO` is inside a string.
 fn hidden_temporary_table(name: &str) -> String {
@@ -3055,7 +3084,7 @@ fn hidden_temporary_table(name: &str) -> String {
 
 #[test]
 fn postgres_a_session_reading_strings_the_legacy_way_is_not_cached() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_legacy_{}", std::process::id());
@@ -3111,7 +3140,7 @@ fn postgres_a_session_reading_strings_the_legacy_way_is_not_cached() {
 /// is back where it was by then.
 #[test]
 fn postgres_a_batch_that_reads_strings_the_legacy_way_is_noticed() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_batch_{}", std::process::id());
@@ -3150,7 +3179,7 @@ fn postgres_a_batch_that_reads_strings_the_legacy_way_is_noticed() {
 /// Read the legacy way, a statement can write what the proxy takes for text.
 #[test]
 fn postgres_a_write_inside_what_looks_like_a_string_is_not_missed() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_unseen_{}", std::process::id());
@@ -3188,7 +3217,7 @@ fn postgres_a_write_inside_what_looks_like_a_string_is_not_missed() {
 /// with its reply, so nothing told the proxy how that statement would be read.
 #[test]
 fn postgres_the_first_statement_after_a_reload_to_legacy_strings_is_noticed() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_late_{}", std::process::id());
@@ -3267,7 +3296,7 @@ fn postgres_the_first_statement_after_a_reload_to_legacy_strings_is_noticed() {
 /// is no reason to drop what every other session has cached.
 #[test]
 fn postgres_strings_switched_back_stop_dropping_the_cache() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_back_{}", std::process::id());
@@ -3397,7 +3426,7 @@ fn postgres_opening_a_transaction_in_a_batch_is_no_reason_to_drop_the_cache() {
 /// no cache, or it would go on reading the rows of the role it was.
 #[test]
 fn postgres_a_role_switch_hidden_by_legacy_strings_reads_no_cached_rows() {
-   let Some((url, _alone)) = postgres() else {
+   let Some((url, _alone)) = legacy_strings_server() else {
       return;
    };
    let name = format!("fyro_hidden_{}", std::process::id());

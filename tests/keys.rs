@@ -177,3 +177,14 @@ fn keys_matching_all() {
    set_str(&s, "b", "2");
    assert_eq!(s.keys_matching("*").len(), 2);
 }
+
+#[test]
+fn copy_keeps_expiry_scanning_active_after_persisting_source() {
+   let s = store();
+   set_expiring(&s, "src", "v", 60);
+   assert!(s.copy("src", "dst", false));
+   assert!(s.persist("src"));
+   assert!(s.has_ttl_keys());
+   assert!(s.persist("dst"));
+   assert!(!s.has_ttl_keys());
+}

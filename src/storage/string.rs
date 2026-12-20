@@ -6,26 +6,41 @@ use customhash::{Full, Peeked};
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 
-fn lcs_last_row(a: &[u8], b: &[u8]) -> Vec<u16> {
-   let n = b.len();
-   let mut prev = vec![0u16; n + 1];
-   let mut curr = vec![0u16; n + 1];
-   for &ai in a {
-      for j in 1..=n {
-         curr[j] = if ai == b[j - 1] {
-            prev[j - 1] + 1
+fn lcs_last_row<'a>(
+   a: impl Iterator<Item = &'a u8>,
+   b: impl ExactSizeIterator<Item = &'a u8> + Clone,
+) -> Vec<u32> {
+   let mut row = vec![0u32; b.len() + 1];
+   for ai in a {
+      let mut diagonal = 0;
+      let mut left = 0;
+      for (above, bj) in row[1..].iter_mut().zip(b.clone()) {
+         left = if ai == bj {
+            diagonal + 1
          } else {
-            prev[j].max(curr[j - 1])
+            left.max(*above)
          };
+         diagonal = *above;
+         *above = left;
       }
-      std::mem::swap(&mut prev, &mut curr);
-      curr.fill(0);
    }
-   prev
+   row
+}
+
+fn lcs_split(a: &[u8], b: &[u8], mid: usize) -> usize {
+   let top = lcs_last_row(a[..mid].iter(), b.iter());
+   let bottom = lcs_last_row(a[mid..].iter().rev(), b.iter().rev());
+   (0..=b.len())
+      .max_by_key(|&j| top[j] + bottom[b.len() - j])
+      .unwrap_or(0)
 }
 
 fn hirschberg(a: &[u8], b: &[u8], out: &mut Vec<u8>) {
    if a.is_empty() || b.is_empty() {
+      return;
+   }
+   if a == b {
+      out.extend_from_slice(a);
       return;
    }
    if a.len() == 1 {
@@ -35,20 +50,7 @@ fn hirschberg(a: &[u8], b: &[u8], out: &mut Vec<u8>) {
       return;
    }
    let mid = a.len() / 2;
-   let row_top = lcs_last_row(&a[..mid], b);
-   let a_bot: Vec<u8> = a[mid..].iter().copied().rev().collect();
-   let b_rev: Vec<u8> = b.iter().copied().rev().collect();
-   let row_bot = lcs_last_row(&a_bot, &b_rev);
-   let n = b.len();
-   let mut best_j = 0;
-   let mut best_score = 0u16;
-   for j in 0..=n {
-      let score = row_top[j] + row_bot[n - j];
-      if score >= best_score {
-         best_score = score;
-         best_j = j;
-      }
-   }
+   let best_j = lcs_split(a, b, mid);
    hirschberg(&a[..mid], &b[..best_j], out);
    hirschberg(&a[mid..], &b[best_j..], out);
 }
@@ -961,27 +963,42 @@ impl Store {
    }
 
    pub fn getex_ms(&self, key: &str, expires_ms: u64) -> Option<SmallStr> {
-      let (result, ttl_change) = self.data.update_with(key, |val| {
-         if val.is_expired() {
-            return (None, 0i8);
-         }
-         let Some(s) = val.value.as_string().cloned() else {
-            return (None, 0);
+      self
+         .getex_with(key, Some(expires_ms), SmallStr::clone)
+         .ok()
+         .flatten()
+   }
+
+   pub(crate) fn getex_with<R>(
+      &self,
+      key: &str,
+      expires_ms: Option<u64>,
+      mut read: impl FnMut(&SmallStr) -> R,
+   ) -> Result<Option<R>, &'static str> {
+      let Some(expires_ms) = expires_ms else {
+         return match self.data.get_ref(key) {
+            Some(val) if !val.is_expired() => {
+               val.value.as_string().map(read).map(Some).ok_or("WRONGTYPE")
+            }
+            _ => Ok(None),
          };
-         let ttl_change = match (val.expires_ms == 0, expires_ms == 0) {
-            (true, false) => 1,
-            (false, true) => -1,
-            _ => 0,
-         };
-         val.expires_ms = expires_ms;
-         (Some(s), ttl_change)
-      })?;
-      match ttl_change {
-         1 => self.add_ttl(),
-         -1 => self.sub_ttl(),
-         _ => {}
-      }
-      result
+      };
+      self
+         .data
+         .update_with(key, |val| {
+            if val.is_expired() {
+               return Ok(None);
+            }
+            let s = val.value.as_string().ok_or("WRONGTYPE")?;
+            match (val.expires_ms == 0, expires_ms == 0) {
+               (true, false) => self.add_ttl(),
+               (false, true) => self.sub_ttl(),
+               _ => {}
+            }
+            val.expires_ms = expires_ms;
+            Ok(Some(read(s)))
+         })
+         .unwrap_or(Ok(None))
    }
 
    /// Conditional `SET`: stores `value` when `may_set(key exists)` agrees. Returns
@@ -1387,29 +1404,18 @@ impl Store {
       let s1 = extract_lcs_bytes(ref1.as_deref())?;
       let s2 = extract_lcs_bytes(ref2.as_deref())?;
 
-      let b1 = s1;
-      let b2 = s2;
-      let m = b1.len();
-      let n = b2.len();
-
-      if m == 0 || n == 0 {
+      if s1 == s2 {
+         return Ok(s1.len());
+      }
+      let (long, short) = if s1.len() >= s2.len() {
+         (s1, s2)
+      } else {
+         (s2, s1)
+      };
+      if short.is_empty() {
          return Ok(0);
       }
-
-      let mut prev = vec![0u16; n + 1];
-      let mut curr = vec![0u16; n + 1];
-      for i in 1..=m {
-         for j in 1..=n {
-            curr[j] = if b1[i - 1] == b2[j - 1] {
-               prev[j - 1] + 1
-            } else {
-               prev[j].max(curr[j - 1])
-            };
-         }
-         std::mem::swap(&mut prev, &mut curr);
-         curr.fill(0);
-      }
-      Ok(prev[n] as usize)
+      Ok(lcs_last_row(long.iter(), short.iter())[short.len()] as usize)
    }
 }
 
