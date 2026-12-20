@@ -688,7 +688,7 @@ impl DbCacheManager {
 
    pub fn flush_all(&self, prefix: &str) -> usize {
       let mut removed = 0;
-      for (key, _) in self.storage.scan_prefix(prefix) {
+      for key in self.storage.scan_keys_prefix(prefix) {
          if key.starts_with(prefix) && self.storage.del(&key) {
             removed += 1;
          }

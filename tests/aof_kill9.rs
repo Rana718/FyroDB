@@ -48,6 +48,32 @@ impl Drop for Server {
    }
 }
 
+#[test]
+fn an_aof_write_failure_closes_the_connection_without_acknowledging() {
+   let dir = std::env::temp_dir().join(format!("fyro-aof-write-fault-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = start(&dir, "always");
+   let mut client = Client::new(server.1);
+   assert_eq!(client.run(&["PING"]), "PONG");
+   std::fs::rename(dir.join("aof"), dir.join("original-aof")).unwrap();
+   std::fs::File::create(dir.join("aof")).unwrap();
+   client
+      .0
+      .get_mut()
+      .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+      .unwrap();
+   let mut reply = String::new();
+   let result = client.0.read_line(&mut reply);
+   assert!(
+      matches!(result, Ok(0))
+         || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+      "{reply:?}"
+   );
+   let status = server.0.wait().unwrap();
+   std::fs::remove_dir_all(dir).unwrap();
+   assert!(!status.success());
+}
+
 struct Client(BufReader<TcpStream>);
 
 impl Client {

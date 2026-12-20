@@ -184,8 +184,12 @@ def check_primary_loss(b, replica, stop_primary, timeout_ms):
     started = time.monotonic()
     stop_primary()
     deadline = started + timeout_ms / 1000 + 15
+    reported_unavailable_slots = False
     while True:
         owners = [owner(client, slot) for client in (b, replica)]
+        info = dict(line.split(b":", 1) for line in b.call("CLUSTER", "INFO").splitlines())
+        if info[b"cluster_state"] == b"fail":
+            reported_unavailable_slots |= int(info[b"cluster_slots_pfail"]) + int(info[b"cluster_slots_fail"]) > 0
         elapsed = time.monotonic() - started
         if b"r" in owners:
             assert elapsed >= timeout_ms / 1000, f"primary replaced after only {elapsed:.3f}s"
@@ -194,6 +198,7 @@ def check_primary_loss(b, replica, stop_primary, timeout_ms):
         if time.monotonic() >= deadline:
             raise AssertionError(f"surviving nodes did not reassign the failed primary's slots: {owners}")
         time.sleep(.05)
+    assert reported_unavailable_slots, "cluster reported healthy slots throughout the primary outage"
     assert replica.call("GET", "startup{bar}") == b"alive"
     written = replica.call("SET", "startup{bar}", "after failover")
     assert written == "OK", f"promoted primary rejected a write: {written!r}"

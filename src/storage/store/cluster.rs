@@ -50,10 +50,11 @@ impl Store {
    #[inline]
    pub fn settle_records(&self) {
       if self.has_replication() {
-         let keys = DEFERRED.with_borrow_mut(std::mem::take);
-         for key in keys {
-            self.record_now(&key);
-         }
+         DEFERRED.with_borrow_mut(|keys| {
+            for key in keys.drain() {
+               self.record_now(&key);
+            }
+         });
          crate::storage::persistence::aof::commit_before_reply();
       }
    }
@@ -126,27 +127,30 @@ impl Store {
       }
       loop {
          if let Some(value) = self.data.get_ref_bytes(key) {
-            let mut encoded: Option<Vec<u8>> = None;
-            let mut expire_at_ms: Option<u64> = None;
             let live = !value.is_expired();
-            if live {
-               if aof.is_some() {
-                  encoded = crate::storage::persistence::aof::encode_live(&value);
+            let encoded = if live && log.is_some() {
+               match crate::storage::rdb::encode_single_value(&value) {
+                  Ok(bytes) => Some(bytes),
+                  Err(error) => {
+                     if let Some(aof) = aof {
+                        aof.stop_on_error("encode value", error);
+                     }
+                     None
+                  }
                }
-               expire_at_ms = Some(value.expires_ms).filter(|expiry| *expiry != 0);
-               if log.is_some() && encoded.is_none() {
-                  encoded = crate::storage::rdb::encode_single_value(&value).ok();
-               }
-            }
+            } else {
+               None
+            };
             if let Some(aof) = aof {
-               aof.record_encoded_bytes(key, encoded.as_deref());
+               if live && log.is_none() {
+                  aof.record_value(key, &value);
+               } else {
+                  aof.record_encoded_bytes(key, encoded.as_deref());
+               }
             }
             if let Some(log) = log {
-               let _ = log.append(Self::mutation_record(
-                  key,
-                  if live { encoded } else { None },
-                  expire_at_ms,
-               ));
+               let expiry = Some(value.expires_ms).filter(|expiry| live && *expiry != 0);
+               let _ = log.append(Self::mutation_record(key, encoded, expiry));
             }
             // The read guard is released only after both numbers are assigned.
             drop(value);

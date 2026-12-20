@@ -1,7 +1,7 @@
 //! Single registry for extension commands driving dispatch, cluster routing,
 //! replica write protection, replication capture, and exclusive guards.
 
-use super::{ai, batch, counter, hash_ttl, probabilistic as prob, vset, xnack};
+use super::{ai, batch, counter, hash, hash_ttl, probabilistic as prob, vset, xnack, zset};
 use crate::storage::store::Store;
 use foldhash::HashMap;
 use std::sync::OnceLock;
@@ -62,6 +62,8 @@ use Keys::{DestNumKeys, First, FirstTwo, NumKeys};
 use Kind::{R, W, Wa, Ws};
 
 static TABLE: &[Spec] = &[
+   spec("HSTRLEN", hash::hstrlen, First, R),
+   spec("ZREMRANGEBYRANK", zset::zremrangebyrank, First, W),
    // Hash field expiration (Redis 7.4 / 8)
    spec("HEXPIRE", hash_ttl::hexpire, First, W),
    spec("HPEXPIRE", hash_ttl::hpexpire, First, W),

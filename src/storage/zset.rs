@@ -277,6 +277,22 @@ impl Store {
       }
    }
 
+   pub fn zremrangebyrank(&self, key: &str, start: i64, stop: i64) -> Result<usize, &'static str> {
+      self
+         .update_collection(key, |val| {
+            if val.is_expired() {
+               return Ok(0);
+            }
+            let zset = val.value.as_zset_mut().ok_or("WRONGTYPE")?;
+            Ok(
+               zset_range_bounds(start, stop, zset.len()).map_or(0, |(first, last)| {
+                  zset.remove_range_by_rank(first, last + 1)
+               }),
+            )
+         })
+         .unwrap_or(Ok(0))
+   }
+
    #[inline]
    pub(crate) fn with_zset_ref<R, F>(&self, key: &str, default: R, f: F) -> Result<R, &'static str>
    where

@@ -203,6 +203,9 @@ fn main() {
       }
       if let Err(e) = fyro_dbcache::start_proxy_listener(config.dbcache.clone(), cache_mgr) {
          eprintln!("fyrodb: failed to start dbcache proxy: {e}");
+         if config.dbcache.mode == fyro_dbcache::DbProxyMode::CacheOnly {
+            std::process::exit(1);
+         }
       } else {
          println!(
             "  dbcache=enabled listen={} mode={:?}",

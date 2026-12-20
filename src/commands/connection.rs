@@ -292,27 +292,55 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("INFO") {
       let topology = store.cluster_topology();
-      let assigned: usize = topology
-         .nodes
-         .iter()
-         .filter(|n| n.role == crate::cluster::NodeRole::Primary)
-         .flat_map(|n| n.slots.iter())
-         .map(|r| usize::from(r.end.value() - r.start.value()) + 1)
-         .sum();
-      let state_str = if topology.is_complete() { "ok" } else { "fail" };
+      let (mut healthy, mut suspect, mut failed) = (0, 0, 0);
+      let (mut primary_count, mut links, mut my_epoch) = (0, 0, 0);
+      let has_peers = store.has_peer_manager();
+      for node in &topology.nodes {
+         let local = node.id == cluster.local_id;
+         if local {
+            my_epoch = node.epoch;
+         }
+         let connected = !local
+            && store.peer_health(&node.id).is_some_and(|health| {
+               matches!(
+                  health.state,
+                  crate::cluster::PeerState::Connected | crate::cluster::PeerState::Healthy
+               ) && health
+                  .last_pong_at
+                  .or(health.connected_at)
+                  .is_some_and(|at| at.elapsed() < cluster.suspect_timeout)
+            });
+         links += usize::from(connected);
+         if node.role != crate::cluster::NodeRole::Primary {
+            continue;
+         }
+         primary_count += 1;
+         let slots: usize = node
+            .slots
+            .iter()
+            .map(|r| usize::from(r.end.value() - r.start.value()) + 1)
+            .sum();
+         if local || !has_peers || connected {
+            healthy += slots;
+         } else if store
+            .cluster_state_ref()
+            .failure_report_count(&node.id, topology.epoch)
+            >= cluster.failure_quorum
+         {
+            failed += slots;
+         } else {
+            suspect += slots;
+         }
+      }
+      let assigned = healthy + suspect + failed;
+      let state_str = if suspect == 0 && failed == 0 && topology.is_complete() {
+         "ok"
+      } else {
+         "fail"
+      };
       let total_nodes = topology.nodes.len();
-      let primary_count = topology
-         .nodes
-         .iter()
-         .filter(|n| n.role == crate::cluster::NodeRole::Primary)
-         .count();
-      let my_epoch = topology
-         .nodes
-         .iter()
-         .find(|n| n.id == cluster.local_id)
-         .map_or(0, |n| n.epoch);
       let info = format!(
-         "cluster_enabled:1\r\ncluster_state:{state_str}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{assigned}\r\ncluster_slots_pfail:0\r\ncluster_slots_fail:0\r\ncluster_known_nodes:{total_nodes}\r\ncluster_size:{primary_count}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\ntotal_cluster_links_established:0\r\n",
+         "cluster_enabled:1\r\ncluster_state:{state_str}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{healthy}\r\ncluster_slots_pfail:{suspect}\r\ncluster_slots_fail:{failed}\r\ncluster_known_nodes:{total_nodes}\r\ncluster_size:{primary_count}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\ntotal_cluster_links_established:{links}\r\n",
          topology.epoch,
       );
       return resp::write_bulk(out, &info);
@@ -735,7 +763,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("FAILOVER") {
-      return resp::write_ok(out);
+      return resp::write_err(out, "Manual failover is not supported");
    }
 
    if sub.eq_ignore_ascii_case("SAVECONFIG") {

@@ -20,6 +20,7 @@ ZADD leaderboard CH 300 "alice"      # count changed (not just added)
 
 ```bash
 ZREM leaderboard "alice"
+ZREMRANGEBYRANK leaderboard 0 9
 ZCARD leaderboard
 ZSCORE leaderboard "alice"
 ZMSCORE leaderboard "alice" "bob"
@@ -103,7 +104,7 @@ ZSCAN leaderboard 0 MATCH "user:*" COUNT 100
 
 - **`ZRANGE` options**: `ZRANGE` accepts only `WITHSCORES`. Unsupported options such as `REV`, `BYSCORE`, `BYLEX`, and `LIMIT` are rejected with `ERR syntax error` before checking the key type; use `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, and `ZRANGEBYLEX` instead.
 
-- **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, and `ZMPOP` are not supported.
+- **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, and `ZMPOP` are not supported.
 - **Members & scanning**: Members must be valid UTF-8 (`ERR invalid UTF-8 in request`), emptied sorted sets disappear automatically, and `ZSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 
 ## Use cases

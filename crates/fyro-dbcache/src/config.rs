@@ -683,8 +683,6 @@ impl DbCacheConfig {
       let given = |names: &[&str]| names.iter().find_map(|name| get(name));
 
       let upstream = var(&["FYRODB_PROXY_UPSTREAM_URL", "FYRODB_DB_UPSTREAM"]);
-      let enabled =
-         upstream.is_some() || flag(&["FYRODB_PROXY_ENABLED", "FYRODB_DB_PROXY"]).unwrap_or(false);
       let cache_only = match var(&["FYRODB_PROXY_MODE"]) {
          Some(mode) => {
             mode.eq_ignore_ascii_case("cache-only") || mode.eq_ignore_ascii_case("cache_only")
@@ -696,6 +694,9 @@ impl DbCacheConfig {
       } else {
          DbProxyMode::Dual
       };
+      let enabled = cache_only
+         || upstream.is_some()
+         || flag(&["FYRODB_PROXY_ENABLED", "FYRODB_DB_PROXY"]).unwrap_or(false);
 
       let port = var(&["FYRODB_PROXY_PORT", "FYRODB_DB_PORT"])
          .and_then(|p| p.parse::<u16>().ok())

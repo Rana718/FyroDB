@@ -23,6 +23,7 @@ use index::*;
 pub use index::{apply_indexes, encode_indexes};
 pub use load::{decode_single_value, load, load_strict, restore, salvage};
 pub use meta::*;
+pub(crate) use save::write_single_value;
 pub use save::{background_save_loop, encode_single_value, encode_string_value, save, save_within};
 use stream::*;
 

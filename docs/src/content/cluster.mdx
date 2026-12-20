@@ -16,18 +16,31 @@ three masters covering all 16384 slots.
 ```yaml
 services:
   cluster-config:
-    image: busybox
+    image: rana718/fyrodb:latest
+    user: "0:0"
     restart: "no"
     entrypoint:
       - /bin/sh
-      - -c
+      - -ec
       - |
-        cat > /config/nodes.conf <<'EOF'
+        chown fyrodb:fyrodb /config
+        seed=$$(cat <<'EOF'
         node-1 127.0.0.1:8000@node-1:18000 master - 1 0 0 connected 0-5461
         node-2 127.0.0.1:8001@node-2:18000 master - 1 0 0 connected 5462-10922
         node-3 127.0.0.1:8002@node-3:18000 master - 1 0 0 connected 10923-16383
         EOF
-        for i in 1 2 3; do cp /config/nodes.conf /config/nodes-$i.conf; done
+        )
+        for i in 1 2 3; do
+          path=/config/nodes-$$i.conf
+          if [ -e "$$path" ]; then continue; fi
+          tmp=$$(mktemp /config/.nodes.XXXXXX)
+          trap 'rm -f "$$tmp"' EXIT
+          printf '%s\n' "$$seed" > "$$tmp"
+          chown fyrodb:fyrodb "$$tmp"
+          mv -n "$$tmp" "$$path"
+          rm -f "$$tmp"
+          trap - EXIT
+        done
     volumes:
       - cluster-config:/config
 

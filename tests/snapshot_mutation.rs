@@ -844,6 +844,25 @@ fn damaged_logs_never_break_the_replay() {
 /// The highest sequence and file number a name or record can hold.
 #[test]
 fn a_log_with_the_last_numbers_opens() {
+   const CHILD: &str = "FYRODB_TEST_AOF_OPEN_CHILD";
+   if std::env::var_os(CHILD).is_none() {
+      let child = std::process::Command::new(std::env::current_exe().unwrap())
+         .args([
+            "--exact",
+            "a_log_with_the_last_numbers_opens",
+            "--nocapture",
+         ])
+         .env(CHILD, "1")
+         .output()
+         .unwrap();
+      assert!(
+         child.status.success(),
+         "{}\n{}",
+         String::from_utf8_lossy(&child.stdout),
+         String::from_utf8_lossy(&child.stderr)
+      );
+      return;
+   }
    let _guard = guard();
    let dir = scratch("aof-last");
    let _ = std::fs::remove_dir_all(&dir);

@@ -55,7 +55,12 @@ jobs:
         run: docker run -d -p 8000:8000 --name fyrodb-container fyrodb-test:latest
 
       - name: Run E2E Stress Test
-        run: python3 scripts/e2e_stress_test.py
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fyro-e2e/.venv"
+          python="$RUNNER_TEMP/fyro-e2e/.venv/bin/python"
+          "$python" scripts/e2e_stress_test.py
+          "$python" tests/e2e/python/blocking_e2e.py
+          "$python" tests/e2e/python/stream_e2e.py
 
       - name: Report Peak Memory
         if: always()
@@ -70,6 +75,27 @@ jobs:
       - name: Stop Container
         if: always()
         run: docker stop fyrodb-container || true
+
+      - name: Start Cluster and Save Topology
+        run: |
+          docker tag fyrodb-test:latest fyrodb-cluster:local
+          docker compose -f docker-compose.cluster.yml up -d --no-build --pull never
+          for node in node-1 node-2 node-3; do
+            ready=false
+            for attempt in {1..30}; do
+              if docker compose -f docker-compose.cluster.yml exec -T "$node" redis-cli -p 8000 CLUSTER INFO | grep -q 'cluster_state:ok'; then
+                ready=true
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = true
+            test "$(docker compose -f docker-compose.cluster.yml exec -T "$node" redis-cli -p 8000 CLUSTER SAVECONFIG)" = OK
+          done
+
+      - name: Clean Up Cluster
+        if: always()
+        run: docker compose -f docker-compose.cluster.yml down --volumes
 
       - name: Auto-remove Trigger Label
         if: always() && github.event_name == 'pull_request' && github.event.label.name

@@ -280,14 +280,14 @@ FYRODB_PROXY_MODE=dual
 FYRODB_PROXY_UPSTREAM_URL=postgres://user:pass@db:5432/mydb
 ```
 
-**Cache-only mode** — misses return an explicit error instead of going to the database. Use this when your application pre-warms the cache at startup and you need completely predictable latency with no surprise database calls.
+**Cache-only mode** starts the PostgreSQL listener without a RESP listener or an upstream. Misses return an explicit error. Applications embedding the cache manager can populate it in process.
 
 ```bash
 FYRODB_PROXY_MODE=cache-only
 # No FYRODB_PROXY_UPSTREAM_URL needed — any miss is an immediate error
 ```
 
-Cache-only is also the right choice when FyroDB is your primary database (backed by the KV engine) and you use the proxy purely as a query-result serving layer.
+Use dual mode when clients need the RESP listener or when the proxy should fetch results from PostgreSQL on a miss.
 
 ## Proxy-only mode
 
@@ -337,7 +337,7 @@ services:
 
 ### Docker Compose — proxy only, cache-only (no upstream, pre-warmed)
 
-Use this when your app populates the cache via the FyroDB API and queries only ever come from cache — no database needed at all. This mode accepts every client without a password, so keep the port on a private network:
+This configuration starts only the PostgreSQL listener. In a fresh standalone process, queries miss until entries are available to that process. Cache-only clients connect without a password, so keep the listener on a private network.
 
 ```yaml
 services:
@@ -351,7 +351,6 @@ services:
       FYRODB_PROXY_MODE: "cache-only"
       FYRODB_PROXY_CACHE_MAX_KEYS: "1000000"
       FYRODB_PROXY_CACHE_TTL_MS: "0"        # 0 = never expire, app controls TTL
-      FYRODB_PROXY_FLUSH_ON_START: "false"  # keep cache across restarts
     volumes:
       - fyrodb-data:/data
     restart: unless-stopped
@@ -379,7 +378,7 @@ The minimal set of variables for a production proxy-only deployment:
 
 Session-level settings — `search_path`, `timezone`, `datestyle`, `client_encoding`, and others — are probed on connection and mixed into every cache key for that session. A query under `search_path = myschema` and the same query under `search_path = public` produce different fingerprints and are cached separately. Changing `SET search_path` mid-session is handled correctly — the fingerprint updates and the next query is treated as a miss against the new context.
 
-Fingerprints are keyed: they are computed with SipHash under a 128-bit key drawn from the operating system when the process starts. A client cannot compute or predict a fingerprint, so it cannot craft a query, parameter or `SET` statement that lands on another query's or another session's cache entry. Because the key is new for each process, cache entries left by an earlier process are never hit and expire on their TTL. The parse cache serves a stored parse only for exactly the same SQL text.
+Fingerprints are keyed: they are computed with SipHash under a 128-bit key drawn from the operating system when the process starts. Restarting the proxy makes old result keys unusable for query lookups, even with `FYRODB_PROXY_FLUSH_ON_START=false`. Flush on startup to remove those result keys. The parse cache serves a stored parse only for exactly the same SQL text.
 
 ## Cache purge
 

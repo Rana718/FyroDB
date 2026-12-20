@@ -89,8 +89,6 @@ bench-tools = []
 unix-sockets = []
 unix = ["unix-sockets"]
 unix-socket = ["unix-sockets"]
-# Test-harness features (loom dep is a non-optional dev-dependency; the
-# feature only drives the cfg gate in tests/loom_protocols.rs).
 loom = []
 shuttle = ["dep:shuttle"]
 turmoil = ["dep:turmoil", "dep:tokio"]

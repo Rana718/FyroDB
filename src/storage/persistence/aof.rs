@@ -1,14 +1,6 @@
 use crate::storage::rdb::{
-   apply_indexes, decode_single_value, encode_indexes, encode_single_value, restore,
+   apply_indexes, decode_single_value, encode_indexes, restore, write_single_value,
 };
-
-pub fn encode_live(v: &StoreValue) -> Option<Vec<u8>> {
-   if v.is_expired() {
-      None
-   } else {
-      encode_single_value(v).ok()
-   }
-}
 use crate::storage::store::Store;
 use crate::storage::value::StoreValue;
 use parking_lot::Mutex;
@@ -16,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -115,40 +107,60 @@ fn parse_name(name: &str) -> Option<(u64, String)> {
 
 #[cfg(test)]
 fn encode(buf: &mut Vec<u8>, seq: u64, key: &str, value: Option<&[u8]>) {
-   encode_bytes(buf, seq, key.as_bytes(), value)
+   encode_bytes(buf, seq, key.as_bytes(), value).unwrap();
 }
 
-fn encode_bytes(buf: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) {
+fn encode_bytes(buf: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
    encode_kind(
       buf,
       seq,
       if value.is_some() { KIND_SET } else { KIND_DEL },
       key,
       value,
-   );
+   )
 }
 
-fn encode_kind(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8], value: Option<&[u8]>) {
-   let body = HEAD + key.len() + value.map_or(0, <[u8]>::len);
-   if body + 4 > MAX_BODY_LEN {
-      static REPORTED: AtomicBool = AtomicBool::new(false);
-      if !REPORTED.swap(true, Ordering::Relaxed) {
-         eprintln!("[aof] a value over 2 GiB is only kept by snapshots");
-      }
-      return;
+fn encode_kind(
+   buf: &mut Vec<u8>,
+   seq: u64,
+   kind: u8,
+   key: &[u8],
+   value: Option<&[u8]>,
+) -> io::Result<()> {
+   let start = begin_frame(buf, seq, kind, key);
+   if let Some(value) = value {
+      buf.extend_from_slice(value);
    }
-   // The length field counts everything after it: body + trailing CRC.
-   buf.extend_from_slice(&(((body + 4) as u32) | LEN_CRC_FLAG).to_le_bytes());
-   let body_at = buf.len();
+   finish_frame(buf, start)
+}
+
+fn begin_frame(buf: &mut Vec<u8>, seq: u64, kind: u8, key: &[u8]) -> usize {
+   let start = buf.len();
+   buf.extend_from_slice(&[0; 4]);
    buf.extend_from_slice(&seq.to_le_bytes());
    buf.push(kind);
    buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
    buf.extend_from_slice(key);
-   if let Some(v) = value {
-      buf.extend_from_slice(v);
+   start
+}
+
+fn frame_length(body_len: usize) -> io::Result<[u8; 4]> {
+   if body_len > MAX_BODY_LEN - 4 {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         "AOF record exceeds the maximum size",
+      ));
    }
-   let crc = crc32fast::hash(&buf[body_at..]);
+   Ok((((body_len + 4) as u32) | LEN_CRC_FLAG).to_le_bytes())
+}
+
+fn finish_frame(buf: &mut Vec<u8>, start: usize) -> io::Result<()> {
+   let body = &buf[start + 4..];
+   let len = frame_length(body.len())?;
+   let crc = crc32fast::hash(body);
+   buf[start..start + 4].copy_from_slice(&len);
    buf.extend_from_slice(&crc.to_le_bytes());
+   Ok(())
 }
 
 struct Record {
@@ -479,53 +491,55 @@ impl Aof {
    }
 
    fn write_out(&self, w: &mut Writer) {
+      self
+         .try_write_out(w)
+         .unwrap_or_else(|e| self.stop_on_error("write", e));
+   }
+
+   fn try_write_out(&self, w: &mut Writer) -> io::Result<()> {
       if w.buf.is_empty() {
-         return;
+         return Ok(());
       }
       let epoch = self.epoch.load(Ordering::Acquire);
-      if w.file.is_none() || w.epoch != epoch {
+      let new_segment = w.file.is_none() || w.epoch != epoch;
+      if new_segment {
          let path = self.dir.join(file_name(epoch, w.id));
-         match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(f) => {
-               w.written = f.metadata().map_or(0, |m| m.len());
-               w.file = Some(f);
-               w.epoch = epoch;
-            }
-            Err(e) => {
-               if !self.failed.swap(true, Ordering::Relaxed) {
-                  eprintln!("[aof] open {}: {e}", path.display());
-               }
-               // Buffer stays intact; the next flush retries the open.
-               return;
-            }
-         }
+         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+         w.written = 0;
+         w.file = Some(file);
+         w.epoch = epoch;
       }
       let f = w.file.as_mut().expect("file");
       if let Err(e) = f.write_all(&w.buf) {
-         if !self.failed.swap(true, Ordering::Relaxed) {
-            eprintln!("[aof] write: {e} — records buffered for retry");
+         if let Err(truncate_error) = f.set_len(w.written) {
+            eprintln!("[aof] could not truncate partial record: {truncate_error}");
          }
-         // Keep the buffer for the next write_out, and cut the part that got
-         // through: replay stops at a torn record in the middle of a file.
-         if f.set_len(w.written).is_err() {
-            w.file = None;
-            w.id = self.next_id.fetch_add(1, Ordering::Relaxed);
-         }
-         return;
+         return Err(e);
       }
       w.written += w.buf.len() as u64;
       w.buf.clear();
       if self.fsync == Fsync::Always {
-         self.sync_file(f);
+         f.sync_data()?;
+         if new_segment {
+            File::open(&self.dir)?.sync_all()?;
+         }
       }
+      Ok(())
    }
 
    fn sync_file(&self, file: &File) {
-      if let Err(error) = file.sync_data()
-         && !self.failed.swap(true, Ordering::Relaxed)
-      {
-         eprintln!("[aof] sync failed: {error}");
+      if let Err(error) = file.sync_data() {
+         self.stop_on_error("sync", error);
       }
+   }
+
+   pub(crate) fn stop_on_error(&self, operation: &str, error: io::Error) -> ! {
+      self.failed.store(true, Ordering::Relaxed);
+      eprintln!(
+         "[aof] {operation} failed in {}: {error}; stopping",
+         self.dir.display()
+      );
+      std::process::exit(1);
    }
 
    /// Run `f` on this thread's writer without cloning its `Arc`.
@@ -561,7 +575,19 @@ impl Aof {
    pub fn record_encoded_bytes(&self, key: &[u8], encoded: Option<&[u8]>) {
       self.with_local(|w| {
          let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-         encode_bytes(&mut w.buf, seq, key, encoded);
+         encode_bytes(&mut w.buf, seq, key, encoded)
+            .unwrap_or_else(|e| self.stop_on_error("encode", e));
+         self.finish_record(w);
+      });
+   }
+
+   pub(crate) fn record_value(&self, key: &[u8], value: &StoreValue) {
+      self.with_local(|w| {
+         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+         let start = begin_frame(&mut w.buf, seq, KIND_SET, key);
+         write_single_value(&mut w.buf, value)
+            .and_then(|()| finish_frame(&mut w.buf, start))
+            .unwrap_or_else(|e| self.stop_on_error("encode value", e));
          self.finish_record(w);
       });
    }
@@ -577,7 +603,8 @@ impl Aof {
    /// written on this thread in between, so each writer file stays sorted.
    pub fn record_reserved_bytes(&self, seq: u64, key: &[u8], encoded: Option<&[u8]>) {
       self.with_local(|w| {
-         encode_bytes(&mut w.buf, seq, key, encoded);
+         encode_bytes(&mut w.buf, seq, key, encoded)
+            .unwrap_or_else(|e| self.stop_on_error("encode", e));
          self.finish_record(w);
       });
    }
@@ -585,7 +612,8 @@ impl Aof {
    pub fn record_flush(&self) {
       self.with_local(|w| {
          let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-         encode_kind(&mut w.buf, seq, KIND_FLUSH, b"", None);
+         encode_kind(&mut w.buf, seq, KIND_FLUSH, b"", None)
+            .unwrap_or_else(|e| self.stop_on_error("encode flush", e));
          self.write_out(w);
       });
    }
@@ -597,7 +625,8 @@ impl Aof {
       let encoded = encode_indexes(store);
       self.with_local(|w| {
          let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-         encode_kind(&mut w.buf, seq, KIND_INDEXES, b"", Some(&encoded));
+         encode_kind(&mut w.buf, seq, KIND_INDEXES, b"", Some(&encoded))
+            .unwrap_or_else(|e| self.stop_on_error("encode indexes", e));
          self.write_out(w);
       });
    }
@@ -661,27 +690,27 @@ impl Aof {
       if old.is_empty() {
          return Ok(());
       }
-      let mut carry = Vec::new();
+      let generation = self.epoch.load(Ordering::Acquire);
+      let path = self.dir.join(format!("aof-{generation:08}-carry.log"));
+      let tmp = path.with_extension("tmp");
+      let mut carry = None;
       merged(&old, false, |rec| {
          if rec.seq >= keep_from {
-            encode_kind(
-               &mut carry,
-               rec.seq,
-               rec.kind,
-               rec.key().as_bytes(),
-               rec.value(),
-            );
+            if carry.is_none() {
+               carry = Some(BufWriter::with_capacity(FLUSH_BYTES, File::create(&tmp)?));
+            }
+            let out = carry.as_mut().expect("carry writer");
+            out.write_all(&frame_length(rec.body.len())?)?;
+            out.write_all(&rec.body)?;
+            out.write_all(&crc32fast::hash(&rec.body).to_le_bytes())?;
          }
          Ok(())
       })?;
-      if !carry.is_empty() {
-         let path = self.dir.join(format!(
-            "aof-{:08}-carry.log",
-            self.epoch.load(Ordering::Acquire)
-         ));
-         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-         f.write_all(&carry)?;
-         f.sync_data()?;
+      if let Some(mut carry) = carry {
+         carry.flush()?;
+         carry.get_ref().sync_data()?;
+         fs::rename(tmp, path)?;
+         File::open(&self.dir)?.sync_all()?;
       }
       for p in old {
          fs::remove_file(p)?;
@@ -843,7 +872,7 @@ mod tests {
    }
 
    #[test]
-   fn a_failed_write_leaves_no_torn_record_behind() {
+   fn replay_keeps_acknowledged_records_when_a_failed_write_leaves_a_torn_tail() {
       let dir = std::env::temp_dir().join(format!("fyro-aof-retry-{}", std::process::id()));
       let _ = fs::remove_dir_all(&dir);
       fs::create_dir_all(&dir).unwrap();
@@ -860,7 +889,6 @@ mod tests {
       aof.record_encoded("a", Some(b"1"));
       aof.flush_local();
       let path = dir.join(file_name(1, 0));
-      let good = fs::metadata(&path).unwrap().len();
       aof.record_encoded("b", Some(b"2"));
       {
          // A handle that cannot write, as on a full disk, after a partial write.
@@ -873,13 +901,9 @@ mod tests {
             .write_all(b"torn")
             .unwrap();
          w.file = Some(File::open(&path).unwrap());
-         aof.write_out(&mut w);
-         assert!(aof.failed() && !w.buf.is_empty());
+         assert!(aof.try_write_out(&mut w).is_err());
       }
-      aof.record_encoded("c", Some(b"3"));
-      aof.flush_local();
-      assert!(fs::metadata(&path).unwrap().len() >= good);
-      assert_eq!(sequences(&dir, false).unwrap(), [1, 2, 3]);
+      assert_eq!(sequences(&dir, false).unwrap(), [1]);
       let _ = fs::remove_dir_all(&dir);
    }
 }

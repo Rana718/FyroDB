@@ -37,17 +37,16 @@ fn ref_glob(pattern: &str, input: &str) -> bool {
    glob_match_bytes(pattern.as_bytes(), input.as_bytes())
 }
 
-fn make_notifier(index: usize) -> Arc<WorkerNotifier> {
+fn make_notifier(index: usize) -> (Poll, Arc<WorkerNotifier>) {
    let poll = Poll::new().expect("poll");
    let waker = mio::Waker::new(poll.registry(), Token(index + 1)).expect("waker");
-   let _ = Box::leak(Box::new(poll)); // keep the registry alive for the waker
-   WorkerNotifier::new(Arc::new(waker), index)
+   (poll, WorkerNotifier::new(Arc::new(waker), index))
 }
 
-fn make_slot(token: usize, worker: usize) -> (Arc<SubSlot>, Arc<WorkerNotifier>) {
-   let notifier = make_notifier(worker);
+fn make_slot(token: usize, worker: usize) -> (Poll, Arc<SubSlot>, Arc<WorkerNotifier>) {
+   let (poll, notifier) = make_notifier(worker);
    let slot = Arc::new(SubSlot::new(token, Arc::clone(&notifier)));
-   (slot, notifier)
+   (poll, slot, notifier)
 }
 
 /// Emulate the worker loop step: fanout entries land on the worker queue and
@@ -205,7 +204,7 @@ proptest! {
       let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
       let mut patterns: Vec<(String, usize)> = Vec::new();
       // One notifier per worker index, shared by its subscribers (as in production).
-      let mut notifiers: HashMap<usize, Arc<WorkerNotifier>> = HashMap::new();
+      let mut notifiers: HashMap<usize, (Poll, Arc<WorkerNotifier>)> = HashMap::new();
       let mut slots: HashMap<usize, (Arc<SubSlot>, usize)> = HashMap::new();
       // Expected queue contents per token.
       let mut expected_queue: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
@@ -219,7 +218,7 @@ proptest! {
                let (slot, worker) = slots
                   .entry(token)
                   .or_insert_with(|| {
-                     let notifier = notifiers
+                     let (_, notifier) = notifiers
                         .entry(token % 3)
                         .or_insert_with(|| make_notifier(token % 3));
                      (Arc::new(SubSlot::new(token, Arc::clone(notifier))), token % 3)
@@ -288,7 +287,7 @@ proptest! {
                }
                // Run the worker dispatch step, then every token's queue must
                // match the model.
-               for notifier in notifiers.values() {
+               for (_, notifier) in notifiers.values() {
                   run_worker_fanout(notifier, &exact, &patterns, &slots);
                }
                for (token, expected_frames) in &expected_queue {
@@ -350,7 +349,7 @@ proptest! {
       subscriber_count in 1usize..=4usize,
    ) {
       let pubsub = PubSub::new();
-      let notifier = make_notifier(0);
+      let (_poll, notifier) = make_notifier(0);
       let mut slots = Vec::new();
       for token in 1..=subscriber_count {
          let slot = Arc::new(SubSlot::new(token, Arc::clone(&notifier)));
@@ -389,9 +388,9 @@ proptest! {
       messages in proptest::collection::vec(".*{0,20}", 1..=4),
    ) {
       let pubsub = PubSub::new();
-      let (pattern_slot, notifier0) = make_slot(1, 0);
+      let (_poll0, pattern_slot, notifier0) = make_slot(1, 0);
       pubsub.psubscribe(&pattern, Arc::clone(&pattern_slot));
-      let (exact_slot, notifier1) = make_slot(2, 1);
+      let (_poll1, exact_slot, notifier1) = make_slot(2, 1);
       pubsub.subscribe(&channel, Arc::clone(&exact_slot));
 
       let refs: Vec<&str> = messages.iter().map(|m| m.as_str()).collect();
@@ -433,7 +432,7 @@ proptest! {
       frames in proptest::collection::vec(".*{0,30}", 1..=8),
       limit_factor in 1usize..=40usize,
    ) {
-      let (slot, _notifier) = make_slot(7, 0);
+      let (_poll, slot, _notifier) = make_slot(7, 0);
       let encoded: Vec<Vec<u8>> = frames.iter().map(|m| ref_message("ch", m)).collect();
       for frame in &encoded {
          slot.push(Arc::from(frame.as_slice()));
@@ -467,7 +466,7 @@ proptest! {
 /// lose events and must re-arm for the next round.
 #[test]
 fn worker_notifier_rearm_protocol() {
-   let notifier = make_notifier(0);
+   let (_poll, notifier) = make_notifier(0);
 
    notifier.notify(1);
    notifier.notify(2);
@@ -502,7 +501,7 @@ fn worker_notifier_rearm_protocol() {
 /// full drain, new pushes notify again.
 #[test]
 fn subslot_push_drain_cycle() {
-   let notifier = make_notifier(1);
+   let (_poll, notifier) = make_notifier(1);
    let slot = Arc::new(SubSlot::new(5, Arc::clone(&notifier)));
    let frame: Arc<[u8]> = Arc::from(&b"$3\r\nabc\r\n"[..]);
 
@@ -551,8 +550,8 @@ fn glob_classes_match_valkey_semantics() {
 #[test]
 fn pattern_bucket_dispatch() {
    let pubsub = PubSub::new();
-   let (s1, _n1) = make_slot(1, 0);
-   let (s2, _n2) = make_slot(2, 1);
+   let (_poll1, s1, _n1) = make_slot(1, 0);
+   let (_poll2, s2, _n2) = make_slot(2, 1);
    pubsub.psubscribe("w*", Arc::clone(&s1));
    pubsub.psubscribe("*x", Arc::clone(&s2));
    assert_eq!(pubsub.numpat(), 2);

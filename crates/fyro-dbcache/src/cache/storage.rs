@@ -26,6 +26,14 @@ pub trait DbCacheStorage: Send + Sync {
       Vec::new()
    }
 
+   fn scan_keys_prefix(&self, prefix: &str) -> Vec<String> {
+      self
+         .scan_prefix(prefix)
+         .into_iter()
+         .map(|(key, _)| key)
+         .collect()
+   }
+
    // Returns true when the storage is local and cannot have keys deleted
    // through a separate RESP port. Skips the per-hit existence check.
    fn is_local(&self) -> bool {
@@ -117,6 +125,23 @@ impl DbCacheStorage for MemoryStorage {
                .collect::<Vec<_>>()
          })
          .collect()
+   }
+
+   fn scan_keys_prefix(&self, prefix: &str) -> Vec<String> {
+      let now = now_ms();
+      let mut keys = Vec::new();
+      for shard in &self.shards {
+         keys.extend(
+            shard
+               .read()
+               .iter()
+               .filter(|(key, (_, expires))| {
+                  key.starts_with(prefix) && (*expires == 0 || *expires >= now)
+               })
+               .map(|(key, _)| key.clone()),
+         );
+      }
+      keys
    }
 
    fn is_local(&self) -> bool {

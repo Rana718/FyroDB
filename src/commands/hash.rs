@@ -32,6 +32,14 @@ pub fn hget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+pub fn hstrlen(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, field] = parts else {
+      return resp::write_wrong_args(out, "hstrlen");
+   };
+   let len = wt!(out, store.hstrlen(key, field));
+   resp::write_integer(out, len as i64);
+}
+
 pub fn hmget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, fields @ ..] if !fields.is_empty() => {

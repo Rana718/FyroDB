@@ -126,9 +126,16 @@ pub fn start_proxy_listener(
    config: DbCacheConfig,
    cache_mgr: Arc<DbCacheManager>,
 ) -> io::Result<thread::JoinHandle<()>> {
+   start_proxy_listener_with_addr(config, cache_mgr).map(|(_, handle)| handle)
+}
+
+pub fn start_proxy_listener_with_addr(
+   config: DbCacheConfig,
+   cache_mgr: Arc<DbCacheManager>,
+) -> io::Result<(std::net::SocketAddr, thread::JoinHandle<()>)> {
    config.check()?;
    let listener = TcpListener::bind(&config.listen_addr)?;
-   let listen_addr = config.listen_addr.clone();
+   let listen_addr = listener.local_addr()?;
 
    let pool = Arc::new(UpstreamPool::new(PoolLimits {
       max_idle: config.pool_max_idle,
@@ -219,6 +226,7 @@ pub fn start_proxy_listener(
             }
          }
       })
+      .map(|handle| (listen_addr, handle))
 }
 
 // Spawns N mio worker threads, each owning a SO_REUSEPORT listener on the
@@ -227,6 +235,13 @@ pub fn start_proxy_listener_mio(
    config: DbCacheConfig,
    cache_mgr: Arc<DbCacheManager>,
 ) -> io::Result<Vec<thread::JoinHandle<()>>> {
+   start_proxy_listener_mio_with_addr(config, cache_mgr).map(|(_, handles)| handles)
+}
+
+pub fn start_proxy_listener_mio_with_addr(
+   config: DbCacheConfig,
+   cache_mgr: Arc<DbCacheManager>,
+) -> io::Result<(std::net::SocketAddr, Vec<thread::JoinHandle<()>>)> {
    use socket2::{Domain, Protocol, Socket, Type};
 
    config.check()?;
@@ -240,7 +255,7 @@ pub fn start_proxy_listener_mio(
       config.proxy_workers
    };
 
-   let addr: std::net::SocketAddr = config.listen_addr.parse().map_err(|e| {
+   let mut addr: std::net::SocketAddr = config.listen_addr.parse().map_err(|e| {
       io::Error::new(
          io::ErrorKind::InvalidInput,
          format!("invalid listen addr: {e}"),
@@ -296,6 +311,9 @@ pub fn start_proxy_listener_mio(
       sock.listen(1024)?;
 
       let std_listener: TcpListener = sock.into();
+      if i == 0 {
+         addr = std_listener.local_addr()?;
+      }
       let mio_listener = mio::net::TcpListener::from_std(std_listener);
       let shared = mio_worker::WorkerShared {
          mgr: Arc::clone(&cache_mgr),
@@ -315,5 +333,5 @@ pub fn start_proxy_listener_mio(
          })?;
       handles.push(handle);
    }
-   Ok(handles)
+   Ok((addr, handles))
 }

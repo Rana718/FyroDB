@@ -1,25 +1,39 @@
+x-fyrodb: &fyrodb
+  image: fyrodb-cluster:local
+  build: .
+
 services:
   cluster-config:
-    image: busybox
+    <<: *fyrodb
+    user: "0:0"
     restart: "no"
     entrypoint:
       - /bin/sh
-      - -c
+      - -ec
       - |
-        cat > /config/fyrodb-nodes.conf <<'EOF'
+        chown fyrodb:fyrodb /config
+        seed=$$(cat <<'EOF'
         node-1 127.0.0.1:8000@node-1:18000 master - 1 0 0 connected 0-5461
         node-2 127.0.0.1:8001@node-2:18000 master - 1 0 0 connected 5462-10922
         node-3 127.0.0.1:8002@node-3:18000 master - 1 0 0 connected 10923-16383
         EOF
-        cp /config/fyrodb-nodes.conf /config/fyrodb-nodes-1.conf
-        cp /config/fyrodb-nodes.conf /config/fyrodb-nodes-2.conf
-        cp /config/fyrodb-nodes.conf /config/fyrodb-nodes-3.conf
-        echo "nodes.conf written"
+        )
+        for i in 1 2 3; do
+          path=/config/fyrodb-nodes-$$i.conf
+          if [ -e "$$path" ]; then continue; fi
+          tmp=$$(mktemp /config/.nodes.XXXXXX)
+          trap 'rm -f "$$tmp"' EXIT
+          printf '%s\n' "$$seed" > "$$tmp"
+          chown fyrodb:fyrodb "$$tmp"
+          mv -n "$$tmp" "$$path"
+          rm -f "$$tmp"
+          trap - EXIT
+        done
     volumes:
       - cluster-config:/config
 
   node-1:
-    build: .
+    <<: *fyrodb
     depends_on:
       cluster-config:
         condition: service_completed_successfully
@@ -42,7 +56,7 @@ services:
       - cluster-config:/config
 
   node-2:
-    build: .
+    <<: *fyrodb
     depends_on:
       cluster-config:
         condition: service_completed_successfully
@@ -65,7 +79,7 @@ services:
       - cluster-config:/config
 
   node-3:
-    build: .
+    <<: *fyrodb
     depends_on:
       cluster-config:
         condition: service_completed_successfully

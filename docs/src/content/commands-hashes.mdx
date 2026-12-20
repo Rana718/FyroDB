@@ -25,6 +25,7 @@ HGETALL user:1
 HDEL user:1 role
 HEXISTS user:1 email       # 1 or 0
 HLEN user:1
+HSTRLEN user:1 name         # length in bytes, or 0 when the field is missing
 ```
 
 ## HKEYS / HVALS

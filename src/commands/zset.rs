@@ -81,6 +81,16 @@ pub fn zrem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+pub fn zremrangebyrank(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, start, stop] = parts else {
+      return resp::write_wrong_args(out, "zremrangebyrank");
+   };
+   let start = parse_int!(out, start, i64);
+   let stop = parse_int!(out, stop, i64);
+   let removed = wt!(out, store.zremrangebyrank(key, start, stop));
+   resp::write_integer(out, removed as i64);
+}
+
 pub fn zscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, member] => match wt!(out, store.zscore(key, member)) {

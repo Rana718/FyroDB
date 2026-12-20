@@ -1521,6 +1521,30 @@ fn test_fingerprint_normalizes_keyword_case() {
 }
 
 #[test]
+fn fingerprint_preserves_postgres_literal_and_line_comment_semantics() {
+   for (left, right) in [
+      (
+         "SELECT $$Mixed Case$$ FROM users",
+         "SELECT $$mixed  case$$ FROM users",
+      ),
+      (
+         "SELECT $tag$Mixed Case$tag$ FROM users",
+         "SELECT $tag$mixed  case$tag$ FROM users",
+      ),
+      (
+         "SELECT E'It\\'s A' FROM users",
+         "SELECT E'It\\'s a' FROM users",
+      ),
+      (
+         "SELECT 1 -- note\nFROM users",
+         "SELECT 1 -- note FROM users",
+      ),
+   ] {
+      assert_ne!(parse_sql(left).fingerprint, parse_sql(right).fingerprint);
+   }
+}
+
+#[test]
 fn test_fingerprint_distinguishes_different_tables() {
    let a = parse_sql("SELECT id FROM users WHERE id = 1;");
    let b = parse_sql("SELECT id FROM orders WHERE id = 1;");

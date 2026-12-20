@@ -567,15 +567,23 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
 fn fallback_session_changes(normalized: &str) -> Vec<SessionChange> {
    let mut changes = Vec::new();
    for stmt in split_top_level(normalized) {
-      let stmt = stmt.trim();
-      if stmt.starts_with("set ") {
+      let mut words = stmt.split_ascii_whitespace();
+      let command = words.next().unwrap_or_default();
+      if command.eq_ignore_ascii_case("set") {
          changes.push(SessionChange::Set {
             statement: normalized.to_string(),
-            local: stmt.starts_with("set local "),
+            local: words
+               .next()
+               .is_some_and(|word| word.eq_ignore_ascii_case("local")),
          });
-      } else if stmt.starts_with("reset ") {
+      } else if command.eq_ignore_ascii_case("reset") {
          changes.push(SessionChange::Reset);
-      } else if stmt == "discard all" {
+      } else if command.eq_ignore_ascii_case("discard")
+         && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("all"))
+         && words.next().is_none()
+      {
          changes.push(SessionChange::DiscardAll);
       }
    }
@@ -657,6 +665,10 @@ fn has_write_keyword(sql: &str) -> bool {
 
 // Normalizes SQL whitespace and lowercases keywords while preserving literal values.
 pub fn normalize_sql(sql: &str) -> String {
+   let sql = sql.trim();
+   if sql.contains(['$', '\\', '\r', '\n']) || sql.contains("--") || sql.contains("/*") {
+      return sql.to_owned();
+   }
    let bytes = sql.as_bytes();
    let mut out = Vec::with_capacity(bytes.len());
    let mut in_str = false;
@@ -689,8 +701,7 @@ pub fn normalize_sql(sql: &str) -> String {
    }
    // SAFETY: ASCII bytes are lowercased (still ASCII); multi-byte UTF-8 sequences
    // (bytes ≥ 0x80) pass through unchanged, so output is valid UTF-8.
-   let s = unsafe { String::from_utf8_unchecked(out) };
-   s.trim().to_string()
+   unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn extract_tables_fallback(lower: &str, kind: QueryKind) -> Vec<String> {

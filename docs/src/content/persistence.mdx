@@ -83,8 +83,8 @@ Files written by this release (RDB v5 snapshots and AOF index records) cannot be
 
 ## Known limits
 
-- **Disk-full AOF behavior**: writes continue to be acknowledged while the AOF disk is full; writes are retried and `aof_failed` in `INFO` switches to `1` and remains `1`.
-- **Large values**: values over 2 GiB are only stored in RDB snapshots; a single field over 4 GiB makes `SAVE` fail.
+- **AOF failures**: FyroDB logs the filesystem error and exits if an AOF write or sync fails. A batch whose log write or required sync fails receives no successful reply.
+- **Large values**: AOF records are limited to 2 GiB. An oversized record stops an AOF-enabled instance before it acknowledges the write. A single field over 4 GiB makes `SAVE` fail.
 - **Search aliases**: full-text aliases (`FT.ALIASADD`) are not persisted.
 - **Expired keys**: expired keys are skipped without allocation during load.
 

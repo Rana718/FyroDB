@@ -188,60 +188,65 @@ pub fn encode_single_value(value: &StoreValue) -> io::Result<Vec<u8>> {
       FyroDB::Json(json) => Vec::with_capacity(13 + json.len()),
       _ => Vec::new(),
    };
-   write_u64(&mut out, value.expires_ms)?;
+   write_single_value(&mut out, value)?;
+   Ok(out)
+}
+
+pub(crate) fn write_single_value(out: &mut Vec<u8>, value: &StoreValue) -> io::Result<()> {
+   write_u64(out, value.expires_ms)?;
    if let Some(ty) = ext_record_type(&value.value) {
-      write_u8(&mut out, ty)?;
-      write_ext_payload(&mut out, &value.value)?;
-      return Ok(out);
+      write_u8(out, ty)?;
+      write_ext_payload(out, &value.value)?;
+      return Ok(());
    }
    match &value.value {
       FyroDB::String(s) => {
-         write_u8(&mut out, TYPE_STRING)?;
-         write_bytes(&mut out, s.as_bytes())?;
+         write_u8(out, TYPE_STRING)?;
+         write_bytes(out, s.as_bytes())?;
       }
       FyroDB::Hash(h) => {
-         write_u8(&mut out, TYPE_HASH)?;
-         write_u32(&mut out, h.len() as u32)?;
+         write_u8(out, TYPE_HASH)?;
+         write_u32(out, h.len() as u32)?;
          for (field, val) in h.iter() {
-            write_bytes(&mut out, field.as_bytes())?;
-            write_bytes(&mut out, val.as_bytes())?;
+            write_bytes(out, field.as_bytes())?;
+            write_bytes(out, val.as_bytes())?;
          }
       }
       FyroDB::List(l) => {
-         write_u8(&mut out, TYPE_LIST)?;
-         write_u32(&mut out, l.len() as u32)?;
+         write_u8(out, TYPE_LIST)?;
+         write_u32(out, l.len() as u32)?;
          for item in l.iter() {
-            write_bytes(&mut out, item.as_bytes())?;
+            write_bytes(out, item.as_bytes())?;
          }
       }
       FyroDB::Set(s) => {
-         write_u8(&mut out, TYPE_SET)?;
-         write_u32(&mut out, s.len() as u32)?;
+         write_u8(out, TYPE_SET)?;
+         write_u32(out, s.len() as u32)?;
          for member in s.iter() {
-            write_bytes(&mut out, member.to_string().as_bytes())?;
+            write_bytes(out, member.to_string().as_bytes())?;
          }
       }
       FyroDB::ZSet(z) => {
-         write_u8(&mut out, TYPE_ZSET)?;
-         write_u32(&mut out, z.len() as u32)?;
+         write_u8(out, TYPE_ZSET)?;
+         write_u32(out, z.len() as u32)?;
          for entry in z.iter() {
-            write_bytes(&mut out, entry.member.as_bytes())?;
-            write_u64(&mut out, entry.score.to_bits())?;
+            write_bytes(out, entry.member.as_bytes())?;
+            write_u64(out, entry.score.to_bits())?;
          }
       }
       FyroDB::Json(json) => {
-         write_u8(&mut out, TYPE_JSON)?;
-         write_bytes(&mut out, json.as_bytes())?;
+         write_u8(out, TYPE_JSON)?;
+         write_bytes(out, json.as_bytes())?;
       }
       FyroDB::Stream(stream) => {
-         write_u8(&mut out, TYPE_STREAM2)?;
-         write_stream(&mut out, stream)?;
+         write_u8(out, TYPE_STREAM2)?;
+         write_stream(out, stream)?;
       }
       FyroDB::VectorSet(_) | FyroDB::Sketch(_) => {
          unreachable!("extension values are written by write_ext_payload")
       }
    }
-   Ok(out)
+   Ok(())
 }
 
 pub fn background_save_loop(store: &Store, path: &str, interval: Duration) {

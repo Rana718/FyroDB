@@ -764,12 +764,10 @@ fn start_configured(
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
    store.install_dbcache_manager(Arc::clone(&manager));
-   let port = free_port();
    let config = DbCacheConfig {
       enabled: true,
       mode,
       upstream_addr: upstream.map(str::to_string),
-      listen_addr: format!("127.0.0.1:{port}"),
       default_ttl_ms: 60_000,
       key_prefix: "db:".to_string(),
       flush_on_start: true,
@@ -780,19 +778,25 @@ fn start_configured(
       pool_max_idle,
       ..DbCacheConfig::default()
    };
-   launch(config, &manager);
+   let port = launch(config, &manager);
    (port, manager, store)
 }
 
 // DBCACHE_E2E_LISTENER=mio runs the whole suite against the mio listener,
 // which is exported but not what the server starts.
-fn launch(mut config: DbCacheConfig, manager: &Arc<DbCacheManager>) {
-   if std::env::var("DBCACHE_E2E_LISTENER").is_ok_and(|v| v == "mio") {
+fn launch(mut config: DbCacheConfig, manager: &Arc<DbCacheManager>) -> u16 {
+   config.listen_addr = "127.0.0.1:0".into();
+   let addr = if std::env::var("DBCACHE_E2E_LISTENER").is_ok_and(|v| v == "mio") {
       config.proxy_workers = 2;
-      fyro_dbcache::start_proxy_listener_mio(config, Arc::clone(manager)).expect("start mio proxy");
+      fyro_dbcache::proxy::start_proxy_listener_mio_with_addr(config, Arc::clone(manager))
+         .expect("start mio proxy")
+         .0
    } else {
-      start_proxy_listener(config, Arc::clone(manager)).expect("start proxy");
-   }
+      fyro_dbcache::proxy::start_proxy_listener_with_addr(config, Arc::clone(manager))
+         .expect("start proxy")
+         .0
+   };
+   addr.port()
 }
 
 fn raw_startup(port: u16) -> TcpStream {
@@ -813,12 +817,10 @@ fn raw_startup(port: u16) -> TcpStream {
 fn connections_over_the_limit_get_too_many_clients() {
    let store = Arc::new(Store::new());
    let manager = Arc::new(DbCacheManager::new(store.clone()));
-   let port = free_port();
-   launch(
+   let port = launch(
       DbCacheConfig {
          enabled: true,
          mode: DbProxyMode::CacheOnly,
-         listen_addr: format!("127.0.0.1:{port}"),
          max_connections: 2,
          ..DbCacheConfig::default()
       },
@@ -1814,7 +1816,6 @@ fn cache_only_large_extended_protocol_pipeline() {
       enabled: true,
       mode: fyro_dbcache::DbProxyMode::Dual,
       upstream_addr: None,
-      listen_addr: format!("127.0.0.1:{}", free_port()),
       default_ttl_ms: 60_000,
       key_prefix: "db:".to_string(),
       flush_on_start: false,
@@ -1823,15 +1824,7 @@ fn cache_only_large_extended_protocol_pipeline() {
       ttl_jitter_pct: 0,
       ..Default::default()
    };
-   let port: u16 = config
-      .listen_addr
-      .split(':')
-      .next_back()
-      .unwrap()
-      .parse()
-      .unwrap();
-   launch(config, &manager);
-   std::thread::sleep(Duration::from_millis(30));
+   let port = launch(config, &manager);
 
    let mut client = Client::connect(port);
    // Don't read ParseComplete — it coalesces with the first Sync response.
@@ -2038,12 +2031,10 @@ fn invalidated_results_are_not_served_from_connection_shortcuts() {
       }
    };
    fill(&manager);
-   let port = free_port();
-   launch(
+   let port = launch(
       DbCacheConfig {
          enabled: true,
          mode: DbProxyMode::CacheOnly,
-         listen_addr: format!("127.0.0.1:{port}"),
          flush_on_start: false,
          ..DbCacheConfig::default()
       },
@@ -2099,21 +2090,7 @@ fn on_both_listeners(config: &DbCacheConfig, check: impl Fn(u16)) {
 fn on_each_listener(config: &DbCacheConfig, check: impl Fn(u16, &DbCacheManager)) {
    for mio in [false, true] {
       let manager = Arc::new(DbCacheManager::new(Arc::new(Store::new())));
-      let port = free_port();
-      let config = DbCacheConfig {
-         enabled: true,
-         listen_addr: format!("127.0.0.1:{port}"),
-         sync_interval_ms: 0,
-         bus_path: None,
-         proxy_workers: 1,
-         ..config.clone()
-      };
-      if mio {
-         fyro_dbcache::start_proxy_listener_mio(config, Arc::clone(&manager))
-            .expect("start mio proxy");
-      } else {
-         start_proxy_listener(config, Arc::clone(&manager)).expect("start proxy");
-      }
+      let port = start_one(config, mio, Arc::clone(&manager)).expect("start proxy");
       check(port, &manager);
    }
 }
@@ -2357,23 +2334,21 @@ fn an_ambiguous_url_with_a_port_that_is_no_number_stops_the_proxy() {
 }
 
 /// The listen address and nothing else in the way of starting one listener.
-fn start_one(config: &DbCacheConfig, mio: bool) -> io::Result<u16> {
-   let port = free_port();
+fn start_one(config: &DbCacheConfig, mio: bool, manager: Arc<DbCacheManager>) -> io::Result<u16> {
    let config = DbCacheConfig {
       enabled: true,
-      listen_addr: format!("127.0.0.1:{port}"),
+      listen_addr: "127.0.0.1:0".into(),
       sync_interval_ms: 0,
       bus_path: None,
       proxy_workers: 1,
       ..config.clone()
    };
-   let manager = Arc::new(DbCacheManager::new(Arc::new(Store::new())));
-   if mio {
-      fyro_dbcache::start_proxy_listener_mio(config, manager)?;
+   let addr = if mio {
+      fyro_dbcache::proxy::start_proxy_listener_mio_with_addr(config, manager)?.0
    } else {
-      start_proxy_listener(config, manager)?;
-   }
-   Ok(port)
+      fyro_dbcache::proxy::start_proxy_listener_with_addr(config, manager)?.0
+   };
+   Ok(addr.port())
 }
 
 /// Each upstream URL, and who it lets in if the proxy starts with it at all.
@@ -2499,7 +2474,11 @@ fn a_url_is_served_only_when_it_can_be_read_for_certain() {
             upstream_addr: Some(url.to_string()),
             ..DbCacheConfig::default()
          };
-         match start_one(&config, mio) {
+         match start_one(
+            &config,
+            mio,
+            Arc::new(DbCacheManager::new(Arc::new(Store::new()))),
+         ) {
             Ok(_) => wrong.push(format!("{url:?} started ({mode:?}, mio={mio})")),
             Err(error) => {
                let error = error.to_string();
@@ -2517,7 +2496,11 @@ fn a_url_is_served_only_when_it_can_be_read_for_certain() {
          ..DbCacheConfig::default()
       };
       for mio in [false, true] {
-         match start_one(&config, mio) {
+         match start_one(
+            &config,
+            mio,
+            Arc::new(DbCacheManager::new(Arc::new(Store::new()))),
+         ) {
             Ok(port) => {
                let let_in: Vec<&str> = NAMES
                   .into_iter()
@@ -2557,7 +2540,11 @@ fn only_a_certain_url_carries_a_login_to_the_origin() {
       "postgres://ADDR/er2@db/shop",
    ] {
       for mio in [false, true] {
-         let Ok(port) = start_one(&at(url), mio) else {
+         let Ok(port) = start_one(
+            &at(url),
+            mio,
+            Arc::new(DbCacheManager::new(Arc::new(Store::new()))),
+         ) else {
             continue;
          };
          if connect_scram(port, "mallory", "secret").is_ok() {
@@ -3109,6 +3096,43 @@ fn server_command(dir: &std::path::Path, proxy_port: u16) -> std::process::Comma
       .env("FYRODB_PROXY_BUS", "off")
       .current_dir(dir);
    command
+}
+
+#[test]
+fn cache_only_exits_when_its_only_listener_cannot_bind() {
+   let dir = std::env::temp_dir().join(format!("fyrodb-cache-only-bind-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = server_command(&dir, 0)
+      .env("FYRODB_PROXY_MODE", "cache-only")
+      .env("FYRODB_PROXY_BIND", "")
+      .stderr(std::process::Stdio::piped())
+      .spawn()
+      .unwrap();
+   let deadline = Instant::now() + Duration::from_secs(5);
+   let status = loop {
+      if let Some(status) = server.try_wait().unwrap() {
+         break status;
+      }
+      if Instant::now() >= deadline {
+         server.kill().unwrap();
+         server.wait().unwrap();
+         panic!("cache-only process stayed alive with no listener");
+      }
+      thread::sleep(Duration::from_millis(10));
+   };
+   let mut stderr = String::new();
+   server
+      .stderr
+      .take()
+      .unwrap()
+      .read_to_string(&mut stderr)
+      .unwrap();
+   std::fs::remove_dir_all(dir).unwrap();
+   assert!(!status.success());
+   assert!(
+      stderr.contains("the proxy's bind address is empty"),
+      "{stderr}"
+   );
 }
 
 #[cfg(unix)]

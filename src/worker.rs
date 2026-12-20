@@ -356,7 +356,6 @@ fn worker_loop<const BATCH_SEND: bool>(
 
       store.settle_records();
       store.write_replication_journal();
-      crate::storage::persistence::aof::flush_local();
       if dirty.len() == 2 {
          if dirty[0] == dirty[1] {
             dirty.pop();

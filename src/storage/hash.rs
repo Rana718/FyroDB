@@ -368,6 +368,10 @@ impl Store {
       self.with_hash_ref(key, None, |h| h.get(field).map(|v| v.to_string()))
    }
 
+   pub fn hstrlen(&self, key: &str, field: &str) -> Result<usize, &'static str> {
+      self.with_hash_ref(key, 0, |h| h.get(field).map_or(0, |v| v.as_bytes().len()))
+   }
+
    /// Zero-alloc HGET: writes the bulk reply straight into `out`.
    pub fn hget_to_buf(
       &self,
