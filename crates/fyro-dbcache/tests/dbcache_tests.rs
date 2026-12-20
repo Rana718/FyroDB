@@ -595,6 +595,38 @@ fn test_copy_merge_and_savepoint_classification() {
    );
 }
 
+/// Comments are not part of a command, in the forms the parser reads and in
+/// those left to the fallback scanner (`DEFERRABLE` is one).
+#[test]
+fn test_opening_a_transaction_is_recognized_around_comments() {
+   for sql in [
+      "BEGIN",
+      "/* trace */ BEGIN",
+      "-- trace\nBEGIN DEFERRABLE",
+      "START /* trace */ TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE",
+   ] {
+      assert_eq!(parse_sql(sql).kind, QueryKind::Begin, "{sql}");
+   }
+   for sql in [
+      "SAVEPOINT here",
+      "-- trace\nSAVEPOINT/* of /* the */ request */here",
+      "/* of /* the */ request */ SAVEPOINT -- here\n here",
+   ] {
+      assert_eq!(parse_sql(sql).kind, QueryKind::Savepoint, "{sql}");
+   }
+   for sql in [
+      "-- BEGIN\nSET work_mem = '8MB'",
+      "/* SAVEPOINT */ SET work_mem = '8MB'",
+      "RELEASE SAVEPOINT here",
+   ] {
+      let kind = parse_sql(sql).kind;
+      assert!(
+         !matches!(kind, QueryKind::Begin | QueryKind::Savepoint),
+         "{sql}: {kind:?}"
+      );
+   }
+}
+
 fn text_row(values: &[&str]) -> DbRow {
    DbRow {
       values: values
@@ -1240,6 +1272,38 @@ fn test_bus_propagates_invalidations_between_managers() {
    drop((bus_a, bus_b));
 }
 
+/// Sessions and pooled connections may predate a change that a broker relayed
+/// before this process could join it, whether or not anything is cached.
+#[cfg(unix)]
+#[test]
+fn test_a_first_join_of_the_bus_moves_the_context_epoch() {
+   use std::os::unix::net::UnixListener;
+   use std::time::Duration;
+
+   let directory = std::env::temp_dir().join(format!("fyrodb-late-{}", std::process::id()));
+   let staging = directory.with_extension("staging");
+   let _ = std::fs::remove_dir_all(&directory);
+   let _ = std::fs::remove_dir_all(&staging);
+   let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+   let epoch = manager.context_epoch();
+   // Nothing can be reached or bound until the directory exists.
+   let path = directory.join("bus.sock");
+   let _bus = fyro_dbcache::bus::start(
+      path.to_str().unwrap(),
+      Arc::clone(&manager),
+      "db:".to_string(),
+   )
+   .expect("start bus");
+
+   std::fs::create_dir(&staging).unwrap();
+   let _broker = UnixListener::bind(staging.join("bus.sock")).unwrap();
+   std::fs::rename(&staging, &directory).unwrap();
+   assert!(wait_until(Duration::from_secs(5), || {
+      manager.context_epoch() != epoch
+   }));
+   std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn test_parse_cache_same_arc_on_repeated_calls() {
    let cache = ParsedQueryCache::default();
@@ -1879,4 +1943,204 @@ fn test_invalidation_retires_connection_copies_before_deleting() {
       !stale_during_delete.load(std::sync::atomic::Ordering::SeqCst),
       "a copy taken before the invalidation still validated while entries were being deleted"
    );
+}
+
+/// What can switch the role or session authorization is probed again, however it
+/// is written; other statements are not.
+#[test]
+fn every_spelling_of_a_role_switch_is_probed_again() {
+   for sql in [
+      "SET ROLE reader",
+      "set role 'reader'",
+      "SET ROLE NONE",
+      "SET SESSION ROLE reader",
+      "SET LOCAL ROLE reader",
+      "SET role = reader",
+      "SET role TO DEFAULT",
+      "SET \"role\" TO DEFAULT",
+      "SET \"ROLE\" = 'reader'",
+      "/* a */ SeT /* b /* c */ */ -- d\n RoLe reader",
+      "SET SESSION AUTHORIZATION reader",
+      "SET SESSION AUTHORIZATION DEFAULT",
+      "SET LOCAL SESSION AUTHORIZATION reader",
+      "SET SESSION SESSION AUTHORIZATION reader",
+      "SET session_authorization = 'reader'",
+      "SET U&\"r\\006Fle\" = 'reader'",
+      "RESET ROLE",
+      "RESET \"Role\"",
+      "RESET SESSION AUTHORIZATION",
+      "RESET session_authorization",
+      "BEGIN; SET ROLE reader; COMMIT",
+      "SELECT 1; SET ROLE reader",
+      "DO $$ BEGIN SET ROLE reader; END $$",
+      "CALL switch_roles()",
+      "SELECT \"set_config\" ('role', 'reader', false)",
+      "SELECT U&\"set\\005Fconfig\"('role', 'reader', false)",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   // A switch alone leaves the history alone: the probe shows what it did.
+   for sql in ["SET ROLE reader", "RESET SESSION AUTHORIZATION"] {
+      assert_eq!(
+         parse_sql(sql).session_changes,
+         [SessionChange::Identity],
+         "{sql}"
+      );
+   }
+   let both = parse_sql("SET ROLE reader; SET app.tenant = 'a'");
+   assert!(matches!(both.session_changes[0], SessionChange::Set { .. }));
+   assert_eq!(both.session_changes.last(), Some(&SessionChange::Identity));
+
+   for sql in [
+      "SET search_path = role",
+      "SET timezone = 'UTC'",
+      "SET role.name = 'custom'",
+      "SET app.role = 'x'",
+      "RESET ALL",
+      "RESET search_path",
+      "SELECT role FROM users",
+      "UPDATE users SET role = 'reader'",
+      "SELECT body FROM docs WHERE body = 'SET ROLE reader'",
+      "DISCARD ALL",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         !parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   for sql in [
+      "EXECUTE p",
+      "CREATE TABLE t AS EXECUTE p",
+      "EXPLAIN ANALYZE EXECUTE p",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Execute),
+         "{sql}"
+      );
+   }
+}
+
+#[test]
+fn statements_that_may_create_a_relation_cost_the_session_its_caching() {
+   let marked = |sql: &str| {
+      parse_sql(sql)
+         .session_changes
+         .contains(&SessionChange::Temporary)
+   };
+   for sql in [
+      "CREATE TEMP TABLE t (a int)",
+      "CREATE TABLE t (a int)",
+      "-- note\nCREATE TEMPORARY VIEW v AS SELECT 1",
+      "SELECT 1 INTO TEMP t",
+      "SELECT 1 INTO \"pg_temp\".t",
+      "SELECT 1 INTO t UNION ALL SELECT 2",
+      "(SELECT 1 INTO t) ORDER BY 1",
+      "WITH x AS (SELECT 1) SELECT * INTO t FROM x",
+      "BEGIN; CREATE TEMP TABLE t (a int); COMMIT; SELECT 1/0",
+      "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
+      "DO $$ BEGIN CREATE TEMP TABLE t (a int); END $$",
+      "CALL prepare_work()",
+      "IMPORT FOREIGN SCHEMA s FROM SERVER r INTO pg_temp",
+      // `insert` and `merge` also name columns.
+      "SELECT 'x' insert INTO TEMP t",
+      "SELECT a, merge INTO TEMP t FROM u",
+      "SELECT count(*) merge INTO TEMP t FROM u",
+      "WITH q AS (SELECT 1) SELECT max(a) insert INTO TEMP t FROM q",
+      "WITH q AS (SELECT 1) (SELECT max(a) insert INTO TEMP t FROM q)",
+      "PREPARE p AS SELECT 1 INTO TEMP t",
+      // Each of these `INTO`s follows something that only looks like a name's
+      // place.
+      "SELECT t.as INTO TEMP u FROM t",
+      "SELECT 1 AS as INTO TEMP u",
+      "SELECT 1 AS into INTO TEMP u",
+      "SELECT 1. INTO TEMP u",
+   ] {
+      assert!(marked(sql), "{sql}");
+   }
+   for sql in [
+      "SELECT created, done, called FROM t",
+      "SELECT a FROM t WHERE note = 'copied into temp'",
+      "SELECT \"into\" FROM t",
+      "INSERT INTO t VALUES (1)",
+      "WITH x AS (INSERT INTO t VALUES (1) RETURNING a) SELECT a FROM x",
+      "EXPLAIN INSERT INTO t VALUES (1)",
+      "UPDATE t SET docs = 1",
+      "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DO NOTHING",
+      "WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s",
+      "WITH s AS (MERGE INTO t USING u ON true WHEN MATCHED THEN DO NOTHING RETURNING a) SELECT a FROM s",
+      "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
+      "PREPARE p AS INSERT INTO t VALUES (1)",
+   ] {
+      assert!(!marked(sql), "{sql}");
+   }
+}
+
+#[test]
+fn a_column_named_into_creates_nothing() {
+   for sql in [
+      "SELECT id AS into FROM public.items",
+      "SELECT t.into FROM t",
+      "SELECT (t).into, \"t\".into FROM t",
+      "WITH q AS (SELECT 1 AS into) SELECT q.into AS into FROM q",
+      "EXPLAIN SELECT a AS into FROM t",
+   ] {
+      let changes = parse_sql(sql).session_changes;
+      assert!(!changes.contains(&SessionChange::Temporary), "{sql}");
+   }
+}
+
+#[test]
+fn a_column_named_create_creates_nothing() {
+   for sql in [
+      "EXPLAIN SELECT body AS create FROM public.items",
+      "EXPLAIN SELECT t.create FROM t",
+      "EXPLAIN (VERBOSE) SELECT 1 AS create",
+   ] {
+      let changes = parse_sql(sql).session_changes;
+      assert!(!changes.contains(&SessionChange::Temporary), "{sql}");
+   }
+}
+
+#[test]
+fn a_merge_after_a_with_list_creates_nothing() {
+   let sql =
+      "WITH s AS (SELECT 1 AS a) MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DO NOTHING";
+   let changes = parse_sql(sql).session_changes;
+   assert!(!changes.contains(&SessionChange::Temporary), "{changes:?}");
+}
+
+#[test]
+fn only_a_bare_discard_all_says_temporary_state_is_gone() {
+   let discarded = |sql: &str| {
+      parse_sql(sql)
+         .session_changes
+         .contains(&SessionChange::DiscardedTemporary)
+   };
+   for sql in [
+      "DISCARD ALL",
+      "discard  all ;",
+      "-- bye\nDISCARD ALL",
+      "/* bye */ DISCARD /* all of it */ ALL; -- done",
+   ] {
+      assert!(discarded(sql), "{sql}");
+   }
+   for sql in [
+      "DISCARD TEMP",
+      "DISCARD ALL; SELECT 1",
+      "SELECT 1; DISCARD ALL",
+      "; DISCARD ALL",
+      "DO $$ BEGIN /* ; DISCARD ALL; */ END $$",
+      "SELECT ';DISCARD ALL;'",
+      "\"discard\" all",
+   ] {
+      assert!(!discarded(sql), "{sql}");
+   }
 }

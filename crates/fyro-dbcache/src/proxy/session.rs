@@ -9,6 +9,7 @@ use crate::row::DbValue;
 use crate::upstream::{HandshakeError, RelayOutcome, ReplyStop, UpstreamConnection};
 use foldhash::fast::FixedState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -122,6 +123,13 @@ pub(super) fn handle_client_with_prefix(
       context_hash: 0,
       context_state: ContextState::Untrusted,
       context_sets: 0,
+      set_history: 0,
+      connected_as: 0,
+      context_epoch: 0,
+      may_hold_switch: false,
+      has_temporary: false,
+      cycle_dirty: false,
+      cycle_backslash: false,
       hot_sql_fp: 0,
       hot_parsed: None,
    };
@@ -137,6 +145,18 @@ struct StatementState {
    parse_frame: Vec<u8>,
    row_description: Option<Vec<u8>>,
    forwarded: bool,
+   lexed: Lexed,
+}
+
+/// How PostgreSQL read the string literals of a statement sent to it.
+#[derive(Clone, Copy, PartialEq)]
+enum Lexed {
+   /// As the parser here does.
+   Standard,
+   /// It has a backslash, and the cycle it was sent in has not ended.
+   Unreported,
+   /// It has a backslash and may have been read the legacy way.
+   Legacy,
 }
 
 struct PortalState {
@@ -146,6 +166,8 @@ struct PortalState {
    text_results: bool,
    bind_frame: Vec<u8>,
    bind_forwarded: bool,
+   /// Its statement may have been read the legacy way.
+   legacy: bool,
    cursor: usize,
    finished: bool,
    row_description: Option<Vec<u8>>,
@@ -173,9 +195,29 @@ struct Session {
    statements: HashMap<String, StatementState, FixedState>,
    portals: HashMap<String, PortalState, FixedState>,
    out: Vec<u8>,
+   // The probe of the upstream session, mixed with `set_history`.
    context_hash: u64,
    context_state: ContextState,
    context_sets: u32,
+   // The `SET`s seen since the last change that hid what they had set. A probe
+   // does not show custom settings, so re-probing must not lose these.
+   set_history: u64,
+   // The probe of the session as it connected, 0 until made. Those are the
+   // values it keeps going back to, whatever a later probe reads.
+   connected_as: u64,
+   // The epoch `context_hash` was established in.
+   context_epoch: u64,
+   // It may hold a prepared statement that switches who it is.
+   may_hold_switch: bool,
+   // It may hold temporary relations, so its queries may read what no other
+   // session sees.
+   has_temporary: bool,
+   // This cycle has run something that can change a setting, which the origin
+   // reports only at the end of the cycle.
+   cycle_dirty: bool,
+   // This cycle has sent a statement with a backslash, which only the reply
+   // that ends it may show to have been read the legacy way.
+   cycle_backslash: bool,
    // Per-session hot cache: skip the global RwLock for repeated identical SQL parse.
    hot_sql_fp: u64,
    hot_parsed: Option<Arc<ParsedQuery>>,
@@ -201,6 +243,7 @@ impl Session {
             Err(e) => return Err(e),
          };
 
+         self.note_strings("");
          self.maintain_idle();
 
          match msg {
@@ -229,6 +272,8 @@ impl Session {
                return Ok(());
             }
             FrontendMessage::Unknown(_) => {
+               // A fast-path function call is one of these.
+               self.cycle_dirty = true;
                let frame = self.reader.last_frame().to_vec();
                if self.upstream.is_some() {
                   self.flush_out()?;
@@ -318,7 +363,6 @@ impl Session {
                      };
                      let pool_key = PoolKey::from_startup(params, user, &effective_db);
                      let pool_eligible = crate::pool::startup_allows_pooling(params);
-                     let application_name = crate::pool::application_name(params);
                      let password = self.config.password_for(user, &parsed_target);
                      // PostgreSQL takes no empty password, so one in the list
                      // (`alice:${UNSET}`) is nothing a client may prove. Trust
@@ -346,13 +390,29 @@ impl Session {
                         }
                      }
 
+                     // Read before connecting, so a change during it is
+                     // noticed. It labels a session opened here, and is never
+                     // what a pooled one is judged by: that is the epoch as it
+                     // stands when it is taken, and again as it is handed over.
+                     let epoch = self.mgr.context_epoch();
+                     #[cfg(test)]
+                     super::startup_race_tests::after_epoch_sample();
                      let usable = if pool_eligible {
                         self
                            .pool
-                           .checkout(&pool_key, !self.client_authenticated, application_name)
+                           .checkout(&pool_key, !self.client_authenticated, || {
+                              self.mgr.context_epoch()
+                           })
+                           // A last look before the frontend is told it has a
+                           // session: the poll may have moved the epoch while
+                           // the connection was being reset. A session opened
+                           // before it is closed, and a new one opened below
+                           // under the login that was asked for.
+                           .filter(|upstream| upstream.context_epoch() == self.mgr.context_epoch())
                      } else {
                         None
                      };
+                     let pooled = usable.is_some();
                      self.mgr.metrics().pool_idle.store(
                         self.pool.idle_count() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -411,6 +471,11 @@ impl Session {
                      } else {
                         self.upstream_poolable = false;
                      }
+                     // A session opened here is as old as the epoch read before
+                     // it; a pooled one keeps the epoch it was judged by.
+                     if !pooled && let Some(upstream) = self.upstream.as_mut() {
+                        upstream.set_context_epoch(epoch);
+                     }
                      self.context_state = ContextState::NeedsProbe;
                      let _ = self.probe_startup_context();
                      let _ = self.refresh_catalog();
@@ -466,6 +531,15 @@ impl Session {
             p
          }
       };
+      // A lone `SET` prepares nothing. A statement that switches is prepared by
+      // `Parse`, or by a query that does more.
+      if parsed.kind != QueryKind::Set
+         || parsed.normalized.trim_end_matches([';', ' ']).contains(';')
+      {
+         self.note_prepared(&parsed);
+      }
+      self.note_temporary(&parsed);
+      self.note_strings(trimmed);
       match parsed.kind {
          QueryKind::Begin => {
             self.in_transaction = true;
@@ -534,10 +608,17 @@ impl Session {
       let _fill_guard = fill_guard;
 
       self.flush_out()?;
+      let backslash = trimmed.contains('\\');
+      let legacy = backslash && (self.strings_off() || self.cycle_dirty);
+      self.cycle_backslash |= backslash;
       // Decided afresh: the catalog may have changed since `cacheable`, for
       // example while waiting for another session's fill.
-      let plan = cacheable.then(|| self.mgr.plan_fill(&parsed)).flatten();
-      let buffer_tail = cacheable || parsed.writes || !self.transaction_writes.is_empty();
+      let plan = cacheable
+         .then(|| self.mgr.plan_fill(&parsed, self.context_epoch))
+         .flatten();
+      // Held back so the client reads "ready" only after any invalidation.
+      let buffer_tail =
+         cacheable || parsed.writes || self.cycle_backslash || !self.transaction_writes.is_empty();
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
             unreachable!("upstream checked above");
@@ -553,13 +634,26 @@ impl Session {
          }
       };
       self.update_status(&outcome);
+      self.cycle_dirty = false;
+      // A COPY has yet to end the cycle.
+      if !outcome.copy_in {
+         self.settle_strings(legacy);
+      }
       if !outcome.error {
          if parsed.schema_change {
             self.flush_catalog_entries();
             self.ddl_uncommitted |= outcome.status != b'I';
          }
          self.apply_session_changes(&parsed);
+      } else if parsed.mutates_session
+         || parsed
+            .session_changes
+            .iter()
+            .any(|change| !matches!(change, SessionChange::Identity | SessionChange::Execute))
+      {
+         self.distrust_context(parsed.fingerprint);
       }
+      self.note_switch(&parsed);
       if !outcome.error && parsed.writes {
          self.invalidate_for(&parsed);
       }
@@ -570,6 +664,7 @@ impl Session {
       if outcome.copy_in {
          self.flush_out()?;
          let result = self.pump_copy_in(ReplyStop::Sync);
+         self.settle_strings(legacy);
          if !self.cycle_error && parsed.writes {
             self.invalidate_for(&parsed);
          }
@@ -632,6 +727,9 @@ impl Session {
       }
 
       let parsed = self.mgr.analyze(&sql);
+      self.note_prepared(&parsed);
+      self.note_temporary(&parsed);
+      self.note_strings(&sql);
       let locally_servable = parsed.is_cacheable
          && parsed.kind == QueryKind::Select
          && !self.in_transaction
@@ -649,6 +747,7 @@ impl Session {
             parse_frame,
             row_description: None,
             forwarded: false,
+            lexed: Lexed::Standard,
          },
       );
 
@@ -676,6 +775,13 @@ impl Session {
          return Ok(true);
       }
       let frame = statement.parse_frame.clone();
+      let lexed = if !statement.sql.contains('\\') {
+         Lexed::Standard
+      } else if self.strings_off() || self.cycle_dirty {
+         Lexed::Legacy
+      } else {
+         Lexed::Unreported
+      };
 
       self.flush_out()?;
       let Some(upstream) = self.upstream.as_mut() else {
@@ -683,6 +789,10 @@ impl Session {
       };
       upstream.send_and_flush(&frame)?;
       self.cycle_forwarded = true;
+      self.cycle_backslash |= lexed != Lexed::Standard;
+      if let Some(statement) = self.statements.get_mut(name) {
+         statement.lexed = lexed;
+      }
 
       if relay_success {
          let outcome = upstream.relay_until(&mut self.client, ReplyStop::Parse, true)?;
@@ -777,6 +887,7 @@ impl Session {
             existing.bind_frame.clear();
             existing.bind_frame.extend_from_slice(frame);
             existing.bind_forwarded = false;
+            existing.legacy = false;
             existing.cursor = 0;
             existing.finished = false;
             existing.row_description = None;
@@ -788,6 +899,7 @@ impl Session {
                text_results,
                bind_frame: frame.to_vec(),
                bind_forwarded: false,
+               legacy: false,
                cursor: 0,
                finished: false,
                row_description: None,
@@ -804,6 +916,7 @@ impl Session {
          text_results,
          bind_frame: self.reader.last_frame().to_vec(),
          bind_forwarded: false,
+         legacy: false,
          cursor: 0,
          finished: false,
          row_description: None,
@@ -831,6 +944,7 @@ impl Session {
          return Ok(());
       }
       state.bind_forwarded = true;
+      state.legacy = self.read_legacy(&state.statement);
       if let Some(row_description) = outcome.row_description {
          state.row_description = Some(row_description);
       }
@@ -985,8 +1099,13 @@ impl Session {
          self.cycle_error = true;
          return Ok(false);
       }
+      let legacy = self
+         .portals
+         .get(portal)
+         .is_some_and(|state| self.read_legacy(&state.statement));
       if let Some(state) = self.portals.get_mut(portal) {
          state.bind_forwarded = true;
+         state.legacy = legacy;
       }
       Ok(true)
    }
@@ -1104,9 +1223,23 @@ impl Session {
       }
       let _fill_guard = fill_guard;
 
-      let plan = wants_cache.then(|| self.mgr.plan_fill(&parsed)).flatten();
+      let plan = wants_cache
+         .then(|| self.mgr.plan_fill(&parsed, self.context_epoch))
+         .flatten();
       let execute_frame = self.reader.last_frame().to_vec();
       self.flush_out()?;
+      // A block of code reads the strings it builds as it runs.
+      let backslash = parsed.normalized.contains('\\');
+      let legacy =
+         backslash && self.strings_off() || self.portals.get(portal_name).is_some_and(|p| p.legacy);
+      self.cycle_backslash |= backslash;
+      // Anything but a cacheable read might change a setting, except opening a
+      // transaction or a savepoint. An `Execute` runs that one statement only.
+      self.cycle_dirty |= !(matches!(parsed.kind, QueryKind::Begin | QueryKind::Savepoint)
+         || parsed.is_cacheable
+            && parsed.kind == QueryKind::Select
+            && self.mgr.is_cacheable(&parsed)
+            && self.catalog_allows(&parsed));
       let buffer_tail = wants_cache || parsed.kind == QueryKind::Commit;
       let outcome = {
          let Some(upstream) = self.upstream.as_mut() else {
@@ -1124,6 +1257,14 @@ impl Session {
             upstream.relay_until(&mut self.client, ReplyStop::Execute, true)?
          }
       };
+      // Failed or not: a block of code can commit and then fail.
+      self.note_switch(&parsed);
+      // Read the legacy way, it may write what its text does not show.
+      if legacy {
+         self.flush_catalog_entries();
+         // Even outside a transaction block it commits only at `Sync`.
+         self.ddl_uncommitted = true;
+      }
       if outcome.error {
          self.cycle_error = true;
       } else {
@@ -1287,6 +1428,7 @@ impl Session {
       let forwarded = self.cycle_forwarded;
       self.cycle_error = false;
       self.cycle_forwarded = false;
+      self.cycle_dirty = false;
 
       if forwarded {
          let frame = self.reader.last_frame().to_vec();
@@ -1298,13 +1440,14 @@ impl Session {
          upstream.send_raw(&frame)?;
          upstream.flush()?;
          // Held back so the client reads "ready" only after the invalidation.
-         if self.transaction_writes.is_empty() && !self.ddl_uncommitted {
+         if self.transaction_writes.is_empty() && !self.ddl_uncommitted && !self.cycle_backslash {
             let outcome = upstream.relay_until(&mut self.client, ReplyStop::Sync, false)?;
             self.update_status(&outcome);
          } else {
             let mut tail = Vec::new();
             let outcome = upstream.relay_until(&mut tail, ReplyStop::Sync, false)?;
             self.update_status(&outcome);
+            self.settle_strings(false);
             self.client.write_all(&tail)?;
          }
          Ok(())
@@ -1416,7 +1559,11 @@ impl Session {
       let Some(key) = self.pool_key.take() else {
          return;
       };
-      if !self.upstream_poolable || self.in_transaction || self.transaction_failed {
+      if !self.upstream_poolable
+         || self.in_transaction
+         || self.transaction_failed
+         || upstream.context_epoch() != self.mgr.context_epoch()
+      {
          return;
       }
       let mut upstream = upstream;
@@ -1437,7 +1584,15 @@ impl Session {
       }
    }
 
+   /// A cached result for this session. Its identity is checked again with the
+   /// result in hand: since the fingerprint was made, who it is may have
+   /// changed, and a session that is still who it was may have filled this.
    fn lookup_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
+      let entry = self.find_encoded(parsed, fingerprint)?;
+      self.context_current().then_some(entry)
+   }
+
+   fn find_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
       let primary = parsed
          .tables
          .first()
@@ -1465,12 +1620,13 @@ impl Session {
       parsed: &ParsedQuery,
       fingerprint: u64,
    ) -> Option<Arc<crate::row::DbResultSet>> {
-      self.mgr.load_stored(
+      let result = self.mgr.load_stored(
          &self.config.key_prefix,
          &parsed.tables,
          &self.mgr.expanded_tables(parsed),
          fingerprint,
-      )
+      )?;
+      self.context_current().then_some(result)
    }
 
    fn fill_cache(
@@ -1553,8 +1709,18 @@ impl Session {
       }
    }
 
+   /// Without an upstream session there is no identity to go stale.
+   fn context_current(&self) -> bool {
+      self.context_epoch == self.mgr.context_epoch() || self.upstream.is_none()
+   }
+
    fn effective_fingerprint(&self, base: u64) -> Option<u64> {
-      if self.context_state != ContextState::Trusted {
+      if self.context_state != ContextState::Trusted
+         || !self.context_current()
+         || self.has_temporary
+         || self.cycle_dirty
+         || self.strings_off()
+      {
          return None;
       }
       Some(if self.context_hash == 0 {
@@ -1583,7 +1749,11 @@ impl Session {
 
    /// Probes startup context once; pooled connections restore it via `DISCARD ALL`.
    fn probe_startup_context(&mut self) -> bool {
-      if let Some(hash) = self.upstream.as_ref().and_then(|u| u.baseline_context()) {
+      if let Some(upstream) = self.upstream.as_ref()
+         && let Some(hash) = upstream.baseline_context()
+      {
+         self.context_epoch = upstream.context_epoch();
+         self.connected_as = hash;
          self.context_hash = hash;
          self.context_state = ContextState::Trusted;
          self.context_sets = 0;
@@ -1593,11 +1763,18 @@ impl Session {
       if probed && let Some(upstream) = self.upstream.as_mut() {
          upstream.set_baseline_context(Some(self.context_hash));
       }
+      if !probed {
+         // What it connected as is lost, so it is like no other session.
+         self.connected_as = RandomState::new().hash_one(0u8);
+      }
       probed
    }
 
    fn probe_context(&mut self) -> bool {
+      // Read before probing, so a change during the probe is noticed.
+      let epoch = self.mgr.context_epoch();
       let Some(upstream) = self.upstream.as_mut() else {
+         self.context_epoch = epoch;
          self.context_hash = 0;
          self.context_state = ContextState::Trusted;
          return true;
@@ -1615,10 +1792,22 @@ impl Session {
       for value in &row.values {
          hash = mix64(hash ^ value_fingerprint(value));
       }
-      let hash = mix64(hash);
+      let probe = mix64(hash);
+      if self.connected_as == 0 {
+         self.connected_as = probe;
+      }
+      // `RESET`, `DISCARD ALL` and `SET .. TO DEFAULT` go back to what the
+      // session connected as, which no later probe shows. A session that reads
+      // as it did then is keyed like a new one; any other keeps both apart.
+      let identity = if probe == self.connected_as {
+         probe
+      } else {
+         mix64(self.connected_as.rotate_left(32) ^ probe)
+      };
+      let hash = identity ^ self.set_history;
       self.context_hash = if hash == 0 { 1 } else { hash };
       self.context_state = ContextState::Trusted;
-      self.context_sets = 0;
+      self.context_epoch = epoch;
       true
    }
 
@@ -1627,32 +1816,129 @@ impl Session {
          return;
       }
       if parsed.mutates_session {
-         self.context_state = ContextState::NeedsProbe;
+         self.forget_context();
       }
       for change in &parsed.session_changes {
          match change {
             SessionChange::Set { statement, local } => {
                if *local || self.in_transaction {
-                  self.context_state = ContextState::NeedsProbe;
-               } else if self.context_state == ContextState::Trusted {
-                  self.context_hash = mix64(self.context_hash ^ compute_fingerprint(statement));
-                  if self.context_hash == 0 {
-                     self.context_hash = 1;
+                  self.forget_context();
+               } else {
+                  // Kept while a probe is pending too, which mixes it in.
+                  let history = mix64(self.set_history ^ compute_fingerprint(statement));
+                  if self.context_state == ContextState::Trusted {
+                     self.context_hash ^= self.set_history ^ history;
+                     if self.context_hash == 0 {
+                        self.context_hash = 1;
+                     }
                   }
+                  self.set_history = history;
                   self.context_sets = self.context_sets.saturating_add(1);
                   if self.context_sets > MAX_CONTEXT_SETS {
-                     self.context_state = ContextState::NeedsProbe;
+                     self.forget_context();
                   }
                }
             }
-            SessionChange::Reset => self.context_state = ContextState::NeedsProbe,
+            SessionChange::Reset => self.forget_context(),
             SessionChange::DiscardAll => {
-               self.context_state = ContextState::NeedsProbe;
+               self.forget_context();
                self.statements.clear();
                self.portals.clear();
+               self.may_hold_switch = false;
             }
+            // Seen to by `note_switch`, whether the statement failed or not.
+            SessionChange::Identity | SessionChange::Execute => {}
+            // Noted when the statement was sent.
+            SessionChange::Temporary => {}
+            SessionChange::DiscardedTemporary => self.has_temporary = false,
          }
       }
+   }
+
+   /// A prepared statement outlives a failed batch, so sending it is enough.
+   fn note_prepared(&mut self, parsed: &ParsedQuery) {
+      if parsed.mutates_session || parsed.session_changes.contains(&SessionChange::Identity) {
+         self.may_hold_switch = true;
+      }
+   }
+
+   /// After a statement that may have switched who the session is, it uses no
+   /// cache until PostgreSQL has said who it is now.
+   fn note_switch(&mut self, parsed: &ParsedQuery) {
+      let switched = parsed.session_changes.iter().any(|change| match change {
+         SessionChange::Identity => true,
+         SessionChange::Execute => self.may_hold_switch,
+         _ => false,
+      });
+      if switched && self.upstream.is_some() {
+         self.context_state = ContextState::NeedsProbe;
+      }
+   }
+
+   /// Statements ahead of the one that failed may have committed. Probes the
+   /// session again, and shares with none that has not sent the same batch,
+   /// since a probe does not show all it may have set.
+   fn distrust_context(&mut self, batch: u64) {
+      self.context_state = ContextState::NeedsProbe;
+      self.set_history = mix64(self.set_history ^ batch);
+   }
+
+   /// Temporary state may come of a statement whatever its outcome says, as
+   /// part of a failed batch can commit, so sending it is enough.
+   fn note_temporary(&mut self, parsed: &ParsedQuery) {
+      if parsed.session_changes.contains(&SessionChange::Temporary) {
+         self.has_temporary = true;
+      }
+   }
+
+   fn strings_off(&self) -> bool {
+      self.upstream.as_ref().is_some_and(|u| u.strings_off())
+   }
+
+   fn read_legacy(&self, statement: &str) -> bool {
+      self
+         .statements
+         .get(statement)
+         .is_some_and(|statement| statement.lexed == Lexed::Legacy)
+   }
+
+   /// PostgreSQL has ended a cycle, so its word for the setting is in. `legacy`
+   /// says a statement of it was already known to be read the legacy way. A
+   /// setting reported off only now may have applied to what the cycle sent: a
+   /// reload is taken up between reading a message and running it.
+   fn settle_strings(&mut self, mut legacy: bool) {
+      if std::mem::take(&mut self.cycle_backslash) {
+         let off = self.strings_off();
+         let lexed = if off { Lexed::Legacy } else { Lexed::Standard };
+         for statement in self.statements.values_mut() {
+            if statement.lexed == Lexed::Unreported {
+               statement.lexed = lexed;
+            }
+         }
+         legacy |= off;
+      }
+      // Read the legacy way, it may write what its text does not show.
+      if legacy {
+         self.flush_catalog_entries();
+         self.ddl_uncommitted |= self.in_transaction;
+      }
+   }
+
+   /// With `standard_conforming_strings` off the origin reads statements in a
+   /// way the parser here does not, so what one does, temporary tables
+   /// included, can go unseen. Its word for the setting comes only at the end
+   /// of a cycle, and not at all if it was changed back within one.
+   fn note_strings(&mut self, sql: &str) {
+      if self.strings_off() || self.cycle_dirty && sql.contains('\\') {
+         self.has_temporary = true;
+      }
+   }
+
+   /// The next probe starts over from what it can see.
+   fn forget_context(&mut self) {
+      self.context_state = ContextState::NeedsProbe;
+      self.context_sets = 0;
+      self.set_history = 0;
    }
 
    fn maintain_idle(&mut self) {
@@ -1664,11 +1950,19 @@ impl Session {
       {
          return;
       }
-      if self.context_state != ContextState::Trusted {
+      let mut queried = false;
+      if self.context_state != ContextState::Trusted || !self.context_current() {
          let _ = self.probe_context();
+         queried = true;
       }
       if self.mgr.catalog_refresh_due() {
          let _ = self.refresh_catalog();
+         queried = true;
+      }
+      // A simple query drops the upstream's unnamed statement, which the client
+      // still counts on; its next use sends it again.
+      if queried && let Some(statement) = self.statements.get_mut("") {
+         statement.forwarded = false;
       }
    }
 

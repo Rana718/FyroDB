@@ -1,5 +1,7 @@
 pub(crate) mod mio_worker;
 mod session;
+#[cfg(test)]
+mod startup_race_tests;
 mod sync;
 mod threads;
 
@@ -14,16 +16,38 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', true), current_user, \
+/// Who the upstream session is and the built-in settings that can change what a
+/// `SELECT` returns. Its values are part of every cache key. Custom and
+/// extension settings are not listed; the guide says what that means.
+///
+/// `system_user` is a keyword from PostgreSQL 16 on. Older servers, which have
+/// no such thing, read the column of that name instead.
+///
+/// A role's name can pass to another role while a session keeps the one it had,
+/// by OID, to go back to, so both roles come with their OIDs too.
+///
+/// All but the first come as one row value, which keeps `NULL` apart from the
+/// empty string. A column each would grow every session thread's read buffers.
+pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', true), ROW(current_user, \
+   session_user, current_setting('role', true), \
+   pg_catalog.to_regrole(pg_catalog.quote_ident(session_user))::pg_catalog.oid, \
+   pg_catalog.to_regrole(pg_catalog.quote_ident(current_user))::pg_catalog.oid, \
+   (SELECT system_user FROM (SELECT NULL::text AS system_user) AS older), \
    current_setting('is_superuser', true), current_setting('row_security', true), \
    current_setting('default_transaction_isolation', true), \
    current_setting('timezone', true), current_setting('datestyle', true), \
    current_setting('intervalstyle', true), current_setting('extra_float_digits', true), \
    current_setting('client_encoding', true), current_setting('lc_numeric', true), \
+   current_setting('lc_monetary', true), current_setting('lc_time', true), \
+   current_setting('timezone_abbreviations', true), \
    current_setting('default_text_search_config', true), \
-   current_setting('bytea_output', true), \
+   current_setting('bytea_output', true), current_setting('xmlbinary', true), \
+   current_setting('xmloption', true), current_setting('transform_null_equals', true), \
+   current_setting('array_nulls', true), current_setting('quote_all_identifiers', true), \
+   current_setting('gin_fuzzy_search_limit', true), \
    current_setting('standard_conforming_strings', true), \
-   current_setting('server_encoding', true), current_database()";
+   current_setting('server_encoding', true), current_database(), \
+   current_setting('application_name', true))::text";
 
 // Overloads share a name, which is all that is matched.
 pub(crate) const CATALOG_FUNCTIONS_SQL: &str = "SELECT DISTINCT n.nspname, p.proname FROM pg_proc p \

@@ -43,6 +43,12 @@ pub struct InvalidationBus {
    /// connection to its own listener, which nothing else would reopen.
    #[cfg(unix)]
    broker: AtomicBool,
+   /// A message was dropped because there was no connection to send it on, so
+   /// peers are owed one flush: the first connection sends it. One flag, not a
+   /// queue: whatever was dropped, a flush covers it, and a received message
+   /// never sets it, so two processes cannot flush each other in turn.
+   #[cfg(unix)]
+   owed: AtomicBool,
 }
 
 impl InvalidationBus {
@@ -58,10 +64,21 @@ impl InvalidationBus {
       self.publish(FLUSH_LINE);
    }
 
+   /// The definitions of `tables` changed, so what views read may have too: a
+   /// peer retires its catalog along with their results. A process from before
+   /// this message reads only its `flush`, which retires the catalog as well.
+   pub(crate) fn redefined(&self, tables: &[String]) {
+      let message = serde_json::json!({ "flush": true, "schema": tables });
+      self.publish(&format!("{message}\n"));
+   }
+
    #[cfg(unix)]
    fn publish(&self, line: &str) {
       let mut guard = self.writer.lock();
       if guard.is_none() && !self.reopen_local(&mut guard) {
+         // Not joined yet, or between two joins: it goes with the flush that
+         // the next connection sends.
+         self.owed.store(true, Ordering::Release);
          return;
       }
       let Some(stream) = guard.as_mut() else {
@@ -76,7 +93,9 @@ impl InvalidationBus {
          *guard = None;
          // A client process reconnects from `run` and flushes everyone then.
          // The broker reconnects here; the flush it sends covers this line.
-         self.reopen_local(&mut guard);
+         if !self.reopen_local(&mut guard) {
+            self.owed.store(true, Ordering::Release);
+         }
          return;
       }
       self
@@ -132,6 +151,7 @@ pub fn start(
       path: PathBuf::from(path),
       writer: Mutex::new(None),
       broker: AtomicBool::new(false),
+      owed: AtomicBool::new(false),
    });
    let worker = Arc::clone(&bus);
    thread::Builder::new()
@@ -158,15 +178,10 @@ impl InvalidationBus {
       loop {
          if let Ok(stream) = UnixStream::connect(&self.path) {
             let rejoined = ever_connected;
-            if rejoined {
-               self.recover();
-            }
-            // Joining a broker that outlived a previous run means entries in
-            // this process may have missed invalidations while it was down.
-            if !ever_connected && self.manager.tracked_key_count() > 0 {
-               self.manager.mark_catalog_stale();
-               self.manager.flush_all(&self.prefix);
-            }
+            // A broker already there may have relayed what this process was
+            // not listening for, whether it was down or could not yet join:
+            // entries it holds, and sessions already open.
+            self.recover();
             ever_connected = true;
             self.serve_client(stream, rejoined);
          } else if let Some(listener) = self.bind_broker() {
@@ -186,8 +201,7 @@ impl InvalidationBus {
    }
 
    fn recover(&self) {
-      self.manager.mark_catalog_stale();
-      self.manager.flush_all(&self.prefix);
+      apply_flush(&self.manager, &self.prefix);
    }
 
    fn serve_client(&self, stream: UnixStream, rejoined: bool) {
@@ -199,8 +213,11 @@ impl InvalidationBus {
       }
       *self.writer.lock() = Some(write_half);
       self.set_connected(true);
-      // Flush peers to reconcile invalidations missed while disconnected.
-      if rejoined {
+      // Flush peers to reconcile invalidations missed while disconnected, or
+      // dropped before there was a connection (the first poll's flush among
+      // them). Once: the flag is cleared as it is read.
+      let owed = self.owed.swap(false, Ordering::AcqRel);
+      if rejoined || owed {
          self.publish(FLUSH_LINE);
       }
       let mut reader = BufReader::new(stream);
@@ -264,6 +281,9 @@ impl InvalidationBus {
          self.set_connected(true);
       }
       self.broker.store(true, Ordering::Release);
+      // What was dropped before this had nobody to hear it: a peer that joins
+      // later flushes its own caches as it joins.
+      self.owed.store(false, Ordering::Release);
 
       for incoming in listener.incoming() {
          let Ok(stream) = incoming else {
@@ -386,21 +406,33 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> io::Result<usize>
    Ok(count)
 }
 
+/// What was flushed elsewhere, or missed, may have changed roles or settings:
+/// as after such a change seen here, sessions and pooled connections are
+/// identified again.
+#[cfg(unix)]
+fn apply_flush(manager: &DbCacheManager, prefix: &str) {
+   manager.mark_catalog_stale();
+   manager.invalidate_all();
+   // Also what is stored and not tracked.
+   manager.flush_all(prefix);
+}
+
 #[cfg(unix)]
 fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
    let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
       return;
    };
    let metrics = manager.metrics();
-   if message.get("flush").and_then(|value| value.as_bool()) == Some(true) {
+   let redefined = message.get("schema");
+   if redefined.is_none() && message.get("flush").and_then(|value| value.as_bool()) == Some(true) {
       metrics
          .bus_messages_received
          .fetch_add(1, Ordering::Relaxed);
-      manager.mark_catalog_stale();
-      manager.flush_all(prefix);
+      apply_flush(manager, prefix);
       return;
    }
-   let Some(tables) = message.get("inv").and_then(|value| value.as_array()) else {
+   let named = redefined.or_else(|| message.get("inv"));
+   let Some(tables) = named.and_then(|value| value.as_array()) else {
       return;
    };
    let tables: Vec<String> = tables
@@ -413,5 +445,9 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
    metrics
       .bus_messages_received
       .fetch_add(1, Ordering::Relaxed);
+   // First, so that nothing is cached against the old definitions after.
+   if redefined.is_some() {
+      manager.mark_catalog_stale();
+   }
    manager.invalidate_tables(&tables);
 }

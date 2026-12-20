@@ -90,6 +90,7 @@ pub struct DbCacheManager {
    last_prune_ms: AtomicU64,
    inflight: Arc<Box<[InflightShard]>>,
    generation: AtomicU64,
+   context_epoch: AtomicU64,
    #[cfg(test)]
    published: parking_lot::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -124,6 +125,7 @@ impl DbCacheManager {
          last_prune_ms: AtomicU64::new(now_ms()),
          inflight: Arc::new(inflight_shards.into_boxed_slice()),
          generation: AtomicU64::new(1),
+         context_epoch: AtomicU64::new(0),
          #[cfg(test)]
          published: parking_lot::Mutex::new(None),
       }
@@ -197,6 +199,12 @@ impl DbCacheManager {
       tracker.raise_floor();
    }
 
+   /// Which roles and settings sessions may have been probed under. A session
+   /// or pooled connection from an earlier epoch is not who it was.
+   pub fn context_epoch(&self) -> u64 {
+      self.context_epoch.load(Ordering::Acquire)
+   }
+
    /// A loaded catalog that no longer matches the database: view dependencies
    /// may be wrong, so nothing new is cached until it is reloaded.
    fn catalog_outdated(&self) -> bool {
@@ -264,6 +272,9 @@ impl DbCacheManager {
             .store(true, Ordering::Release);
       }
       let snapshot = Arc::new(snapshot);
+      // Compared before the lock is taken: fills would wait on it.
+      let compared = self.catalog.snapshot.read().clone();
+      let unchanged = snapshot.same_dependencies(compared.as_deref());
       let dropped = {
          let mut tracker = self.tracker.write();
          let previous = self.catalog.snapshot.write().replace(Arc::clone(&snapshot));
@@ -280,7 +291,9 @@ impl DbCacheManager {
          }
          // Fills planned under the previous snapshot are rejected; entries
          // registered under definitions that changed are dropped as well.
-         if snapshot.same_dependencies(previous.as_deref()) {
+         let replaced_the_compared =
+            previous.as_ref().map(Arc::as_ptr) == compared.as_ref().map(Arc::as_ptr);
+         if unchanged && replaced_the_compared {
             tracker.raise_floor();
             None
          } else {
@@ -329,11 +342,20 @@ impl DbCacheManager {
 
    /// What a result of `parsed` would be registered under: the tables it reads,
    /// expanded through views, and their versions. `None` if it must not be
-   /// cached. All of it is read in one step: the catalog cannot be retired or
-   /// replaced meanwhile, and doing so afterwards moves the versions.
-   pub fn plan_fill(&self, parsed: &ParsedQuery) -> Option<(Vec<String>, Vec<u64>)> {
+   /// cached, or the session's identity is from an earlier `context_epoch`. All
+   /// of it is read in one step: the catalog cannot be retired or replaced and
+   /// the epoch cannot move meanwhile, and doing so afterwards moves the
+   /// versions.
+   pub fn plan_fill(
+      &self,
+      parsed: &ParsedQuery,
+      context_epoch: u64,
+   ) -> Option<(Vec<String>, Vec<u64>)> {
       let tracker = self.tracker.read();
-      if self.catalog_outdated() || !self.is_cacheable(parsed) {
+      if context_epoch != self.context_epoch()
+         || self.catalog_outdated()
+         || !self.is_cacheable(parsed)
+      {
          return None;
       }
       let tables = self.expanded_tables(parsed);
@@ -513,11 +535,12 @@ impl DbCacheManager {
       let json = result.to_json();
       let encoded = Arc::new(EncodedResult::from_result_set(result, ttl_ms));
 
+      // Worked out before the lock. A replacement from here on moves the
+      // versions, which are compared under it.
+      let covered = versions.is_empty() || self.catalog_covers(tables);
       let mut tracker = self.tracker.write();
       if !versions.is_empty() {
-         // Checked under the tracker lock: a replacement after this point
-         // drops the entry when it takes the same lock.
-         if self.catalog_outdated() || !self.catalog_covers(tables) {
+         if self.catalog_outdated() || !covered {
             self.metrics.fill_races.fetch_add(1, Ordering::Relaxed);
             return false;
          }
@@ -654,11 +677,13 @@ impl DbCacheManager {
       count
    }
 
-   /// Drops every tracked result and rejects every fill in flight, whatever
-   /// tables they read.
+   /// Drops every tracked result, rejects every fill in flight and makes every
+   /// session and pooled connection prove who it is again: for changes that are
+   /// not about one table, roles and settings among them.
    pub fn invalidate_all(&self) -> usize {
       let entries = {
          let mut tracker = self.tracker.write();
+         self.context_epoch.fetch_add(1, Ordering::Release);
          let entries = tracker.drain();
          self.generation.fetch_add(1, Ordering::Release);
          entries
@@ -857,6 +882,15 @@ impl DbCacheManager {
    /// changes they were reset or lost, equal counts prove nothing, and every
    /// result is dropped.
    pub fn apply_external_counters(&self, rows: Vec<(String, TableCounters)>) -> Vec<String> {
+      self.apply_external_poll(rows).0
+   }
+
+   /// `apply_external_counters`, saying too whether a definition changed, which
+   /// retires the view catalog.
+   pub(crate) fn apply_external_poll(
+      &self,
+      rows: Vec<(String, TableCounters)>,
+   ) -> (Vec<String>, bool) {
       let mut next = HashMap::with_capacity_and_hasher(
          rows.len(),
          FixedState::with_seed(crate::keyed::table_seed()),
@@ -885,7 +919,7 @@ impl DbCacheManager {
       }
       self.sync.in_progress.store(false, Ordering::Release);
       if changed.is_empty() {
-         return changed;
+         return (changed, false);
       }
       // View dependencies may have moved with the definitions.
       if schema_changed {
@@ -899,7 +933,7 @@ impl DbCacheManager {
          .external_invalidations
          .fetch_add(changed.len() as u64, Ordering::Relaxed);
       self.invalidate_tables(&changed);
-      changed
+      (changed, schema_changed)
    }
 
    pub fn begin_fill(&self, key: &str) -> Option<FillGuard> {

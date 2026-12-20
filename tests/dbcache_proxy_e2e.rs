@@ -1317,33 +1317,41 @@ fn proxy_terminates_scram_and_reuses_pooled_upstream() {
    }
    assert_eq!(manager.metrics().pool_idle.load(Ordering::Relaxed), 1);
 
+   // Another name is another session: the one kept would fall back to the
+   // first client's name on `RESET`.
    let mut second =
-      connect_scram_with_app(port, "alice", "secret", Some("second's app")).expect("pooled login");
-   assert_eq!(
-      second
-         .simple("select id, username from users where id = 2")
-         .rows,
-      expected_rows()
-   );
+      connect_scram_with_app(port, "alice", "secret", Some("second's app")).expect("second login");
+   let reply = second.simple("select id, username from users where id = 2");
+   assert!(reply.error.is_none(), "{:?}", reply.error);
+   assert_eq!(reply.rows, expected_rows());
+   assert_eq!(stats.connections.load(Ordering::SeqCst), 2);
+   assert!(stats.password_ok.load(Ordering::SeqCst));
+   second.send(b'X', &[]);
+   drop(second);
+   let deadline = Instant::now() + Duration::from_secs(5);
+   while Instant::now() < deadline && manager.metrics().pool_idle.load(Ordering::Relaxed) < 2 {
+      thread::sleep(Duration::from_millis(10));
+   }
+   assert_eq!(manager.metrics().pool_idle.load(Ordering::Relaxed), 2);
+
+   // The first name's session is reused, reset, with the context its first
+   // login probed: nothing to set and no probe round trip.
+   let mut third =
+      connect_scram_with_app(port, "alice", "secret", Some("first-app")).expect("pooled login");
+   let reply = third.simple("select id, username from users where id = 3");
+   assert!(reply.error.is_none(), "{:?}", reply.error);
+   assert_eq!(reply.rows, expected_rows());
    assert_eq!(
       stats.connections.load(Ordering::SeqCst),
-      1,
+      2,
       "the authenticated upstream session must be reused"
    );
-   assert!(stats.password_ok.load(Ordering::SeqCst));
-   // DISCARD ALL clears the startup setting, so the checkout re-applies the
-   // new client's application_name on the reused session.
-   assert_eq!(
-      stats.last_set.lock().as_str(),
-      "SET application_name = E'second\\'s app'"
-   );
-   // The reused session is back in its startup state, whose context the
-   // first login already probed: no second probe round trip.
-   assert_eq!(stats.context_probes.load(Ordering::SeqCst), 1);
+   assert!(stats.last_set.lock().is_empty());
+   assert_eq!(stats.context_probes.load(Ordering::SeqCst), 2);
    assert_eq!(
       stats.discards.load(Ordering::SeqCst),
-      1,
-      "check-in resets the session"
+      2,
+      "each check-in resets its session"
    );
 }
 

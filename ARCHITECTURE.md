@@ -631,7 +631,7 @@ The proxy and KV storage engine reside in the same process memory space, enablin
 
 ### Session Context Fingerprinting
 
-PostgreSQL session settings (`search_path`, `timezone`, `datestyle`, `client_encoding`) affect query semantics. On every new connection the proxy probes these settings from the upstream, computes `context_hash = mix64(settings)`, and XORs it into every cache key fingerprint for that session.
+Who a session is (`system_user`, `session_user`, `current_user`, `SET ROLE`) and its PostgreSQL settings (`search_path`, `timezone`, `datestyle`, `application_name` and others) affect what a query returns. On every new connection the proxy probes these settings from the upstream, computes `context_hash = mix64(settings)`, and XORs it into every cache key fingerprint for that session.
 
 ```
 effective_fingerprint = mix64(base_fingerprint ^ context_hash)
@@ -653,7 +653,7 @@ The default prefix `db:` is configurable via `FYRODB_PROXY_KEY_PREFIX`. Each cac
 
 Multi-table queries (JOINs, CTEs) are invalidated when any of their referenced tables receive a write.
 
-**Writes that bypass the proxy** (`proxy/sync.rs`): one thread with its own upstream session reads `pg_stat_get_tuples_{inserted,updated,deleted}` and a catalog hash (for DDL and `TRUNCATE`) for every user relation each `FYRODB_PROXY_SYNC_MS`, only while results are cached. Names whose values changed are invalidated. The first snapshot, and any sign that the statistics started over (reset, crash recovery, another server), drops everything and retires the catalog. A fill is planned and accepted under the tracker lock, which every catalog retirement and reload also takes, and is refused if its dependency list misses a base the current catalog knows. While the catalog is stale nothing new is cached, and a reload that changes view dependencies drops everything. Polls never overlap, time out, are spaced out when slow, back off on failure and end with the listener.
+**Writes that bypass the proxy** (`proxy/sync.rs`): one thread with its own upstream session reads `pg_stat_get_tuples_{inserted,updated,deleted}`, and a hash of the catalog rows' `xmin` (DDL, `TRUNCATE`, grants, schema renames; it never repeats, so a change that is undone still shows) for every user relation each `FYRODB_PROXY_SYNC_MS`, only while results are cached. Names whose values changed are invalidated. A moved `xmin` hash retires the view catalog. The first snapshot, and any sign that the statistics started over (reset, crash recovery, another server) or that roles or settings changed, drops everything and advances a context epoch: sessions from an earlier epoch probe their context again before they use the cache, and pooled upstream connections from an earlier epoch are closed. A fill is planned and accepted under the tracker lock, which every catalog retirement and reload also takes, and is refused if its dependency list misses a base the current catalog knows. While the catalog is stale nothing new is cached, and a reload that changes view dependencies drops everything. Polls never overlap, time out, are spaced out when slow, back off on failure and end with the listener.
 
 ### flush_out_batched
 
