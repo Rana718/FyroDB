@@ -76,6 +76,20 @@ The smoke benchmark uses two cache workers or two TCP clients and reduced iterat
 
 </details>
 
+### ANN recall on public datasets
+
+These use the Go client's own `ann` mode, not a standard client. `task cohere-download` (needs `curl` and [uv](https://docs.astral.sh/uv/)) fetches the VectorDBBench Cohere set: 100,000 768-dimensional text embeddings, 1,000 queries and the dataset's own ground truth. `task bench-ann-cohere` then runs HNSW with M=16 and EF_CONSTRUCTION=200 at the server's default quantization (INT8 at 768 dimensions), plus the filter sweep. The other rows need extra flags: `task bench-ann-cohere -- -ann-quant NONE`, `-- -ann-quant RABITQ` or `-- -ann-algo FLAT`. `task sift-download` and `task bench-ann-sift` do the same for SIFT-1M.
+
+The table comes from one GitHub Actions run (ubuntu-latest, 4 vCPU, server at commit 00fc952, [run 47881125262](https://github.com/vivekkushalch/FyroDB/actions/runs/47881125262)), one client, recall@10:
+
+| Quantization | ef=10 | ef=40 | ef=80 | ef=320 | ops/s at ef=80 | used_memory (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| INT8 (default at 768 dims) | 0.895 | 0.957 | 0.985 | 0.998 | 3.7k | 452 |
+| NONE | 0.797 | 0.953 | 0.981 | 0.998 | 2.5k | 643 |
+| RABITQ | 0.991 | 0.991 | 0.991 | 0.997 | 1.5k | 364 |
+
+FLAT scored 1.000 against the supplied ground truth. With a numeric pre-filter at ef=80, recall@10 stayed at or above 0.99 for 1%, 10% and 50% selectivity. Single-run ops/s vary between runs and machines; a later INT8-only run measured 3.0k at ef=80 with recall within 0.002. RABITQ re-ranks at least 16 times k candidates, so `EF_RUNTIME` below 160 does not change its results at k=10; INT8 re-ranks at least 2 times k.
+
 ### Correctness checks
 
 The same source tree passed 836 Rust workspace tests, with three performance probes ignored. All six native end-to-end suites passed. With 12 workers, Lua and MULTI/EXEC each preserved the 64,000 balance with zero inconsistent snapshots, and WATCH accounted for every committed update. Binary values through 1 MiB survived restart.
