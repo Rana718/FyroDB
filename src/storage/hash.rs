@@ -40,18 +40,10 @@ impl Store {
       key: &str,
       fields: &[(&[u8], &[u8])],
    ) -> Result<usize, &'static str> {
-      for &(f, _) in fields {
-         if std::str::from_utf8(f).is_err() {
-            return Err("invalid UTF-8 in request");
-         }
-      }
       self.write_hash(key, fields.len(), |h| {
          fields
             .iter()
-            .filter(|(f, v)| {
-               // SAFETY: all field names were validated before mutation.
-               h.insert_bytes(unsafe { std::str::from_utf8_unchecked(f) }, v)
-            })
+            .filter(|(f, v)| h.insert_bytes(crate::storage::key_str(f), v))
             .count()
       })
    }

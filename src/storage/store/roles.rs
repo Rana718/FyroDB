@@ -204,6 +204,11 @@ impl Store {
       self.replica_in_sync.store(in_sync, Ordering::Release);
    }
 
+   /// Whether this replica has had everything its primary has.
+   pub(crate) fn is_replica_in_sync(&self) -> bool {
+      self.replica_in_sync.load(Ordering::Acquire) && self.may_follow()
+   }
+
    /// The primary is alive, as far as this replica can tell.
    pub(crate) fn note_replica_fed(&self) {
       self

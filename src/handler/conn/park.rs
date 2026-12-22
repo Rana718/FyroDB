@@ -39,6 +39,10 @@ pub trait BlockingOp: Send {
    fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt;
    /// Keys whose writes can satisfy this command.
    fn keys(&self) -> Vec<String>;
+   /// Whether serving it changes a key.
+   fn writes(&self) -> bool {
+      true
+   }
    fn timeout_reply(&self, out: &mut Vec<u8>);
 }
 
@@ -197,27 +201,26 @@ impl<'a> Conn<'a> {
             if uid != self.uid {
                return true;
             }
+            if !matches!(self.park, Some(Parked::Blocking(_))) {
+               return true;
+            }
+            let Some(Parked::Blocking(mut blocked)) = self.park.take() else {
+               return true;
+            };
             let store = self.store;
             let served = {
                let _guard = store.command_guard(self.worker);
                let _multi_key = store.multi_key_guard(self.worker);
-               match &mut self.park {
-                  // Elsewhere in a moment: the client has to ask there.
-                  Some(Parked::Blocking(b))
-                     if store.any_moving(b.keys.iter().map(|key| key.as_bytes())) =>
-                  {
-                     self
-                        .parser
-                        .wbuf
-                        .extend_from_slice(b"-TRYAGAIN The key is being moved to another node\r\n");
-                     true
-                  }
-                  Some(Parked::Blocking(b)) => {
-                     matches!(b.op.attempt(store, &mut self.parser.wbuf), Attempt::Served)
-                  }
-                  _ => return true,
-               }
+               let clustered = store.cluster.enabled;
+               let _ticket = clustered.then(|| store.begin_write(self.worker));
+               let writes = blocked.op.writes();
+               (clustered && !fast_path::admits_blocked(self, &blocked.keys, writes))
+                  || matches!(
+                     blocked.op.attempt(store, &mut self.parser.wbuf),
+                     Attempt::Served
+                  )
             };
+            self.park = Some(Parked::Blocking(blocked));
             if !served {
                return true;
             }
@@ -444,6 +447,9 @@ impl BlockingOp for XRead {
       }
       Attempt::Served
    }
+   fn writes(&self) -> bool {
+      self.req.group.is_some()
+   }
    fn keys(&self) -> Vec<String> {
       self.req.keys.clone()
    }
@@ -469,17 +475,7 @@ pub(super) fn is_blocking_stream_read(cmd: &[u8], raw: &[(*const u8, usize)]) ->
 }
 
 pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut args: Vec<&str> = Vec::with_capacity(raw.len());
-   let mut keys = None;
-   for (i, &p) in raw.iter().enumerate() {
-      match std::str::from_utf8(unsafe { part_bytes(p) }) {
-         Ok(s) => args.push(s),
-         Err(_) if keys.get_or_insert_with(|| fast_path::key_positions(raw))[i] => {
-            args.push(part_key(p));
-         }
-         Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
-      }
-   }
+   let args: Vec<&str> = raw.iter().map(|&part| part_key(part)).collect();
    let grouped = args[0].eq_ignore_ascii_case("XREADGROUP");
    let mut req = match crate::commands::stream::parse_xread(&args, grouped) {
       Ok(r) => r,
@@ -514,17 +510,7 @@ pub(super) fn is_blocking_cmd(cmd: &[u8]) -> bool {
 
 /// Parse and start one blocking list/zset command from raw parts.
 pub(super) fn dispatch_blocking(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut args: SmallVec<[&str; 8]> = SmallVec::with_capacity(raw.len());
-   let mut keys = None;
-   for (i, &p) in raw.iter().enumerate() {
-      match std::str::from_utf8(unsafe { part_bytes(p) }) {
-         Ok(s) => args.push(s),
-         Err(_) if keys.get_or_insert_with(|| fast_path::key_positions(raw))[i] => {
-            args.push(part_key(p));
-         }
-         Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
-      }
-   }
+   let args: SmallVec<[&str; 8]> = raw.iter().map(|&part| part_key(part)).collect();
    let is = |name: &str| args[0].eq_ignore_ascii_case(name);
    let store = conn.store;
    let out = &mut conn.parser.wbuf;

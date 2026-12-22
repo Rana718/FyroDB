@@ -48,13 +48,7 @@ pub fn store_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let cache = store.ai().semcache();
    match tri!(
       out,
-      cache.store(
-         tenant,
-         scope_hash(scope),
-         prompt,
-         args::bytes(response),
-         ttl
-      )
+      cache.store(tenant, scope_hash(scope), prompt, response.as_bytes(), ttl)
    ) {
       Some(id) => resp::write_integer(out, id as i64),
       None => resp::write_nil(out),

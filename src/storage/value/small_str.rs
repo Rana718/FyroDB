@@ -176,10 +176,10 @@ impl SmallStr {
       std::str::from_utf8(self.as_bytes())
    }
 
-   /// Panics for non-UTF-8 values; binary callers must use as_bytes or try_as_str.
-   #[inline]
+   /// May hold any bytes, see `key_str`; code that needs text uses `try_as_str`.
+   #[inline(always)]
    pub fn as_str(&self) -> &str {
-      self.try_as_str().expect("binary SmallStr is not UTF-8")
+      crate::storage::key_str(self.as_bytes())
    }
 
    #[inline]
@@ -203,7 +203,8 @@ impl SmallStr {
 
    #[inline]
    pub fn into_string(self) -> String {
-      String::from_utf8(self.into_bytes()).expect("binary SmallStr is not UTF-8")
+      // SAFETY: as `as_str`.
+      unsafe { String::from_utf8_unchecked(self.into_bytes()) }
    }
 
    #[inline(always)]
@@ -714,7 +715,7 @@ impl From<&str> for SmallStr {
 
 impl std::fmt::Display for SmallStr {
    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      f.write_str(&String::from_utf8_lossy(self.as_bytes()))
+      f.write_str(self.as_str())
    }
 }
 
@@ -749,16 +750,7 @@ impl Ord for SmallStr {
 impl std::hash::Hash for SmallStr {
    #[inline]
    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-      let bytes = self.as_bytes();
-      if bytes.is_ascii() {
-         // SAFETY: all ASCII bytes are valid UTF-8.
-         unsafe { std::str::from_utf8_unchecked(bytes) }.hash(state);
-      } else {
-         match std::str::from_utf8(bytes) {
-            Ok(text) => text.hash(state),
-            Err(_) => bytes.hash(state),
-         }
-      }
+      self.as_str().hash(state);
    }
 }
 

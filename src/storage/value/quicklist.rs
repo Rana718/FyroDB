@@ -1,3 +1,4 @@
+use crate::storage::key_str;
 use std::collections::VecDeque;
 
 const CHUNK_ENTRIES: usize = 128;
@@ -9,11 +10,6 @@ pub struct Chunk {
    data: Vec<u8>,
    offs: Vec<u32>,
    head: usize,
-}
-
-#[inline(always)]
-fn as_str(b: &[u8]) -> &str {
-   unsafe { std::str::from_utf8_unchecked(b) }
 }
 
 impl Chunk {
@@ -56,7 +52,7 @@ impl Chunk {
    #[inline]
    fn get(&self, j: usize) -> &str {
       let i = self.head + j;
-      as_str(&self.data[self.offs[i] as usize..self.offs[i + 1] as usize])
+      key_str(&self.data[self.offs[i] as usize..self.offs[i + 1] as usize])
    }
 
    fn reset(&mut self) {
@@ -124,7 +120,7 @@ impl Chunk {
    fn pop_back_with<R>(&mut self, f: impl FnOnce(&str) -> R) -> R {
       let last = self.offs.len() - 2;
       let start = self.offs[last] as usize;
-      let r = f(as_str(&self.data[start..]));
+      let r = f(key_str(&self.data[start..]));
       self.data.truncate(start);
       self.offs.pop();
       r
@@ -207,7 +203,7 @@ impl<'a> Iterator for ChunkIter<'a> {
       }
       let s = &self.c.data[self.c.offs[self.i] as usize..self.c.offs[self.i + 1] as usize];
       self.i += 1;
-      Some(as_str(s))
+      Some(key_str(s))
    }
 
    fn size_hint(&self) -> (usize, Option<usize>) {
@@ -223,7 +219,7 @@ impl DoubleEndedIterator for ChunkIter<'_> {
       }
       self.j -= 1;
       let s = &self.c.data[self.c.offs[self.j] as usize..self.c.offs[self.j + 1] as usize];
-      Some(as_str(s))
+      Some(key_str(s))
    }
 }
 

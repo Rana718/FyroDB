@@ -30,9 +30,10 @@ pub mod value;
 pub mod vset;
 pub mod zset;
 
-/// A key as the `str` the keyspace is typed by. Clients may use any bytes, so
-/// a key may be compared, hashed, copied and sent, but its characters must not
-/// be decoded.
+/// A key, or a member, field or element of a collection, as the `str` the
+/// storage is typed by. Clients may use any bytes, so it may be compared, hashed,
+/// copied, parsed as a number and sent, but its characters must not be decoded,
+/// nor may it be sliced as a `str`.
 #[inline(always)]
 pub(crate) fn key_str(key: &[u8]) -> &str {
    // SAFETY: a `str` that is not UTF-8 is only a hazard to code that decodes it.

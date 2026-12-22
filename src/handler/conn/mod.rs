@@ -120,6 +120,8 @@ pub struct Conn<'a> {
    pub auth_required: Option<&'a str>,
    pub authenticated: bool,
    pub asking: bool,
+   /// `READONLY`: a replica may answer reads for its primary.
+   pub readonly: bool,
    pub writable_registered: bool,
    /// The client will send nothing more; its replies may still be due.
    pub peer_closed: bool,
@@ -134,6 +136,8 @@ pub struct Conn<'a> {
    local_primary: bool,
    /// This node's place in the cached topology.
    local_index: usize,
+   /// The place of the node whose data this one has: its own or its primary's.
+   source_index: usize,
    topology_cache: Option<(
       u64,
       Arc<crate::cluster::Topology>,
@@ -166,6 +170,7 @@ impl<'a> Conn<'a> {
          auth_required: auth,
          authenticated,
          asking: false,
+         readonly: false,
          writable_registered: false,
          peer_closed: false,
          worker,
@@ -175,6 +180,7 @@ impl<'a> Conn<'a> {
          prefetch: None,
          local_primary: false,
          local_index: usize::MAX,
+         source_index: usize::MAX,
          topology_cache: None,
       }
    }
@@ -194,6 +200,10 @@ impl<'a> Conn<'a> {
          self.local_index = local.unwrap_or(usize::MAX);
          self.local_primary =
             local.is_some_and(|at| fresh.1.nodes[at].role == crate::cluster::NodeRole::Primary);
+         self.source_index = local
+            .and_then(|at| fresh.1.nodes[at].replica_of.as_ref())
+            .and_then(|primary| fresh.1.nodes.iter().position(|node| node.id == *primary))
+            .unwrap_or(self.local_index);
          self.topology_cache = Some(fresh);
       }
    }
@@ -203,8 +213,12 @@ impl<'a> Conn<'a> {
    fn serves(&self, key: &[u8]) -> bool {
       let slot = crate::cluster::hash_slot(key);
       let (_, routing) = self.cached_topology();
-      routing.owner_index(slot) == Some(self.local_index)
-         && !self.store.cluster_state_ref().is_migrating(slot)
+      let index = if self.readonly {
+         self.source_index
+      } else {
+         self.local_index
+      };
+      routing.owner_index(slot) == Some(index) && !self.store.cluster_state_ref().is_migrating(slot)
    }
 
    #[inline]

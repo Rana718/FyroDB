@@ -271,7 +271,7 @@ impl<'a> FieldIter<'a> {
       let n = get_varint(self.buf, &mut self.pos) as usize;
       let s = &self.buf[self.pos..self.pos + n];
       self.pos += n;
-      unsafe { std::str::from_utf8_unchecked(s) }
+      crate::storage::key_str(s)
    }
 }
 
@@ -383,7 +383,7 @@ impl Node {
          for _ in 0..nf.checked_mul(2)? {
             let len = get_varint_checked(buf, &mut pos)? as usize;
             let end = pos.checked_add(len)?;
-            std::str::from_utf8(buf.get(pos..end)?).ok()?;
+            buf.get(pos..end)?;
             pos = end;
          }
          n += 1;
@@ -1799,7 +1799,7 @@ mod tests {
       assert!(!u.push_raw_node(StreamId::new(1, 0), vec![0, 0xff], 1, 1));
       assert!(!u.push_raw_node(
          StreamId::new(1, 0),
-         vec![0, 0, 0, 1, 2, 0xc3, 0x28, 0],
+         vec![0, 0, 0, 1, 9, 0xc3, 0x28, 0],
          1,
          1
       ));

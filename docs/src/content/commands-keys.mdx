@@ -75,7 +75,11 @@ SORT key
 SORT key DESC LIMIT 0 10
 SORT key ALPHA
 SORT key STORE dest
+SORT key BY weight:* GET # GET user:*->name
+SORT key BY nosort
 ```
+
+Without `ALPHA`, what is not a number counts as 0. `BY` and `GET` patterns with a `*` are refused in cluster mode.
 
 ## OBJECT
 

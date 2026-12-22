@@ -28,6 +28,15 @@ impl Queue {
       self.command_ends.push(self.arg_ends.len());
    }
 
+   fn commands(&self) -> Commands<'_> {
+      Commands {
+         queue: self,
+         command: 0,
+         arg: 0,
+         start: 0,
+      }
+   }
+
    /// Nothing, or one command on a single key, which is atomic by itself. One
    /// that names several keys is only isolated under the exclusive guard.
    fn needs_no_isolation(&self) -> bool {
@@ -40,6 +49,32 @@ impl Queue {
          }
          _ => false,
       }
+   }
+}
+
+/// Goes through the commands of a queue.
+struct Commands<'a> {
+   queue: &'a Queue,
+   command: usize,
+   arg: usize,
+   start: usize,
+}
+
+impl Commands<'_> {
+   /// Puts the arguments of the next command into `raw`; `false` after the last.
+   fn next_into(&mut self, raw: &mut Vec<(*const u8, usize)>) -> bool {
+      let Some(&command_end) = self.queue.command_ends.get(self.command) else {
+         return false;
+      };
+      raw.clear();
+      for &end in &self.queue.arg_ends[self.arg..command_end] {
+         let arg = &self.queue.bytes[self.start..end];
+         raw.push((arg.as_ptr(), arg.len()));
+         self.start = end;
+      }
+      self.command += 1;
+      self.arg = command_end;
+      true
    }
 }
 
@@ -219,20 +254,24 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          }
          tx.watches.clear();
          let queue = std::mem::take(&mut tx.queue);
-         crate::utils::resp::write_array_header(out, queue.command_ends.len());
          tx.active = false;
          tx.executing = true;
          conn.mode = ConnMode::Transaction(tx);
          let mut raw: Vec<(*const u8, usize)> = Vec::new();
-         let (mut next_arg, mut start) = (0, 0);
-         for &command_end in &queue.command_ends {
-            raw.clear();
-            for &end in &queue.arg_ends[next_arg..command_end] {
-               let arg = &queue.bytes[start..end];
-               raw.push((arg.as_ptr(), arg.len()));
-               start = end;
+         // Slots may have moved since the commands were queued. All of them run
+         // here or none does.
+         if store.cluster.enabled {
+            let mut commands = queue.commands();
+            while commands.next_into(&mut raw) {
+               if !fast_path::admits_queued(conn, &raw) {
+                  conn.mode.clear_transaction();
+                  return;
+               }
             }
-            next_arg = command_end;
+         }
+         crate::utils::resp::write_array_header(&mut conn.parser.wbuf, queue.command_ends.len());
+         let mut commands = queue.commands();
+         while commands.next_into(&mut raw) {
             if unsafe { part_bytes(raw[0]) }.eq_ignore_ascii_case(b"UNWATCH") {
                crate::utils::resp::write_ok(&mut conn.parser.wbuf);
             } else {
@@ -266,8 +305,12 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       session(&mut conn.mode).dirty = true;
       return out.extend_from_slice(crate::storage::capacity::OOM_REPLY);
    }
+   if conn.store.cluster.enabled && !fast_path::admits_queued(conn, raw) {
+      session(&mut conn.mode).dirty = true;
+      return;
+   }
    session(&mut conn.mode).queue.push(raw);
-   out.extend_from_slice(b"+QUEUED\r\n");
+   conn.parser.wbuf.extend_from_slice(b"+QUEUED\r\n");
 }
 
 fn valid_arity(kind: ComdType, count: usize) -> bool {

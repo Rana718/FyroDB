@@ -41,13 +41,7 @@ pub(super) fn dispatch_read_run(
    }
    let out = &mut conn.parser.wbuf;
    let key = part_key(raw[1]);
-   let arg = match raw.get(2) {
-      Some(&arg) => match part_str(out, arg) {
-         Some(arg) => arg,
-         None => return,
-      },
-      None => "",
-   };
+   let arg = raw.get(2).map_or("", |&arg| part_key(arg));
    answer_by_key(conn.store, id, key, arg, out);
 }
 
@@ -122,19 +116,15 @@ fn dispatch_batch(
       let same = |n: usize| keys[n] == keys[i] && args[n] == args[i];
       let end = (i + 1..count).find(|&n| !same(n)).unwrap_or(count);
       let start = out.len();
-      match std::str::from_utf8(args[i]) {
-         Ok(arg) => {
-            let key = crate::storage::key_str(keys[i]);
-            let found = Found {
-               hash: hashes[i],
-               entry: entries[i],
-               pin,
-            };
-            if !answer(store, id, key, arg, found, out) {
-               answer_by_key(store, id, key, arg, out);
-            }
-         }
-         Err(_) => resp::write_err(out, "invalid UTF-8 in request"),
+      let key = crate::storage::key_str(keys[i]);
+      let arg = crate::storage::key_str(args[i]);
+      let found = Found {
+         hash: hashes[i],
+         entry: entries[i],
+         pin,
+      };
+      if !answer(store, id, key, arg, found, out) {
+         answer_by_key(store, id, key, arg, out);
       }
       resp::repeat_reply(out, start, end - i);
       i = end;

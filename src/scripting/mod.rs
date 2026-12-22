@@ -1,10 +1,13 @@
 use mlua::LuaSerdeExt;
 use mlua::prelude::*;
 use sha1::{Digest, Sha1};
+use smallvec::SmallVec;
 use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::storage::key_str;
 use crate::storage::store::Store;
+use crate::storage::value::SmallStr;
 use crate::utils::resp;
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
@@ -206,7 +209,7 @@ fn format_lua_number<'a>(f: f64, buf: &'a mut [u8; 32], rbuf: &mut ryu::Buffer) 
 
 struct ScratchBuffers {
    resp_buf: Vec<u8>,
-   num_strings: Vec<String>,
+   num_strings: Vec<SmallStr>,
 }
 
 impl ScratchBuffers {
@@ -403,85 +406,46 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
       }
    }
 
-   if args_len == 2
-      && let (Some(LuaValue::String(s0)), Some(LuaValue::String(s1))) = (args.front(), args.get(1))
-   {
-      let b0 = s0.to_str()?;
-      let b1 = s1.to_str()?;
-      let parts: [&str; 2] = [&b0, &b1];
-      let cmd_bytes = b0.as_bytes();
-      if disallowed_in_script(cmd_bytes) {
-         let err_msg = "ERR This Redis command is not allowed from scripts";
-         if is_pcall {
-            let t = lua.create_table_with_capacity(0, 1)?;
-            t.raw_set("err", err_msg)?;
-            return Ok(LuaValue::Table(t));
-         } else {
-            return Err(LuaError::RuntimeError(err_msg.into()));
-         }
+   SCRATCH.with_borrow_mut(|scratch| {
+      scratch.prepare_for_cmd();
+      let ScratchBuffers {
+         resp_buf,
+         num_strings,
+         ..
+      } = scratch;
+      if let (2, Some(LuaValue::String(a)), Some(LuaValue::String(b))) =
+         (args_len, args.front(), args.get(1))
+      {
+         let (a, b) = (a.as_bytes(), b.as_bytes());
+         return run_command(lua, store, &[key_str(&a), key_str(&b)], is_pcall, resp_buf);
       }
-      return SCRATCH.with_borrow_mut(|scratch| {
-         scratch.prepare_for_cmd();
-         crate::commands::execute(&parts, store, &mut scratch.resp_buf);
-         crate::handler::dispatch::record_mutation(store, &parts, &scratch.resp_buf);
-         let mut slice = &scratch.resp_buf[..];
-         parse_resp(lua, &mut slice, is_pcall)
-      });
-   }
-
-   if args_len == 3
-      && let (Some(LuaValue::String(s0)), Some(LuaValue::String(s1)), Some(LuaValue::String(s2))) =
-         (args.front(), args.get(1), args.get(2))
-   {
-      let b0 = s0.to_str()?;
-      let b1 = s1.to_str()?;
-      let b2 = s2.to_str()?;
-      let parts: [&str; 3] = [&b0, &b1, &b2];
-      let cmd_bytes = b0.as_bytes();
-      let is_disallowed = disallowed_in_script(cmd_bytes);
-      if is_disallowed {
-         let err_msg = "ERR This Redis command is not allowed from scripts";
-         if is_pcall {
-            let t = lua.create_table_with_capacity(0, 1)?;
-            t.raw_set("err", err_msg)?;
-            return Ok(LuaValue::Table(t));
-         } else {
-            return Err(LuaError::RuntimeError(err_msg.into()));
-         }
+      if let (3, Some(LuaValue::String(a)), Some(LuaValue::String(b)), Some(LuaValue::String(c))) =
+         (args_len, args.front(), args.get(1), args.get(2))
+      {
+         let (a, b, c) = (a.as_bytes(), b.as_bytes(), c.as_bytes());
+         let parts = [key_str(&a), key_str(&b), key_str(&c)];
+         return run_command(lua, store, &parts, is_pcall, resp_buf);
       }
-      return SCRATCH.with_borrow_mut(|scratch| {
-         scratch.prepare_for_cmd();
-         crate::commands::execute(&parts, store, &mut scratch.resp_buf);
-         crate::handler::dispatch::record_mutation(store, &parts, &scratch.resp_buf);
-         let mut slice = &scratch.resp_buf[..];
-         parse_resp(lua, &mut slice, is_pcall)
-      });
-   }
 
-   if args_len <= STACK_ARGS_CAP {
-      let mut stack_parts: [&str; STACK_ARGS_CAP] = [""; STACK_ARGS_CAP];
-      let mut num_bufs = [[0u8; 32]; STACK_ARGS_CAP];
-      let mut rbuf = ryu::Buffer::new();
-      let mut borrowed_strs: [Option<mlua::BorrowedStr>; STACK_ARGS_CAP] =
-         [const { None }; STACK_ARGS_CAP];
-
-      for (i, (val, buf)) in args.iter().zip(num_bufs.iter_mut()).enumerate() {
-         match val {
+      let mut strings: SmallVec<[Option<mlua::BorrowedBytes>; STACK_ARGS_CAP]> = SmallVec::new();
+      let (mut digits, mut float) = ([0u8; 32], ryu::Buffer::new());
+      for value in &args {
+         strings.push(None);
+         match value {
             LuaValue::String(s) => {
-               borrowed_strs[i] = Some(s.to_str()?);
+               strings.pop();
+               strings.push(Some(s.as_bytes()));
             }
-            LuaValue::Integer(n) => {
-               stack_parts[i] = format_i64(*n, buf);
-            }
+            LuaValue::Integer(n) => num_strings.push(SmallStr::new(format_i64(*n, &mut digits))),
             LuaValue::Number(f) => {
-               stack_parts[i] = format_lua_number(*f, buf, &mut rbuf);
+               num_strings.push(SmallStr::new(format_lua_number(
+                  *f,
+                  &mut digits,
+                  &mut float,
+               )));
             }
-            LuaValue::Boolean(b) => {
-               stack_parts[i] = if *b { "1" } else { "0" };
-            }
-            LuaValue::Nil => {
-               stack_parts[i] = "";
-            }
+            LuaValue::Boolean(b) => num_strings.push(SmallStr::new(if *b { "1" } else { "0" })),
+            LuaValue::Nil => num_strings.push(SmallStr::default()),
             _ => {
                return Err(LuaError::RuntimeError(
                   "Invalid argument type for redis command".into(),
@@ -489,104 +453,49 @@ fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResu
             }
          }
       }
+      let mut numbers = num_strings.iter();
+      let parts: SmallVec<[&str; STACK_ARGS_CAP]> = strings
+         .iter()
+         .map(|string| match string {
+            Some(bytes) => key_str(bytes),
+            None => numbers.next().map_or("", SmallStr::as_str),
+         })
+         .collect();
+      run_command(lua, store, &parts, is_pcall, resp_buf)
+   })
+}
 
-      for i in 0..args_len {
-         if let Some(ref b) = borrowed_strs[i] {
-            stack_parts[i] = b;
-         }
-      }
-
-      let parts = &stack_parts[..args_len];
-      let first_bytes = parts[0].as_bytes();
-      let is_disallowed = disallowed_in_script(first_bytes);
-      if is_disallowed {
-         let err_msg = "ERR This Redis command is not allowed from scripts";
-         if is_pcall {
-            let t = lua.create_table_with_capacity(0, 1)?;
-            t.raw_set("err", err_msg)?;
-            return Ok(LuaValue::Table(t));
-         } else {
-            return Err(LuaError::RuntimeError(err_msg.into()));
-         }
-      }
-
-      SCRATCH.with_borrow_mut(|scratch| {
-         scratch.prepare_for_cmd();
-         crate::commands::execute(parts, store, &mut scratch.resp_buf);
-         crate::handler::dispatch::record_mutation(store, parts, &scratch.resp_buf);
-         let mut slice = &scratch.resp_buf[..];
-         parse_resp(lua, &mut slice, is_pcall)
-      })
+/// Runs one command of a script and turns its reply into a Lua value.
+#[inline]
+fn run_command(
+   lua: &Lua,
+   store: &Arc<Store>,
+   parts: &[&str],
+   is_pcall: bool,
+   reply: &mut Vec<u8>,
+) -> LuaResult<LuaValue> {
+   let refused = if disallowed_in_script(parts[0].as_bytes()) {
+      Some("ERR This Redis command is not allowed from scripts")
+   } else if !parts
+      .iter()
+      .all(|part| std::str::from_utf8(part.as_bytes()).is_ok())
+      && !crate::commands::binary::accepts(parts)
+   {
+      Some("ERR invalid UTF-8 in request")
    } else {
-      let mut borrowed_strs = Vec::with_capacity(args_len);
-
-      SCRATCH.with_borrow_mut(|scratch| {
-         scratch.prepare_for_cmd();
-         let mut float_buf = ryu::Buffer::new();
-         let mut num_buf = [0u8; 32];
-
-         for val in &args {
-            match val {
-               LuaValue::String(s) => {
-                  let str_val = s.to_str()?;
-                  borrowed_strs.push(str_val);
-               }
-               LuaValue::Integer(i) => {
-                  scratch.num_strings.push(i.to_string());
-               }
-               LuaValue::Number(f) => {
-                  scratch
-                     .num_strings
-                     .push(format_lua_number(*f, &mut num_buf, &mut float_buf).to_owned());
-               }
-               LuaValue::Boolean(b) => {
-                  scratch.num_strings.push(if *b { "1" } else { "0" }.into());
-               }
-               LuaValue::Nil => {
-                  scratch.num_strings.push(String::new());
-               }
-               _ => {
-                  return Err(LuaError::RuntimeError(
-                     "Invalid argument type for redis command".into(),
-                  ));
-               }
-            }
-         }
-
-         let mut str_parts: Vec<&str> = Vec::with_capacity(args_len);
-         let mut str_idx = 0;
-         let mut num_idx = 0;
-         for val in &args {
-            if matches!(val, LuaValue::String(_)) {
-               str_parts.push(&borrowed_strs[str_idx]);
-               str_idx += 1;
-            } else {
-               str_parts.push(&scratch.num_strings[num_idx]);
-               num_idx += 1;
-            }
-         }
-
-         let first_bytes = str_parts[0].as_bytes();
-         let is_disallowed = disallowed_in_script(first_bytes);
-         if is_disallowed {
-            let err_msg = "ERR This Redis command is not allowed from scripts";
-            if is_pcall {
-               let t = lua.create_table_with_capacity(0, 1)?;
-               t.raw_set("err", err_msg)?;
-               return Ok(LuaValue::Table(t));
-            } else {
-               return Err(LuaError::RuntimeError(err_msg.into()));
-            }
-         }
-
-         crate::commands::execute(&str_parts, store, &mut scratch.resp_buf);
-
-         crate::handler::dispatch::record_mutation(store, &str_parts, &scratch.resp_buf);
-
-         let mut slice = &scratch.resp_buf[..];
-         parse_resp(lua, &mut slice, is_pcall)
-      })
+      None
+   };
+   if let Some(message) = refused {
+      if !is_pcall {
+         return Err(LuaError::RuntimeError(message.into()));
+      }
+      let t = lua.create_table_with_capacity(0, 1)?;
+      t.raw_set("err", message)?;
+      return Ok(LuaValue::Table(t));
    }
+   crate::commands::execute(parts, store, reply);
+   crate::handler::dispatch::record_mutation(store, parts, reply);
+   parse_resp(lua, &mut &reply[..], is_pcall)
 }
 
 #[inline(always)]

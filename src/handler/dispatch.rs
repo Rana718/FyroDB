@@ -41,9 +41,15 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
       return;
    }
 
-   if cmd_eq(cmd, b"ASKING") {
+   if cmd_eq(cmd, b"RESET") {
+      (conn.asking, conn.readonly) = (false, false);
+   }
+   let switch = [&b"ASKING"[..], b"READONLY", b"READWRITE"]
+      .into_iter()
+      .position(|name| cmd_eq(cmd, name));
+   if let Some(switch) = switch {
       if parts.len() != 1 {
-         return resp::write_wrong_args(&mut conn.parser.wbuf, "asking");
+         return resp::write_wrong_args(&mut conn.parser.wbuf, &parts[0].to_ascii_lowercase());
       }
       if !conn.store.cluster.enabled {
          return resp::write_err(
@@ -51,7 +57,11 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
             "This instance has cluster support disabled",
          );
       }
-      conn.asking = true;
+      match switch {
+         0 => conn.asking = true,
+         1 => conn.readonly = true,
+         _ => conn.readonly = false,
+      }
       return resp::write_ok(&mut conn.parser.wbuf);
    }
 
@@ -436,7 +446,7 @@ fn capture_command_mutation(store: &Store, parts: &[&str]) {
 
    if let Some(key_index) = mutation_key_index(command) {
       if let Some(key) = parts.get(key_index) {
-         store.record_current_value_bytes(commands::args::bytes(key));
+         store.record_current_value(key);
       }
       return;
    }

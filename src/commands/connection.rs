@@ -1069,6 +1069,8 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let mut desc = false;
    let mut limit_offset = 0usize;
    let mut limit_count = 0usize;
+   let mut by = None;
+   let mut get = Vec::new();
    let mut store_dst: Option<&str> = None;
    let mut i = 0;
 
@@ -1092,8 +1094,21 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             return resp::write_err(out, "syntax error");
          }
          store_dst = Some(rest[i]);
-      } else if rest[i].eq_ignore_ascii_case("BY") || rest[i].eq_ignore_ascii_case("GET") {
+      } else if (rest[i].eq_ignore_ascii_case("BY") || rest[i].eq_ignore_ascii_case("GET"))
+         && i + 1 < rest.len()
+      {
+         let pattern = rest[i + 1];
+         if store.cluster.enabled && pattern.contains('*') {
+            return resp::write_err(out, "BY and GET patterns are denied in cluster mode");
+         }
+         if rest[i].eq_ignore_ascii_case("BY") {
+            by = Some(pattern);
+         } else {
+            get.push(pattern);
+         }
          i += 1;
+      } else {
+         return resp::write_err(out, "syntax error");
       }
       i += 1;
    }
@@ -1113,18 +1128,31 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       },
    };
 
-   if alpha {
-      items.sort();
-   } else {
-      let mut keyed: Vec<(f64, _)> = items
-         .into_iter()
-         .map(|item| (item.as_str().parse().unwrap_or(0.0), item))
-         .collect();
-      keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+   // A pattern that names no element asks for no sorting.
+   let sorted = by.is_none_or(|pattern| pattern.contains('*'));
+   if sorted && by.is_none() && alpha {
+      items.sort_unstable();
+   } else if sorted && alpha {
+      let pattern = by.unwrap_or("#");
+      items.sort_by_cached_key(|item| (sort_lookup(store, pattern, item), item.clone()));
+   } else if sorted {
+      let mut keyed = Vec::with_capacity(items.len());
+      for item in items {
+         // What is missing or not a number counts as 0.
+         let number = |text: &crate::storage::value::SmallStr| {
+            crate::utils::resp::fast_parse_f64_bytes(text.as_bytes())
+         };
+         let weight = match by {
+            None => number(&item),
+            Some(pattern) => sort_lookup(store, pattern, &item).as_ref().and_then(number),
+         };
+         keyed.push((weight.unwrap_or(0.0), item));
+      }
+      keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
       items = keyed.into_iter().map(|(_, item)| item).collect();
    }
 
-   if desc {
+   if desc && sorted {
       items.reverse();
    }
 
@@ -1141,17 +1169,58 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
    }
 
+   let mut found: Vec<Option<crate::storage::value::SmallStr>> = Vec::new();
+   if get.is_empty() {
+      found.extend(items.into_iter().map(Some));
+   } else {
+      for item in &items {
+         found.extend(get.iter().map(|pattern| sort_lookup(store, pattern, item)));
+      }
+   }
+
    if let Some(dst) = store_dst {
-      let len = items.len();
-      let l: std::collections::VecDeque<String> =
-         items.into_iter().map(|s| s.into_string()).collect();
+      let len = found.len();
+      let l: std::collections::VecDeque<String> = found
+         .into_iter()
+         .map(|value| value.unwrap_or_default().into_string())
+         .collect();
       store.store_collection(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
    } else {
-      resp::write_array_header(out, items.len());
-      for item in &items {
-         item.write_resp(out);
+      resp::write_array_header(out, found.len());
+      for value in &found {
+         match value {
+            Some(value) => value.write_resp(out),
+            None => resp::write_nil(out),
+         }
       }
+   }
+}
+
+/// What a `BY` or `GET` pattern of `SORT` stands for with `item` in place of its
+/// `*`: the string at that key, or a field of the hash there after a `->`.
+fn sort_lookup(
+   store: &Store,
+   pattern: &str,
+   item: &crate::storage::value::SmallStr,
+) -> Option<crate::storage::value::SmallStr> {
+   if pattern == "#" {
+      return Some(item.clone());
+   }
+   let (before, after) = pattern.split_once('*')?;
+   let (after, field) = match after.split_once("->") {
+      Some((after, field)) if !field.is_empty() => (after, Some(field)),
+      _ => (after, None),
+   };
+   let key = [before.as_bytes(), item.as_bytes(), after.as_bytes()].concat();
+   let entry = store.data.get_ref_bytes(&key)?;
+   if entry.is_expired() {
+      return None;
+   }
+   match (&entry.value, field) {
+      (crate::storage::value::FyroDB::String(value), None) => Some(value.clone()),
+      (crate::storage::value::FyroDB::Hash(hash), Some(field)) => hash.get(field).cloned(),
+      _ => None,
    }
 }
 

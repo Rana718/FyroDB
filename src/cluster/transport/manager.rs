@@ -552,7 +552,13 @@ pub fn start_replication(
       .spawn(move || {
          let mut streams = HashMap::<String, thread::JoinHandle<()>>::new();
          let mut leading = None;
+         let mut seen = 0;
          loop {
+            // Blocked clients whose slots moved have to be told.
+            let version = store.cluster_state_ref().topology_version();
+            if std::mem::replace(&mut seen, version) != version {
+               store.blocking.wake_all();
+            }
             streams.retain(|_, stream| !stream.is_finished());
             let topology = store.cluster_topology_arc();
             let primary = topology
@@ -575,8 +581,10 @@ pub fn start_replication(
             }
             if primary && leading == Some(true) {
                for replica in topology.nodes.iter().filter(|node| follows(node, &local_id)) {
- if streams.contains_key(&replica.id) { continue; }
-let stream = start_replication_stream(
+                  if streams.contains_key(&replica.id) {
+                     continue;
+                  }
+                  let stream = start_replication_stream(
                      replica.id.clone(),
                      local_id.clone(),
                      timeout,

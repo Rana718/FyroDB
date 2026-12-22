@@ -98,4 +98,4 @@ LCS key1 key2 LEN          # length only
 
 - **Unsupported `SET` options**: `KEEPTTL`, `EXAT`, and `PXAT` are not supported on `SET` (syntax error).
 - **Wrong-type behavior**: `SET ... GET`, `GETSET`, `GETDEL`, `APPEND`, `GETRANGE`, `SUBSTR`, and `SETRANGE` preserve existing non-string data and return `WRONGTYPE`. However, `GET` and `GETEX` on a wrong type return `nil`, and `INCR` returns `ERR WRONGTYPE`.
-- **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Keys can be any bytes, for every type except in `AI.*` and `FT.*` commands and in `redis.call` inside scripts. Binary values work for strings.
+- **Integers and binary values**: `INCR` accepts leading zeros (for example `007`). Keys, string values and the contents of lists, sets, hashes, sorted sets and streams can be any bytes, also inside scripts. `JSON.*`, `FT.*` and `AI.*` arguments must be valid UTF-8 (`ERR invalid UTF-8 in request`).

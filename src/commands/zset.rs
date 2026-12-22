@@ -181,17 +181,117 @@ pub fn zincrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_float(out, store_ok!(out, store.zincrby(key, by, member)));
 }
 
+enum RangeBy {
+   Rank,
+   Score,
+   Lex,
+}
+
+/// The range of `ZRANGE` and `ZRANGESTORE`. `min` and `max` are in this order
+/// for `REV` too, except for ranks.
+struct Range<'a> {
+   by: RangeBy,
+   min: &'a str,
+   max: &'a str,
+   rev: bool,
+   withscores: bool,
+   offset: usize,
+   count: usize,
+}
+
+impl<'a> Range<'a> {
+   fn parse(
+      start: &'a str,
+      stop: &'a str,
+      options: &[&str],
+      takes_scores: bool,
+   ) -> Result<Self, &'static str> {
+      let mut range = Range {
+         by: RangeBy::Rank,
+         min: start,
+         max: stop,
+         rev: false,
+         withscores: false,
+         offset: 0,
+         count: 0,
+      };
+      let mut limited = false;
+      let mut i = 0;
+      while i < options.len() {
+         let is = |name: &str| options[i].eq_ignore_ascii_case(name);
+         if is("BYSCORE") {
+            range.by = RangeBy::Score;
+         } else if is("BYLEX") {
+            range.by = RangeBy::Lex;
+         } else if is("REV") {
+            range.rev = true;
+         } else if takes_scores && is("WITHSCORES") {
+            range.withscores = true;
+         } else if is("LIMIT") && i + 2 < options.len() {
+            (range.offset, range.count) = parse_limit(options[i + 1], options[i + 2])
+               .ok_or("value is not an integer or out of range")?;
+            limited = true;
+            i += 2;
+         } else {
+            return Err("syntax error");
+         }
+         i += 1;
+      }
+      let by_rank = matches!(range.by, RangeBy::Rank);
+      if limited && by_rank {
+         return Err(
+            "syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+         );
+      }
+      if range.withscores && matches!(range.by, RangeBy::Lex) {
+         return Err("syntax error, WITHSCORES not supported in combination with BYLEX");
+      }
+      if range.rev && !by_rank {
+         std::mem::swap(&mut range.min, &mut range.max);
+      }
+      Ok(range)
+   }
+}
+
 pub fn zrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrange");
    };
-   if !rest.iter().all(|r| r.eq_ignore_ascii_case("WITHSCORES")) {
-      return resp::write_err(out, "syntax error");
+   let range = match Range::parse(start, stop, rest, true) {
+      Ok(range) => range,
+      Err(e) => return resp::write_err(out, e),
+   };
+   let (offset, count, scores) = (range.offset, range.count, range.withscores);
+   match range.by {
+      RangeBy::Rank => {
+         let s = parse_int!(out, start);
+         let e = parse_int!(out, stop);
+         if range.rev {
+            wt!(out, store.zrevrange_to_buf(key, s, e, scores, out));
+         } else {
+            wt!(out, store.zrange_to_buf(key, s, e, scores, out));
+         }
+      }
+      RangeBy::Score => {
+         let Some((min, max)) = parse_score_range(range.min, range.max) else {
+            return resp::write_err(out, "min or max is not a float");
+         };
+         if range.rev {
+            let written = store.zrevrangebyscore_to_buf(key, max, min, offset, count, scores, out);
+            wt!(out, written);
+         } else {
+            let written = store.zrangebyscore_to_buf(key, min, max, offset, count, scores, out);
+            wt!(out, written);
+         }
+      }
+      RangeBy::Lex => {
+         let (min, max, rev) = (range.min, range.max, range.rev);
+         store_ok!(
+            out,
+            store.zrangebylex_to_buf(key, min, max, rev, offset, count, out)
+         );
+      }
    }
-   let withscores = !rest.is_empty();
-   let s = parse_int!(out, start);
-   let e = parse_int!(out, stop);
-   wt!(out, store.zrange_to_buf(key, s, e, withscores, out));
 }
 
 pub fn zrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -240,6 +340,9 @@ fn parse_rangebyscore_options(
          };
          (*offset, *count) = limit;
          i += 2;
+      } else {
+         resp::write_err(out, "syntax error");
+         return false;
       }
       i += 1;
    }
@@ -463,6 +566,25 @@ pub fn zrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, min, max, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrangebylex");
    };
+   range_by_lex(key, min, max, false, rest, store, out);
+}
+
+pub fn zrevrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, max, min, rest @ ..] = parts else {
+      return resp::write_wrong_args(out, "zrevrangebylex");
+   };
+   range_by_lex(key, min, max, true, rest, store, out);
+}
+
+fn range_by_lex(
+   key: &str,
+   min: &str,
+   max: &str,
+   rev: bool,
+   rest: &[&str],
+   store: &Store,
+   out: &mut Vec<u8>,
+) {
    let mut offset = 0usize;
    let mut count = 0usize;
    let mut i = 0;
@@ -483,7 +605,7 @@ pub fn zrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
    store_ok!(
       out,
-      store.zrangebylex_to_buf(key, min, max, offset, count, out)
+      store.zrangebylex_to_buf(key, min, max, rev, offset, count, out)
    );
 }
 
@@ -574,12 +696,48 @@ pub fn zscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, dst, src, min, max, _rest @ ..] = parts else {
+   let [_, dst, src, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrangestore");
    };
-   let s = parse_int!(out, min);
-   let e = parse_int!(out, max);
-   let items = wt!(out, store.zrange(src, s, e, false));
+   let range = match Range::parse(start, stop, rest, false) {
+      Ok(range) => range,
+      Err(e) => return resp::write_err(out, e),
+   };
+   let (min, max, rev) = (range.min, range.max, range.rev);
+   let (offset, count) = (range.offset, range.count);
+   let items = match range.by {
+      RangeBy::Rank => {
+         let s = parse_int!(out, start);
+         let e = parse_int!(out, stop);
+         if rev {
+            wt!(out, store.zrevrange(src, s, e))
+         } else {
+            wt!(out, store.zrange(src, s, e, false))
+         }
+      }
+      RangeBy::Score => {
+         let Some((min, max)) = parse_score_range(min, max) else {
+            return resp::write_err(out, "min or max is not a float");
+         };
+         if rev {
+            wt!(out, store.zrevrangebyscore(src, max, min, offset, count))
+         } else {
+            wt!(out, store.zrangebyscore(src, min, max, offset, count))
+         }
+      }
+      RangeBy::Lex => {
+         let found = store.with_lex_range(src, min, max, rev, offset, count, vec![], |entries| {
+            entries
+               .iter()
+               .map(|entry| (entry.member.to_string(), entry.score))
+               .collect::<Vec<_>>()
+         });
+         match found {
+            Ok(items) => items,
+            Err(e) => return resp::write_store_err(out, e),
+         }
+      }
+   };
    let mut z = crate::storage::value::ZSetData::new();
    for (member, score) in &items {
       z.insert(*score, member.as_str());

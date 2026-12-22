@@ -81,6 +81,11 @@ pub(super) fn read_string_bounded(r: &mut impl Read) -> io::Result<String> {
    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8"))
 }
 
+/// A member, field or element: any bytes, see `key_str`.
+pub(super) fn read_member(r: &mut impl Read) -> io::Result<SmallStr> {
+   read_bytes_bounded(r).map(SmallStr::from_bytes)
+}
+
 pub(super) fn read_bytes_bounded(r: &mut impl Read) -> io::Result<Vec<u8>> {
    let len = read_u32(r)? as usize;
    if len <= DIRECT_READ {

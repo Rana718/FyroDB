@@ -278,7 +278,9 @@ $ redis-cli -p 8000 mget a b
 
 ## Compatibility notes & limitations
 
-- **No replica reads**: Replicas do not serve reads — `GET` on a replica returns `MOVED`, and `READONLY` is an unknown command.
+- **Replica reads**: After `READONLY`, a replica answers reads of its primary's slots; `READWRITE` or `RESET` ends that. A replica that does not have all of its primary's data yet, and `XREAD BLOCK`, still get `MOVED`. Replication is asynchronous, so such a read can miss the latest writes.
+- **Transactions**: A queued command whose key is on another node is answered with `MOVED` and `EXEC` then returns `EXECABORT`. If a slot moves before `EXEC`, `EXEC` itself returns the redirect. Either way, none of the commands has run.
+- **Blocked clients**: A client blocked on a key (`BLPOP`, `XREADGROUP BLOCK`) gets `MOVED` when the key's slot moves away.
 - **Writes and scripts on replicas**: All writes and all Lua scripts (`EVAL`/`EVALSHA`, even `return 1`) return `READONLY` on a replica.
 - **Missing cluster commands**: `WAIT`, `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
 - **No TLS**: Client connections and the cluster bus are unencrypted; `FYRODB_CLUSTER_AUTH` travels in clear text.
@@ -364,7 +366,7 @@ done
 
 `CLUSTER INFO`, `MYID`, `SLOTS`, `SHARDS`, `NODES`, `KEYSLOT`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `MEET`, `FORGET`, `ADDSLOTS`, `DELSLOTS`,
-`SETSLOT`, `REPLICATE`, `RESET`, `SAVECONFIG`, plus `ASKING` and `MIGRATE`.
+`SETSLOT`, `REPLICATE`, `RESET`, `SAVECONFIG`, plus `ASKING`, `READONLY`, `READWRITE` and `MIGRATE`.
 
 `nodes.conf` is rewritten whenever the topology changes, so a restarted node
 comes back with the slot map it last agreed on.

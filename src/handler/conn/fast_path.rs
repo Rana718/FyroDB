@@ -1,7 +1,6 @@
 #![allow(clippy::collapsible_if)]
 
 use super::*;
-use crate::commands::args;
 
 // Small mixed runs keep entry guards so they do not delay concurrent writes.
 const READ_EPOCH_MIN: usize = 32;
@@ -1364,9 +1363,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Hget if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(field) = part_str(out, raw[2]) else {
-               return;
-            };
+            let field = part_key(raw[2]);
             match conn.store.hget_to_buf(key, field, out) {
                Ok(true) => {}
                Ok(false) => crate::utils::resp::write_nil(out),
@@ -1457,9 +1454,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Sadd if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(member) = part_str(out, raw[2]) else {
-               return;
-            };
+            let member = part_key(raw[2]);
             match conn.store.sadd(key, &[member]) {
                Ok(n) => {
                   if conn.store.has_replication() {
@@ -1477,9 +1472,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             let Some(score_str) = part_str(out, raw[2]) else {
                return;
             };
-            let Some(member) = part_str(out, raw[3]) else {
-               return;
-            };
+            let member = part_key(raw[3]);
             if let Some(score) = score_str.parse::<f64>().ok().filter(|s| !s.is_nan()) {
                match conn.store.zadd(key, &[(score, member)], Default::default()) {
                   Ok(n) => {
@@ -1501,12 +1494,8 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             let Some(id_str) = part_str(out, raw[2]) else {
                return;
             };
-            let Some(f) = part_str(out, raw[3]) else {
-               return;
-            };
-            let Some(v) = part_str(out, raw[4]) else {
-               return;
-            };
+            let f = part_key(raw[3]);
+            let v = part_key(raw[4]);
             match conn.store.xadd_id(key, id_str, &[(f, v)], None, false) {
                Ok(Some(id)) => {
                   id.write_to_resp(out);
@@ -1522,9 +1511,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Lpush if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(value) = part_str(out, raw[2]) else {
-               return;
-            };
+            let value = part_key(raw[2]);
             match conn.store.lpush(key, &[value]) {
                Ok(n) => {
                   if conn.store.has_replication() {
@@ -1539,9 +1526,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Rpush if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(value) = part_str(out, raw[2]) else {
-               return;
-            };
+            let value = part_key(raw[2]);
             match conn.store.rpush(key, &[value]) {
                Ok(n) => {
                   if conn.store.has_replication() {
@@ -1556,9 +1541,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Pfadd if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(elem) = part_str(out, raw[2]) else {
-               return;
-            };
+            let elem = part_key(raw[2]);
             match conn.store.pfadd(key, &[elem]) {
                Ok(changed) => {
                   if conn.store.has_replication() {
@@ -1634,9 +1617,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             let Some(lat_str) = part_str(out, raw[3]) else {
                return;
             };
-            let Some(member) = part_str(out, raw[4]) else {
-               return;
-            };
+            let member = part_key(raw[4]);
             if let (Ok(lon), Ok(lat)) = (lon_str.parse::<f64>(), lat_str.parse::<f64>()) {
                if (-180.0..=180.0).contains(&lon) && (-85.05112878..=85.05112878).contains(&lat) {
                   match conn
@@ -1671,12 +1652,8 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          CmdId::Geodist if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
-            let Some(m1) = part_str(out, raw[2]) else {
-               return;
-            };
-            let Some(m2) = part_str(out, raw[3]) else {
-               return;
-            };
+            let m1 = part_key(raw[2]);
+            let m2 = part_key(raw[3]);
             match conn
                .store
                .geodist(key, m1, m2, crate::storage::geo::GeoUnit::M)
@@ -1689,9 +1666,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Publish if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
-            let Some(channel) = part_str(out, raw[1]) else {
-               return;
-            };
+            let channel = part_key(raw[1]);
             let message = unsafe { part_bytes(raw[2]) };
             let n = conn.pubsub.publish_bytes(channel, message);
             crate::utils::resp::write_integer(out, n as i64);
@@ -1782,7 +1757,11 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       }
    }
 
-   if conn.store.cluster.enabled && !cluster_admits(conn, id, cmd, raw, cluster_is_write) {
+   // EXEC has routed the commands of its transaction already.
+   if conn.store.cluster.enabled
+      && !conn.mode.executing_transaction()
+      && !cluster_admits(conn, id, cmd, raw, cluster_is_write)
+   {
       return;
    }
 
@@ -1826,9 +1805,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       CmdId::Hget if raw.len() == 3 => {
          let out = &mut conn.parser.wbuf;
          let key = part_key(raw[1]);
-         let Some(field) = part_str(out, raw[2]) else {
-            return;
-         };
+         let field = part_key(raw[2]);
          match conn.store.hget_to_buf(key, field, out) {
             Ok(true) => {}
             Ok(false) => crate::utils::resp::write_nil(out),
@@ -1942,12 +1919,9 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          return;
       }
       CmdId::Sadd if raw.len() >= 3 => {
-         let out = &mut conn.parser.wbuf;
          let key = part_key(raw[1]);
          if raw.len() == 3 {
-            let Some(member) = part_str(out, raw[2]) else {
-               return;
-            };
+            let member = part_key(raw[2]);
             match conn.store.sadd(key, &[member]) {
                Ok(n) => {
                   if conn.store.has_replication() {
@@ -1988,11 +1962,8 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          return;
       }
       CmdId::Lpush if raw.len() == 3 => {
-         let out = &mut conn.parser.wbuf;
          let key = part_key(raw[1]);
-         let Some(value) = part_str(out, raw[2]) else {
-            return;
-         };
+         let value = part_key(raw[2]);
          match conn.store.lpush(key, &[value]) {
             Ok(n) => {
                if conn.store.has_replication() {
@@ -2042,45 +2013,16 @@ fn with_text_parts(raw: &[(*const u8, usize)], f: impl FnOnce(&[&str])) -> bool 
       heap.resize(raw.len(), "");
       &mut heap
    };
-   let mut blobs = None;
-   let mut keys = None;
-   for (i, &part) in raw.iter().enumerate() {
-      let bytes = unsafe { part_bytes(part) };
-      let text = match std::str::from_utf8(bytes) {
-         Ok(text) => Some(text),
-         Err(_) if accepts_binary(raw, i) => {
-            blobs.get_or_insert_with(args::Blobs::begin).add(bytes)
-         }
-         Err(_) if keys.get_or_insert_with(|| key_positions(raw))[i] => {
-            Some(crate::storage::key_str(bytes))
-         }
-         Err(_) => None,
-      };
-      let Some(text) = text else { return false };
-      parts[i] = text;
+   let mut text = true;
+   for (part, &raw) in parts.iter_mut().zip(raw) {
+      text &= std::str::from_utf8(unsafe { part_bytes(raw) }).is_ok();
+      *part = part_key(raw);
+   }
+   if !text && !crate::commands::binary::accepts(parts) {
+      return false;
    }
    f(parts);
    true
-}
-
-/// Which arguments are keys, and so may be any bytes. `AI.*` commands use theirs
-/// as text.
-#[cold]
-pub(super) fn key_positions(raw: &[(*const u8, usize)]) -> Vec<bool> {
-   let args: Vec<&[u8]> = raw
-      .iter()
-      .map(|&part| unsafe { part_bytes(part) })
-      .collect();
-   let mut keys = vec![false; args.len()];
-   if !args[0]
-      .get(..3)
-      .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"AI."))
-   {
-      for index in crate::cluster::key_indices(args[0], &args[1..]) {
-         keys[index + 1] = true;
-      }
-   }
-   keys
 }
 
 /// `MSET` without stopping the other workers. `false`: nothing was done, and the
@@ -2122,17 +2064,13 @@ pub(super) fn msetnx_refused(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) ->
       return false;
    }
    let pairs = raw[1..].as_chunks::<2>().0;
-   let mut valid = true;
-   let mut exists = false;
-   for &[key, value] in pairs {
-      let (key, value) = unsafe { (part_bytes(key), part_bytes(value)) };
-      valid &= std::str::from_utf8(value).is_ok();
-      exists = exists || conn.store.exists(crate::storage::key_str(key));
-   }
-   if valid && exists {
+   let exists = pairs
+      .iter()
+      .any(|&[key, _]| conn.store.exists(part_key(key)));
+   if exists {
       conn.parser.wbuf.extend_from_slice(crate::utils::resp::ZERO);
    }
-   valid && exists
+   exists
 }
 
 /// Whether a command of `args` parts may look at more than one key. Unknown
@@ -2150,24 +2088,6 @@ pub(super) fn is_multi_key(id: CmdId, cmd: &[u8], args: usize) -> bool {
       // Routed by their first key, but they can name others.
       || cmd.eq_ignore_ascii_case(b"SORT")
       || cmd.eq_ignore_ascii_case(b"PFCOUNT"))
-}
-
-/// Whether argument `i` is one its handler reads through `args::bytes`.
-#[cold]
-fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
-   let is = |part: (*const u8, usize), name: &[u8]| {
-      unsafe { part_bytes(part) }.eq_ignore_ascii_case(name)
-   };
-   let command = |names: &[&[u8]]| names.iter().any(|name| is(raw[0], name));
-   match i {
-      0 => false,
-      1 => is(raw[0], b"SET"),
-      2 if command(&[b"SET", b"SETNX", b"GETSET", b"APPEND"]) => true,
-      3 if command(&[b"SETEX", b"PSETEX", b"SETRANGE"]) => true,
-      4 if command(&[b"AI.CACHE.STORE"]) => true,
-      _ if i.is_multiple_of(2) && command(&[b"MSET", b"MSETNX"]) => true,
-      _ => command(&[b"VADD", b"VSIM", b"VQUERY"]) && is(raw[i - 1], b"FP32"),
-   }
 }
 
 /// Whether a key of the command is being sent to another node right now.
@@ -2192,6 +2112,27 @@ fn keys_held(conn: &Conn<'_>, cmd: &[u8], raw: &[(*const u8, usize)]) -> (usize,
       let here = value.is_some_and(|value| !value.is_expired());
       (held + usize::from(here), keys + 1)
    })
+}
+
+/// Routes a command of a transaction; `false` when it cannot run here and the
+/// answer says why.
+pub(super) fn admits_queued(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   let cmd = unsafe { part_bytes(raw[0]) };
+   let is_write = crate::cluster::is_write_command(cmd);
+   cluster_admits(conn, cmd_id(cmd), cmd, raw, is_write)
+}
+
+/// Whether a client blocked on `keys` may go on waiting here; `false` when it was
+/// answered, because they are now another node's.
+pub(super) fn admits_blocked(conn: &mut Conn<'_>, keys: &[String], writes: bool) -> bool {
+   let cmd: &[u8] = if writes { b"DEL" } else { b"EXISTS" };
+   let raw: Vec<_> = std::iter::once(cmd)
+      .chain(keys.iter().map(|key| key.as_bytes()))
+      .map(|part| (part.as_ptr(), part.len()))
+      .collect();
+   // It may have been let in by an ASKING, which only an importing slot heeds.
+   conn.asking = true;
+   cluster_admits(conn, cmd_id(cmd), cmd, &raw, writes)
 }
 
 #[inline]
@@ -2287,6 +2228,13 @@ fn cluster_admits(
    };
    match decision {
       crate::cluster::RouteDecision::Local => {}
+      // Nothing here wakes a client that blocks on the primary's keys.
+      crate::cluster::RouteDecision::MovedNode { node, .. }
+         if conn.readonly
+            && !cluster_is_write
+            && node == conn.source_index
+            && conn.store.is_replica_in_sync()
+            && !park::is_blocking_stream_read(cmd, raw) => {}
       other => {
          let topology = conn
             .topology_cache

@@ -522,6 +522,48 @@ def check_slot_move(binary, root):
     print("ok   MIGRATE moves a slot under writes, without losing or reviving a key")
 
 
+def check_commands_follow_their_slot(binary, root):
+    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383")]
+    with cluster(binary, root, members) as ((a, b), ports, _):
+        slot = b.call("CLUSTER", "KEYSLOT", "{foo}")
+        moved = lambda port: f"MOVED {slot} 127.0.0.1:{port}"
+        # A transaction that cannot run here in full does not run at all.
+        assert a.call("MULTI") == "OK" and a.call("SET", "x{bar}", "1") == "QUEUED"
+        expect_error(a.call("SET", "y{foo}", "1"), moved(ports[1]))
+        expect_error(a.call("EXEC"), "EXECABORT Transaction discarded because of previous errors.")
+        assert a.call("GET", "x{bar}") is None
+
+        assert b.call("MULTI") == "OK"
+        assert b.call("INCR", "n{foo}") == b.call("INCR", "n{foo}") == "QUEUED"
+        with Client(port=ports[1], binary=True, timeout=10) as blocked, \
+                Client(port=ports[1], binary=True, timeout=10) as mover:
+            blocked.send("BLPOP", "queue{foo}", "30")
+            wait_for(lambda: info_number(mover, "blocked_clients") == 1, "the client did not block")
+            move_slot(mover, a, ports[0], slot, "b", "a")
+            expect_error(b.call("EXEC"), moved(ports[0]))
+            expect_error(blocked.read(), moved(ports[0]))
+        assert a.call("INCR", "n{foo}") == 1
+    print("ok   transactions run in full or not at all, and blocked clients follow a moved slot")
+
+
+def check_replica_reads(binary, root):
+    pair = [("a", "master -", "0-16383"), ("r", "slave a", "")]
+    with cluster(binary, root, pair) as ((a, r), ports, _):
+        member = b"\xff\x00\x80"
+        assert a.call("SET", "k", member) == "OK" and a.call("RPUSH", "l", member, "t") == 2
+        assert a.call("ZADD", "z", "1", member) == 1 and a.call("HSET", "h", member, member) == 1
+        moved = f"MOVED {r.call('CLUSTER', 'KEYSLOT', 'k')} 127.0.0.1:{ports[0]}"
+        expect_error(r.call("GET", "k"), moved)
+        assert r.call("READONLY") == "OK"
+        wait_for(lambda: r.call("HGET", "h", member) == member, "the replica does not answer reads")
+        r.send_pipeline([("GET", "k")] * 50 + [("LRANGE", "l", 0, -1), ("ZSCORE", "z", member), ("MGET", "k")])
+        assert [r.read() for _ in range(53)] == [member] * 50 + [[member, b"t"], b"1", [member]]
+        expect_error(r.call("SET", "k", "v"), "READONLY You can't write against a read only replica.")
+        assert r.call("READWRITE") == "OK"
+        expect_error(r.call("GET", "k"), moved)
+    print("ok   a READONLY client reads from a replica, and only it")
+
+
 def _file_checksum(data):
     value = 0xCBF29CE484222325
     for byte in data:
@@ -618,6 +660,8 @@ def main(binary):
         check_replicate_at_runtime(binary, root / "replicate")
         check_replica_leaves_the_aof_alone(binary, root / "aof")
         check_slot_move(binary, root / "move")
+        check_commands_follow_their_slot(binary, root / "follow")
+        check_replica_reads(binary, root / "reads")
         check_failover_and_back(binary, root / "back")
         check_unsynced_replica_is_not_promoted(binary, root / "unsynced")
 

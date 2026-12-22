@@ -1,4 +1,3 @@
-use crate::commands::args;
 use crate::storage::{
    store::Store,
    value::{FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
@@ -52,15 +51,13 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       i += 1;
    }
 
-   let value = args::bytes(value);
-   let binary_key = args::blob(key);
-   if nx || xx || get || binary_key.is_some() {
+   if nx || xx || get {
       if nx && xx {
          return resp::write_err(out, "syntax error");
       }
       let may_set = |exists| if exists { !nx } else { !xx };
-      let key = binary_key.unwrap_or(key.as_bytes());
-      let (stored, old) = wt!(out, store.set_if(key, value, expires_ms, get, may_set));
+      let set = store.set_if(key.as_bytes(), value.as_bytes(), expires_ms, get, may_set);
+      let (stored, old) = wt!(out, set);
       match (get, old) {
          (true, Some(old)) => old.write_resp(out),
          (false, _) if stored => resp::write_ok(out),
@@ -70,7 +67,7 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    let fresh = StoreValue {
-      value: FyroDB::String(SmallStr::from_slice(value)),
+      value: FyroDB::String(SmallStr::new(value)),
       expires_ms,
    };
    match store.try_set_value(key, fresh) {
@@ -81,7 +78,7 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn setnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => resp::write_boolean(out, store.setnx(key, args::bytes(value))),
+      [_, key, value] => resp::write_boolean(out, store.setnx(key, value.as_bytes())),
       _ => resp::write_wrong_args(out, "setnx"),
    }
 }
@@ -107,7 +104,7 @@ fn set_with_expiry(
       return resp::write_err(out, err_msg);
    };
    let sv = StoreValue {
-      value: FyroDB::String(SmallStr::from_slice(args::bytes(value))),
+      value: FyroDB::String(SmallStr::from_slice(value.as_bytes())),
       expires_ms,
    };
    match store.try_set_value(key, sv) {
@@ -155,7 +152,7 @@ pub fn getdel(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn getset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => match wt!(out, store.try_getset(key, args::bytes(value))) {
+      [_, key, value] => match wt!(out, store.try_getset(key, value.as_bytes())) {
          Some(s) => s.write_resp(out),
          None => resp::write_nil(out),
       },
@@ -207,13 +204,7 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 fn set_pairs(pairs: &[[&str; 2]], store: &Store) {
    for &[key, value] in pairs {
-      store.set_string_auto_bytes(
-         key.as_bytes(),
-         None,
-         std::ptr::null(),
-         args::bytes(value),
-         0,
-      );
+      store.set_string_auto_bytes(key.as_bytes(), None, std::ptr::null(), value.as_bytes(), 0);
    }
 }
 
@@ -335,7 +326,7 @@ pub fn incrbyfloat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 pub fn append(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, value] => {
-         resp::write_integer(out, wt!(out, store.append(key, args::bytes(value))) as i64)
+         resp::write_integer(out, wt!(out, store.append(key, value.as_bytes())) as i64)
       }
       _ => resp::write_wrong_args(out, "append"),
    }
@@ -365,7 +356,7 @@ pub fn setrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if o < 0 {
       return resp::write_err(out, "offset is out of range");
    }
-   match store.setrange(key, o as usize, args::bytes(value)) {
+   match store.setrange(key, o as usize, value.as_bytes()) {
       Ok(n) => resp::write_integer(out, n as i64),
       Err(e) => resp::write_store_err(out, e),
    }

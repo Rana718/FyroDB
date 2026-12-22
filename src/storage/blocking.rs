@@ -99,6 +99,19 @@ impl BlockRegistry {
       }
    }
 
+   /// Has every blocked client try again, for when more than a key changed.
+   pub fn wake_all(&self) {
+      if self.queued.load(Ordering::Relaxed) == 0 {
+         return;
+      }
+      for shard in self.keys.get().into_iter().flatten() {
+         let waiters: Vec<Waiter> = shard.lock().values().flatten().cloned().collect();
+         for w in waiters {
+            w.wake.wake_retry(w.token, w.uid);
+         }
+      }
+   }
+
    pub fn signal(&self, key: &str) {
       self.signal_many(key, usize::MAX);
    }

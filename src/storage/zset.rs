@@ -843,6 +843,32 @@ impl Store {
       }
    }
 
+   /// Calls `f` with the entries of a lex range, last first for `rev`.
+   #[allow(clippy::too_many_arguments)]
+   pub(crate) fn with_lex_range<R>(
+      &self,
+      key: &str,
+      min: &str,
+      max: &str,
+      rev: bool,
+      offset: usize,
+      count: usize,
+      absent: R,
+      f: impl FnOnce(&[&crate::storage::value::ZEntry]) -> R,
+   ) -> Result<R, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
+      self.with_zset_ref(key, absent, |z| {
+         if !rev {
+            return f(&z.lex_range(min, max, min_exc, max_exc, offset, unlimited(count)));
+         }
+         let mut entries = z.lex_range(min, max, min_exc, max_exc, 0, usize::MAX);
+         entries.reverse();
+         let from = offset.min(entries.len());
+         let n = unlimited(count).min(entries.len() - from);
+         f(&entries[from..from + n])
+      })
+   }
+
    pub fn zrangebylex(
       &self,
       key: &str,
@@ -851,55 +877,33 @@ impl Store {
       offset: usize,
       count: usize,
    ) -> Result<Vec<String>, &'static str> {
-      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
-      match self.data.get_ref(key) {
-         None => Ok(vec![]),
-         Some(e) if e.is_expired() => Ok(vec![]),
-         Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let members: Vec<String> = z
-                  .lex_range(min, max, min_exc, max_exc, offset, unlimited(count))
-                  .into_iter()
-                  .map(|entry| entry.member.to_string())
-                  .collect();
-               Ok(members)
-            }
-            None => Err("WRONGTYPE"),
-         },
-      }
+      self.with_lex_range(key, min, max, false, offset, count, vec![], |entries| {
+         entries.iter().map(|e| e.member.to_string()).collect()
+      })
    }
 
+   #[allow(clippy::too_many_arguments)]
    pub fn zrangebylex_to_buf(
       &self,
       key: &str,
       min: &str,
       max: &str,
+      rev: bool,
       offset: usize,
       count: usize,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
-      match self.data.get_ref(key) {
-         None => {
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(())
+      let written = self.with_lex_range(key, min, max, rev, offset, count, false, |entries| {
+         crate::utils::resp::write_array_header(out, entries.len());
+         for entry in entries {
+            entry.member.write_resp(out);
          }
-         Some(e) if e.is_expired() => {
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(())
-         }
-         Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let slice = z.lex_range(min, max, min_exc, max_exc, offset, unlimited(count));
-               crate::utils::resp::write_array_header(out, slice.len());
-               for entry in slice {
-                  entry.member.write_resp(out);
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         },
+         true
+      })?;
+      if !written {
+         crate::utils::resp::write_array_header(out, 0);
       }
+      Ok(())
    }
 
    /// Members of the first set that no other set holds, in order.
@@ -972,11 +976,12 @@ fn parse_lex_range<'a>(
    min: &'a str,
    max: &'a str,
 ) -> Result<(LexBound<'a>, LexBound<'a>), &'static str> {
+   use crate::storage::key_str;
    const INVALID: &str = "min or max not valid string range item";
    const NOTHING: LexBound<'static> = ("", true);
    let parse = |s: &'a str| match s.as_bytes().first() {
-      Some(b'(') => Ok((&s[1..], true)),
-      Some(b'[') => Ok((&s[1..], false)),
+      Some(b'(') => Ok((key_str(&s.as_bytes()[1..]), true)),
+      Some(b'[') => Ok((key_str(&s.as_bytes()[1..]), false)),
       _ if s == "-" || s == "+" => Ok(("", false)),
       _ => Err(INVALID),
    };

@@ -176,11 +176,7 @@ pub(super) fn is_publish_run(raw: &[(*const u8, usize)]) -> bool {
 }
 
 pub(super) fn dispatch_publish_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
-   // Validate the channel the same way the single-command path would.
-   let out = &mut conn.parser.wbuf;
-   let Some(channel) = part_str(out, first[1]) else {
-      return;
-   };
+   let channel = part_key(first[1]);
    let channel_bytes = channel.as_bytes();
 
    // first aliases parts_raw (overwritten by each parse_one): copy the
@@ -347,10 +343,7 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op = WriteOp::parse(first_cmd).expect("is_write_run checked the first command");
 
-   let out = &mut conn.parser.wbuf;
-   let Some(key) = part_str(out, first[1]) else {
-      return;
-   };
+   let key = part_key(first[1]);
    let key_bytes = key.as_bytes();
 
    let tail_len = op.arity() - 2;
@@ -473,11 +466,6 @@ fn run_individually(
    }
 }
 
-fn text(part: (*const u8, usize)) -> Option<&'static str> {
-   // The slice points into the read buffer, which outlives the run.
-   std::str::from_utf8(unsafe { part_bytes(part) }).ok()
-}
-
 pub(super) fn execute_write_run(
    conn: &mut Conn<'_>,
    key: &str,
@@ -534,9 +522,7 @@ pub(super) fn execute_write_run(
       WriteOp::Hset => {
          let mut fields: [(&str, &[u8]); QUEUE_RUN_MAX] = [("", &[]); QUEUE_RUN_MAX];
          for (i, pair) in parts.chunks_exact(2).enumerate() {
-            let Some(f) = text(pair[0]) else {
-               return run_individually(conn, b"HSET", key, cmds, parts);
-            };
+            let f = part_key(pair[0]);
             fields[i] = (f, unsafe { part_bytes(pair[1]) });
          }
          match conn.store.hset_bytes_added_flags(key, &fields[..cmds]) {
@@ -559,9 +545,7 @@ pub(super) fn execute_write_run(
       WriteOp::Sadd => {
          let mut members: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = text(part) else {
-               return run_individually(conn, b"SADD", key, cmds, parts);
-            };
+            let m = part_key(part);
             members[i] = m;
          }
          let out = &mut conn.parser.wbuf;
@@ -575,9 +559,7 @@ pub(super) fn execute_write_run(
       WriteOp::Pfadd => {
          let mut elements: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = text(part) else {
-               return run_individually(conn, b"PFADD", key, cmds, parts);
-            };
+            let m = part_key(part);
             elements[i] = m;
          }
          match conn.store.pfadd_run(key, &elements[..cmds]) {
@@ -601,10 +583,10 @@ pub(super) fn execute_write_run(
          for (i, pair) in parts.chunks_exact(2).enumerate() {
             let score = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(pair[0]) })
                .filter(|s| !s.is_nan());
-            let (Some(score), Some(member)) = (score, text(pair[1])) else {
+            let Some(score) = score else {
                return run_individually(conn, b"ZADD", key, cmds, parts);
             };
-            members[i] = (score, member);
+            members[i] = (score, part_key(pair[1]));
          }
          let out = &mut conn.parser.wbuf;
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
@@ -621,11 +603,11 @@ pub(super) fn execute_write_run(
                .filter(|lon| (-180.0..=180.0).contains(lon));
             let lat = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(chunk[1]) })
                .filter(|lat| (-85.05112878..=85.05112878).contains(lat));
-            let (Some(lon), Some(lat), Some(member)) = (lon, lat, text(chunk[2])) else {
+            let (Some(lon), Some(lat)) = (lon, lat) else {
                return run_individually(conn, b"GEOADD", key, cmds, parts);
             };
             let hash = crate::storage::geo::geohash_encode(lon, lat);
-            members[i] = (f64::from_bits(hash), member);
+            members[i] = (f64::from_bits(hash), part_key(chunk[2]));
          }
          let out = &mut conn.parser.wbuf;
          out.reserve(cmds * 4);
@@ -638,11 +620,7 @@ pub(super) fn execute_write_run(
       WriteOp::Xadd => {
          let mut entries: [(&str, &str, &str); QUEUE_RUN_MAX] = [("", "", ""); QUEUE_RUN_MAX];
          for (i, chunk) in parts.chunks_exact(3).enumerate() {
-            let (Some(id), Some(f), Some(v)) = (text(chunk[0]), text(chunk[1]), text(chunk[2]))
-            else {
-               return run_individually(conn, b"XADD", key, cmds, parts);
-            };
-            entries[i] = (id, f, v);
+            entries[i] = (part_key(chunk[0]), part_key(chunk[1]), part_key(chunk[2]));
          }
          let out = &mut conn.parser.wbuf;
          out.reserve(cmds * 24);
@@ -873,10 +851,7 @@ pub(super) fn execute_queue_run(
          let front = op == QueueOp::PushFront;
          let mut values: smallvec::SmallVec<[&str; 64]> = smallvec::SmallVec::new();
          for &part in parts {
-            let Some(v) = text(part) else {
-               let name: &[u8] = if front { b"LPUSH" } else { b"RPUSH" };
-               return run_individually(conn, name, key, cmds, parts);
-            };
+            let v = part_key(part);
             values.push(v);
          }
          let out = &mut conn.parser.wbuf;

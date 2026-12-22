@@ -538,6 +538,7 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
 pub mod ai;
 pub mod args;
 pub mod batch;
+pub mod binary;
 pub mod bitmap;
 pub mod connection;
 pub mod counter;
