@@ -1123,7 +1123,7 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          crate::storage::value::FyroDB::Set(s) => s.iter().map(|m| m.to_small_str()).collect(),
          crate::storage::value::FyroDB::ZSet(z) => z.members().cloned().collect(),
          _ => {
-            return resp::write_err(out, "WRONGTYPE");
+            return resp::write_wrong_type(out);
          }
       },
    };
@@ -1169,27 +1169,30 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
    }
 
-   let mut found: Vec<Option<crate::storage::value::SmallStr>> = Vec::new();
-   if get.is_empty() {
-      found.extend(items.into_iter().map(Some));
-   } else {
-      for item in &items {
-         found.extend(get.iter().map(|pattern| sort_lookup(store, pattern, item)));
-      }
-   }
-
+   let per_item = get.len().max(1);
+   let values = |item: &crate::storage::value::SmallStr, at: usize| match get.get(at) {
+      Some(pattern) => sort_lookup(store, pattern, item),
+      None => Some(item.clone()),
+   };
    if let Some(dst) = store_dst {
-      let len = found.len();
-      let l: std::collections::VecDeque<String> = found
-         .into_iter()
-         .map(|value| value.unwrap_or_default().into_string())
+      let l: std::collections::VecDeque<String> = items
+         .iter()
+         .flat_map(|item| (0..per_item).map(move |at| (item, at)))
+         .map(|(item, at)| values(item, at).unwrap_or_default().into_string())
          .collect();
+      let len = l.len();
       store.store_collection(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
-   } else {
-      resp::write_array_header(out, found.len());
-      for value in &found {
-         match value {
+      return;
+   }
+   resp::write_array_header(out, items.len() * per_item);
+   for item in &items {
+      if get.is_empty() {
+         item.write_resp(out);
+         continue;
+      }
+      for pattern in &get {
+         match sort_lookup(store, pattern, item) {
             Some(value) => value.write_resp(out),
             None => resp::write_nil(out),
          }

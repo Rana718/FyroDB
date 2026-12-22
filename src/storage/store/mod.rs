@@ -642,7 +642,10 @@ mod tests {
          store.write_get_pipeline(&keys[..0], &mut out);
          store.write_get_pipeline(&keys, &mut out);
          let mut expected = b"+OK\r\n".to_vec();
-         expected.extend(b"$1\r\nv\r\n$-1\r\n$-1\r\n$-1\r\n$2\r\n\x00\xff\r\n".repeat(15));
+         let mut round = b"$1\r\nv\r\n$-1\r\n$-1\r\n".to_vec();
+         crate::utils::resp::write_wrong_type(&mut round);
+         round.extend(b"$2\r\n\x00\xff\r\n");
+         expected.extend(round.repeat(15));
          assert_eq!(out, expected);
       }
    }
@@ -663,10 +666,12 @@ mod tests {
          assert_eq!(out, [b"+OK\r\n".as_slice(), &expected.repeat(65)].concat());
       }
       store.set("list", StoreValue::list(Default::default()));
-      for key in ["absent", "list"] {
+      let mut wrong_type = Vec::new();
+      crate::utils::resp::write_wrong_type(&mut wrong_type);
+      for (key, reply) in [("absent", b"$-1\r\n".to_vec()), ("list", wrong_type)] {
          let mut out = Vec::new();
          store.write_get_pipeline(&[key; 64], &mut out);
-         assert_eq!(out, b"$-1\r\n".repeat(64));
+         assert_eq!(out, reply.repeat(64));
       }
    }
 

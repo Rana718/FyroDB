@@ -98,6 +98,7 @@ enum Reply {
    Simple(Vec<u8>),
    Bulk(Vec<u8>),
    Nil,
+   WrongType,
    Integer(i64),
 }
 
@@ -138,6 +139,7 @@ impl Client {
          b'+' => Reply::Simple(content.to_vec()),
          b':' => Reply::Integer(std::str::from_utf8(content).unwrap().parse().unwrap()),
          b'$' | b'*' if content == b"-1" => Reply::Nil,
+         b'-' if content.starts_with(b"WRONGTYPE ") => Reply::WrongType,
          b'$' => {
             let length: usize = std::str::from_utf8(content).unwrap().parse().unwrap();
             let mut payload = vec![0; length];
@@ -245,15 +247,15 @@ fn exercise_workers_pipeline(mode: u8, count: usize, bytes: usize, workers: usiz
          format!("large:{index}")
       };
       append(&mut wire, &[b"GET", key.as_bytes()]);
-      expected.push(
-         if (mode == 3 && index == count - 1) || (fallback && (index == 1 || index == 2)) {
-            Reply::Nil
-         } else if same_key || (duplicate && index == count - 1) || (mode == 3 && index == 1) {
-            Reply::Bulk(values[0].clone())
-         } else {
-            Reply::Bulk(value.clone())
-         },
-      );
+      expected.push(if fallback && index == 2 {
+         Reply::WrongType
+      } else if (mode == 3 && index == count - 1) || (fallback && index == 1) {
+         Reply::Nil
+      } else if same_key || (duplicate && index == count - 1) || (mode == 3 && index == 1) {
+         Reply::Bulk(values[0].clone())
+      } else {
+         Reply::Bulk(value.clone())
+      });
    }
    let script_key = if same_key || duplicate || mode == 3 {
       "large:0".to_owned()
@@ -352,7 +354,8 @@ fn heap_pipeline_handles_changing_sizes_missing_keys_and_other_types() {
          };
          append(&mut wire, &[b"GET", key.as_bytes()]);
          expected.push(match index {
-            16 | 24 => Reply::Nil,
+            16 => Reply::Nil,
+            24 => Reply::WrongType,
             40 => Reply::Bulk(values[0].clone()),
             _ => Reply::Bulk(value.clone()),
          });

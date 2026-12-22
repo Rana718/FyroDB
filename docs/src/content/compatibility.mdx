@@ -9,7 +9,6 @@ FyroDB speaks the Redis RESP2 protocol (`HELLO 3` replies with a RESP3 map; all 
 ## Silent differences
 
 > **Warning — behaviors that do not return an error:**
-> - **`GET` on wrong type**: `GET` and `GETEX` on a non-string key return `nil` (instead of `WRONGTYPE`).
 > - **Cluster `SUNION` / `EVAL`**: `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`. Always use `{...}` hash tags.
 
 ## Accepted stubs

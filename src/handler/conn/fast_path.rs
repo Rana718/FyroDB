@@ -327,8 +327,10 @@ fn dispatch_get_one<const STREAM_IO: bool>(
       if let Some(s) = value.value.as_string() {
          s.write_resp(&mut conn.parser.wbuf);
       }
+      // A reply left out by the output limit is not one to repeat.
       if let Some(stamp) = learn
          && expires_ms == 0
+         && conn.parser.wbuf.len() > start
       {
          POINT_CACHE.with_borrow_mut(|cache| {
             let reply = &conn.parser.wbuf[start..];
@@ -362,7 +364,7 @@ fn dispatch_pinned_get<const STREAM_IO: bool>(
       return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
    }
    let Some(value) = read.value.as_string() else {
-      return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
+      return crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
    };
    if STREAM_IO
       && value.len() >= super::bulk::DIRECT_SEND_MIN
@@ -410,7 +412,12 @@ fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    }
 
    conn.parser.wbuf.clear();
-   conn.parser.wbuf.reserve(total - written);
+   conn.write_offset = 0;
+   if conn.parser.wbuf.capacity() < total - written
+      && !crate::utils::resp::reserve_resp(&mut conn.parser.wbuf, total - written)
+   {
+      return;
+   }
    let mut pos = written;
    for src in [&hdr[..hl], payload, b"\r\n" as &[u8]] {
       if pos >= src.len() {
@@ -465,7 +472,11 @@ fn dispatch_repeated_get<const STREAM_IO: bool>(
       .filter(|v| !v.is_expired())
       .and_then(|v| v.value.as_string())
    {
-      if STREAM_IO && value.len() >= super::bulk::MIN_STREAM_BYTES && store.worker_capacity() > 1 {
+      if STREAM_IO
+         && value.len() >= super::bulk::MIN_STREAM_BYTES
+         && store.worker_capacity() > 1
+         && value.len().saturating_mul(count) <= conn.output_limit
+      {
          super::bulk::send_repeated_value(
             &mut conn.stream,
             out,
@@ -475,15 +486,28 @@ fn dispatch_repeated_get<const STREAM_IO: bool>(
          );
          return;
       }
+      if value.len().saturating_mul(count) > conn.output_limit {
+         for _ in 0..count {
+            value.write_resp(&mut conn.parser.wbuf);
+            if conn.parser.wbuf.len() >= flush_at(conn) && !conn.do_write() {
+               return;
+            }
+         }
+         return;
+      }
       value.write_resp(out);
       drop(read);
    } else {
-      let expired = read.as_deref().is_some_and(|v| v.is_expired());
+      let expired = read.as_deref().map(|v| v.is_expired());
       drop(read);
-      if expired && !store.data.read_epoch_active() {
+      if expired == Some(true) && !store.data.read_epoch_active() {
          store.data.remove_if_bytes(key, |v| v.is_expired());
       }
-      crate::utils::resp::write_nil(out);
+      if expired == Some(false) {
+         crate::utils::resp::write_wrong_type(out);
+      } else {
+         crate::utils::resp::write_nil(out);
+      }
    }
    crate::utils::resp::repeat_reply(out, start, count);
 }
@@ -620,7 +644,10 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
    } else {
       super::bulk::DIRECT_SEND_MIN
    };
+   // Replies that may pass the output limit go out one by one, so it holds.
+   let one_by_one = first_payload_len.saturating_mul(count) > conn.output_limit;
    if STREAM_IO
+      && !one_by_one
       && first_payload_len >= stream_floor
       && unsafe {
          super::bulk::try_stream_get_run(
@@ -650,7 +677,7 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
          drop(read_epoch.take());
          SKIP_GET_EPOCHS.set(GET_EPOCH_BACKOFF);
       }
-      if conn.parser.wbuf.len() >= GET_BATCH_FLUSH_BYTES {
+      if conn.parser.wbuf.len() >= flush_at(conn) {
          drop(read_epoch.take());
          if !conn.do_write() {
             return;
@@ -663,7 +690,7 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
          unsafe { store.prefetch_string_epoch(entries[i + 16], epoch) };
       }
       let mut end = i + 1;
-      while end < count && same_parts(keys[end], keys[i]) {
+      while !one_by_one && end < count && same_parts(keys[end], keys[i]) {
          end += 1;
       }
       let run_len = end - i;
@@ -699,6 +726,12 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
 /// Flush a GET batch's replies once this much is buffered, which bounds
 /// per-connection output memory (8 MiB per connection before).
 const GET_BATCH_FLUSH_BYTES: usize = 1024 * 1024;
+
+/// Early enough for a client that reads to stay below its output limit.
+#[inline(always)]
+fn flush_at(conn: &Conn<'_>) -> usize {
+   GET_BATCH_FLUSH_BYTES.min(conn.output_limit / 2)
+}
 
 #[inline(always)]
 fn dispatch_set_one(
@@ -1401,7 +1434,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                   }
                   crate::utils::resp::write_integer(out, n)
                }
-               Err(e) => crate::utils::resp::write_err(out, e),
+               Err(e) => crate::utils::resp::write_store_err(out, e),
             }
             return;
          }
@@ -1868,7 +1901,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                }
                crate::utils::resp::write_integer(&mut conn.parser.wbuf, n)
             }
-            Err(e) => crate::utils::resp::write_err(&mut conn.parser.wbuf, e),
+            Err(e) => crate::utils::resp::write_store_err(&mut conn.parser.wbuf, e),
          }
          return;
       }
@@ -2135,6 +2168,30 @@ pub(super) fn admits_blocked(conn: &mut Conn<'_>, keys: &[String], writes: bool)
    cluster_admits(conn, cmd_id(cmd), cmd, &raw, writes)
 }
 
+/// What a client needs to connect and find its nodes, none of which reads a key:
+/// a replica answers it even while its data is being replaced.
+#[cold]
+fn answers_while_installing(cmd: &[u8], raw: &[(*const u8, usize)]) -> bool {
+   let any = |names: &[&[u8]], name: &[u8]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+   if cmd.eq_ignore_ascii_case(b"CLUSTER") {
+      let layout: &[&[u8]] = &[b"SLOTS", b"SHARDS", b"NODES", b"INFO", b"MYID", b"KEYSLOT"];
+      return raw
+         .get(1)
+         .is_some_and(|&part| any(layout, unsafe { part_bytes(part) }));
+   }
+   let session: &[&[u8]] = &[
+      b"HELLO",
+      b"AUTH",
+      b"CLIENT",
+      b"COMMAND",
+      b"SELECT",
+      b"INFO",
+      b"READONLY",
+      b"READWRITE",
+   ];
+   any(session, cmd)
+}
+
 #[inline]
 fn cluster_admits(
    conn: &mut Conn<'_>,
@@ -2143,7 +2200,7 @@ fn cluster_admits(
    raw: &[(*const u8, usize)],
    cluster_is_write: bool,
 ) -> bool {
-   if conn.store.replica_installing() {
+   if conn.store.replica_installing() && !answers_while_installing(cmd, raw) {
       conn
          .parser
          .wbuf

@@ -93,7 +93,9 @@ pub(crate) fn repeat_reply(out: &mut Vec<u8>, start: usize, copies: usize) {
    let additional = width
       .checked_mul(copies - 1)
       .expect("reply length overflow");
-   out.reserve(additional);
+   if out.capacity() - out.len() < additional && !reserve_resp(out, additional) {
+      return;
+   }
    let mut written = 1;
    while written < copies {
       let count = written.min(copies - written);
@@ -261,10 +263,67 @@ pub fn write_float(out: &mut Vec<u8>, f: f64) {
    }
 }
 
+thread_local! {
+   /// The one buffer of this thread with a size limit, and that size.
+   static CAPPED: std::cell::Cell<(*const Vec<u8>, usize)> =
+      const { std::cell::Cell::new((std::ptr::null(), 0)) };
+   static OVERFLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, a client's reply buffer can be capped. Bulk strings that do
+/// not fit are left out, so what it holds must not be sent once `overflowed`.
+pub(crate) struct ReplyCap(());
+
+impl ReplyCap {
+   pub(crate) fn new() -> Self {
+      OVERFLOWED.set(false);
+      Self(())
+   }
+
+   /// Caps `out`, and only it: buffers for scripts, the AOF or replicas have to
+   /// stay whole.
+   pub(crate) fn set(out: &Vec<u8>, most: usize) {
+      CAPPED.set((out, most));
+   }
+
+   pub(crate) fn is_set() -> bool {
+      !CAPPED.get().0.is_null()
+   }
+
+   pub(crate) fn overflowed() -> bool {
+      OVERFLOWED.get()
+   }
+}
+
+impl Drop for ReplyCap {
+   fn drop(&mut self) {
+      CAPPED.set((std::ptr::null(), 0));
+      OVERFLOWED.set(false);
+   }
+}
+
 #[cold]
 #[inline(never)]
-fn reserve_resp(out: &mut Vec<u8>, total: usize) {
+fn grow(out: &mut Vec<u8>, total: usize) {
    out.reserve(total);
+}
+
+/// Room for `total` more bytes; `false` when that would pass the buffer's cap.
+#[cold]
+#[inline(never)]
+pub(crate) fn reserve_resp(out: &mut Vec<u8>, total: usize) -> bool {
+   let (capped, most) = CAPPED.get();
+   if !std::ptr::eq(capped, out) {
+      out.reserve(total);
+      return true;
+   }
+   let left = most.saturating_sub(out.len());
+   if total > left {
+      OVERFLOWED.set(true);
+      return false;
+   }
+   out.reserve_exact(total.max(out.len()).min(left));
+   true
 }
 
 #[inline(always)]
@@ -273,8 +332,8 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
    if len < 10 {
       let old_len = out.len();
       let total = 4 + len + 2;
-      if out.capacity() - old_len < total {
-         reserve_resp(out, total);
+      if out.capacity() - old_len < total && !reserve_resp(out, total) {
+         return;
       }
       unsafe {
          let p = out.as_mut_ptr().add(old_len);
@@ -289,8 +348,8 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
    if len < 100 {
       let old_len = out.len();
       let total = 5 + len + 2;
-      if out.capacity() - old_len < total {
-         reserve_resp(out, total);
+      if out.capacity() - old_len < total && !reserve_resp(out, total) {
+         return;
       }
       unsafe {
          let p = out.as_mut_ptr().add(old_len);
@@ -318,8 +377,8 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
       let digits = 5;
       let header = digits + 3;
       let total = header + len + 2;
-      if out.capacity() - old_len < total {
-         reserve_resp(out, total);
+      if out.capacity() - old_len < total && !reserve_resp(out, total) {
+         return;
       }
       unsafe {
          let p = out.as_mut_ptr().add(old_len);
@@ -341,7 +400,13 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
    let total = header + len + 2;
    let old_len = out.len();
    if out.capacity() - old_len < total {
-      out.reserve_exact(total);
+      if ReplyCap::is_set() {
+         if !reserve_resp(out, total) {
+            return;
+         }
+      } else {
+         out.reserve_exact(total);
+      }
    }
    unsafe {
       let p = out.as_mut_ptr().add(old_len);
@@ -362,8 +427,8 @@ fn write_medium_bulk(out: &mut Vec<u8>, s: &[u8]) {
    let digits = if len < 1000 { 3 } else { 4 };
    let header = digits + 3;
    let total = header + len + 2;
-   if out.capacity() - old_len < total {
-      reserve_resp(out, total);
+   if out.capacity() - old_len < total && !reserve_resp(out, total) {
+      return;
    }
    unsafe {
       let p = out.as_mut_ptr().add(old_len);
@@ -402,7 +467,7 @@ fn write_header(out: &mut Vec<u8>, prefix: u8, digits: &[u8]) {
    let total = digits.len() + 3;
    let at = out.len();
    if out.capacity() - at < total {
-      reserve_resp(out, total);
+      grow(out, total);
    }
    unsafe {
       let p = out.as_mut_ptr().add(at);
@@ -546,7 +611,7 @@ pub fn write_usize(out: &mut Vec<u8>, n: usize) {
    let d_len = s.len();
    let old_len = out.len();
    if out.capacity() - old_len < d_len {
-      reserve_resp(out, d_len);
+      grow(out, d_len);
    }
    unsafe {
       std::ptr::copy_nonoverlapping(s.as_ptr(), out.as_mut_ptr().add(old_len), d_len);

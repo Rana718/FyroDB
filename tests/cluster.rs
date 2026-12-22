@@ -243,6 +243,22 @@ fn routed_string_runs_recheck_each_slot_and_consume_asking_once() {
    assert_eq!(std::mem::take(&mut conn.parser.wbuf), expected);
    assert_eq!(store.dbsize(), 3);
 
+   // While its data is replaced, a replica still tells clients where the nodes are.
+   store.set_replica_installing(true);
+   conn.parser.rbuf = b"CLUSTER SLOTS\r\nCLUSTER KEYSLOT foo\r\nREADONLY\r\nGET big{bar}\r\nCLUSTER COUNTKEYSINSLOT 1\r\n".to_vec();
+   conn.parser.pos = 0;
+   conn.parser.filled = conn.parser.rbuf.len();
+   assert!(conn.process_buffered());
+   store.set_replica_installing(false);
+   conn.readonly = false;
+   let out = String::from_utf8(std::mem::take(&mut conn.parser.wbuf)).unwrap();
+   let refused = "-CLUSTERDOWN Replica snapshot is installing\r\n".repeat(2);
+   assert!(out.starts_with('*'), "{out}");
+   assert!(
+      out.ends_with(&format!(":12182\r\n+OK\r\n{refused}")),
+      "{out}"
+   );
+
    use std::io::{Read, Write};
    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
    let bulk_get = b"*2\r\n$3\r\nGET\r\n$8\r\nbig{bar}\r\n";

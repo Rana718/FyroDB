@@ -1,8 +1,11 @@
 use super::*;
+use crate::utils::resp::ReplyCap;
 
 impl<'a> Conn<'a> {
    /// Dispatch buffered pipelines at this size. Incomplete frames can grow past it.
    const MAX_READ_AHEAD: usize = 128 * 1024;
+   /// Bytes taken from one connection before the worker's others get a turn.
+   const READ_TURN: usize = 512 * 1024;
    /// Dispatches per hold of the shared command guard.
    const GUARD_DISPATCHES: u32 = 64;
 
@@ -31,10 +34,16 @@ impl<'a> Conn<'a> {
       #[cfg(not(feature = "bench-tools"))]
       let raw_only = false;
 
+      let mut taken = 0;
+      self.read_again = false;
       loop {
          let (ptr, cap) = self.parser.read_spare();
          let n = match self.recv_raw(ptr, cap) {
-            Ok(0) => return false,
+            // What came before the close is still to be answered.
+            Ok(0) => {
+               self.peer_closed = true;
+               break;
+            }
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -44,18 +53,18 @@ impl<'a> Conn<'a> {
          if !raw_only
             && self.parser.pending() >= Self::MAX_READ_AHEAD
             && self.parser.filled >= self.parser.min_needed
-            && !self.process_buffered_inner::<true>()
+            && !self.run_buffered::<true>()
          {
             return false;
          }
          if n < cap {
             break;
          }
-         // For large frames or full-buffer bursts, continue draining non-blockingly.
-         if (self.parser.min_needed > 0 && self.parser.filled < self.parser.min_needed)
-            || (n >= 8192 && self.parser.pending() < Self::MAX_READ_AHEAD)
-         {
-            continue;
+         taken += n;
+         if taken >= Self::READ_TURN {
+            // Readiness is edge-triggered: the worker has to come back by itself.
+            self.read_again = true;
+            break;
          }
       }
 
@@ -67,7 +76,7 @@ impl<'a> Conn<'a> {
          return true;
       }
 
-      if !self.process_buffered_inner::<true>() {
+      if !self.run_buffered::<true>() {
          return false;
       }
       // Records owed to the AOF are settled once per loop pass, then replies go out.
@@ -80,7 +89,22 @@ impl<'a> Conn<'a> {
       self.process_buffered_inner::<false>()
    }
 
+   /// `process_buffered` for a live socket: after a bad frame, the commands
+   /// before it have run, so their replies go out before the close.
+   pub(super) fn run_buffered<const STREAM_IO: bool>(&mut self) -> bool {
+      if self.process_buffered_inner::<STREAM_IO>() {
+         return true;
+      }
+      if !self.over_limit {
+         let error = b"-ERR Protocol error\r\n";
+         self.parser.wbuf.extend_from_slice(error);
+         self.do_write();
+      }
+      false
+   }
+
    fn process_buffered_inner<const STREAM_IO: bool>(&mut self) -> bool {
+      let _cap = (self.output_limit != usize::MAX).then(ReplyCap::new);
       let pin = customhash::pin();
       let store = self.store;
       let mut batch_guard = Some(store.command_guard(self.worker));
@@ -102,6 +126,17 @@ impl<'a> Conn<'a> {
          if self.park.is_some() {
             drop(batch_guard.take());
             return true;
+         }
+         if self.output_limit != usize::MAX {
+            if self.over_limit || self.unsent() > self.output_limit || ReplyCap::overflowed() {
+               drop(multi_key.take());
+               drop(batch_guard.take());
+               if !self.do_write() {
+                  return false;
+               }
+               continue;
+            }
+            self.cap_replies();
          }
          if self.parser.pos >= prefetched && !self.parser.in_partial() {
             prefetched = self.prefetch_ahead();
@@ -260,7 +295,22 @@ impl<'a> Conn<'a> {
       }
    }
 
+   #[inline]
+   fn unsent(&self) -> usize {
+      self.parser.wbuf.len() - self.write_offset
+   }
+
+   /// Holds the replies of the next command to the output limit.
+   fn cap_replies(&self) {
+      let most = self.write_offset.saturating_add(self.output_limit);
+      ReplyCap::set(&self.parser.wbuf, most);
+   }
+
    pub fn do_write(&mut self) -> bool {
+      self.over_limit |= ReplyCap::overflowed();
+      if self.over_limit {
+         return false;
+      }
       if let ConnMode::Subscribed { slot, .. } = &self.mode
          && slot.limit_exceeded(self.parser.wbuf.len().saturating_sub(self.write_offset))
       {
@@ -314,7 +364,11 @@ impl<'a> Conn<'a> {
                   self.parser.wbuf.drain(..self.write_offset);
                   self.write_offset = 0;
                }
-               return true;
+               self.over_limit = self.unsent() > self.output_limit;
+               if ReplyCap::is_set() {
+                  self.cap_replies();
+               }
+               return !self.over_limit;
             }
             Err(_) => return false,
          }
@@ -364,12 +418,14 @@ impl<'a> Conn<'a> {
          self.parser.wbuf.drain(..self.write_offset);
          self.write_offset = 0;
       }
-      true
+      self.over_limit = self.unsent() > self.output_limit;
+      !self.over_limit
    }
 
    /// False once the client has closed its side and has no reply coming.
    pub fn in_use(&self) -> bool {
       !self.peer_closed
+         || self.read_again
          || matches!(self.park, Some(park::Parked::Job))
          || self.write_offset < self.parser.wbuf.len()
    }
@@ -550,6 +606,262 @@ pub(super) mod tests {
       assert_eq!(store.get("a").as_deref(), Some("1"));
       assert_eq!(store.get("b").as_deref(), Some("2"));
       assert!(store.pttl("b").is_some());
+   }
+
+   #[test]
+   fn a_client_that_never_stops_sending_leaves_turns_for_the_others() {
+      const COMMANDS: usize = 200_000;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let one = frame(&[b"INCR", b"n"]);
+      with_conn(&store, |conn, mut peer| {
+         let mut writer = peer.try_clone().unwrap();
+         let wire = one.repeat(COMMANDS);
+         std::thread::scope(|scope| {
+            scope.spawn(move || {
+               writer.write_all(&wire).unwrap();
+               writer.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            scope.spawn(move || std::io::copy(&mut peer, &mut io::sink()).unwrap());
+            let done = |store: &Store| store.get("n").map_or(0, |n| n.parse::<usize>().unwrap());
+            // One buffer may still be filled when the budget runs out.
+            let most = (Conn::MAX_READ_AHEAD * 2 + Conn::READ_TURN) / one.len();
+            while done(&store) < COMMANDS {
+               let before = done(&store);
+               assert!(conn.do_read() && conn.do_write());
+               assert!(done(&store) - before <= most);
+               assert!(!conn.read_again || conn.in_use());
+            }
+            while conn.has_pending_write() {
+               assert!(conn.do_write());
+            }
+            #[allow(irrefutable_let_patterns)]
+            let Stream::Tcp(stream) = &conn.stream else {
+               unreachable!()
+            };
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+         });
+      });
+   }
+
+   #[test]
+   fn commands_that_exactly_fill_the_buffer_before_a_close_are_answered() {
+      use std::io::Read;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      with_conn(&store, |conn, mut peer| {
+         let room = conn.parser.read_spare().1;
+         let head = frame(&[b"SET", b"k", &vec![b'v'; room - 100]]).len();
+         let wire = frame(&[b"SET", b"k", &vec![b'v'; room - 100 + room - head]]);
+         assert_eq!(wire.len(), room);
+         peer.write_all(&wire).unwrap();
+         peer.shutdown(std::net::Shutdown::Write).unwrap();
+         std::thread::sleep(std::time::Duration::from_millis(50));
+         assert!(conn.do_read());
+         assert!(!conn.in_use(), "closed once everything is answered");
+         let mut reply = [0; 5];
+         peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply, b"+OK\r\n");
+      });
+   }
+
+   #[test]
+   fn commands_before_a_bad_frame_are_answered_before_the_close() {
+      use std::io::Read;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      with_conn(&store, |conn, mut peer| {
+         let mut wire = frame(&[b"SET", b"k", b"v"]).repeat(3);
+         wire.extend_from_slice(b"*2\r\n$-2\r\n");
+         conn.parser.filled = wire.len();
+         conn.parser.rbuf = wire;
+         assert!(!conn.run_buffered::<false>());
+         let expected = b"+OK\r\n+OK\r\n+OK\r\n-ERR Protocol error\r\n";
+         let mut reply = [0; 36];
+         peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply[..], &expected[..]);
+      });
+   }
+
+   #[test]
+   fn every_route_reports_a_key_of_another_type() {
+      const WRONG: &[u8] =
+         b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.rpush("list", &["x"]).unwrap();
+      store.set_string("text", "abc", 0);
+      store.set_string("large", &"v".repeat(3000), 0);
+      let get = |key: &str| frame(&[b"GET", key.as_bytes()]);
+      let large = [b"$3000\r\n".as_slice(), &[b'v'; 3000], b"\r\n"].concat();
+      let text = b"$3\r\nabc\r\n".as_slice();
+      let script = frame(&[b"EVAL", b"return redis.pcall('GET','list')", b"0"]);
+      let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+         (get("list"), WRONG.to_vec()),
+         (get("list").repeat(300), WRONG.repeat(300)),
+         ([get("list"), get("text")].concat(), [WRONG, text].concat()),
+         (
+            [get("text"), get("list"), get("none")].concat().repeat(20),
+            [text, WRONG, b"$-1\r\n"].concat().repeat(20),
+         ),
+         (
+            [get("large"), get("list")].concat().repeat(3),
+            [&large, WRONG].concat().repeat(3),
+         ),
+         (frame(&[b"INCR", b"list"]), WRONG.to_vec()),
+         (frame(&[b"INCR", b"list"]).repeat(8), WRONG.repeat(8)),
+         (frame(&[b"SADD", b"text", b"m"]).repeat(8), WRONG.repeat(8)),
+         (
+            frame(&[b"HSET", b"text", b"f", b"v"]).repeat(8),
+            WRONG.repeat(8),
+         ),
+         (script, WRONG.to_vec()),
+      ];
+      for (wire, expected) in cases {
+         let name = String::from_utf8_lossy(&wire[..wire.len().min(40)]).into_owned();
+         let (ok, out) = run(&store, wire);
+         assert!(ok);
+         assert!(
+            out == expected,
+            "{name:?}: {}",
+            String::from_utf8_lossy(&out)
+         );
+      }
+   }
+
+   #[test]
+   fn the_output_limit_drops_only_a_client_that_does_not_read() {
+      use std::io::Read;
+      const LIMIT: usize = 1024 * 1024;
+      const VALUE: usize = 100_000;
+      const GETS: usize = 1000;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.set_string("a", &"a".repeat(VALUE), 0);
+      store.set_string("b", &"b".repeat(VALUE), 0);
+      let reply = |v: u8| [b"$100000\r\n".as_slice(), &[v; VALUE], b"\r\n"].concat();
+      let same = (
+         frame(&[b"GET", b"a"]).repeat(GETS),
+         reply(b'a').repeat(GETS),
+      );
+      let mixed = (
+         [frame(&[b"GET", b"a"]), frame(&[b"GET", b"b"])]
+            .concat()
+            .repeat(GETS / 2),
+         [reply(b'a'), reply(b'b')].concat().repeat(GETS / 2),
+      );
+      for (wire, expected) in [same, mixed] {
+         with_conn(&store, |conn, mut peer| {
+            conn.output_limit = LIMIT;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire.clone();
+            assert!(!conn.run_buffered::<true>());
+            assert!(conn.unsent() <= LIMIT, "{}", conn.unsent());
+            assert!(!conn.do_write(), "it stays refused");
+            let mut got = vec![0; 1 << 20];
+            peer
+               .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+               .unwrap();
+            peer.read_exact(&mut got).unwrap();
+            assert!(got == expected[..got.len()], "what was sent is intact");
+         });
+         with_conn(&store, |conn, mut peer| {
+            conn.output_limit = expected.len();
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            std::thread::scope(|scope| {
+               let reader = scope.spawn(|| {
+                  let mut got = vec![0; expected.len()];
+                  peer.read_exact(&mut got).unwrap();
+                  got
+               });
+               assert!(conn.run_buffered::<true>());
+               while conn.has_pending_write() {
+                  assert!(conn.do_write());
+               }
+               assert!(reader.join().unwrap() == expected);
+            });
+         });
+      }
+   }
+
+   #[test]
+   fn one_command_cannot_answer_past_the_output_limit() {
+      const LIMIT: usize = 1024 * 1024;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let value = "x".repeat(100_000);
+      store.set_string("big", &value, 0);
+      store.set_string("big2", &value, 0);
+      store.set_string("tiny", "t", 0);
+      store.hset("hash", &[("f", value.as_str())]).unwrap();
+      store.sadd("set", &[value.as_str()]).unwrap();
+      store.sadd("small", &["member"]).unwrap();
+      store.rpush("list", &["g"]).unwrap();
+      let many = |head: &[&[u8]], item: &[&[u8]], tail: &[&[u8]]| {
+         frame(&[head, &item.repeat(200), tail].concat())
+      };
+      let script: &[u8] = b"redis.call('INCR','n') local v=redis.call('GET','big') \
+         assert(#v==100000) local t={} for i=1,200 do t[i]=v end return t";
+      let transaction = [
+         frame(&[b"MULTI"]),
+         frame(&[b"GET", b"big"]).repeat(200),
+         frame(&[b"INCR", b"n"]),
+         frame(&[b"EXEC"]),
+      ];
+      let cases = [
+         many(&[b"MGET"], &[b"big"], &[]),
+         many(&[b"MGET"], &[b"big", b"big2"], &[]),
+         many(&[b"HMGET", b"hash"], &[b"f"], &[]),
+         many(
+            &[b"SORT", b"list", b"BY", b"nosort"],
+            &[b"GET", b"bi*"],
+            &[],
+         ),
+         frame(&[b"SRANDMEMBER", b"set", b"-200"]),
+         frame(&[b"SRANDMEMBER", b"small", b"-1000000"]),
+         frame(&[b"HRANDFIELD", b"hash", b"-200", b"WITHVALUES"]),
+         transaction.concat(),
+         frame(&[b"EVAL", script, b"0"]),
+      ];
+      let count = cases.len();
+      for (i, wire) in cases.into_iter().enumerate() {
+         with_conn(&store, |conn, _peer| {
+            conn.output_limit = LIMIT;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(!conn.run_buffered::<true>(), "case {i}");
+            assert!(!conn.do_write(), "case {i}");
+            let held = conn.parser.wbuf.capacity();
+            assert!(held <= LIMIT + 4096, "case {i} of {count}: {held}");
+         });
+         // Other clients of this thread are not affected.
+         let get = [b"tiny".as_slice(), b"big"].map(|key| frame(&[b"GET", key]));
+         let mut expected = b"$1\r\nt\r\n$100000\r\n".to_vec();
+         expected.extend_from_slice(value.as_bytes());
+         expected.extend_from_slice(b"\r\n");
+         assert!(run(&store, get.concat()) == (true, expected), "case {i}");
+      }
+      assert_eq!(store.get("n").as_deref(), Some("2"), "both ran in full");
+
+      // The last small reply that does not fit is not remembered as the answer.
+      with_conn(&store, |conn, _peer| {
+         conn.output_limit = 16;
+         for _ in 0..4 {
+            let wire = frame(&[b"GET", b"tiny"]);
+            conn.parser.wbuf = Vec::new();
+            conn.parser.wbuf.extend_from_slice(&[b'.'; 12]);
+            conn.parser.wbuf.shrink_to_fit();
+            conn.write_offset = 0;
+            conn.over_limit = false;
+            conn.parser.pos = 0;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(!conn.run_buffered::<true>());
+         }
+      });
+      let (_, out) = run(&store, frame(&[b"GET", b"tiny"]));
+      assert_eq!(out, b"$1\r\nt\r\n");
    }
 
    #[test]

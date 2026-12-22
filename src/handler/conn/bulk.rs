@@ -176,7 +176,12 @@ fn send_frames<'a, W: Write>(
       *offset += written;
       0
    };
-   buffered.reserve(body_bytes.saturating_sub(remaining));
+   let left = body_bytes.saturating_sub(remaining);
+   if buffered.capacity() - buffered.len() < left
+      && !crate::utils::resp::reserve_resp(buffered, left)
+   {
+      return;
+   }
    for i in 0..count {
       let (header, value) = frame(i);
       for part in [header, value, b"\r\n".as_slice()] {

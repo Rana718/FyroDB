@@ -298,8 +298,9 @@ impl Store {
                let read = self.data.read_pinned_bytes(first, &pin);
                if read.as_deref().is_none_or(|value| value.expires_ms == 0) {
                   let start = out.len();
-                  match read.as_deref().and_then(|value| value.value.as_string()) {
-                     Some(value) => value.write_resp(out),
+                  match read.as_deref().map(|value| value.value.as_string()) {
+                     Some(Some(value)) => value.write_resp(out),
+                     Some(None) => crate::utils::resp::write_wrong_type(out),
                      None => crate::utils::resp::write_nil(out),
                   }
                   drop(read);
@@ -359,6 +360,8 @@ impl Store {
       })
    }
 
+   /// Writes the `GET` reply: the string, or an error for another type. `false`
+   /// when the key does not exist, with nothing written.
    #[inline]
    pub fn get_to_buf(&self, key: &str, out: &mut Vec<u8>) -> bool {
       self.get_to_buf_hinted(key, None, out)
@@ -396,11 +399,11 @@ impl Store {
             expired = true;
             return false;
          }
-         if let crate::storage::value::FyroDB::String(s) = &val.value {
-            s.write_resp(out);
-            return true;
+         match &val.value {
+            FyroDB::String(s) => s.write_resp(out),
+            _ => crate::utils::resp::write_wrong_type(out),
          }
-         false
+         true
       });
       if expired && !self.data.read_epoch_active() {
          self.data.remove_if(key, |value| value.is_expired());
@@ -448,7 +451,8 @@ impl Store {
                s.write_resp(out);
                return true;
             }
-            return false;
+            crate::utils::resp::write_wrong_type(out);
+            return true;
          }
       }
       self.get_to_buf_fallback_bytes(key, hash, out)
@@ -560,7 +564,8 @@ impl Store {
                value.write_resp(out);
                return true;
             }
-            return false;
+            crate::utils::resp::write_wrong_type(out);
+            return true;
          }
       }
       unsafe { self.get_to_buf_fast_entry_bytes(key, hash, p, out) }
@@ -1027,11 +1032,11 @@ impl Store {
             expired = true;
             return false;
          }
-         if let crate::storage::value::FyroDB::String(s) = &val.value {
-            s.write_resp(out);
-            return true;
+         match &val.value {
+            FyroDB::String(s) => s.write_resp(out),
+            _ => crate::utils::resp::write_wrong_type(out),
          }
-         false
+         true
       });
       if expired && !self.data.read_epoch_active() {
          self.data.remove_if_bytes(key, |value| value.is_expired());

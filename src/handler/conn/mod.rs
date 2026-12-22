@@ -62,6 +62,16 @@ pub fn record_raw_arrival(bytes: usize) {
    RAW_ARRIVAL_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+static OUTPUT_LIMIT: std::sync::atomic::AtomicUsize =
+   std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Unsent reply bytes at which a client is disconnected; `0` for no limit.
+/// Applies to connections made from now on.
+pub fn set_output_limit(bytes: usize) {
+   let limit = if bytes == 0 { usize::MAX } else { bytes };
+   OUTPUT_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) const SUB_WRITE_BATCH_BYTES: usize = 256 * 1024;
 const RETAINED_WRITE_BUFFER: usize = 18 * 1024;
 
@@ -125,6 +135,11 @@ pub struct Conn<'a> {
    pub writable_registered: bool,
    /// The client will send nothing more; its replies may still be due.
    pub peer_closed: bool,
+   /// The last read stopped at its budget, so the socket may hold more.
+   pub read_again: bool,
+   output_limit: usize,
+   /// Passed the output limit once: replies may be missing, so it must close.
+   over_limit: bool,
    pub worker: usize,
    /// Process-unique id (tokens are recycled; this is not).
    pub uid: u64,
@@ -173,6 +188,9 @@ impl<'a> Conn<'a> {
          readonly: false,
          writable_registered: false,
          peer_closed: false,
+         read_again: false,
+         output_limit: OUTPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+         over_limit: false,
          worker,
          uid: park::next_uid(),
          park: None,

@@ -102,6 +102,7 @@ fn main() {
    let pubsub = PubSub::new();
 
    set_max_clients(config.max_clients);
+   fyro_db::handler::conn::set_output_limit(config.output_limit);
    raise_file_limit(config.max_clients);
 
    load_snapshot(&store, &config.rdb_path);
@@ -326,6 +327,7 @@ struct Config {
    shard_capacity: Option<usize>,
    max_keys: usize,
    max_clients: usize,
+   output_limit: usize,
    rdb_path: String,
    rdb_interval: Duration,
    /// `None` asks for no password. Never empty.
@@ -452,6 +454,7 @@ impl Config {
          shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
+         output_limit: env_usize("FYRODB_CLIENT_OUTPUT_LIMIT_MB", 0).saturating_mul(1024 * 1024),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),
          rdb_interval: Duration::from_secs(env_u64("FYRODB_RDB_INTERVAL", 300)),
          auth,

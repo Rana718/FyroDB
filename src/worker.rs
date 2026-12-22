@@ -88,6 +88,9 @@ fn worker_loop<const BATCH_SEND: bool>(
    let mut free: Vec<usize> = Vec::new();
    let mut dirty: Vec<usize> = Vec::with_capacity(32);
    let mut sub_dirty: Vec<usize> = Vec::with_capacity(16);
+   // Connections whose last read stopped at its budget, and those of the pass before.
+   let mut unread: Vec<usize> = Vec::new();
+   let mut resuming: Vec<usize> = Vec::new();
    let mut fanout_scratch: Vec<crate::pubsub::FanEntry> = Vec::new();
    let mut fanout_seen: Vec<u32> = Vec::new();
    let mut fanout_gen: u32 = 0;
@@ -138,7 +141,7 @@ fn worker_loop<const BATCH_SEND: bool>(
          timeout
       };
 
-      if !notifier.fanout.is_empty() || !notifier.pending.is_empty() {
+      if !unread.is_empty() || !notifier.fanout.is_empty() || !notifier.pending.is_empty() {
          timeout = Some(std::time::Duration::ZERO);
       }
       if let Some(due) = collect_due_ms {
@@ -159,9 +162,10 @@ fn worker_loop<const BATCH_SEND: bool>(
          Err(_) => continue,
       }
 
+      std::mem::swap(&mut unread, &mut resuming);
       tick_clock();
       let now_ms = crate::storage::value::approx_now_ms();
-      if !events.is_empty() {
+      if !events.is_empty() || !resuming.is_empty() {
          collect_due_ms = Some(now_ms + IDLE_COLLECT_MS);
       } else if collect_due_ms.is_some_and(|due| now_ms >= due) {
          collect_due_ms = None;
@@ -257,21 +261,43 @@ fn worker_loop<const BATCH_SEND: bool>(
                if let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) {
                   // The last bytes may carry the close, which is not signalled again.
                   conn.peer_closed |= event.is_read_closed();
-                  let close = (event.is_readable() && !conn.do_read_with::<BATCH_SEND>())
-                     || (event.is_writable() && !conn.do_write())
-                     || !conn.in_use();
-                  if !close {
-                     let wants_writable = conn.has_pending_write();
-                     if wants_writable {
+                  let keep = (!event.is_readable() || conn.do_read_with::<BATCH_SEND>())
+                     && (!event.is_writable() || conn.do_write())
+                     && conn.in_use();
+                  if !keep {
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+                  } else {
+                     if conn.read_again {
+                        unread.push(id);
+                     }
+                     if conn.has_pending_write() {
                         dirty.push(id);
                      } else if conn.writable_registered {
                         sync_write_interest(&mut conns, &mut poll, id);
                      }
-                  } else {
-                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                   }
                }
             }
+         }
+      }
+
+      // One more turn for each connection that still had input after its last one.
+      for id in resuming.drain(..) {
+         let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) else {
+            continue;
+         };
+         if !conn.read_again || unread.contains(&id) {
+            continue;
+         }
+         if !conn.do_read_with::<BATCH_SEND>() || !conn.in_use() {
+            close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+            continue;
+         }
+         if conn.read_again {
+            unread.push(id);
+         }
+         if conn.has_pending_write() || conn.writable_registered {
+            dirty.push(id);
          }
       }
 

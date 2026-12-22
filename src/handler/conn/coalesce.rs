@@ -506,7 +506,7 @@ pub(super) fn execute_write_run(
                for _ in 0..cmds {
                   match conn.store.incr(key) {
                      Ok(n) => crate::utils::resp::write_integer(&mut conn.parser.wbuf, n),
-                     Err(e) => crate::utils::resp::write_err(&mut conn.parser.wbuf, e),
+                     Err(e) => crate::utils::resp::write_store_err(&mut conn.parser.wbuf, e),
                   }
                }
             }
@@ -514,7 +514,7 @@ pub(super) fn execute_write_run(
                let out = &mut conn.parser.wbuf;
                out.reserve(cmds * 32);
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -537,7 +537,7 @@ pub(super) fn execute_write_run(
                let out = &mut conn.parser.wbuf;
                out.reserve(cmds * 32);
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -552,7 +552,7 @@ pub(super) fn execute_write_run(
          if let Err(e) = conn.store.sadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }
@@ -573,7 +573,7 @@ pub(super) fn execute_write_run(
             Err(e) => {
                let out = &mut conn.parser.wbuf;
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -592,7 +592,7 @@ pub(super) fn execute_write_run(
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }
@@ -613,7 +613,7 @@ pub(super) fn execute_write_run(
          out.reserve(cmds * 4);
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }

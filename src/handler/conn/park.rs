@@ -195,7 +195,7 @@ impl<'a> Conn<'a> {
             }
             self.parser.wbuf.extend_from_slice(&bytes);
             self.park = None;
-            self.process_buffered()
+            self.run_buffered::<false>()
          }
          Completion::Retry { uid, .. } => {
             if uid != self.uid {
@@ -225,7 +225,7 @@ impl<'a> Conn<'a> {
                return true;
             }
             self.unblock();
-            self.process_buffered()
+            self.run_buffered::<false>()
          }
       }
    }
@@ -246,7 +246,7 @@ impl<'a> Conn<'a> {
          b.op.timeout_reply(&mut self.parser.wbuf);
       }
       self.unblock();
-      self.process_buffered()
+      self.run_buffered::<false>()
    }
 
    /// Leave the blocking state and drop this connection's key waiters.
