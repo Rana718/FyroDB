@@ -225,7 +225,7 @@ fn damaged_values_never_panic_and_stay_usable() {
             continue;
          };
          let target = Arc::new(Store::with_config(1, usize::MAX));
-         rdb::restore(&target, "k", value);
+         rdb::restore(&target, b"k", value);
          for probe in probes {
             let mut parts: Vec<&str> = probe.split(' ').collect();
             if parts.len() == 1 {
@@ -236,4 +236,26 @@ fn damaged_values_never_panic_and_stay_usable() {
          }
       }
    }
+}
+
+#[test]
+fn a_key_that_is_not_text_survives_a_snapshot() {
+   let path = std::env::temp_dir().join(format!("fyrodb-binary-key-{}.rdb", std::process::id()));
+   let path = path.to_str().unwrap();
+   let keys: [&[u8]; 3] = [b"\xff\xfe\0k", b"text", &[0x80; 40]];
+   let store = Store::with_config(4, 1024);
+   for key in keys {
+      store.set_string_auto_bytes(key, None, std::ptr::null(), b"v\xff", 0);
+   }
+   rdb::save(&store, path).unwrap();
+   let loaded = Store::with_config(4, 1024);
+   assert_eq!(rdb::load(&loaded, path).unwrap(), keys.len());
+   for key in keys {
+      let mut out = Vec::new();
+      assert!(loaded.get_to_buf_hinted_bytes(key, None, &mut out));
+      assert_eq!(out, b"$2\r\nv\xff\r\n");
+      assert!(loaded.del_bytes(key));
+   }
+   assert_eq!(loaded.dbsize(), 0);
+   let _ = std::fs::remove_file(path);
 }

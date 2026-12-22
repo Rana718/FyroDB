@@ -108,6 +108,14 @@ pub fn routing_scope(command: &[u8]) -> RoutingScope {
    }
 }
 
+/// Positions in `args` of the command's keys.
+pub fn key_indices(command: &[u8], args: &[&[u8]]) -> impl Iterator<Item = usize> {
+   key_pattern(command)
+      .map(|pattern| pattern.indices(args))
+      .into_iter()
+      .flatten()
+}
+
 /// Same decisions as the snapshot variant, without building an
 /// argument slice array.
 pub fn route_single_key(
@@ -191,7 +199,16 @@ pub fn route_command_with_snapshot(
    };
    let slot = hash_slot(args[first_index]);
    if indices.any(|index| hash_slot(args[index]) != slot) {
-      return RouteDecision::CrossSlot;
+      let here = |index: usize| {
+         let slot = hash_slot(args[index]);
+         let owner = routing.owner_index(slot).map(|node| &topology.nodes[node]);
+         owner.is_some_and(|node| node.id == cluster.local_id) && !state.is_migrating(slot)
+      };
+      return if takes_many_slots(command) && pattern.indices(args).all(here) {
+         RouteDecision::Local
+      } else {
+         RouteDecision::CrossSlot
+      };
    }
    resolve_slot(cluster, state, topology, routing, slot, allow_import)
 }
@@ -206,6 +223,18 @@ enum KeyPattern {
    NumKeys,
    /// `dest numkeys key [key ...] ...`
    DestNumKeys,
+   /// `key [key ...] argument`
+   AllButLast,
+   /// `argument key [key ...]`
+   AllButFirst,
+   /// `subcommand key ...`
+   Second,
+   /// `script numkeys key [key ...] ...`
+   Script,
+   /// `... STREAMS key [key ...] id [id ...]`
+   Streams,
+   /// `key ... [STORE dest]`
+   Sort,
 }
 
 /// Key argument positions: an optional leading index, then a strided range.
@@ -232,6 +261,10 @@ impl KeyPattern {
    fn indices(self, args: &[&[u8]]) -> KeyIndices {
       let len = args.len();
       let range = |start: usize, end: usize, step: usize| (start..end.max(start)).step_by(step);
+      let after = |name: &[u8]| {
+         let found = args.iter().rposition(|arg| arg.eq_ignore_ascii_case(name));
+         found.map_or(len, |at| at + 1)
+      };
       let (lead, rest) = match self {
          Self::All => (None, range(0, len, 1)),
          Self::EveryOther => (None, range(0, len, 2)),
@@ -248,6 +281,24 @@ impl KeyPattern {
                range(2, n.saturating_add(2).min(len), 1),
             )
          }
+         Self::AllButLast => (None, range(0, len.saturating_sub(1), 1)),
+         Self::AllButFirst => (None, range(1, len, 1)),
+         Self::Second => (None, range(1, len.min(2), 1)),
+         Self::Script => {
+            let n = count_arg(args.get(1));
+            (None, range(2, n.saturating_add(2).min(len), 1))
+         }
+         Self::Streams => {
+            let start = args
+               .iter()
+               .position(|arg| arg.eq_ignore_ascii_case(b"STREAMS"))
+               .map_or(len, |at| at + 1);
+            (None, range(start, start + (len - start) / 2, 1))
+         }
+         Self::Sort => {
+            let dest = after(b"STORE");
+            ((len > 0).then_some(0), range(dest, (dest + 1).min(len), 1))
+         }
       };
       KeyIndices { lead, rest }
    }
@@ -263,6 +314,36 @@ fn extension_pattern(command: &[u8]) -> Option<KeyPattern> {
       Keys::NumKeys => Some(KeyPattern::NumKeys),
       Keys::DestNumKeys => Some(KeyPattern::DestNumKeys),
    }
+}
+
+/// Commands that run across slots as long as this node owns them all.
+fn many_slot_pattern(command: &[u8]) -> Option<KeyPattern> {
+   use KeyPattern::*;
+   if !(3..=14).contains(&command.len()) {
+      return None;
+   }
+   let mut upper = [0u8; 14];
+   let upper = &mut upper[..command.len()];
+   upper.copy_from_slice(command);
+   upper.make_ascii_uppercase();
+   Some(match &*upper {
+      b"SINTER" | b"SUNION" | b"SDIFF" | b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE"
+      | b"PFCOUNT" | b"PFMERGE" => All,
+      b"ZRANGESTORE" | b"GEOSEARCHSTORE" | b"LCS" | b"BLMOVE" | b"BRPOPLPUSH" => FirstTwo,
+      b"ZUNION" | b"ZINTER" | b"ZDIFF" | b"SINTERCARD" => NumKeys,
+      b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" => DestNumKeys,
+      b"BLPOP" | b"BRPOP" | b"BZPOPMIN" | b"BZPOPMAX" | b"JSON.MGET" => AllButLast,
+      b"BITOP" => AllButFirst,
+      b"XGROUP" | b"XINFO" | b"OBJECT" => Second,
+      b"EVAL" | b"EVALSHA" => Script,
+      b"XREAD" | b"XREADGROUP" => Streams,
+      b"SORT" => Sort,
+      _ => return None,
+   })
+}
+
+fn takes_many_slots(command: &[u8]) -> bool {
+   many_slot_pattern(command).is_some()
 }
 
 /// Resolves command key pattern using command length and leading byte.
@@ -311,6 +392,7 @@ fn key_pattern(command: &[u8]) -> Option<KeyPattern> {
       _ => None,
    };
    multi_key
+      .or_else(|| many_slot_pattern(command))
       .or_else(|| is_single_key(command).then_some(KeyPattern::First))
       .or_else(|| extension_pattern(command))
 }

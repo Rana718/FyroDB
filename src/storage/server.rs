@@ -85,20 +85,14 @@ impl Store {
             .flat_map(|node| node.slots.iter())
             .map(|range| usize::from(range.end.value() - range.start.value()) + 1)
             .sum();
-         let log_len = self.replication.as_ref().map_or(0, |log| log.len());
-         let log_bytes = self
-            .replication
-            .as_ref()
-            .map_or(0, |log| log.retained_bytes());
+         let log_len = self.replication.get().map_or(0, |log| log.len());
+         let log_bytes = self.replication.get().map_or(0, |log| log.retained_bytes());
          let log_byte_limit = self
             .replication
-            .as_ref()
+            .get()
             .map_or(0, |log| log.retained_byte_limit());
-         let next_offset = self.replication.as_ref().map_or(0, |log| log.next_offset());
-         let appended = self
-            .replication
-            .as_ref()
-            .map_or(0, |log| log.appended_count());
+         let next_offset = self.replication.get().map_or(0, |log| log.next_offset());
+         let appended = self.replication.get().map_or(0, |log| log.appended_count());
          let (peer_total, peer_healthy, peer_suspect) = self.cluster_health_counts();
          let (queue_full, reconnects) = self.cluster_transport_metrics();
          let snapshots = self.cluster_snapshot_attempts();
@@ -199,6 +193,9 @@ impl Store {
       self.reset_ttl_count();
       self.hash_field_index().clear();
       self.ai().clear();
+      if let Some(log) = self.replication_coordinator() {
+         log.require_snapshot();
+      }
       // Give EBR multiple rounds to advance epochs and reclaim retired
       // entries before asking the allocator to return pages to the OS.
       for _ in 0..4 {

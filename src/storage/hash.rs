@@ -42,7 +42,7 @@ impl Store {
    ) -> Result<usize, &'static str> {
       for &(f, _) in fields {
          if std::str::from_utf8(f).is_err() {
-            return Err("invalid field name encoding");
+            return Err("invalid UTF-8 in request");
          }
       }
       self.write_hash(key, fields.len(), |h| {

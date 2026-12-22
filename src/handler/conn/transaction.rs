@@ -168,10 +168,7 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          let _guard = conn.store.atomic_command_guard();
          let mut keys = Vec::with_capacity(raw.len() - 1);
          for &part in &raw[1..] {
-            let Some(key) = part_str(out, part) else {
-               return;
-            };
-            keys.push(key);
+            keys.push(part_key(part));
          }
          let watches = &mut session(&mut conn.mode).watches;
          for key in keys {

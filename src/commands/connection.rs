@@ -169,7 +169,7 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
+pub(crate) fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
    if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
       return vec![parsed];
    }
@@ -699,18 +699,25 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("REPLICATE") {
-      let primary_id = match parts.get(2) {
-         Some(id) => *id,
-         None => return resp::write_wrong_args(out, "cluster replicate"),
+      let Some(&primary) = parts.get(2) else {
+         return resp::write_wrong_args(out, "cluster replicate");
       };
-      let topology = store.cluster_topology();
-      if !topology
-         .nodes
-         .iter()
-         .any(|n| n.id == primary_id && n.role == crate::cluster::NodeRole::Primary)
-      {
-         return resp::write_err(out, "Unknown node or not a primary");
+      let state = store.cluster_state_ref();
+      let is_primary =
+         state.topology_arc().nodes.iter().any(|node| {
+            node.id == cluster.local_id && node.role == crate::cluster::NodeRole::Primary
+         });
+      if is_primary && store.dbsize() != 0 {
+         return resp::write_err(
+            out,
+            "To set a master the node must be empty and without assigned slots.",
+         );
       }
+      if let Err(error) = state.follow(&cluster.local_id, primary) {
+         return resp::write_err(out, error);
+      }
+      store.persist_cluster_topology();
+      store.share_cluster_topology();
       return resp::write_ok(out);
    }
 
@@ -733,30 +740,53 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          store.cluster_state_ref().finish_slot_import(slot);
       } else if state_arg.eq_ignore_ascii_case("IMPORTING") {
          let source = parts.get(4).copied().unwrap_or("");
-         store
+         if !store
             .cluster_state_ref()
-            .begin_slot_import(slot, source.to_owned());
+            .begin_slot_import(slot, source.to_owned())
+         {
+            return resp::write_err(out, "I don't know about that node");
+         }
       } else if state_arg.eq_ignore_ascii_case("MIGRATING") {
          let target = parts.get(4).copied().unwrap_or("");
-         store
+         if !store
             .cluster_state_ref()
-            .begin_slot_migration(slot, target.to_owned());
+            .begin_slot_migration(slot, target.to_owned())
+         {
+            return resp::write_err(out, "I don't know about that node, or nobody owns the slot");
+         }
       } else if state_arg.eq_ignore_ascii_case("NODE") {
          let target = match parts.get(4) {
             Some(id) => *id,
             None => return resp::write_wrong_args(out, "cluster setslot"),
          };
-         // Update non-source nodes with the new owner so routing matches bus topology.
-         if store
-            .cluster_state_ref()
-            .commit_slot_migration(slot)
-            .is_some()
-            || store
-               .cluster_state_ref()
-               .assign_slot(slot, target)
-               .is_some()
+         let state = store.cluster_state_ref();
+         let topology = state.topology_arc();
+         if !topology.nodes.iter().any(|node| node.id == target) {
+            return resp::write_err(out, &format!("Unknown node {target}"));
+         }
+         // Nobody could reach these keys any more.
+         if target != cluster.local_id
+            && topology
+               .owner(slot)
+               .is_some_and(|node| node.id == cluster.local_id)
+            && !store.keys_in_slot(slot, 1).is_empty()
          {
+            return resp::write_err(
+               out,
+               "Can't assign hashslot to a different node while I still hold keys for this hash slot.",
+            );
+         }
+         // Update non-source nodes with the new owner so routing matches bus topology.
+         let committed = state.migrating_target(slot).as_deref() == Some(target)
+            && state.commit_slot_migration(slot).is_some();
+         let changed = committed || state.assign_slot(slot, target).is_some();
+         state.finish_slot_migration(slot);
+         if target == cluster.local_id {
+            state.finish_slot_import(slot);
+         }
+         if changed {
             store.persist_cluster_topology();
+            store.share_cluster_topology();
          }
       }
       return resp::write_ok(out);
@@ -867,7 +897,7 @@ pub fn hello(_parts: &[&str], out: &mut Vec<u8>) {
       .and_then(|p| p.parse::<u32>().ok())
       .unwrap_or(2);
    if proto == 3 {
-      crate::utils::resp3::write_hello_resp3(out);
+      crate::utils::resp3::write_hello_resp3(out, "standalone", "master");
    } else {
       resp::write_array_header(out, 14);
       resp::write_bulk(out, "server");

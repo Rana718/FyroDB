@@ -142,7 +142,7 @@ impl<'a> Conn<'a> {
    }
 
    /// Like `submit` for a job that waits on the network. It holds no command
-   /// guard, so it must not touch the keyspace.
+   /// guard, so it has to take one to touch the keyspace.
    pub(crate) fn submit_remote(&mut self, job: impl FnOnce(&mut Vec<u8>) + Send + 'static) {
       let guard = self.park_for_job();
       crate::handler::blocking_pool::spawn(move || {
@@ -202,6 +202,16 @@ impl<'a> Conn<'a> {
                let _guard = store.command_guard(self.worker);
                let _multi_key = store.multi_key_guard(self.worker);
                match &mut self.park {
+                  // Elsewhere in a moment: the client has to ask there.
+                  Some(Parked::Blocking(b))
+                     if store.any_moving(b.keys.iter().map(|key| key.as_bytes())) =>
+                  {
+                     self
+                        .parser
+                        .wbuf
+                        .extend_from_slice(b"-TRYAGAIN The key is being moved to another node\r\n");
+                     true
+                  }
                   Some(Parked::Blocking(b)) => {
                      matches!(b.op.attempt(store, &mut self.parser.wbuf), Attempt::Served)
                   }
@@ -460,9 +470,13 @@ pub(super) fn is_blocking_stream_read(cmd: &[u8], raw: &[(*const u8, usize)]) ->
 
 pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    let mut args: Vec<&str> = Vec::with_capacity(raw.len());
-   for &p in raw {
+   let mut keys = None;
+   for (i, &p) in raw.iter().enumerate() {
       match std::str::from_utf8(unsafe { part_bytes(p) }) {
          Ok(s) => args.push(s),
+         Err(_) if keys.get_or_insert_with(|| fast_path::key_positions(raw))[i] => {
+            args.push(part_key(p));
+         }
          Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
       }
    }
@@ -501,9 +515,13 @@ pub(super) fn is_blocking_cmd(cmd: &[u8]) -> bool {
 /// Parse and start one blocking list/zset command from raw parts.
 pub(super) fn dispatch_blocking(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    let mut args: SmallVec<[&str; 8]> = SmallVec::with_capacity(raw.len());
-   for &p in raw {
+   let mut keys = None;
+   for (i, &p) in raw.iter().enumerate() {
       match std::str::from_utf8(unsafe { part_bytes(p) }) {
          Ok(s) => args.push(s),
+         Err(_) if keys.get_or_insert_with(|| fast_path::key_positions(raw))[i] => {
+            args.push(part_key(p));
+         }
          Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
       }
    }

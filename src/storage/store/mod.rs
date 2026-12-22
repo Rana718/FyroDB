@@ -11,6 +11,7 @@ mod dbcache;
 mod fence;
 pub mod isolation;
 mod memory;
+mod roles;
 mod ttl;
 mod watch;
 
@@ -47,12 +48,25 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
    pub(crate) data: CustomMap<StoreValue>,
-   pub(crate) replication: Option<crate::cluster::ReplicationCoordinator>,
+   /// Set once this node has a replica to feed; see `replication_log`.
+   pub(crate) replication: OnceLock<crate::cluster::ReplicationCoordinator>,
 
    pub(crate) connected_clients: AtomicUsize,
    ttl: TtlCounters,
    replica_applied_offset: AtomicU64,
    replica_installing: std::sync::atomic::AtomicBool,
+   /// Snapshots from a primary whose installation began.
+   replica_installs: AtomicU64,
+   /// Whether a primary has brought this replica up to date since it began
+   /// following it.
+   replica_in_sync: std::sync::atomic::AtomicBool,
+   /// When its primary last sent this replica something, by the health clock.
+   replica_fed_at_ms: AtomicU64,
+   /// The keyspace is this node's own, not a copy of a primary's: it must be
+   /// saved aside before a primary may replace it.
+   own_data: std::sync::atomic::AtomicBool,
+   /// Keys on their way to the node that takes over their slot.
+   moving: roles::MovingKeys,
    pub(crate) search: crate::search::SearchState,
    /// Connections parked on blocking commands, by key.
    pub blocking: crate::storage::blocking::BlockRegistry,
@@ -167,11 +181,9 @@ impl Store {
          data,
          cluster: Box::new(cluster),
          replication: if replication_enabled {
-            Some(crate::cluster::ReplicationCoordinator::new(
-               replication_log_capacity,
-            ))
+            crate::cluster::ReplicationCoordinator::new(replication_log_capacity).into()
          } else {
-            None
+            OnceLock::new()
          },
          connected_clients: AtomicUsize::new(0),
          ttl: TtlCounters::new(),
@@ -181,6 +193,11 @@ impl Store {
          cluster_meta_path: ArcSwapOption::const_empty(),
          cluster_state,
          replica_installing: std::sync::atomic::AtomicBool::new(false),
+         replica_installs: AtomicU64::new(0),
+         replica_in_sync: std::sync::atomic::AtomicBool::new(false),
+         replica_fed_at_ms: AtomicU64::new(0),
+         own_data: std::sync::atomic::AtomicBool::new(false),
+         moving: Default::default(),
          search,
          cluster_write_fence: WriteFence::new(workers),
          metrics: Box::new(ClusterMetrics::new()),
@@ -659,7 +676,7 @@ mod tests {
       use std::sync::Arc;
       let mut base = Store::with_config(2, usize::MAX);
       if logging {
-         base.replication = Some(crate::cluster::ReplicationCoordinator::new(128));
+         base.replication = crate::cluster::ReplicationCoordinator::new(128).into();
       }
       let store = Arc::new(base);
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -726,7 +743,7 @@ mod tests {
             );
          }
       }
-      if let Some(log) = &store.replication {
+      if let Some(log) = store.replication.get() {
          let records = log.replay_from(0).unwrap();
          assert_eq!(records.len(), 18);
          let replica = Store::with_config(2, usize::MAX);
@@ -782,7 +799,7 @@ mod tests {
       };
       store.apply_replica_mutation(&record).unwrap();
       assert_eq!(store.get("key").as_deref(), Some("value"));
-      assert!(store.replication.as_ref().is_none_or(|log| log.is_empty()));
+      assert!(store.replication.get().is_none_or(|log| log.is_empty()));
 
       record.slot = crate::cluster::Slot(0);
       if record.slot == crate::cluster::hash_slot(b"key") {
@@ -902,7 +919,7 @@ mod tests {
       use std::sync::Arc;
       const KEYS: usize = 32;
       let mut base = Store::with_config(2, usize::MAX);
-      base.replication = Some(crate::cluster::ReplicationCoordinator::new(1 << 20));
+      base.replication = crate::cluster::ReplicationCoordinator::new(1 << 20).into();
       let store = Arc::new(base);
       std::thread::scope(|scope| {
          for thread in 0..4 {
@@ -921,7 +938,7 @@ mod tests {
          }
       });
       let replica = Store::with_config(2, usize::MAX);
-      for record in store.replication.as_ref().unwrap().replay_from(0).unwrap() {
+      for record in store.replication.get().unwrap().replay_from(0).unwrap() {
          replica.apply_replica_mutation(&record).unwrap();
       }
       for i in 0..KEYS {

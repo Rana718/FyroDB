@@ -750,10 +750,7 @@ pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
       QueueOp::from_id(cmd_id(first_cmd)).expect("is_coalescible_queue checked the first command");
 
    let key_bytes: &[u8] = unsafe { part_bytes(first[1]) };
-   let Some(key) = std::str::from_utf8(key_bytes).ok() else {
-      crate::utils::resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request");
-      return;
-   };
+   let key = crate::storage::key_str(key_bytes);
 
    // first aliases parts_raw (overwritten per parse_one): copy the value
    // now; allocate only once a real run forms. Pops read no value.

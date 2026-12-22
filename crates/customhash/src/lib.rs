@@ -1156,6 +1156,20 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       self.insert_str_hashed(key, value, h, idx)
    }
 
+   /// `insert_str` for a key of any bytes.
+   pub fn insert_bytes(&self, key: &[u8], value: V) -> bool {
+      if let Ok(key) = std::str::from_utf8(key) {
+         return self.insert_str(key, value);
+      }
+      let (h, idx) = self.locate_bytes(key);
+      let _write_epoch = self.write_epoch();
+      let is_new = self.shards[idx].insert_hashed_key(CompactKey::from_bytes(key), value, h);
+      if is_new {
+         self.bump(idx, true);
+      }
+      is_new
+   }
+
    #[inline(always)]
    pub fn insert_str_hashed(&self, key: &str, value: V, h: u64, idx: usize) -> bool {
       let pin = ebr::pin();

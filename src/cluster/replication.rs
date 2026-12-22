@@ -180,6 +180,15 @@ const MAX_FIELD: usize = 16 * 1024 * 1024;
 /// Set in `ReplicationBegin` reply when replica accepts `Entries` batches;
 /// unknown flags are ignored by older nodes for mixed-version upgrades.
 pub const FLAG_REPLICATION_BATCHES: u16 = 1 << 8;
+/// Set in the reply of a node that cannot follow the sender yet: it has still
+/// to learn that it should, or to save the data it held as a primary.
+pub const FLAG_REPLICA_NOT_READY: u16 = 1 << 9;
+/// Set in a `Pong` of a node that must not take over from a primary.
+pub const FLAG_CANNOT_TAKE_OVER: u16 = 1 << 10;
+/// Set in every `ReplicationBegin` of a primary that uses `FLAG_UP_TO_DATE`.
+pub const FLAG_TELLS_UP_TO_DATE: u16 = 1 << 11;
+/// Set in the frame with which a replica has all that its primary had.
+pub const FLAG_UP_TO_DATE: u16 = 1 << 12;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -422,18 +431,59 @@ struct ReplicationJournal {
    pending: Vec<u8>,
    /// Highest offset whose entry is in `pending`.
    pending_through: u64,
+   path: std::path::PathBuf,
+   /// Bytes in `file`.
+   written: u64,
 }
 
 /// Write the buffer out once it holds this much, regardless of readers.
 const JOURNAL_BUFFER_BYTES: usize = 1 << 20;
 
 impl ReplicationJournal {
-   fn new(file: std::fs::File, identity: [u8; 16]) -> Self {
-      Self {
+   /// Opens the journal at `path` for appending, with a header if it is new.
+   fn open(path: &std::path::Path, identity: [u8; 16]) -> std::io::Result<Self> {
+      let mut file = std::fs::OpenOptions::new()
+         .create(true)
+         .append(true)
+         .open(path)?;
+      let mut written = file.metadata()?.len();
+      if written == 0 {
+         let mut header = Vec::with_capacity(JOURNAL_HEADER_LEN as usize);
+         header.extend_from_slice(JOURNAL_MAGIC);
+         header.push(1);
+         header.extend_from_slice(&identity);
+         file.write_all(&header)?;
+         file.flush()?;
+         written = JOURNAL_HEADER_LEN;
+      }
+      Ok(Self {
          file,
          identity,
          pending: Vec::new(),
          pending_through: 0,
+         path: path.to_owned(),
+         written,
+      })
+   }
+
+   /// Starts a new file once this one alone covers all the log retains. The
+   /// file before it is no longer needed then.
+   fn rotate_if_full(&mut self) {
+      if self.written < JOURNAL_SEGMENT_BYTES {
+         return;
+      }
+      let next = std::fs::rename(&self.path, older_journal(&self.path))
+         .and_then(|()| Self::open(&self.path, self.identity));
+      match next {
+         Ok(mut next) => {
+            std::mem::swap(&mut self.file, &mut next.file);
+            self.written = next.written;
+         }
+         // Goes on in the file that is open; tried again after as much more.
+         Err(error) => {
+            eprintln!("[cluster] cannot rotate the replication journal: {error}");
+            self.written = 0;
+         }
       }
    }
 
@@ -442,7 +492,9 @@ impl ReplicationJournal {
          return;
       }
       let _ = self.file.write_all(&self.pending);
+      self.written += self.pending.len() as u64;
       self.pending.clear();
+      self.rotate_if_full();
       if self.pending.capacity() > 4 * JOURNAL_BUFFER_BYTES {
          self.pending.shrink_to(JOURNAL_BUFFER_BYTES);
       }
@@ -543,6 +595,33 @@ impl ReplicationCoordinator {
       }
    }
 
+   /// Forgets every record and the journal; offsets start over.
+   pub fn restart(&self) {
+      let mut state = self.state.lock();
+      state.log = MutationLog::new(state.log.capacity);
+      state.journal = None;
+   }
+
+   /// For a change that no record describes, such as `FLUSHALL`: replicas
+   /// continue with a snapshot. Called with that change made.
+   pub fn require_snapshot(&self) {
+      let mut state = self.state.lock();
+      let offset = state.log.next_offset();
+      if let Some(journal) = state.journal.as_mut() {
+         let placeholder = MutationRecord {
+            offset,
+            slot: Slot(0),
+            kind: MutationKind::Delete,
+            key: Vec::new(),
+            value: Vec::new(),
+            expire_at_ms: Some(PLACEHOLDER),
+         };
+         write_journal_entry(journal, &placeholder);
+         self.journal_dirty.store(true, Ordering::Release);
+      }
+      state.log.skip_one();
+   }
+
    pub fn replay_from(&self, offset: u64) -> Result<Vec<MutationRecord>, LogError> {
       let records: Vec<_> = {
          let mut state = self.state.lock();
@@ -629,55 +708,49 @@ impl ReplicationCoordinator {
          .map(|journal| journal.identity)
    }
 
+   /// Restores the log from the journal at `path` and goes on writing there.
+   /// An existing journal keeps its own identity.
    pub fn open_journal(&self, path: &str, mut identity: [u8; 16]) -> std::io::Result<()> {
-      const MAGIC: &[u8; 4] = b"FLRJ";
-      // The existing file, once every record in it checked out, and whether offsets only rise.
-      let mut existing_file = None;
-      if std::path::Path::new(path).exists() {
+      let path = std::path::Path::new(path);
+      // Every existing file, once all its records checked out, and whether offsets only rise.
+      let mut existing_files = Vec::new();
+      let (mut ordered, mut last) = (true, 0u64);
+      for path in [older_journal(path), path.to_owned()] {
+         if !path.exists() {
+            continue;
+         }
          let mut file = std::fs::File::open(path)?;
-         let mut header = [0u8; 21];
+         let mut header = [0u8; JOURNAL_HEADER_LEN as usize];
          file.read_exact(&mut header)?;
-         if &header[..4] != MAGIC || header[4] != 1 {
+         let existing: [u8; 16] = header[5..].try_into().unwrap();
+         let known = identity == [0; 16]
+            || if existing_files.is_empty() {
+               same_journal_owner(&existing, &identity)
+            } else {
+               existing == identity
+            };
+         if &header[..4] != JOURNAL_MAGIC || header[4] != 1 || !known {
             return Err(std::io::Error::new(
                std::io::ErrorKind::InvalidData,
                "replication journal identity mismatch",
             ));
          }
-         let existing: [u8; 16] = header[5..21].try_into().unwrap();
-         identity = if identity == [0; 16] {
-            existing
-         } else if existing != identity {
-            return Err(std::io::Error::new(
-               std::io::ErrorKind::InvalidData,
-               "replication journal identity mismatch",
-            ));
-         } else {
-            identity
-         };
+         identity = existing;
          // Pass 1 checks every record and the offset order without keeping any.
-         let (mut ordered, mut last) = (true, 0u64);
          read_journal_records(&mut file, |record| {
             ordered &= record.offset >= last;
             last = record.offset;
          })?;
-         existing_file = Some((file, ordered));
+         existing_files.push(file);
       }
-      let exists = std::path::Path::new(path).exists();
-      let mut file = std::fs::OpenOptions::new()
-         .create(true)
-         .append(true)
-         .open(path)?;
-      if !exists {
-         file.write_all(MAGIC)?;
-         file.write_all(&[1])?;
-         file.write_all(&identity)?;
-         file.flush()?;
-      }
+      let journal = ReplicationJournal::open(path, identity)?;
       let mut state = self.state.lock();
       let mut restore = |mut record: MutationRecord| {
+         // The start of the log may be gone with an older file.
+         state.log.advance_to(record.offset);
          record.offset = 0;
          if record.kind == MutationKind::Delete && record.expire_at_ms == Some(PLACEHOLDER) {
-            // Stands for a record too large to journal: older offsets need a snapshot.
+            // Stands for a change no record carries: older offsets need a snapshot.
             state.log.skip_one();
             return;
          }
@@ -686,23 +759,47 @@ impl ReplicationCoordinator {
             .append(record)
             .expect("restore assigns fresh offsets");
       };
-      if let Some((mut old, ordered)) = existing_file {
-         if ordered {
-            // Pass 2 feeds the log directly, so the file is never held whole.
-            read_journal_records(&mut old, &mut restore)?;
-         } else {
-            let mut restored = Vec::new();
-            read_journal_records(&mut old, |record| restored.push(record))?;
-            restored.sort_by_key(|record| record.offset);
-            restored.into_iter().for_each(&mut restore);
+      if ordered {
+         // Pass 2 feeds the log directly, so the files are never held whole.
+         for mut file in existing_files {
+            read_journal_records(&mut file, &mut restore)?;
          }
+      } else {
+         let mut restored = Vec::new();
+         for mut file in existing_files {
+            read_journal_records(&mut file, |record| restored.push(record))?;
+         }
+         restored.sort_by_key(|record| record.offset);
+         restored.into_iter().for_each(&mut restore);
       }
-      state.journal = Some(ReplicationJournal::new(file, identity));
+      state.journal = Some(journal);
       Ok(())
    }
 }
 
 const JOURNAL_HEADER_LEN: u64 = 21;
+const JOURNAL_MAGIC: &[u8; 4] = b"FLRJ";
+
+/// A record takes more memory than journal space, so a file this long holds
+/// everything the log retains.
+const JOURNAL_SEGMENT_BYTES: u64 = if cfg!(test) {
+   64 * 1024
+} else {
+   MAX_LOG_BYTES as u64
+};
+
+/// Where the journal file before the current one is kept.
+pub(crate) fn older_journal(path: &std::path::Path) -> std::path::PathBuf {
+   let mut name = path.as_os_str().to_owned();
+   name.push(".1");
+   name.into()
+}
+
+/// Whether a journal is one of the same node and epoch. Bytes 4 to 8 tell
+/// apart journals the node started from nothing.
+fn same_journal_owner(a: &[u8; 16], b: &[u8; 16]) -> bool {
+   a[..4] == b[..4] && a[8..] == b[8..]
+}
 
 /// Largest record the journal reader accepts: a frame's payload bound, which every
 /// record the writer journals fits in (larger ones are written as placeholders).
@@ -785,6 +882,14 @@ impl MutationLog {
       }
       Ok(self.next_offset - 1)
    }
+   /// Makes `offset` the next one, if it is ahead; older offsets are gone.
+   fn advance_to(&mut self, offset: u64) {
+      if offset > self.next_offset {
+         self.records.clear();
+         self.bytes = 0;
+         self.next_offset = offset;
+      }
+   }
    /// Consumes one offset and drops everything up to it.
    fn skip_one(&mut self) {
       self.records.clear();
@@ -808,7 +913,11 @@ impl MutationLog {
    }
    pub fn record_at(&self, offset: u64) -> Result<Option<Arc<MutationRecord>>, LogError> {
       let Some(front) = self.records.front() else {
-         return Ok(None);
+         return if offset != 0 && offset < self.next_offset {
+            Err(LogError::OffsetGap)
+         } else {
+            Ok(None)
+         };
       };
       let first = front.offset;
       if offset != 0 && offset < first {
@@ -1046,7 +1155,7 @@ mod tests {
       let path_str = path.to_str().unwrap().to_owned();
       let mut bytes = b"FLRJ\x01".to_vec();
       bytes.extend_from_slice(&[4; 16]);
-      let mut journal = ReplicationJournal::new(std::fs::File::open("/dev/null").unwrap(), [4; 16]);
+      let mut journal = ReplicationJournal::open(&path, [4; 16]).unwrap();
       for offset in [3u64, 1, 2] {
          let mut record =
             MutationRecord::replace(Slot(1), vec![b'k', offset as u8], vec![offset as u8], None);
@@ -1062,6 +1171,63 @@ mod tests {
          .map(|i| restored.record_at(i).unwrap().unwrap().value[0])
          .collect();
       assert_eq!(values, [1, 2, 3]);
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn a_long_journal_is_split_and_the_older_part_replaced() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-split-{}.log", std::process::id()));
+      let older = older_journal(&path);
+      let path_str = path.to_str().unwrap();
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(&older);
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path_str, [2; 16]).unwrap();
+      let count = 10 * JOURNAL_SEGMENT_BYTES / 1000;
+      for i in 1..=count {
+         let key = i.to_be_bytes().to_vec();
+         log.append(MutationRecord::replace(Slot(1), key, vec![7; 1000], None))
+            .unwrap();
+         log.write_journal_buffer();
+      }
+      let size = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+      assert!(size(&path) + size(&older) < 3 * JOURNAL_SEGMENT_BYTES);
+      drop(log);
+
+      let restored = ReplicationCoordinator::new(16);
+      // The part that tells apart two journals of one node may differ.
+      let mut identity = [2; 16];
+      identity[4..8].fill(9);
+      restored.open_journal(path_str, identity).unwrap();
+      assert_eq!(restored.identity(), Some([2; 16]));
+      assert_eq!(restored.next_offset(), count + 1, "offsets go on");
+      let last = restored.record_at(count).unwrap().unwrap();
+      assert_eq!(last.key, count.to_be_bytes());
+      assert_eq!(restored.record_at(1), Err(LogError::OffsetGap));
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(&older);
+   }
+
+   #[test]
+   fn a_change_without_a_record_asks_every_replica_for_a_snapshot() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-flush-{}.log", std::process::id()));
+      let path_str = path.to_str().unwrap();
+      let _ = std::fs::remove_file(&path);
+      let record = || MutationRecord::replace(Slot(1), b"k".to_vec(), b"v".to_vec(), None);
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path_str, [2; 16]).unwrap();
+      log.append(record()).unwrap();
+      log.require_snapshot();
+      assert_eq!(log.record_at(2), Err(LogError::OffsetGap));
+      assert_eq!(log.record_at(3), Ok(None), "and is then up to date");
+      assert_eq!(log.append(record()), Ok(3));
+      drop(log);
+      let restored = ReplicationCoordinator::new(16);
+      restored.open_journal(path_str, [2; 16]).unwrap();
+      assert_eq!(restored.record_at(2), Err(LogError::OffsetGap));
+      assert_eq!(restored.record_at(3).unwrap().unwrap().key, b"k");
       let _ = std::fs::remove_file(&path);
    }
 

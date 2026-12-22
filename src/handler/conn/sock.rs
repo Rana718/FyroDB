@@ -163,7 +163,7 @@ impl<'a> Conn<'a> {
                   && !self.store.at_key_capacity()
                {
                   if id == CmdId::Get && raw.len() == 2 {
-                     dispatch_get_run::<STREAM_IO>(self, raw[1], read_only, &pin);
+                     dispatch_get_run::<STREAM_IO, false>(self, raw[1], read_only, &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }
@@ -175,7 +175,7 @@ impl<'a> Conn<'a> {
                            PairOutcome::ConnError => return false,
                         }
                      }
-                     dispatch_set_run(self, raw[1], raw[2], &pin);
+                     dispatch_set_run::<false>(self, raw[1], raw[2], &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }
@@ -226,12 +226,12 @@ impl<'a> Conn<'a> {
                   && !is_null_store()
                {
                   if id == CmdId::Get && raw.len() == 2 {
-                     dispatch_cluster_strings::<false, STREAM_IO>(self, raw, &pin);
+                     dispatch_cluster_strings::<false, STREAM_IO>(self, raw, read_only, &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }
                   if id == CmdId::Set && raw.len() == 3 {
-                     dispatch_cluster_strings::<true, STREAM_IO>(self, raw, &pin);
+                     dispatch_cluster_strings::<true, STREAM_IO>(self, raw, read_only, &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }

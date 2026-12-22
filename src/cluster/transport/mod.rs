@@ -9,7 +9,7 @@ pub use codec::{Frame, FrameCodec, MessageType, ProtocolError};
 pub use health::{PeerHealthSnapshot, PeerState};
 pub use manager::{
    PeerManager, PeerRequestError, PeerSendError, ReplicationSendError, start_health_monitor,
-   start_peer_manager, start_replication_streams,
+   start_peer_manager, start_replication,
 };
 pub use peer::PeerConnection;
 pub use requests::{RequestError, RequestRegistry};

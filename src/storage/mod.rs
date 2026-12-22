@@ -30,5 +30,14 @@ pub mod value;
 pub mod vset;
 pub mod zset;
 
+/// A key as the `str` the keyspace is typed by. Clients may use any bytes, so
+/// a key may be compared, hashed, copied and sent, but its characters must not
+/// be decoded.
+#[inline(always)]
+pub(crate) fn key_str(key: &[u8]) -> &str {
+   // SAFETY: a `str` that is not UTF-8 is only a hazard to code that decodes it.
+   unsafe { std::str::from_utf8_unchecked(key) }
+}
+
 #[cfg(test)]
 mod mget_test;

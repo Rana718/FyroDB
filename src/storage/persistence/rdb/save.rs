@@ -75,7 +75,6 @@ fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<
 }
 
 static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-static AOF_MARK: parking_lot::Mutex<Option<(u64, u64)>> = parking_lot::Mutex::new(None);
 
 struct SnapshotGuard<'a>(&'a Store);
 
@@ -89,6 +88,7 @@ fn write_keyspace(
    w: &mut impl Write,
    store: &Store,
    boundary: crate::storage::store::CommandGuard<'_>,
+   on_begin: impl FnOnce(),
 ) -> io::Result<()> {
    let side: std::sync::Arc<parking_lot::Mutex<Vec<u8>>> = Default::default();
    let sink_buf = std::sync::Arc::clone(&side);
@@ -104,7 +104,7 @@ fn write_keyspace(
       return Err(io::Error::other("snapshot already in progress"));
    }
    let guard = SnapshotGuard(store);
-   *AOF_MARK.lock() = crate::storage::persistence::aof::get().map(|a| a.rotate());
+   on_begin();
    drop(boards);
    drop(boundary);
    for shard in 0..store.data.shard_count() {
@@ -124,16 +124,50 @@ fn write_keyspace(
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
-   save_within(store, path, store.command_guard(usize::MAX))
+   let _serial = SAVE_LOCK.lock();
+   let replica_mark = store.replica_save_mark();
+   let mut aof_mark = None;
+   write_file(store, path, store.command_guard(usize::MAX), || {
+      aof_mark = crate::storage::persistence::aof::get().map(|aof| aof.rotate());
+   })?;
+   store.persist_replica_offset(path, replica_mark);
+   sync_parent(path);
+   if let (Some(aof), Some((epoch, keep_from))) =
+      (crate::storage::persistence::aof::get(), aof_mark)
+      && let Err(e) = aof.compact_before(epoch, keep_from)
+   {
+      eprintln!("[aof] rewrite after snapshot failed: {e}");
+   }
+   Ok(())
 }
 
-/// Saves under isolation already held, released once the snapshot has begun.
-pub fn save_within(
+/// Writes a snapshot that a restart does not load, so the append-only file
+/// keeps every record. Isolation already held is released once it has begun.
+pub fn save_copy(
    store: &Store,
    path: &str,
    boundary: crate::storage::store::CommandGuard<'_>,
 ) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
+   write_file(store, path, boundary, || {})?;
+   sync_parent(path);
+   Ok(())
+}
+
+fn sync_parent(path: &str) {
+   if let Some(parent) = Path::new(path).parent()
+      && let Ok(dir) = File::open(parent)
+   {
+      let _ = fsync_file(&dir);
+   }
+}
+
+fn write_file(
+   store: &Store,
+   path: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+   on_begin: impl FnOnce(),
+) -> io::Result<()> {
    let tmp = format!("{path}.tmp");
    {
       let f = File::create(&tmp)?;
@@ -144,7 +178,7 @@ pub fn save_within(
       let mut w = BufWriter::with_capacity(1 << 20, out);
       w.write_all(MAGIC)?;
       w.write_all(&[VERSION])?;
-      write_keyspace(&mut w, store, boundary)?;
+      write_keyspace(&mut w, store, boundary, on_begin)?;
       write_search_indexes(&mut w, store)?;
       write_vector_graphs(&mut w, store)?;
       write_semcache_record(&mut w, store)?;
@@ -154,20 +188,7 @@ pub fn save_within(
       out.file.write_all(&out.crc.finalize().to_le_bytes())?;
       fsync_file(&out.file)?;
    }
-   fs::rename(&tmp, path)?;
-   if let Some(parent) = Path::new(path).parent()
-      && let Ok(dir) = File::open(parent)
-   {
-      let _ = fsync_file(&dir);
-   }
-   if let (Some(aof), Some((epoch, keep_from))) = (
-      crate::storage::persistence::aof::get(),
-      AOF_MARK.lock().take(),
-   ) && let Err(e) = aof.compact_before(epoch, keep_from)
-   {
-      eprintln!("[aof] rewrite after snapshot failed: {e}");
-   }
-   Ok(())
+   fs::rename(&tmp, path)
 }
 
 pub fn encode_string_value(bytes: &[u8], expires_ms: u64) -> Vec<u8> {

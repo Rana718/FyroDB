@@ -146,12 +146,12 @@ fn main() {
       None
    };
 
-   if let (Some(manager), Some(log)) = (peer_manager.as_ref(), store.replication_coordinator()) {
-      fyro_db::cluster::start_replication_streams(
-         &store.cluster,
-         Arc::clone(manager),
+   if let Some(manager) = peer_manager {
+      fyro_db::cluster::start_replication(
+         store.cluster.local_id.clone(),
+         store.cluster.suspect_timeout,
+         manager,
          Arc::clone(&store),
-         log,
       );
    }
 
@@ -528,6 +528,8 @@ fn load_snapshot(store: &Store, path: &str) {
    }
    keep_copy("snapshot", path);
    store.flush();
+   // What is lost here, a primary has to send again.
+   let _ = std::fs::remove_file(format!("{path}.repl"));
    let read = rdb::salvage(store, path);
    eprintln!(
       "fyrodb: snapshot {path} is damaged ({e}); {} keys recovered, {}",

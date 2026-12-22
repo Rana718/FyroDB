@@ -85,8 +85,6 @@ const REPLICATION_WINDOW: usize = 64;
 /// Upper bounds for one replication frame (records, key + value bytes).
 const REPLICATION_BATCH_RECORDS: usize = 512;
 const REPLICATION_BATCH_BYTES: usize = 256 * 1024;
-const MIGRATE_BATCH_RECORDS: usize = 128;
-const MIGRATE_BATCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerSendError {
@@ -445,113 +443,52 @@ impl PeerManager {
       }
    }
 
-   pub fn migrate_slot(
+   /// Hands `records` to the node importing their slots; `Ok` once it has them.
+   pub(crate) fn send_keys(
       &self,
-      store: &crate::storage::store::Store,
-      slot: crate::cluster::Slot,
+      local_id: &str,
       target_id: &str,
+      records: &[crate::cluster::MutationRecord],
       timeout: Duration,
-   ) -> Result<usize, PeerRequestError> {
-      let state = store.cluster_state();
-      if !state.begin_slot_migration(slot, target_id.to_owned()) {
-         return Err(PeerRequestError::UnknownPeer);
-      }
-      let epoch = state.topology().epoch;
-      let frame = |message_type, payload| Frame {
-         message_type,
-         flags: 0,
-         request_id: 0,
-         source_id: stable_id(&store.cluster.local_id),
-         target_id: stable_id(target_id),
-         epoch,
-         payload,
+   ) -> Result<(), PeerRequestError> {
+      let payload =
+         crate::cluster::encode_mutation_batch(records).map_err(|_| PeerRequestError::Codec)?;
+      self
+         .request(
+            target_id,
+            Frame {
+               message_type: MessageType::MigrateChunk,
+               flags: 0,
+               request_id: 0,
+               source_id: stable_id(local_id),
+               target_id: stable_id(target_id),
+               epoch: self.inner.state.epoch(),
+               payload,
+            },
+            timeout,
+         )
+         .map(|_| ())
+   }
+
+   /// Sends `topology` to every peer, without waiting for any.
+   pub fn send_topology(&self, topology: &crate::cluster::Topology) {
+      let Ok(payload) = super::encode_topology(topology) else {
+         return;
       };
-      self.request(
-         target_id,
-         frame(
-            MessageType::MigrateBegin,
-            slot.value().to_be_bytes().to_vec(),
-         ),
-         timeout,
-      )?;
-      // One drain is enough: once the slot is marked migrating, new writes to
-      // it are ASK-redirected, so the scan below cannot race a local write.
-      store.drain_writes();
-      let mut sent = 0usize;
-      let mut failed: Option<PeerRequestError> = None;
-      let mut batch: Vec<crate::cluster::MutationRecord> =
-         Vec::with_capacity(MIGRATE_BATCH_RECORDS);
-      let mut batch_bytes = 0usize;
-      {
-         let flush = |batch: &mut Vec<crate::cluster::MutationRecord>,
-                      batch_bytes: &mut usize,
-                      sent: &mut usize,
-                      failed: &mut Option<PeerRequestError>| {
-            if batch.is_empty() {
-               return;
-            }
-            let result = crate::cluster::encode_mutation_batch(batch)
-               .map_err(|_| PeerRequestError::Codec)
-               .and_then(|payload| {
-                  self.request(
-                     target_id,
-                     frame(MessageType::MigrateChunk, payload),
-                     timeout,
-                  )
-               });
-            match result {
-               Ok(_) => *sent += batch.len(),
-               Err(error) => *failed = Some(error),
-            }
-            batch.clear();
-            *batch_bytes = 0;
-         };
-         store.for_each_slot_record(slot, |record| {
-            if failed.is_some() {
-               return;
-            }
-            batch_bytes = batch_bytes.saturating_add(record.key.len() + record.value.len());
-            batch.push(record);
-            if batch.len() >= MIGRATE_BATCH_RECORDS || batch_bytes >= MIGRATE_BATCH_BYTES {
-               flush(&mut batch, &mut batch_bytes, &mut sent, &mut failed);
-            }
-         });
-         flush(&mut batch, &mut batch_bytes, &mut sent, &mut failed);
+      for peer_id in self.peer_ids() {
+         let _ = self.try_send(
+            &peer_id,
+            Frame {
+               message_type: MessageType::Topology,
+               flags: 0,
+               request_id: 0,
+               source_id: stable_id(&self.inner.local_id),
+               target_id: stable_id(&peer_id),
+               epoch: topology.epoch,
+               payload: payload.clone(),
+            },
+         );
       }
-      if let Some(error) = failed {
-         return Err(error);
-      }
-      self.request(
-         target_id,
-         frame(
-            MessageType::MigrateFinish,
-            slot.value().to_be_bytes().to_vec(),
-         ),
-         timeout,
-      )?;
-      // Remove the source only after full ack: a failed partial transfer stays
-      // authoritative and retryable.
-      store.remove_slot_values(slot);
-      if let Some(topology) = state.commit_slot_migration(slot) {
-         store.persist_cluster_topology();
-         if let Ok(payload) = super::encode_topology(&topology) {
-            for peer_id in self.peer_ids() {
-               let _ = self.try_send(
-                  &peer_id,
-                  Frame {
-                     message_type: MessageType::Topology,
-                     flags: 0,
-                     request_id: 0,
-                     source_id: stable_id(&store.cluster.local_id),
-                     target_id: stable_id(&peer_id),
-                     epoch: topology.epoch,
-                     payload: payload.clone(),
-                  },
-               );
-            }
-         }
-      }
-      Ok(sent)
    }
 }
 
@@ -601,30 +538,83 @@ pub(crate) fn start_peer_manager_with_connect_timeout(
    PeerManager { inner }
 }
 
-/// One bounded ACK-driven stream per replica; one mutation outside the
-/// retained log, so memory is independent of lag.
-pub fn start_replication_streams(
-   config: &ClusterConfig,
+/// Keeps replication in step with the live topology: this node feeds exactly the
+/// replicas that follow it now, and gives up its own data before it follows.
+pub fn start_replication(
+   local_id: String,
+   timeout: Duration,
+   manager: Arc<PeerManager>,
+   store: Arc<crate::storage::store::Store>,
+) {
+   let _ = thread::Builder::new()
+      .name("fyrodb-replication".into())
+      .stack_size(256 * 1024)
+      .spawn(move || {
+         let mut streams = HashMap::<String, thread::JoinHandle<()>>::new();
+         let mut leading = None;
+         loop {
+            streams.retain(|_, stream| !stream.is_finished());
+            let topology = store.cluster_topology_arc();
+            let primary = topology
+               .nodes
+               .iter()
+               .find(|node| node.id == local_id)
+               .is_none_or(|node| node.role == crate::cluster::NodeRole::Primary);
+            // The streams of the role before end by themselves.
+            if leading != Some(primary) && streams.is_empty() {
+               if primary {
+                  store.start_leading();
+               } else if let Err(error) = store.start_following() {
+                  eprintln!(
+                     "[cluster] not following the primary yet, cannot save this node's own data: {error}"
+                  );
+                  thread::sleep(Duration::from_secs(5));
+                  continue;
+               }
+               leading = Some(primary);
+            }
+            if primary && leading == Some(true) {
+               for replica in topology.nodes.iter().filter(|node| follows(node, &local_id)) {
+ if streams.contains_key(&replica.id) { continue; }
+let stream = start_replication_stream(
+                     replica.id.clone(),
+                     local_id.clone(),
+                     timeout,
+                     Arc::clone(&manager),
+                     Arc::clone(&store),
+                     store.replication_log(),
+                  );
+                  if let Ok(stream) = stream {
+                     streams.insert(replica.id.clone(), stream);
+                  }
+               }
+            }
+            thread::sleep(Duration::from_millis(100));
+         }
+      });
+}
+
+fn follows(node: &NodeInfo, primary_id: &str) -> bool {
+   node.role == crate::cluster::NodeRole::Replica && node.replica_of.as_deref() == Some(primary_id)
+}
+
+/// One bounded ACK-driven stream to a replica, until it follows another node;
+/// one mutation outside the retained log, so memory is independent of lag.
+fn start_replication_stream(
+   replica_id: String,
+   local_id: String,
+   timeout: Duration,
    manager: Arc<PeerManager>,
    store: Arc<crate::storage::store::Store>,
    log: ReplicationCoordinator,
-) {
-   let local_id = config.local_id.clone();
-   let timeout = config.suspect_timeout;
-   for replica in config.topology.nodes.iter().filter(|node| {
-      node.role == crate::cluster::NodeRole::Replica
-         && node.replica_of.as_deref() == Some(local_id.as_str())
-   }) {
-      let replica_id = replica.id.clone();
-      let manager = Arc::clone(&manager);
-      let log = log.clone();
-      let store = Arc::clone(&store);
-      let local_id = local_id.clone();
-      let _ = thread::Builder::new()
+) -> std::io::Result<thread::JoinHandle<()>> {
+   thread::Builder::new()
             .name(format!("fyrodb-repl-{replica_id}"))
             .stack_size(64 * 1024)
             .spawn(move || {
-                let identity = log.identity().unwrap_or([0; 16]);
+                // Without a journal nothing outlives this stream, so no replica
+                // may take a later log for this one.
+                let identity = log.identity().unwrap_or_else(|| store.replication_identity());
                 // A window of in-flight entries keeps the socket busy instead
                 // of paying a full request/reply round trip per mutation.
                 let mut next_to_send = 0u64;
@@ -633,7 +623,29 @@ pub fn start_replication_streams(
                 // Whether this replica accepts batched entries; learned from
                 // its reply to every ReplicationBegin.
                 let mut replica_batches = false;
+                let mut last_reply = Instant::now();
+                let mut topology_version = 0;
+                // The offset at which the replica had everything, if it did.
+                let mut up_to_date_at = None;
+                let mut told_up_to_date = false;
                 loop {
+                    if let Some((version, topology, _)) =
+                        store.cluster_state_ref().topology_if_newer(topology_version)
+                    {
+                        topology_version = version;
+                        let still_fed = topology.nodes.iter().any(|node| {
+                            node.id == replica_id && follows(node, &local_id)
+                        }) && topology.nodes.iter().any(|node| {
+                            node.id == local_id && node.role == crate::cluster::NodeRole::Primary
+                        });
+                        if !still_fed {
+                            for (request_id, _) in pending.drain(..) {
+                                manager.cancel_request(&replica_id, request_id);
+                            }
+                            manager.set_replication_lag(&replica_id, 0);
+                            return;
+                        }
+                    }
                     // Frames carry the live epoch; a startup epoch made peers
                     // drop every frame after the first topology change.
                     let epoch = store.cluster_state_ref().epoch();
@@ -642,19 +654,27 @@ pub fn start_replication_streams(
                         let mut begin = Vec::with_capacity(33);
                         begin.push(1);
                         begin.extend_from_slice(&epoch.to_be_bytes());
-                        begin.extend_from_slice(&store.replica_applied_offset().to_be_bytes());
+                        let up_to_date_at = up_to_date_at.take();
+                        told_up_to_date = up_to_date_at.is_some();
+                        let flags = crate::cluster::FLAG_TELLS_UP_TO_DATE
+                            | if up_to_date_at.is_some() { crate::cluster::FLAG_UP_TO_DATE } else { 0 };
+                        begin.extend_from_slice(&up_to_date_at.unwrap_or(0u64).to_be_bytes());
                         begin.extend_from_slice(&identity);
-                        let resumed = manager.request(&replica_id, Frame { message_type: MessageType::ReplicationBegin, flags: 0, request_id: 0, source_id: stable_id(&local_id), target_id: stable_id(&replica_id), epoch, payload: begin }, timeout)
-                            .ok()
-                            .and_then(|frame| {
-                                replica_batches = frame.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
-                                if frame.payload.len() != 24 || frame.payload[..16] != identity { return None; }
-                                Some(u64::from_be_bytes(frame.payload[16..24].try_into().unwrap()))
-                            })
-                            .filter(|offset| *offset == 0 || log.record_at(offset.saturating_add(1)).is_ok())
-                            .map(|offset| offset.saturating_add(1));
-                        if let Some(offset) = resumed {
-                            next_to_send = offset.max(1);
+                        let Ok(reply) = manager.request(&replica_id, Frame { message_type: MessageType::ReplicationBegin, flags, request_id: 0, source_id: stable_id(&local_id), target_id: stable_id(&replica_id), epoch, payload: begin }, timeout) else {
+                            // Not reachable: no use in preparing a snapshot for it.
+                            thread::sleep(Duration::from_millis(100));
+                            continue;
+                        };
+                        last_reply = Instant::now();
+                        if reply.flags & crate::cluster::FLAG_REPLICA_NOT_READY != 0 {
+                            thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        replica_batches = reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
+                        let applied = (reply.payload.len() == 24 && reply.payload[..16] == identity)
+                            .then(|| u64::from_be_bytes(reply.payload[16..24].try_into().unwrap()));
+                        if let Some(offset) = applied.filter(|&offset| can_resume(&log, offset)) {
+                            next_to_send = offset.saturating_add(1);
                             next_to_ack = next_to_send;
                         } else if let Some(snapshot_offset) = send_snapshot(&manager, &replica_id, &local_id, epoch, timeout, &store, &log) {
                             next_to_send = snapshot_offset.saturating_add(1);
@@ -669,6 +689,7 @@ pub fn start_replication_streams(
                     while pending.len() < REPLICATION_WINDOW {
                         // Ship the log up to a batch bound: lone writes leave immediately, bursts leave as one frame with one ack.
                         let max_records = if replica_batches { REPLICATION_BATCH_RECORDS } else { 1 };
+                        let end = log.next_offset();
                         let (mut batch, behind) =
                             take_replication_batch(&log, next_to_send, max_records, REPLICATION_BATCH_BYTES);
                         fell_behind = behind;
@@ -688,7 +709,7 @@ pub fn start_replication_streams(
                             &replica_id,
                             Frame {
                                 message_type: MessageType::ReplicationEntry,
-                                flags: 0,
+                                flags: if last + 1 >= end { crate::cluster::FLAG_UP_TO_DATE } else { 0 },
                                 request_id: 0,
                                 source_id: stable_id(&local_id),
                                 target_id: stable_id(&replica_id),
@@ -731,11 +752,19 @@ pub fn start_replication_streams(
                     }
 
                     let Some(&(request_id, record_offset)) = pending.front() else {
+                        let caught_up = next_to_ack == log.next_offset();
+                        if last_reply.elapsed() >= IDLE_REPLICA_CHECK || (caught_up && !told_up_to_date) {
+                            // It may have restarted with less data since.
+                            up_to_date_at = caught_up.then(|| next_to_ack.saturating_sub(1));
+                            next_to_send = 0;
+                            continue;
+                        }
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     };
                     match manager.wait_request(&replica_id, request_id, timeout) {
                         Ok(response) => {
+                            last_reply = Instant::now();
                             pending.pop_front();
                             if let Ok(ReplicationMessage::Ack { applied_offset }) =
                                 decode_replication_message(&response.payload)
@@ -758,24 +787,26 @@ pub fn start_replication_streams(
                                     if let Some(pause) = short_ack_backoff(next_to_ack, applied_offset) {
                                         thread::sleep(pause);
                                     }
+                                    let went_back = applied_offset.saturating_add(1) < next_to_ack;
                                     next_to_ack = applied_offset.saturating_add(1);
+                                    // It restarted with less data: 0 begins the stream anew.
+                                    next_to_send = if went_back { 0 } else { next_to_ack };
+                                } else {
+                                    next_to_send = 0;
                                 }
-                                next_to_send = next_to_ack.max(1);
                             }
                         }
                         Err(_) => {
-                            // Rewind to the last applied offset; the replica is
-                            // idempotent, so re-sending is safe.
+                            // The replica may have restarted: ask it where it is.
                             for (request_id, _) in pending.drain(..) {
                                 manager.cancel_request(&replica_id, request_id);
                             }
-                            next_to_send = next_to_ack.max(1);
+                            next_to_send = 0;
                             thread::sleep(Duration::from_millis(100));
                         }
                     }
                 }
-            });
-   }
+            })
 }
 
 /// Returns consecutive records starting at `from` within `max_records` and
@@ -821,6 +852,16 @@ pub(crate) fn short_ack_backoff(next_to_ack: u64, applied_offset: u64) -> Option
    (applied_offset.saturating_add(1) <= next_to_ack).then_some(Duration::from_millis(100))
 }
 
+/// How often a replica with nothing to receive is asked for its offset.
+const IDLE_REPLICA_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the log alone brings a replica at `applied` up to date. At 0 it has
+/// nothing, and the log does not tell what this node held before its first
+/// record. Ahead of the log, it followed another one.
+fn can_resume(log: &ReplicationCoordinator, applied: u64) -> bool {
+   applied != 0 && applied < log.next_offset() && log.record_at(applied + 1).is_ok()
+}
+
 fn send_snapshot(
    manager: &PeerManager,
    replica_id: &str,
@@ -831,17 +872,19 @@ fn send_snapshot(
    log: &ReplicationCoordinator,
 ) -> Option<u64> {
    store.record_snapshot_attempt();
+   if log.next_offset() == 1 {
+      // Offset 0 is a replica without data, so a snapshot needs a later one.
+      log.require_snapshot();
+   }
    let path = std::env::temp_dir().join(format!("fyrodb-repl-{local_id}-{replica_id}.rdb"));
-   // Isolation before the fence, the order every writer uses.
    let boundary = store.command_guard(usize::MAX);
-   let write_guard = store.cluster_write_guard();
    // Read first: entries are whole values, so one that is also in the snapshot
-   // may be replayed, while a skipped one would be lost.
+   // may be replayed, while a skipped one would be lost. A record follows its
+   // write, so all up to this one are in the snapshot, and writers can go on.
    let snapshot_offset = log.next_offset().saturating_sub(1);
-   if crate::storage::rdb::save_within(store, path.to_str().unwrap_or(""), boundary).is_err() {
+   if crate::storage::rdb::save_copy(store, path.to_str().unwrap_or(""), boundary).is_err() {
       return None;
    }
-   drop(write_guard);
    let Ok(mut file) = std::fs::File::open(&path) else {
       return None;
    };
@@ -963,12 +1006,7 @@ pub fn start_health_monitor(
                         epoch,
                      };
                      // Count own observation first, or quorum can never be reached.
-                     let confirmed = state.record_failure(report.clone());
-                     let promoted = if confirmed {
-                        state.promote_replica(&report.target_id, report.epoch)
-                     } else {
-                        None
-                     };
+                     state.record_failure(report.clone());
                      let payload =
                         crate::cluster::encode_failure_report(&report).unwrap_or_default();
                      // Voters need the reports; the failed target cannot help form quorum.
@@ -990,26 +1028,14 @@ pub fn start_health_monitor(
                            },
                         );
                      }
-                     if let Some(topology) = promoted
-                        && let Ok(topology_payload) = super::encode_topology(&topology)
-                     {
-                        store.persist_cluster_topology();
-                        for peer_id in manager.peer_ids() {
-                           let _ = manager.try_send(
-                              &peer_id,
-                              Frame {
-                                 message_type: MessageType::Topology,
-                                 flags: 0,
-                                 request_id: 0,
-                                 source_id: stable_id(&config.local_id),
-                                 target_id: stable_id(&peer_id),
-                                 epoch: topology.epoch,
-                                 payload: topology_payload.clone(),
-                              },
-                           );
-                        }
-                     }
                      reported.insert(node.id.clone(), Instant::now());
+                  }
+                  // Tried again every time: a replica may be fit only later.
+                  if let Some(topology) =
+                     state.promote_replica_if(&node.id, epoch, |id| store.can_be_promoted(id))
+                  {
+                     store.persist_cluster_topology();
+                     manager.send_topology(&topology);
                   }
                } else {
                   if health.state == super::health::PeerState::Healthy {
@@ -1126,6 +1152,9 @@ fn run_peer_worker(
    let mut pushed_version = 0u64;
    let mut target_id = node.id.clone();
    let mut active_meet = initial_meet;
+   let mut next_ping = Instant::now()
+      .checked_add(ctx.heartbeat_interval)
+      .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
 
    loop {
       if shutdown.load(Ordering::Acquire) {
@@ -1137,28 +1166,17 @@ fn run_peer_worker(
          Some(remaining) => ctx.heartbeat_interval.min(remaining),
          None => ctx.heartbeat_interval,
       };
-      let first = match receiver.recv_timeout(wait_timeout) {
-         Ok(frame) => frame,
+      let until_ping = next_ping.saturating_duration_since(Instant::now());
+      match receiver.recv_timeout(wait_timeout.min(until_ping)) {
+         Ok(frame) => batch.push(frame),
          Err(mpsc::RecvTimeoutError::Timeout) => {
             if shutdown.load(Ordering::Acquire) {
                break;
             }
             expire_meet_pin_if_due(&mut active_meet, ctx);
-            let frame = Frame {
-               message_type: MessageType::Ping,
-               flags: 0,
-               request_id,
-               source_id: stable_id(ctx.local_id),
-               target_id: stable_id(&target_id),
-               epoch: ctx.state.epoch(),
-               payload: Vec::new(),
-            };
-            request_id = request_id.wrapping_add(1).max(1);
-            frame
          }
          Err(mpsc::RecvTimeoutError::Disconnected) => break,
-      };
-      batch.push(first);
+      }
       // Drain everything already queued so a replication burst leaves in
       // one writev instead of one syscall per frame.
       while batch.len() < 256 {
@@ -1166,6 +1184,23 @@ fn run_peer_worker(
             Ok(frame) => batch.push(frame),
             Err(_) => break,
          }
+      }
+      // By the clock, not when idle: a peer that is always sent something
+      // would never be asked for a sign of life.
+      if batch.is_empty() || Instant::now() >= next_ping {
+         batch.push(Frame {
+            message_type: MessageType::Ping,
+            flags: 0,
+            request_id,
+            source_id: stable_id(ctx.local_id),
+            target_id: stable_id(&target_id),
+            epoch: ctx.state.epoch(),
+            payload: Vec::new(),
+         });
+         request_id = request_id.wrapping_add(1).max(1);
+         next_ping = Instant::now()
+            .checked_add(ctx.heartbeat_interval)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
       }
       let mut id_replaced = false;
       loop {
@@ -1394,7 +1429,10 @@ fn read_replies(
 ) {
    while let Ok(frame) = peer.receive() {
       if frame.message_type == MessageType::Pong {
-         health.pong(generation);
+         health.pong(
+            generation,
+            frame.flags & crate::cluster::FLAG_CANNOT_TAKE_OVER == 0,
+         );
       }
       if matches!(
          frame.message_type,
@@ -1883,6 +1921,19 @@ mod tests {
       assert!(restored.record_at(2).is_err());
       assert_eq!(restored.record_at(3).unwrap().unwrap().key, b"b");
       let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn only_a_replica_the_log_covers_resumes_without_a_snapshot() {
+      use crate::cluster::{MutationRecord, ReplicationCoordinator, Slot};
+      let log = ReplicationCoordinator::new(2);
+      assert!(!can_resume(&log, 0), "this node may hold data from a file");
+      for _ in 0..4 {
+         let record = MutationRecord::replace(Slot(1), b"k".to_vec(), Vec::new(), None);
+         log.append(record).unwrap();
+      }
+      let resumes: Vec<u64> = (0..8).filter(|&at| can_resume(&log, at)).collect();
+      assert_eq!(resumes, [2, 3, 4], "retained from 3, next is 5");
    }
 
    #[test]

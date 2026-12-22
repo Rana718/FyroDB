@@ -214,7 +214,7 @@ proptest! {
    #[test]
    fn hello_resp3_shape(_ignored in proptest::num::u8::ANY) {
       let mut out = Vec::new();
-      write_hello_resp3(&mut out);
+      write_hello_resp3(&mut out, "standalone", "master");
       let rendered = String::from_utf8(out).unwrap();
       prop_assert!(rendered.starts_with("%7\r\n"), "map header first: {:?}", rendered);
       for key in ["server", "version", "proto", "id", "mode", "role", "modules"] {

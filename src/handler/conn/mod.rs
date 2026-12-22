@@ -68,6 +68,7 @@ const RETAINED_WRITE_BUFFER: usize = 18 * 1024;
 mod bulk;
 mod coalesce;
 pub(crate) mod fast_path;
+mod migrate;
 pub mod park;
 mod prefetch;
 mod read_run;
@@ -131,6 +132,8 @@ pub struct Conn<'a> {
    pub(crate) pop_scratch: String,
    pub(crate) prefetch: Option<Box<prefetch::PrefetchState>>,
    local_primary: bool,
+   /// This node's place in the cached topology.
+   local_index: usize,
    topology_cache: Option<(
       u64,
       Arc<crate::cluster::Topology>,
@@ -171,6 +174,7 @@ impl<'a> Conn<'a> {
          pop_scratch: String::new(),
          prefetch: None,
          local_primary: false,
+         local_index: usize::MAX,
          topology_cache: None,
       }
    }
@@ -185,11 +189,22 @@ impl<'a> Conn<'a> {
          .as_ref()
          .map_or(0, |(version, ..)| *version);
       if let Some(fresh) = state.topology_if_newer(cached) {
-         self.local_primary = fresh.1.nodes.iter().any(|node| {
-            node.id == self.store.cluster.local_id && node.role == crate::cluster::NodeRole::Primary
-         });
+         let local_id = &self.store.cluster.local_id;
+         let local = fresh.1.nodes.iter().position(|node| node.id == *local_id);
+         self.local_index = local.unwrap_or(usize::MAX);
+         self.local_primary =
+            local.is_some_and(|at| fresh.1.nodes[at].role == crate::cluster::NodeRole::Primary);
          self.topology_cache = Some(fresh);
       }
+   }
+
+   /// Whether the cached topology lets this node answer for `key` right away.
+   #[inline]
+   fn serves(&self, key: &[u8]) -> bool {
+      let slot = crate::cluster::hash_slot(key);
+      let (_, routing) = self.cached_topology();
+      routing.owner_index(slot) == Some(self.local_index)
+         && !self.store.cluster_state_ref().is_migrating(slot)
    }
 
    #[inline]
@@ -213,6 +228,12 @@ impl Drop for Conn<'_> {
 #[inline(always)]
 pub(super) unsafe fn part_bytes<'a>(part: (*const u8, usize)) -> &'a [u8] {
    unsafe { std::slice::from_raw_parts(part.0, part.1) }
+}
+
+/// A key, which may be any bytes; see [`crate::storage::key_str`].
+#[inline(always)]
+pub(super) fn part_key<'a>(part: (*const u8, usize)) -> &'a str {
+   crate::storage::key_str(unsafe { part_bytes(part) })
 }
 
 #[inline(always)]

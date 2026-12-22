@@ -581,6 +581,12 @@ impl ClusterState {
       self.migrations.load().get(&slot.value()).cloned()
    }
 
+   #[inline]
+   pub fn is_migrating(&self, slot: super::Slot) -> bool {
+      self.has_migrations.load(Ordering::Acquire)
+         && self.migrations.load().contains_key(&slot.value())
+   }
+
    pub fn begin_slot_import(&self, slot: super::Slot, source: String) -> bool {
       if source.is_empty() || source.len() > 256 {
          return false;
@@ -651,9 +657,19 @@ impl ClusterState {
       true
    }
 
-   /// Promote the best replica for a quorum-confirmed failed primary.
-   /// The replica with the greatest node epoch wins; ties are deterministic.
    pub fn promote_replica(&self, failed_id: &str, epoch: u64) -> Option<super::Topology> {
+      self.promote_replica_if(failed_id, epoch, |_| true)
+   }
+
+   /// Promote the best replica for a quorum-confirmed failed primary, out of
+   /// those `eligible`. The greatest node epoch wins; ties are deterministic.
+   /// The failed node and its other replicas follow the promoted one.
+   pub fn promote_replica_if(
+      &self,
+      failed_id: &str,
+      epoch: u64,
+      eligible: impl Fn(&str) -> bool,
+   ) -> Option<super::Topology> {
       let failures = self.failures.lock();
       if failures.report_count(failed_id, epoch) < failures.quorum() {
          return None;
@@ -676,12 +692,24 @@ impl ClusterState {
          .iter()
          .enumerate()
          .filter(|(_, node)| {
-            node.role == super::NodeRole::Replica && node.replica_of.as_deref() == Some(failed_id)
+            node.role == super::NodeRole::Replica
+               && node.replica_of.as_deref() == Some(failed_id)
+               && eligible(&node.id)
          })
          .max_by_key(|(_, node)| (node.epoch, std::cmp::Reverse(node.id.as_str())))
          .map(|(index, _)| index)?;
       let slots = topology.nodes[failed_index].slots.clone();
       let next_epoch = epoch.saturating_add(1);
+      let promoted_id = topology.nodes[replica_index].id.clone();
+      // Their node epoch stays: were another of them promoted at the same time,
+      // its own claim has to outrank this view of it.
+      for node in &mut topology.nodes {
+         if node.replica_of.as_deref() == Some(failed_id) {
+            node.replica_of = Some(promoted_id.clone());
+         }
+      }
+      topology.nodes[failed_index].role = super::NodeRole::Replica;
+      topology.nodes[failed_index].replica_of = Some(promoted_id);
       topology.nodes[failed_index].slots.clear();
       topology.nodes[failed_index].epoch = next_epoch;
       topology.nodes[replica_index].role = super::NodeRole::Primary;
@@ -691,6 +719,35 @@ impl ClusterState {
       topology.epoch = next_epoch;
       self.install_topology(&mut snapshot, Arc::new(topology.clone()));
       Some(topology)
+   }
+
+   /// Makes `local_id` a replica of `primary_id` (CLUSTER REPLICATE).
+   pub fn follow(&self, local_id: &str, primary_id: &str) -> Result<super::Topology, &'static str> {
+      let mut snapshot = self.published.write();
+      let mut topology = snapshot.topology.as_ref().clone();
+      let position = |id: &str| topology.nodes.iter().position(|node| node.id == id);
+      let primary = position(primary_id).ok_or("Unknown node")?;
+      let local = position(local_id).ok_or("Unknown node")?;
+      if primary == local {
+         return Err("Can't replicate myself");
+      }
+      if topology.nodes[primary].role != super::NodeRole::Primary {
+         return Err("I can only replicate a master, not a replica.");
+      }
+      if !topology.nodes[local].slots.is_empty() {
+         return Err("To set a master the node must be empty and without assigned slots.");
+      }
+      topology.epoch = topology.epoch.saturating_add(1);
+      let epoch = topology.epoch;
+      for node in &mut topology.nodes {
+         if node.id == local_id || node.replica_of.as_deref() == Some(local_id) {
+            node.role = super::NodeRole::Replica;
+            node.replica_of = Some(primary_id.to_owned());
+            node.epoch = epoch;
+         }
+      }
+      self.install_topology(&mut snapshot, Arc::new(topology.clone()));
+      Ok(topology)
    }
 
    pub fn record_failure(&self, report: FailureReport) -> bool {
@@ -1226,6 +1283,59 @@ mod tests {
       assert_eq!(promoted.epoch, 2);
       assert_eq!(promoted.owner(Slot(42)).unwrap().id, "r");
       assert_eq!(promoted.owner(Slot(42)).unwrap().role, NodeRole::Primary);
+      let failed = &promoted.nodes[0];
+      assert_eq!(failed.role, NodeRole::Replica);
+      assert_eq!(failed.replica_of.as_deref(), Some("r"));
+   }
+
+   fn with_two_replicas() -> ClusterState {
+      let mut nodes = topology();
+      nodes.nodes[1].epoch = 1;
+      let mut other = nodes.nodes[1].clone();
+      other.id = "s".into();
+      other.cluster_address = "s:18000".into();
+      nodes.nodes.push(other);
+      let state = ClusterState::with_topology(1, Duration::from_secs(30), nodes);
+      state.record_failure(FailureReport {
+         target_id: "p".into(),
+         reporter_id: "a".into(),
+         epoch: 1,
+      });
+      state
+   }
+
+   #[test]
+   fn only_an_eligible_replica_is_promoted_and_the_others_follow_it() {
+      let state = with_two_replicas();
+      assert!(state.promote_replica_if("p", 1, |_| false).is_none());
+      let promoted = state.promote_replica_if("p", 1, |id| id == "s").unwrap();
+      assert_eq!(promoted.owner(Slot(42)).unwrap().id, "s");
+      for node in promoted.nodes.iter().filter(|node| node.id != "s") {
+         assert_eq!(node.role, NodeRole::Replica, "{}", node.id);
+         assert_eq!(node.replica_of.as_deref(), Some("s"), "{}", node.id);
+      }
+   }
+
+   #[test]
+   fn concurrent_promotions_of_two_replicas_leave_one_owner() {
+      let (a, b) = (with_two_replicas(), with_two_replicas());
+      let first = a.promote_replica_if("p", 1, |id| id == "r").unwrap();
+      let second = b.promote_replica_if("p", 1, |id| id == "s").unwrap();
+      assert!(a.replace_topology(second));
+      assert!(b.replace_topology(first));
+      assert_eq!(a.topology(), b.topology());
+      assert!(a.topology().is_complete());
+   }
+
+   #[test]
+   fn following_needs_a_primary_and_no_slots() {
+      let state = ClusterState::with_topology(1, Duration::from_secs(30), topology());
+      assert!(state.follow("p", "r").is_err());
+      assert!(state.follow("r", "r").is_err());
+      assert!(state.follow("r", "nobody").is_err());
+      let followed = state.follow("r", "p").unwrap();
+      assert_eq!(followed.epoch, 2);
+      assert_eq!(followed.nodes[1].replica_of.as_deref(), Some("p"));
    }
 
    #[test]

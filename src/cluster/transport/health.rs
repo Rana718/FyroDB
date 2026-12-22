@@ -19,6 +19,8 @@ pub struct PeerHealthSnapshot {
    pub generation: u64,
    /// Start of the current uninterrupted outage, including initial connection attempts.
    pub unavailable_since: Option<Instant>,
+   /// Whether it is a replica that said it may take over from its primary.
+   pub can_take_over: bool,
 }
 
 impl PeerHealthSnapshot {
@@ -41,6 +43,7 @@ impl PeerHealth {
          consecutive_failures: 0,
          generation: 0,
          unavailable_since: Some(Instant::now()),
+         can_take_over: false,
       })))
    }
 
@@ -54,9 +57,10 @@ impl PeerHealth {
       health.connected_at = Some(Instant::now());
       health.last_pong_at = None;
       health.unavailable_since = None;
+      health.can_take_over = false;
       health.generation
    }
-   pub fn pong(&self, generation: u64) {
+   pub fn pong(&self, generation: u64, can_take_over: bool) {
       let mut health = self.0.lock();
       if health.generation != generation
          || !matches!(health.state, PeerState::Connected | PeerState::Healthy)
@@ -65,6 +69,7 @@ impl PeerHealth {
       }
       health.state = PeerState::Healthy;
       health.last_pong_at = Some(Instant::now());
+      health.can_take_over = can_take_over;
       health.consecutive_failures = 0;
    }
    pub fn disconnected(&self, generation: Option<u64>) {
@@ -104,7 +109,7 @@ mod tests {
       health.connecting();
       assert_eq!(health.snapshot().state, PeerState::Connecting);
       let generation = health.connected();
-      health.pong(generation);
+      health.pong(generation, true);
       assert_eq!(health.snapshot().state, PeerState::Healthy);
       health.disconnected(Some(generation));
       assert_eq!(health.snapshot().consecutive_failures, 1);
@@ -129,9 +134,9 @@ mod tests {
    fn reconnect_clears_old_evidence_and_the_next_outage_gets_a_new_deadline() {
       let peer = PeerHealth::new();
       let first = peer.connected();
-      peer.pong(first);
+      peer.pong(first, true);
       peer.disconnected(Some(first));
-      peer.pong(first);
+      peer.pong(first, true);
       assert_eq!(peer.snapshot().state, PeerState::Disconnected);
       let second = peer.connected();
       peer.disconnected(Some(first));

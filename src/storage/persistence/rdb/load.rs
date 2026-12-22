@@ -91,7 +91,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
       }
 
       let ttl_ms = read_u64(&mut r)?;
-      let key = read_string_bounded(&mut r)?;
+      let key = read_bytes_bounded(&mut r)?;
 
       if ttl_ms != 0 && ttl_ms <= now {
          match type_byte {
@@ -230,12 +230,12 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
 }
 
 /// Puts a persisted value into the keyspace.
-pub fn restore(store: &Store, key: &str, value: StoreValue) {
+pub fn restore(store: &Store, key: &[u8], value: StoreValue) {
    if value.expires_ms != 0 {
       store.add_ttl();
    }
-   after_load(store, key, &value.value);
-   store.data.insert_str(key, value);
+   after_load(store, crate::storage::key_str(key), &value.value);
+   store.data.insert_bytes(key, value);
 }
 
 /// A member without an order cannot be found again.

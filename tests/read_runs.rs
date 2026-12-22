@@ -449,7 +449,7 @@ fn repeated_json_get_errors_are_written_once_per_request() {
          &b"plain"[..],
          &b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"[..],
       ),
-      (&b"\xff"[..], &b"-ERR invalid UTF-8 in request\r\n"[..]),
+      (&b"\xff"[..], &b"$-1\r\n"[..]),
    ] {
       wire.extend_from_slice(&command(&[b"JSON.GET", key, b"."]).repeat(300));
       expected.extend_from_slice(&reply.repeat(300));
@@ -944,4 +944,113 @@ fn point_get_cache_observes_replacement_deletion_expiry_and_flush() {
       store.flush();
       expect(None);
    });
+}
+
+#[test]
+fn commands_answer_the_same_for_a_binary_key_as_for_a_text_key() {
+   // Runs of one command and single ones take different paths.
+   let script: &[&[&[u8]]] = &[
+      &[b"SET", b"K1", b"v"],
+      &[b"EXISTS", b"K1", b"K2"],
+      &[b"TYPE", b"K1"],
+      &[b"STRLEN", b"K1"],
+      &[b"APPEND", b"K1", b"w"],
+      &[b"GETRANGE", b"K1", b"0", b"-1"],
+      &[b"EXPIRE", b"K1", b"1000"],
+      &[b"TTL", b"K1"],
+      &[b"PERSIST", b"K1"],
+      &[b"TTL", b"K1"],
+      &[b"MSET", b"K2", b"a", b"K3", b"b"],
+      &[b"MSETNX", b"K3", b"x", b"K4", b"x"],
+      &[b"MGET", b"K1", b"K2", b"K3", b"K4"],
+      &[b"RENAME", b"K2", b"K4"],
+      &[b"COPY", b"K4", b"K5"],
+      &[b"INCRBY", b"K6", b"5"],
+      &[b"HSET", b"H1", b"f", b"v", b"g", b"w"],
+      &[b"HGET", b"H1", b"f"],
+      &[b"HMGET", b"H1", b"f", b"none"],
+      &[b"HINCRBY", b"H1", b"n", b"2"],
+      &[b"HEXPIRE", b"H1", b"100", b"FIELDS", b"1", b"f"],
+      &[b"HDEL", b"H1", b"g"],
+      &[b"HLEN", b"H1"],
+      &[b"RPUSH", b"L1", b"a", b"b", b"c"],
+      &[b"LPUSH", b"L1", b"z"],
+      &[b"LRANGE", b"L1", b"0", b"-1"],
+      &[b"LMOVE", b"L1", b"L2", b"LEFT", b"RIGHT"],
+      &[b"BLPOP", b"L2", b"L1", b"1"],
+      &[b"LPOP", b"L1"],
+      &[b"SADD", b"S1", b"a", b"b"],
+      &[b"SADD", b"S2", b"b"],
+      &[b"SINTER", b"S1", b"S2"],
+      &[b"SDIFFSTORE", b"S3", b"S1", b"S2"],
+      &[b"SISMEMBER", b"S3", b"a"],
+      &[b"ZADD", b"Z1", b"1", b"m", b"2", b"n"],
+      &[b"ZRANGE", b"Z1", b"0", b"-1", b"WITHSCORES"],
+      &[b"ZUNIONSTORE", b"Z2", b"1", b"Z1"],
+      &[b"ZSCORE", b"Z2", b"n"],
+      &[b"XADD", b"X1", b"1-1", b"f", b"v"],
+      &[b"XLEN", b"X1"],
+      &[b"XRANGE", b"X1", b"-", b"+"],
+      &[b"SETBIT", b"B1", b"3", b"1"],
+      &[b"BITCOUNT", b"B1"],
+      &[b"PFADD", b"P1", b"a"],
+      &[b"PFCOUNT", b"P1"],
+      &[b"GEOADD", b"G1", b"1", b"2", b"m"],
+      &[b"JSON.SET", b"J1", b".", b"{\"a\":1}"],
+      &[b"JSON.GET", b"J1", b"."],
+      &[b"WATCH", b"K1", b"K3"],
+      &[b"MULTI"],
+      &[b"INCR", b"K6"],
+      &[b"LLEN", b"L1"],
+      &[b"EXEC"],
+      &[b"UNLINK", b"K1", b"K3"],
+      &[b"DEL", b"K1", b"K4", b"H1", b"Z1"],
+      &[b"DBSIZE"],
+      &[b"GET", b"K5"],
+   ];
+   let text = Arc::new(Store::with_config(2, usize::MAX));
+   let binary = Arc::new(Store::with_config(2, usize::MAX));
+   let run = |store: &Arc<Store>, map: &dyn Fn(&[u8]) -> Vec<u8>| -> Vec<Vec<u8>> {
+      with_connection(Arc::clone(store), |conn| {
+         script
+            .iter()
+            .map(|parts| {
+               let parts: Vec<Vec<u8>> = parts.iter().map(|part| map(part)).collect();
+               let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+               conn.parser.rbuf = command(&parts);
+               conn.parser.filled = conn.parser.rbuf.len();
+               conn.parser.pos = 0;
+               conn.parser.wbuf.clear();
+               assert!(conn.process_buffered());
+               conn.parser.wbuf.clone()
+            })
+            .collect()
+      })
+   };
+   fn to_binary(part: &[u8]) -> Vec<u8> {
+      match part {
+         [letter @ b'A'..=b'Z', digit @ b'0'..=b'9'] => vec![letter | 0x80, digit | 0xc0],
+         other => other.to_vec(),
+      }
+   }
+   let expected = run(&text, &|part| part.to_vec());
+   let replies = run(&binary, &to_binary);
+   for ((parts, expected), reply) in script.iter().zip(&expected).zip(&replies) {
+      let name = String::from_utf8_lossy(parts[0]);
+      assert!(
+         !expected.starts_with(b"-"),
+         "{name}: {}",
+         expected.escape_ascii()
+      );
+      let expected = String::from_utf8_lossy(expected).replace("L2", "\u{1}");
+      let reply = reply
+         .escape_ascii()
+         .to_string()
+         .replace("\\xcc\\xf2", "\\x01");
+      assert_eq!(
+         reply,
+         expected.as_bytes().escape_ascii().to_string(),
+         "{name}"
+      );
+   }
 }

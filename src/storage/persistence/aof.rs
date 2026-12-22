@@ -171,8 +171,8 @@ struct Record {
 }
 
 impl Record {
-   fn key(&self) -> &str {
-      std::str::from_utf8(&self.body[13..self.key_end]).expect("validated AOF key")
+   fn key(&self) -> &[u8] {
+      &self.body[HEAD..self.key_end]
    }
 
    fn value(&self) -> Option<&[u8]> {
@@ -208,7 +208,7 @@ fn parse_body(mut body: Vec<u8>, has_crc: bool) -> Option<Record> {
    if kind > KIND_INDEXES {
       return None;
    }
-   std::str::from_utf8(body.get(HEAD..key_end)?).ok()?;
+   body.get(HEAD..key_end)?;
    // Numbering starts at 1 and leaves room for the next: a zeroed or filled block.
    if seq == 0 || seq == u64::MAX {
       return None;
@@ -420,11 +420,14 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, us
       match rec.value().map(decode_single_value) {
          Some(Ok(v)) => restore(store, rec.key(), v),
          Some(Err(e)) if salvage => {
-            eprintln!("[aof] skipped an unreadable value of {:?}: {e}", rec.key());
+            eprintln!(
+               "[aof] skipped an unreadable value of {:?}: {e}",
+               String::from_utf8_lossy(rec.key())
+            );
          }
          Some(Err(e)) => return Err(e),
          None => {
-            store.data.remove(rec.key());
+            store.data.remove_no_clone_bytes(rec.key());
          }
       }
       applied += 1;
@@ -774,9 +777,12 @@ mod tests {
       buf.truncate(buf.len() - 2);
       let mut r = io::Cursor::new(buf);
       let a = next(&mut r).expect("record");
-      assert_eq!((a.seq, a.key(), a.value()), (7, "k", Some(&b"abc"[..])));
+      assert_eq!(
+         (a.seq, a.key(), a.value()),
+         (7, &b"k"[..], Some(&b"abc"[..]))
+      );
       let b = next(&mut r).expect("record");
-      assert_eq!((b.seq, b.key(), b.value()), (9, "gone", None));
+      assert_eq!((b.seq, b.key(), b.value()), (9, &b"gone"[..], None));
       assert!(next(&mut r).is_none());
    }
 

@@ -532,3 +532,36 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    assert_eq!(local_store.cluster_topology().nodes.len(), 2);
    assert_eq!(local_store.cluster_state().pending_meet_count(), 1);
 }
+
+#[test]
+fn every_key_of_a_multi_key_command_is_found() {
+   let cases: &[(&str, &[usize])] = &[
+      ("SINTER k k k", &[0, 1, 2]),
+      ("SUNIONSTORE k k", &[0, 1]),
+      ("SINTERCARD 2 k k LIMIT 1", &[1, 2]),
+      ("ZUNIONSTORE k 2 k k WEIGHTS 1 2", &[0, 2, 3]),
+      ("BLPOP k k 0", &[0, 1]),
+      ("BLMOVE k k LEFT RIGHT 0", &[0, 1]),
+      ("BITOP AND k k k", &[1, 2, 3]),
+      ("EVAL script 2 k k arg", &[2, 3]),
+      ("EVAL script 0 arg", &[]),
+      ("EVAL script 9 k", &[2]),
+      ("XREAD COUNT 1 STREAMS k k 0 0", &[3, 4]),
+      ("XREADGROUP GROUP g c STREAMS k >", &[4]),
+      ("XREAD COUNT 1", &[]),
+      ("XGROUP CREATE k g $", &[1]),
+      ("OBJECT HELP", &[]),
+      ("SORT k LIMIT 0 1 STORE k", &[0, 5]),
+      ("SORT k STORE", &[0]),
+      ("JSON.MGET k k path", &[0, 1]),
+      ("sort_ro k", &[]),
+      ("GET k", &[0]),
+   ];
+   for (line, expected) in cases {
+      let mut words = line.split(' ').map(str::as_bytes);
+      let command = words.next().unwrap();
+      let args: Vec<&[u8]> = words.collect();
+      let found: Vec<usize> = fyro_db::cluster::key_indices(command, &args).collect();
+      assert_eq!(&found, expected, "{line}");
+   }
+}

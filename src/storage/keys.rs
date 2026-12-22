@@ -21,7 +21,8 @@ impl Store {
          // Logs the post-removal state (a delete unless a concurrent writer
          // re-created the key, in which case that value is what survives).
          self.record_current_value_bytes(key);
-         if let Ok(key_str) = std::str::from_utf8(key) {
+         {
+            let key_str = crate::storage::key_str(key);
             if !self.hash_field_index().is_empty() {
                self.hash_field_index().track(key_str, None);
             }
