@@ -39,7 +39,7 @@ impl Store {
    pub fn sadd(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
       self.upsert_collection(
          key,
-         || FyroDB::Set(Box::default()),
+         || FyroDB::Set(Box::new(SetInner::with_capacity(members.len().min(128)))),
          |value| {
             let set = value.as_set_mut().ok_or("WRONGTYPE")?;
             Ok(members.iter().filter(|m| set.insert_str(m)).count())
@@ -366,6 +366,33 @@ impl Store {
       let Some((smallest, others)) = sets.split_first() else {
          return Ok(());
       };
+      // Both sides are sorted: walk them together unless one is far longer.
+      fn sorted(set: &SetInner) -> Option<&[SmallStr]> {
+         match set {
+            SetInner::Compact(members) => Some(members),
+            _ => None,
+         }
+      }
+      if let Some(short) = sorted(smallest)
+         && let Some(mut rest) = others
+            .iter()
+            .map(|set| sorted(set).filter(|m| m.len() / 8 <= short.len()))
+            .collect::<Option<smallvec::SmallVec<[_; 8]>>>()
+      {
+         for (member, found) in short.iter().zip(smallest.iter()) {
+            let wanted = member.as_bytes();
+            let in_all = rest.iter_mut().all(|left| {
+               while left.first().is_some_and(|m| m.as_bytes() < wanted) {
+                  *left = &left[1..];
+               }
+               left.first().is_some_and(|m| m.as_bytes() == wanted)
+            });
+            if in_all && !emit(found) {
+               break;
+            }
+         }
+         return Ok(());
+      }
       for m in smallest.iter() {
          if others.iter().all(|set| set.contains_member(m)) && !emit(m) {
             break;

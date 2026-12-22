@@ -226,6 +226,23 @@ fn routed_string_runs_recheck_each_slot_and_consume_asking_once() {
    assert_eq!(replies, expected.as_bytes());
    assert_eq!(store.dbsize(), 3);
 
+   let set = b"*3\r\n$3\r\nSET\r\n$7\r\n{bar}\xff\0\r\n$2\r\n\0\xfe\r\n";
+   let get = b"*2\r\n$3\r\nGET\r\n$7\r\n{bar}\xff\0\r\n";
+   let redirect = b"*2\r\n$3\r\nGET\r\n$7\r\n{foo}\xff\0\r\n";
+   let del = b"*2\r\n$3\r\nDEL\r\n$7\r\n{bar}\xff\0\r\n";
+   let writes = set.repeat(65);
+   let reads = get.repeat(65);
+   conn.parser.rbuf = [writes.as_slice(), &reads, redirect, del, get].concat();
+   conn.parser.pos = 0;
+   conn.parser.filled = conn.parser.rbuf.len();
+   assert!(conn.process_buffered());
+   let mut expected = b"+OK\r\n".repeat(65);
+   expected.extend(b"$2\r\n\0\xfe\r\n".repeat(65));
+   expected.extend_from_slice(moved.as_bytes());
+   expected.extend_from_slice(b":1\r\n$-1\r\n");
+   assert_eq!(std::mem::take(&mut conn.parser.wbuf), expected);
+   assert_eq!(store.dbsize(), 3);
+
    use std::io::{Read, Write};
    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
    let bulk_get = b"*2\r\n$3\r\nGET\r\n$8\r\nbig{bar}\r\n";

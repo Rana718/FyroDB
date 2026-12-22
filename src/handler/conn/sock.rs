@@ -84,6 +84,8 @@ impl<'a> Conn<'a> {
       let pin = customhash::pin();
       let store = self.store;
       let mut batch_guard = Some(store.command_guard(self.worker));
+      // Kept over a run of multi-key commands, so a pipeline of them pays once.
+      let mut multi_key: Option<crate::storage::store::MultiKeyGuard<'_>> = None;
       let mut prefetched = 0usize;
       let mut read_only = true;
       let mut dispatches = 0u32;
@@ -91,6 +93,7 @@ impl<'a> Conn<'a> {
          // Re-take the shared guard every few dispatches so exclusive EVAL/EXEC/WATCH waits stay bounded.
          dispatches += 1;
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
+            drop(multi_key.take());
             drop(batch_guard.take());
          }
          if batch_guard.is_none() {
@@ -123,6 +126,17 @@ impl<'a> Conn<'a> {
                   if cmd.eq_ignore_ascii_case(b"RESET") || cmd.eq_ignore_ascii_case(b"QUIT") {
                      self.mode.clear_transaction();
                   }
+                  // An MSET would find its own worker's guard in the way.
+                  if multi_key.is_some() && transaction::is_atomic(cmd) {
+                     drop(multi_key.take());
+                  }
+                  if id == CmdId::Other
+                     && matches!(self.mode, ConnMode::Normal)
+                     && cmd.eq_ignore_ascii_case(b"MSET")
+                     && try_mset_shared(self, raw)
+                  {
+                     continue;
+                  }
                   if self.mode.in_transaction() || transaction::is_control(cmd) {
                      if transaction::is_atomic(cmd) {
                         drop(batch_guard.take());
@@ -137,6 +151,11 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
+               }
+               if !is_multi_key(id, cmd, raw.len()) {
+                  drop(multi_key.take());
+               } else if multi_key.is_none() {
+                  multi_key = Some(store.multi_key_guard(self.worker));
                }
                if self.authenticated
                   && !matches!(self.mode, ConnMode::Subscribed { .. })
@@ -220,9 +239,13 @@ impl<'a> Conn<'a> {
                dispatch_raw_id(self, raw, id);
             }
             ParseResult::Incomplete => break,
-            ParseResult::Error => return false,
+            ParseResult::Error => {
+               drop(batch_guard.take());
+               return false;
+            }
          }
       }
+      drop(batch_guard.take());
 
       self.parser.release_read_buffer();
 
@@ -358,13 +381,16 @@ impl<'a> Conn<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
    use super::*;
 
-   fn process(store: &Arc<Store>, wire: Vec<u8>) -> bool {
+   fn with_conn<T>(
+      store: &Arc<Store>,
+      f: impl FnOnce(&mut Conn<'_>, std::net::TcpStream) -> T,
+   ) -> T {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-      let (_peer, _) = listener.accept().unwrap();
+      let (peer, _) = listener.accept().unwrap();
       client.set_nonblocking(true).unwrap();
       let poll = mio::Poll::new().unwrap();
       let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
@@ -379,9 +405,11 @@ mod tests {
          None,
          0,
       );
-      conn.parser.filled = wire.len();
-      conn.parser.rbuf = wire;
-      conn.process_buffered()
+      f(&mut conn, peer)
+   }
+
+   fn process(store: &Arc<Store>, wire: Vec<u8>) -> bool {
+      run(store, wire).0
    }
 
    fn deep_writes() -> Vec<u8> {
@@ -414,7 +442,7 @@ mod tests {
       assert!(store.data.try_read_epoch().is_some());
    }
 
-   fn frame(parts: &[&[u8]]) -> Vec<u8> {
+   pub(in crate::handler::conn) fn frame(parts: &[&[u8]]) -> Vec<u8> {
       let mut out = format!("*{}\r\n", parts.len()).into_bytes();
       for part in parts {
          out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
@@ -424,28 +452,50 @@ mod tests {
       out
    }
 
-   fn run(store: &Arc<Store>, wire: Vec<u8>) -> (bool, Vec<u8>) {
-      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-      let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-      let (_peer, _) = listener.accept().unwrap();
-      client.set_nonblocking(true).unwrap();
-      let poll = mio::Poll::new().unwrap();
-      let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
-      let notifier = WorkerNotifier::new(waker, 0);
-      let pubsub = PubSub::new();
-      let mut conn = Conn::new(
-         Stream::Tcp(mio::net::TcpStream::from_std(client)),
-         store,
-         &pubsub,
-         1,
-         &notifier,
-         None,
-         0,
-      );
-      conn.parser.filled = wire.len();
-      conn.parser.rbuf = wire;
-      let ok = conn.process_buffered();
-      (ok, std::mem::take(&mut conn.parser.wbuf))
+   pub(in crate::handler::conn) fn run(store: &Arc<Store>, wire: Vec<u8>) -> (bool, Vec<u8>) {
+      with_conn(store, |conn, _peer| {
+         conn.parser.filled = wire.len();
+         conn.parser.rbuf = wire;
+         let ok = conn.process_buffered();
+         (ok, std::mem::take(&mut conn.parser.wbuf))
+      })
+   }
+
+   #[test]
+   fn streamed_get_releases_epoch_for_an_unrelated_writer() {
+      use std::io::Read;
+      use std::time::{Duration, Instant};
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.set_string("a", "one", 0);
+      store.set_string("b", "two", 0);
+      with_conn(&store, |conn, mut peer| {
+         let _pin = customhash::pin();
+         let keys: [&[u8]; 3] = [b"a", b"b", b"a"];
+         let mut hashes = [0; 3];
+         let mut tables = [std::ptr::null(); 3];
+         let mut entries = [std::ptr::null(); 3];
+         store.prefetch_slots(&keys, &mut hashes, &mut tables);
+         store.probe_and_prefetch_entries(&tables, &hashes, &mut entries);
+         std::thread::scope(|scope| {
+            let mut epoch = Some(store.data.read_epoch());
+            scope.spawn(|| store.set_string("other", "written", 0));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !epoch.as_ref().unwrap().writer_waiting() {
+               assert!(Instant::now() < deadline);
+               std::thread::yield_now();
+            }
+            assert!(unsafe {
+               super::super::bulk::try_stream_get_run(conn, &keys, &hashes, &entries, &mut epoch)
+            });
+            assert!(epoch.is_none());
+         });
+         assert_eq!(store.get("other").as_deref(), Some("written"));
+         let expected = b"$3\r\none\r\n$3\r\ntwo\r\n$3\r\none\r\n";
+         let mut reply = [0; 27];
+         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply, expected);
+      });
    }
 
    /// SET+EXPIRE pairs are binary-safe: a non-UTF-8 key or value used to

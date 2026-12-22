@@ -132,6 +132,16 @@ docker compose up -d
 
 ---
 
+### Local Docker benchmarks
+
+For clients and servers on the same Linux host, the optional [local bridge override](docker-compose.local-mtu.yml) sets the Docker bridge MTU to 65,535 bytes. Large pipelines can require fewer TCP segments. Measure latency, throughput and CPU on your workload before adopting it. Keep the default network for traffic that crosses hosts, tunnels or external links.
+
+```bash
+docker compose -f docker-compose.cluster.yml -f docker-compose.local-mtu.yml up -d
+```
+
+For a standalone server, use the same override with the Compose file above. For a disposable benchmark network created directly with Docker, use `docker network create --internal --opt com.docker.network.driver.mtu=65535 fyro-local-bench` and attach the server with `--network fyro-local-bench`.
+
 ## 🛠️ Quick Start from Source
 
 ### Prerequisites
@@ -324,7 +334,7 @@ All configuration options can be passed via command-line arguments or environmen
 | `FYRODB_UNIX_SOCKET` | `--unix-socket`, `--unixsocket` | *None* | Unix domain socket path for local IPC |
 | `FYRODB_WORKERS` | `-w`, `--workers` | Auto (allowed CPUs) | Number of worker event-loop threads |
 | `FYRODB_SHARDS` | *N/A* | `max(512, workers × 32)` | Hash map shards (rounded up to power of 2) |
-| `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (`8192`) | Initial slots per shard's first table (`1024` saves RSS on small keyspaces) |
+| `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (automatic) | Initial slots per shard. With unlimited keys the default is 8,192 on a standalone server and 1,024–8,192 in a cluster, based on the number of primaries owning slots. |
 | `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`); a flag overrides the variable, and an empty password in effect stops the server |
 | `FYRODB_MAX_CLIENTS` | *N/A* | `10000` | Maximum simultaneous client connections |
 | `FYRODB_RDB_PATH` | *N/A* | `fyrodb.rdb` | Target destination file for point-in-time snapshots |

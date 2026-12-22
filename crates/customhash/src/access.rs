@@ -227,6 +227,14 @@ impl Access {
    }
 }
 
+impl ReadEpochGuard<'_> {
+   /// A scheduling hint only. The epoch still protects all reads until dropped.
+   #[inline]
+   pub fn writer_waiting(&self) -> bool {
+      self.access.readers.waiting.load(Ordering::Relaxed) != 0
+   }
+}
+
 impl Drop for ReadEpochGuard<'_> {
    #[inline]
    fn drop(&mut self) {

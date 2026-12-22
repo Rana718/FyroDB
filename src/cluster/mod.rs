@@ -23,6 +23,7 @@ pub use replication::{
    decode_replication_message, encode_mutation, encode_mutation_batch, encode_replication_message,
    encode_snapshot, mutation_wire_len,
 };
+pub(crate) use routing::is_single_key;
 pub use routing::{
    RouteDecision, RoutingScope, is_write_command, route_command, route_command_with_snapshot,
    route_command_with_state, route_command_with_state_import, route_command_with_topology,

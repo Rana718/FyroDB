@@ -436,7 +436,7 @@ fn capture_command_mutation(store: &Store, parts: &[&str]) {
 
    if let Some(key_index) = mutation_key_index(command) {
       if let Some(key) = parts.get(key_index) {
-         store.record_current_value(key);
+         store.record_current_value_bytes(commands::args::bytes(key));
       }
       return;
    }

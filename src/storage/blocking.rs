@@ -106,10 +106,10 @@ impl BlockRegistry {
    /// Must run after the push is published; either sees a waiter under lock
    /// or the waiter's post-`register` re-attempt sees the push.
    pub(super) fn signal_many(&self, key: &str, count: usize) {
+      fence(Ordering::SeqCst);
       if self.queued.load(Ordering::Relaxed) == 0 {
          return;
       }
-      fence(Ordering::SeqCst);
       let Some(shards) = self.keys.get() else {
          return;
       };

@@ -18,6 +18,7 @@ use cluster::ClusterMetrics;
 use fence::WriteFence;
 pub use fence::{WriteFenceGuard, WriteTicket};
 pub use isolation::CommandGuard;
+pub(crate) use isolation::MultiKeyGuard;
 pub use memory::*;
 use ttl::TtlCounters;
 pub use watch::WatchedKey;
@@ -141,6 +142,18 @@ impl Store {
          );
          cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
       }
+      let shard_capacity = shard_capacity.or_else(|| {
+         if !cluster.enabled || max_keys != usize::MAX {
+            return None;
+         }
+         let primaries = cluster
+            .topology
+            .nodes
+            .iter()
+            .filter(|node| node.role == crate::cluster::NodeRole::Primary && !node.slots.is_empty())
+            .count();
+         (primaries > 1).then(|| 8192_usize.div_ceil(primaries).max(1024))
+      });
       let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.

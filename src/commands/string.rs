@@ -53,11 +53,13 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    let value = args::bytes(value);
-   if nx || xx || get {
+   let binary_key = args::blob(key);
+   if nx || xx || get || binary_key.is_some() {
       if nx && xx {
          return resp::write_err(out, "syntax error");
       }
       let may_set = |exists| if exists { !nx } else { !xx };
+      let key = binary_key.unwrap_or(key.as_bytes());
       let (stored, old) = wt!(out, store.set_if(key, value, expires_ms, get, may_set));
       match (get, old) {
          (true, Some(old)) => old.write_resp(out),

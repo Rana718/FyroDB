@@ -77,8 +77,14 @@ pub struct ReadView<'a, V> {
 impl<V: Clone + Send + Sync + 'static> ReadView<'_, V> {
    #[inline]
    pub fn get(&self, key: &str) -> Option<&V> {
-      let (hash, idx) = self.map.locate(key);
-      let entry = self.map.shards[idx].find(key, hash)?;
+      self.get_bytes(key.as_bytes())
+   }
+
+   #[inline]
+   pub fn get_bytes(&self, key: &[u8]) -> Option<&V> {
+      let (hash, idx) = self.map.locate_bytes(key);
+      let (slots, mask) = self.map.shard_fast[idx].layout();
+      let entry = Shard::find_fast_bytes(slots, mask, key, hash)?;
       // The view pins this occupied entry and excludes value mutation for the returned borrow.
       Some(unsafe { (*entry.value.get()).assume_init_ref() })
    }
@@ -164,6 +170,14 @@ pub struct CustomMap<V> {
    snap: std::sync::Arc<snap::SnapCtl<V>>,
    /// Net insert/remove count across all shards.
    approx: CachePadded<AtomicUsize>,
+}
+
+/// A new key that is still locked, from `CustomMap::insert_locked`.
+pub struct LockedInsert<V> {
+   entry: *mut Entry<V>,
+   locked: u64,
+   shard: usize,
+   grow: bool,
 }
 
 #[inline(always)]
@@ -1373,6 +1387,55 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          self.bump(idx, true);
       }
       outcome
+   }
+
+   /// Adds an absent key whose entry stays locked until `publish_locked` or
+   /// `abort_locked`. Never waits; `None` changed nothing.
+   pub fn insert_locked(
+      &self,
+      hash: u64,
+      key: &[u8],
+      value: V,
+      _pin: &Guard,
+      epoch: &WriteEpochGuard<'_>,
+   ) -> Option<LockedInsert<V>> {
+      assert!(epoch.guards(&self.access));
+      let shard = self.shard_of(hash);
+      let (entry, locked, grow) = self.shards[shard].insert_locked(hash, key, value)?;
+      Some(LockedInsert {
+         entry,
+         locked,
+         shard,
+         grow,
+      })
+   }
+
+   /// Makes the key visible. Call `finish_locked` when no entry lock is held.
+   ///
+   /// # Safety
+   /// `new` came from `insert_locked` on this map under the current pin, and is
+   /// published or aborted once.
+   pub unsafe fn publish_locked(&self, new: &LockedInsert<V>) {
+      unlock_write(unsafe { &(*new.entry).state }, new.locked, true);
+      self.bump(new.shard, true);
+   }
+
+   /// Takes the key back out; no reader has seen it.
+   ///
+   /// # Safety
+   /// As for `publish_locked`.
+   pub unsafe fn abort_locked(&self, new: &LockedInsert<V>) {
+      let entry = unsafe { &*new.entry };
+      unsafe { (*entry.value.get()).assume_init_drop() };
+      unlock_write(&entry.state, new.locked, false);
+   }
+
+   /// Grows the table if this insert filled it. Waits for other inserts, which
+   /// may wait for entry locks: the caller must hold none.
+   pub fn finish_locked(&self, new: &LockedInsert<V>) {
+      if new.grow {
+         self.shards[new.shard].grow();
+      }
    }
 
    /// Bytes-key insert-if-absent (insert_if_absent_str_hinted twin).

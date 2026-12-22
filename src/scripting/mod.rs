@@ -920,7 +920,6 @@ fn eval_internal(
    store: &Arc<Store>,
    out: &mut Vec<u8>,
 ) -> bool {
-   let _isolation = store.atomic_command_guard();
    LUA.with(|lua| {
       // Clear cached bytecode only on store change or SCRIPT FLUSH.
       let store_epoch = store
@@ -1058,6 +1057,8 @@ fn eval_internal(
 
       let limit =
          time_limit().filter(|_| LOOPING.with_borrow(|set| !set.is_empty() && set.contains(sha1)));
+      // Compiling above and encoding the reply below touch no keys.
+      let isolation = store.atomic_command_guard();
       let result: LuaResult<LuaValue> = match limit {
          Some(limit) => {
             let result = arm_time_limit(lua, limit).and_then(|_| func.call(()));
@@ -1066,6 +1067,7 @@ fn eval_internal(
          }
          None => func.call(()),
       };
+      drop(isolation);
 
       match result {
          Ok(val) => {

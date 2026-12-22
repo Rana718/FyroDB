@@ -22,7 +22,7 @@ impl Store {
       loop {
          let result = self.update_collection(key, |val| {
             if val.is_expired() {
-               let mut l = ListInner::new();
+               let mut l = ListInner::with_capacity(values.len());
                let n = push(&mut l);
                val.value = FyroDB::List(Box::new(l));
                val.expires_ms = 0;
@@ -42,7 +42,7 @@ impl Store {
             }
             return r;
          }
-         let mut l = ListInner::new();
+         let mut l = ListInner::with_capacity(values.len());
          let n = push(&mut l);
          let v = StoreValue {
             value: FyroDB::List(Box::new(l)),

@@ -831,6 +831,36 @@ fn binary_keys_round_trip_through_the_string_core() {
 }
 
 #[test]
+fn buffered_get_reclaims_expired_binary_keys() {
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 1));
+   let key = b"expired\xff\0";
+   store.set_string_auto_bytes(key, None, std::ptr::null(), b"old", 1);
+   store.set_string("live", "ok", 0);
+   let mut wire = command(&[b"GET", key]);
+   wire.extend(command(&[b"GET", b"live"]));
+   check_pipeline(store.clone(), wire, b"$-1\r\n$2\r\nok\r\n");
+   assert_eq!(store.dbsize(), 1);
+}
+
+#[test]
+fn binary_set_options_keep_key_and_value_distinct() {
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 1));
+   let key = b"key\xff\x00";
+   let mut wire = command(&[b"SET", key, b"\xfe", b"NX", b"PX", b"60000"]);
+   wire.extend(command(&[b"SET", key, b"ignored", b"NX"]));
+   wire.extend(command(&[b"SET", key, b"\xfd", b"XX", b"GET"]));
+   wire.extend(command(&[b"GET", key]));
+   wire.extend(command(&[b"GET", b"\0"]));
+   wire.extend(command(&[b"SET", key, b"\xfa", b"EX", b"60"]));
+   wire.extend(command(&[b"GET", key]));
+   check_pipeline(
+      store,
+      wire,
+      b"+OK\r\n$-1\r\n$1\r\n\xfe\r\n$1\r\n\xfd\r\n$-1\r\n+OK\r\n$1\r\n\xfa\r\n",
+   );
+}
+
+#[test]
 fn binary_keys_set_and_get_through_the_tcp_protocol() {
    let store = Arc::new(Store::with_config(2, usize::MAX));
    let key: &[u8] = b"\xfe\x00k\x7f";

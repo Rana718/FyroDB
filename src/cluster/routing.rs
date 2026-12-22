@@ -466,7 +466,7 @@ fn is_builtin_write(command: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_single_key(command: &[u8]) -> bool {
+pub(crate) fn is_single_key(command: &[u8]) -> bool {
    let Some(&first) = command.first() else {
       return false;
    };

@@ -3,8 +3,11 @@ use crate::storage::{
    value::{FyroDB, SmallStr, StoreValue},
 };
 use customhash::{Full, Peeked};
+use smallvec::SmallVec;
 
 const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
+/// Longer `MSET`s run under the exclusive guard.
+const MSET_MAX_PAIRS: usize = 64;
 
 fn lcs_last_row<'a>(
    a: impl Iterator<Item = &'a u8>,
@@ -436,10 +439,8 @@ impl Store {
          {
             if read.is_expired() {
                drop(read);
-               if !self.data.read_epoch_active()
-                  && let Ok(key) = std::str::from_utf8(key)
-               {
-                  self.data.remove_if(key, |value| value.is_expired());
+               if !self.data.read_epoch_active() {
+                  self.data.remove_if_bytes(key, |value| value.is_expired());
                }
                return false;
             }
@@ -684,6 +685,144 @@ impl Store {
       self.set_string_fallback_bytes(key, hash, value, expires_ms);
    }
 
+   /// `MSET` as one atomic step without stopping the other workers. The caller
+   /// holds the shared guard of `worker`. `false` means nothing was changed.
+   pub(crate) fn try_mset(&self, worker: usize, pairs: &[(&[u8], &[u8])]) -> bool {
+      const ATTEMPTS: u32 = 4;
+      if pairs.len() > MSET_MAX_PAIRS || self.data.capacity_limit() != usize::MAX {
+         return false;
+      }
+      let Some(_batch) = self.try_batch_guard(worker) else {
+         return false;
+      };
+      for attempt in 0..ATTEMPTS {
+         if self.mset_attempt(pairs) {
+            return true;
+         }
+         let repeats = |i: usize| pairs[..i].iter().any(|p| p.0 == pairs[i].0);
+         if attempt == 0 && (1..pairs.len()).any(repeats) {
+            return false;
+         }
+         for _ in 0..32 << attempt {
+            std::hint::spin_loop();
+         }
+      }
+      false
+   }
+
+   /// Locks every entry, then writes, then unlocks. It only tries for locks, so
+   /// two of these, or one and a reader of many keys, cannot deadlock.
+   fn mset_attempt(&self, pairs: &[(&[u8], &[u8])]) -> bool {
+      use std::sync::atomic::Ordering;
+      let mut keys = [&[][..]; MSET_MAX_PAIRS];
+      let mut hashes = [0u64; MSET_MAX_PAIRS];
+      let mut hints = [std::ptr::null::<()>(); MSET_MAX_PAIRS];
+      for (key, pair) in keys.iter_mut().zip(pairs) {
+         *key = pair.0;
+      }
+      let n = pairs.len();
+      let pin = customhash::pin();
+      for at in (0..n).step_by(customhash::PREFETCH_BATCH) {
+         let run = at..(at + customhash::PREFETCH_BATCH).min(n);
+         self.data.prefetch_batch_entries(
+            &keys[run.clone()],
+            &mut hashes[run.clone()],
+            &mut hints[run],
+         );
+      }
+      let epoch = self.data.write_epoch();
+      let mut held: SmallVec<[(&customhash::Entry<StoreValue>, u64, usize); 16]> = SmallVec::new();
+      let mut absent: SmallVec<[usize; 16]> = SmallVec::new();
+      let mut added: SmallVec<[customhash::LockedInsert<StoreValue>; 16]> = SmallVec::new();
+      let locked_all = (0..n).all(|i| {
+         let shard = self.data.shard_of(hashes[i]);
+         let found = self
+            .data
+            .probe_entry_matching_bytes(hashes[i], shard, keys[i]);
+         // SAFETY: `pin` keeps the entry alive.
+         let Some(entry) = (unsafe { found.as_ref() }) else {
+            absent.push(i);
+            return true;
+         };
+         for _ in 0..64 {
+            let current = entry.state.load(Ordering::Relaxed);
+            if current & customhash::STATE_LOCK != 0 {
+               std::hint::spin_loop();
+               continue;
+            }
+            if current & customhash::STATE_OCCUPIED == 0 {
+               absent.push(i);
+               return true;
+            }
+            let locked = customhash::bump_seq(current) | customhash::STATE_LOCK;
+            if entry
+               .state
+               .compare_exchange(current, locked, Ordering::Acquire, Ordering::Relaxed)
+               .is_ok()
+            {
+               held.push((entry, locked, i));
+               return true;
+            }
+         }
+         false
+      }) && absent.iter().all(|&i| {
+         let value = StoreValue {
+            value: crate::storage::value::FyroDB::String(SmallStr::from_slice(pairs[i].1)),
+            expires_ms: 0,
+         };
+         match self
+            .data
+            .insert_locked(hashes[i], keys[i], value, &pin, &epoch)
+         {
+            Some(new) => {
+               added.push(new);
+               true
+            }
+            None => false,
+         }
+      });
+      if locked_all {
+         // Optimistic readers must see the locks before any new byte.
+         std::sync::atomic::fence(Ordering::Release);
+         for &(entry, _, i) in &held {
+            self.data.snap_before_write(entry);
+            // SAFETY: this thread holds the lock of an occupied entry.
+            let old = unsafe { (*entry.value.get()).assume_init_mut() };
+            if old.expires_ms != 0 {
+               old.expires_ms = 0;
+               self.sub_ttl();
+            }
+            if let crate::storage::value::FyroDB::String(s) = &mut old.value {
+               s.overwrite_bytes(pairs[i].1);
+            } else {
+               old.value = crate::storage::value::FyroDB::String(SmallStr::from_slice(pairs[i].1));
+            }
+         }
+      }
+      for &(entry, locked, _) in &held {
+         customhash::unlock_write(&entry.state, locked, true);
+      }
+      for new in &added {
+         // SAFETY: made above under `pin`, and settled only here.
+         unsafe {
+            if locked_all {
+               self.data.publish_locked(new);
+            } else {
+               self.data.abort_locked(new);
+            }
+         }
+      }
+      for new in &added {
+         self.data.finish_locked(new);
+      }
+      if locked_all {
+         for key in &keys[..n] {
+            self.data.touched_bytes(key);
+         }
+      }
+      locked_all
+   }
+
    #[inline(always)]
    pub fn set_string_auto(
       &self,
@@ -742,15 +881,27 @@ impl Store {
          Some(h) => h,
          None => self.data.locate_bytes(key).0,
       };
-      let epoch = self.data.write_epoch();
+      self.set_string_in_epoch(key, hash, value, expires_ms, pin, &self.data.write_epoch());
+   }
+
+   #[inline(always)]
+   pub(crate) fn set_string_in_epoch(
+      &self,
+      key: &[u8],
+      hash: u64,
+      value: &[u8],
+      expires_ms: u64,
+      pin: &customhash::Guard,
+      epoch: &customhash::WriteEpochGuard<'_>,
+   ) {
       match self
          .data
-         .probe_or_insert_pinned_bytes(hash, key, pin, &epoch, || StoreValue {
+         .probe_or_insert_pinned_bytes(hash, key, pin, epoch, || StoreValue {
             value: crate::storage::value::FyroDB::String(SmallStr::from_slice(value)),
             expires_ms,
          }) {
          customhash::FastSet::Existing(entry) => unsafe {
-            self.overwrite_entry(key, hash, entry, value, expires_ms, &epoch);
+            self.overwrite_entry(key, hash, entry, value, expires_ms, epoch);
          },
          customhash::FastSet::Inserted => {
             self.data.touched_bytes(key);
@@ -1005,19 +1156,20 @@ impl Store {
    /// whether it was stored and, with `get`, the previous string.
    pub fn set_if(
       &self,
-      key: &str,
+      key: impl AsRef<[u8]>,
       value: &[u8],
       expires_ms: u64,
       get: bool,
       may_set: impl Fn(bool) -> bool,
    ) -> Result<(bool, Option<SmallStr>), &'static str> {
+      let key = key.as_ref();
       let fresh = || StoreValue {
          value: FyroDB::String(SmallStr::from_slice(value)),
          expires_ms,
       };
       loop {
          let mut had_ttl = false;
-         let result = self.data.update_with(key, |current| {
+         let result = self.data.update_with_hinted_bytes(key, None, |current| {
             let exists = !current.is_expired();
             let old = if exists && get {
                Some(current.value.as_string().cloned().ok_or("WRONGTYPE")?)
@@ -1043,7 +1195,7 @@ impl Store {
          if !may_set(false) {
             return Ok((false, None));
          }
-         if self.data.insert_if_absent_str(key, fresh()) {
+         if self.data.insert_if_absent_bytes_hinted(key, None, fresh()) {
             if expires_ms != 0 {
                self.add_ttl();
             }

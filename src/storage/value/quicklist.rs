@@ -136,6 +136,39 @@ impl Chunk {
       r
    }
 
+   /// Replaces entry `j` by `del` entries fewer/more without unpacking the chunk.
+   fn splice(&mut self, j: usize, remove: bool, s: &str) {
+      let i = self.head + j;
+      let start = self.offs[i] as usize;
+      let end = if remove {
+         self.offs[i + 1] as usize
+      } else {
+         start
+      };
+      let (old, new) = (end - start, s.len());
+      let tail = self.data.len();
+      if new > old {
+         self.data.resize(tail + new - old, 0);
+      }
+      if new != old {
+         self.data.copy_within(end..tail, start + new);
+         self.data.truncate(tail + new - old);
+      }
+      self.data[start..start + new].copy_from_slice(s.as_bytes());
+      if remove {
+         if new != old {
+            for o in &mut self.offs[i + 1..] {
+               *o = (*o as usize + new - old) as u32;
+            }
+         }
+      } else {
+         self.offs.insert(i, start as u32);
+         for o in &mut self.offs[i + 1..] {
+            *o += new as u32;
+         }
+      }
+   }
+
    fn from_iter<'a>(items: impl Iterator<Item = &'a str>) -> Self {
       let mut c = Self::new();
       for s in items {
@@ -381,6 +414,11 @@ impl QuickList {
       let Some((ci, j)) = self.locate(idx) else {
          return false;
       };
+      let c = &mut self.chunks[ci];
+      if c.live_bytes() - c.get(j).len() + value.len() <= CHUNK_BYTES {
+         c.splice(j, true, value);
+         return true;
+      }
       let mut items: Vec<String> = self.chunks[ci].iter().map(str::to_string).collect();
       items[j] = value.to_string();
       self.rewrite_chunk(ci, items);
@@ -395,6 +433,12 @@ impl QuickList {
          return self.push_back(value);
       }
       let (ci, j) = self.locate(idx).expect("in range");
+      let c = &mut self.chunks[ci];
+      if c.len() < CHUNK_ENTRIES && c.live_bytes() + value.len() <= CHUNK_BYTES {
+         c.splice(j, false, value);
+         self.len += 1;
+         return;
+      }
       let mut items: Vec<String> = self.chunks[ci].iter().map(str::to_string).collect();
       items.insert(j, value.to_string());
       self.rewrite_chunk(ci, items);

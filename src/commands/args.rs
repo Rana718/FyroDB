@@ -214,15 +214,18 @@ impl Drop for Blobs {
 /// The bytes of an argument that may be binary.
 #[inline]
 pub fn bytes(arg: &str) -> &[u8] {
+   blob(arg).unwrap_or(arg.as_bytes())
+}
+
+#[inline]
+pub(super) fn blob(arg: &str) -> Option<&[u8]> {
    let offset = (arg.as_ptr() as usize).wrapping_sub(MARKS.as_ptr() as usize);
    if arg.len() != 1 || offset >= MARKS.len() {
-      return arg.as_bytes();
+      return None;
    }
-   let blob = BLOBS.with_borrow(|b| b.get(offset).copied());
+   let (ptr, len) = BLOBS.with_borrow(|b| b.get(offset).copied())?;
    // SAFETY: `Blobs` outlives the dispatch that `arg` belongs to.
-   blob.map_or(arg.as_bytes(), |(ptr, len)| unsafe {
-      std::slice::from_raw_parts(ptr, len)
-   })
+   Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// Parses `VALUES n f1..fn`, `FP32 <blob>`, comma/space list, or JSON `[f1, ...]`.

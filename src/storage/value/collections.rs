@@ -116,6 +116,10 @@ fn compact_find(v: &[SmallStr], field: &str) -> Result<usize, usize> {
 fn compact_insert_pair(v: &mut Vec<SmallStr>, pair_idx: usize, key: SmallStr, val: SmallStr) {
    let idx = pair_idx * 2;
    let old_len = v.len();
+   if old_len == v.capacity() {
+      // Grow by a quarter: doubling left small hashes up to half empty.
+      v.reserve_exact((old_len / 8 * 2).max(2));
+   }
    if idx >= old_len {
       v.push(key);
       v.push(val);
@@ -646,7 +650,8 @@ impl SetInner {
                self.promote_integers_with(Some(member));
                true
             } else {
-               let mut strings = Vec::with_capacity(v.len() + 1);
+               let mut strings =
+                  Vec::with_capacity(v.capacity().min(COMPACT_THRESHOLD).max(v.len() + 1));
                strings.extend(v.drain(..).map(SmallStr::from_int));
                strings.push(member);
                strings.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));

@@ -340,6 +340,18 @@ fn dispatch_get_one<const STREAM_IO: bool>(
       }
       return;
    }
+   dispatch_pinned_get::<STREAM_IO>(conn, key, hash, idx, pin);
+}
+
+#[inline(always)]
+fn dispatch_pinned_get<const STREAM_IO: bool>(
+   conn: &mut Conn<'_>,
+   key: &[u8],
+   hash: u64,
+   idx: usize,
+   pin: &customhash::Guard,
+) {
+   let store = conn.store;
    let Some(read) = store.data.read_pinned_hashed(key, hash, idx, pin) else {
       return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
    };
@@ -477,6 +489,13 @@ fn dispatch_repeated_get<const STREAM_IO: bool>(
    crate::utils::resp::repeat_reply(out, start, count);
 }
 
+const GET_EPOCH_BACKOFF: u8 = 8;
+const CONTENDED_GET_BACKOFF: u8 = 64;
+const LONG_GET_BATCH: usize = 16;
+thread_local! {
+   static SKIP_GET_EPOCHS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 #[inline(never)]
 fn dispatch_get_batch<const STREAM_IO: bool>(
    conn: &mut Conn<'_>,
@@ -539,7 +558,9 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
       return;
    }
    let store = conn.store;
-   let read_epoch = if read_only && count >= 4 {
+   let remaining = SKIP_GET_EPOCHS.get();
+   let try_epoch = read_only && remaining == 0;
+   let read_epoch = if try_epoch && count >= 4 {
       store.data.try_read_epoch()
    } else {
       None
@@ -548,12 +569,6 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    conn
       .store
       .prefetch_slots(&keys[..count], &mut hashes[..count], &mut tables[..count]);
-   // Retry read epoch once before falling back to per-entry guards.
-   let read_epoch = if read_epoch.is_none() && read_only && count >= 4 {
-      store.data.try_read_epoch()
-   } else {
-      read_epoch
-   };
    conn
       .store
       .probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
@@ -562,14 +577,29 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    } else {
       unsafe { store.string_payload_len_unguarded(hashes[0], entries[0]) }
    };
-   let mut read_epoch = if read_epoch.is_none()
-      && read_only
-      && (count >= READ_EPOCH_MIN || first_payload_len >= super::bulk::MIN_STREAM_BYTES)
-   {
-      store.data.try_read_epoch()
-   } else {
-      read_epoch
+   let mut read_epoch =
+      if try_epoch && count < 4 && first_payload_len >= super::bulk::MIN_STREAM_BYTES {
+         store.data.try_read_epoch()
+      } else {
+         read_epoch
+      };
+   let next_is_set = || {
+      conn.parser.pos < conn.parser.filled
+         && prefetch::peek_cmd_key(&conn.parser.rbuf[conn.parser.pos..conn.parser.filled])
+            .is_some_and(|(cmd, _)| cmd.eq_ignore_ascii_case(b"SET"))
    };
+   let busy = try_epoch && read_epoch.is_none();
+   let long_batch = count >= LONG_GET_BATCH;
+   if first_payload_len >= super::bulk::MIN_STREAM_BYTES && (busy || !read_only || next_is_set()) {
+      drop(read_epoch.take());
+      SKIP_GET_EPOCHS.set(if busy && long_batch {
+         CONTENDED_GET_BACKOFF
+      } else {
+         GET_EPOCH_BACKOFF
+      });
+   } else if remaining != 0 {
+      SKIP_GET_EPOCHS.set(remaining - 1);
+   }
    let prefetch_payloads = (24..=8192).contains(&first_payload_len)
       && (first_payload_len <= 1024 || store.worker_capacity() == 1);
    let stream_minimum = if store.worker_capacity() == 1 {
@@ -577,7 +607,10 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    } else {
       super::bulk::MIN_STREAM_BYTES
    };
-   let stream_floor = if read_epoch.is_some() {
+   let stream_floor = if read_epoch.is_some()
+      || (read_only && long_batch)
+      || (remaining != 0 && first_payload_len.saturating_mul(count) > RETAINED_WRITE_BUFFER)
+   {
       stream_minimum
    } else {
       super::bulk::DIRECT_SEND_MIN
@@ -594,11 +627,26 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
          )
       }
    {
+      if long_batch
+         && read_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.writer_waiting())
+      {
+         SKIP_GET_EPOCHS.set(CONTENDED_GET_BACKOFF);
+      }
       return;
    }
    let mut i = 0;
    while i < count {
+      if read_epoch
+         .as_ref()
+         .is_some_and(|epoch| epoch.writer_waiting())
+      {
+         drop(read_epoch.take());
+         SKIP_GET_EPOCHS.set(GET_EPOCH_BACKOFF);
+      }
       if conn.parser.wbuf.len() >= GET_BATCH_FLUSH_BYTES {
+         drop(read_epoch.take());
          if !conn.do_write() {
             return;
          }
@@ -678,15 +726,15 @@ pub(super) fn dispatch_set_run(
       dispatch_set_one(conn, first_key, first_val, pin);
       return;
    }
-   if first_val.1 >= 8192 {
-      dispatch_set_batch::<64, true>(conn, first_key, first_val, pin);
+   if first_val.1 >= 1024 {
+      dispatch_set_batch::<64>(conn, first_key, first_val, pin);
    } else {
-      dispatch_set_batch::<256, false>(conn, first_key, first_val, pin);
+      dispatch_set_batch::<256>(conn, first_key, first_val, pin);
    }
 }
 
 #[inline(never)]
-fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
+fn dispatch_set_batch<const BATCH: usize>(
    conn: &mut Conn<'_>,
    first_key: (*const u8, usize),
    first_val: (*const u8, usize),
@@ -758,11 +806,10 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
       }
    }
    store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
-   let prefetched = count.min(BATCH);
    store.probe_and_prefetch_entries_write(
-      &tables[..prefetched],
-      &hashes[..prefetched],
-      &mut entries[..prefetched],
+      &tables[..count],
+      &hashes[..count],
+      &mut entries[..count],
    );
    let write_epoch = store.data.write_epoch();
    let has_replication = store.has_replication();
@@ -1782,31 +1829,15 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    }
 
    match id {
-      CmdId::Set if raw.len() >= 3 => {
-         let (hint, entry) = conn.hint_for(raw[1]);
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if raw.len() == 3 {
-            let bytes = unsafe { part_bytes(raw[2]) };
-            conn
-               .store
-               .set_string_auto_bytes(key.as_bytes(), hint, entry, bytes, 0);
-            if conn.store.has_replication() {
-               conn.store.record_current_value_bytes(key.as_bytes());
-            }
-            conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
-            return;
-         }
+      CmdId::Set if raw.len() == 3 => {
+         dispatch_set_one(conn, raw[1], raw[2], &customhash::pin());
+         return;
       }
       CmdId::Get if raw.len() == 2 => {
          let (hint, entry) = conn.hint_for(raw[1]);
          let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if !conn.store.get_to_buf_auto(key, hint, entry, out) {
+         let key = unsafe { part_bytes(raw[1]) };
+         if !conn.store.get_to_buf_auto_bytes(key, hint, entry, out) {
             out.extend_from_slice(b"$-1\r\n");
          }
          return;
@@ -2076,6 +2107,53 @@ fn with_text_parts(raw: &[(*const u8, usize)], f: impl FnOnce(&[&str])) -> bool 
    true
 }
 
+/// `MSET` without stopping the other workers. `false`: nothing was done, and the
+/// command has to run under the exclusive guard.
+pub(super) fn try_mset_shared(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   let store = conn.store;
+   if raw.len() < 3
+      || raw.len().is_multiple_of(2)
+      || store.cluster.enabled
+      || store.at_key_capacity()
+      || is_null_store()
+   {
+      return false;
+   }
+   let mut pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = smallvec::SmallVec::new();
+   for &[key, value] in raw[1..].as_chunks::<2>().0 {
+      let (key, value) = unsafe { (part_bytes(key), part_bytes(value)) };
+      if std::str::from_utf8(key).is_err() {
+         return false;
+      }
+      pairs.push((key, value));
+   }
+   if !store.try_mset(conn.worker, &pairs) {
+      return false;
+   }
+   for (key, _) in &pairs {
+      store.record_current_value_bytes(key);
+   }
+   conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
+   true
+}
+
+/// Whether a command of `args` parts may look at more than one key. Unknown
+/// commands count.
+#[inline]
+pub(super) fn is_multi_key(id: CmdId, cmd: &[u8], args: usize) -> bool {
+   if args == 2 && matches!(id, CmdId::Del | CmdId::Exists) {
+      return false;
+   }
+   // MGET reads under a map epoch, which an MSET cannot overlap.
+   !matches!(
+      id,
+      CmdId::Get | CmdId::Set | CmdId::Ping | CmdId::Publish | CmdId::Mget
+   ) && (!crate::cluster::is_single_key(cmd)
+      // Routed by their first key, but they can name others.
+      || cmd.eq_ignore_ascii_case(b"SORT")
+      || cmd.eq_ignore_ascii_case(b"PFCOUNT"))
+}
+
 /// Whether argument `i` is one its handler reads through `args::bytes`.
 #[cold]
 fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
@@ -2084,7 +2162,8 @@ fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
    };
    let command = |names: &[&[u8]]| names.iter().any(|name| is(raw[0], name));
    match i {
-      0 | 1 => false,
+      0 => false,
+      1 => is(raw[0], b"SET"),
       2 if command(&[b"SET", b"SETNX", b"GETSET", b"APPEND"]) => true,
       3 if command(&[b"SETEX", b"PSETEX", b"SETRANGE"]) => true,
       4 if command(&[b"AI.CACHE.STORE"]) => true,
@@ -2191,12 +2270,6 @@ pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
       first.get(2).copied().unwrap_or(first[1]),
    ];
    let mut writer = None;
-   let mut view = None;
-   let read_limit = conn
-      .parser
-      .wbuf
-      .len()
-      .saturating_add(super::bulk::DIRECT_SEND_MIN);
    for index in 0..64 {
       if index != 0 {
          let pending = &conn.parser.rbuf[conn.parser.pos..conn.parser.filled];
@@ -2227,44 +2300,25 @@ pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
       if !cluster_admits(conn, id, cmd, &parts[..first.len()], SET) {
          continue;
       }
-      let Some(key) = part_str(&mut conn.parser.wbuf, parts[1]) else {
-         continue;
-      };
       if SET {
-         if index == 1 && !store.has_replication() {
-            writer = Some(store.data.write_epoch());
+         if store.has_replication() {
+            dispatch_set_one(conn, parts[1], parts[2], pin);
+            continue;
          }
-         dispatch_set_one(conn, parts[1], parts[2], pin);
-      } else {
-         if index == 1 && conn.parser.wbuf.len() < read_limit {
-            view = store.data.try_read_view();
-         }
-         if let Some(batch) = &view {
-            match batch.get(key) {
-               None => {
-                  crate::utils::resp::write_nil(&mut conn.parser.wbuf);
-                  continue;
-               }
-               Some(v) if !v.is_expired() => match v.value.as_string() {
-                  None => {
-                     crate::utils::resp::write_nil(&mut conn.parser.wbuf);
-                     continue;
-                  }
-                  Some(s) if s.len() < read_limit.saturating_sub(conn.parser.wbuf.len()) => {
-                     s.write_resp(&mut conn.parser.wbuf);
-                     continue;
-                  }
-                  _ => {}
-               },
-               _ => {}
-            }
-            // Release writer exclusion before expiry cleanup or copying a large reply.
-            drop(view.take());
-         }
+         let key = unsafe { part_bytes(parts[1]) };
+         let value = unsafe { part_bytes(parts[2]) };
+         let hash = store.data.locate_bytes(key).0;
+         let epoch = writer.get_or_insert_with(|| store.data.write_epoch());
+         store.set_string_in_epoch(key, hash, value, 0, pin, epoch);
+         conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
+      } else if index == 0 {
          dispatch_get_one::<STREAM_IO>(conn, parts[1], pin);
+      } else {
+         let key = unsafe { part_bytes(parts[1]) };
+         let (hash, idx) = store.data.locate_bytes(key);
+         dispatch_pinned_get::<STREAM_IO>(conn, key, hash, idx, pin);
       }
    }
-   drop(writer);
 }
 
 /// Route one command against this connection's cached topology snapshot.
@@ -2631,6 +2685,56 @@ pub(super) fn ft_search_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    } else {
       run(&mut conn.parser.wbuf);
    }
+}
+
+#[test]
+fn contended_get_backoff_scales_with_batch_length_and_expires() {
+   use super::sock::tests::{frame, run};
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+   let value = "a".repeat(super::bulk::MIN_STREAM_BYTES);
+   store.set_string("first", &value, 0);
+   store.set_string("second", &value, 0);
+   let first = frame(&[b"GET", b"first"]);
+   let second = frame(&[b"GET", b"second"]);
+   for (count, backoff) in [
+      (LONG_GET_BATCH - 1, GET_EPOCH_BACKOFF),
+      (LONG_GET_BATCH, CONTENDED_GET_BACKOFF),
+   ] {
+      let mut gets = first.clone();
+      gets.extend(second.repeat(count - 1));
+      let writer = store.data.write_epoch();
+      assert!(run(&store, gets.clone()).0);
+      drop(writer);
+      for remaining in (1..=backoff).rev() {
+         assert_eq!(SKIP_GET_EPOCHS.get(), remaining);
+         assert!(run(&store, gets.clone()).0);
+      }
+      assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+      assert!(run(&store, gets).0);
+      assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+   }
+}
+
+#[test]
+fn mixed_get_backoff_is_bounded_and_only_triggered_by_large_values() {
+   use super::sock::tests::{frame, run};
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+   let mut gets = Vec::new();
+   for key in ["first", "second", "third", "fourth"] {
+      store.set_string(key, "small", 0);
+      gets.extend(frame(&[b"GET", key.as_bytes()]));
+   }
+   let mut mixed = gets.clone();
+   mixed.extend(frame(&[b"sEt", b"other", b"written"]));
+   assert!(run(&store, mixed.clone()).0);
+   assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+   store.set_string("first", &"a".repeat(super::bulk::MIN_STREAM_BYTES), 0);
+   assert!(run(&store, mixed).0);
+   for remaining in (1..=GET_EPOCH_BACKOFF).rev() {
+      assert_eq!(SKIP_GET_EPOCHS.get(), remaining);
+      assert!(run(&store, gets.clone()).0);
+   }
+   assert_eq!(SKIP_GET_EPOCHS.get(), 0);
 }
 
 #[cfg(test)]

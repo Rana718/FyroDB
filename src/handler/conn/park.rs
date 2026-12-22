@@ -200,6 +200,7 @@ impl<'a> Conn<'a> {
             let store = self.store;
             let served = {
                let _guard = store.command_guard(self.worker);
+               let _multi_key = store.multi_key_guard(self.worker);
                match &mut self.park {
                   Some(Parked::Blocking(b)) => {
                      matches!(b.op.attempt(store, &mut self.parser.wbuf), Attempt::Served)

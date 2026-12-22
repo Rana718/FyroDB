@@ -65,6 +65,11 @@ impl ListValue {
       Self::Small(VecDeque::new())
    }
 
+   /// Sized for a first push of `n` values.
+   pub fn with_capacity(n: usize) -> Self {
+      Self::Small(VecDeque::with_capacity(n.min(SMALL_MAX)))
+   }
+
    pub fn from_strs<'a>(items: impl IntoIterator<Item = &'a str>) -> Self {
       let mut l = Self::new();
       for s in items {

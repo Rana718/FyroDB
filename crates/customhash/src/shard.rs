@@ -1889,7 +1889,71 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       self.set_compact_key(key, hash, value, true)
    }
 
-   fn grow(&self) {
+   /// Adds an absent key with its entry lock held, so readers wait for the
+   /// caller to publish it. Never waits, never replaces a live value and never
+   /// grows the table: `None` changed nothing. The flag asks for `grow` once
+   /// every lock is released.
+   pub(crate) fn insert_locked(
+      &self,
+      hash: u64,
+      key: &[u8],
+      value: V,
+   ) -> Option<(*mut Entry<V>, u64, bool)> {
+      let gate = self.insert_gate.fetch_add(1, Ordering::Acquire);
+      let _insert = InsertGuard {
+         gate: &self.insert_gate,
+      };
+      let t = self.table();
+      if gate & GROWING != 0 || self.len.load(Ordering::Relaxed) >= t.threshold {
+         return None;
+      }
+      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
+      for offset in 0..64.min(t.capacity) {
+         let slot = unsafe { t.slot((hash as usize).wrapping_add(offset) & t.mask) };
+         let word = slot.0.load(Ordering::Acquire) as usize;
+         if word == 0 {
+            let locked = self.snap.fresh_state() | hash_bits(hash) | STATE_LOCK;
+            let entry = alloc_entry(CompactKey::from_bytes(key), locked, value);
+            if !slot.claim(entry, hash) {
+               unsafe { drop_raw_entry::<V>(entry.cast()) };
+               return None;
+            }
+            let len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
+            return Some((entry, locked, len >= t.threshold));
+         }
+         if word & TAG_FLAG != 0 && (word >> TAG_SHIFT) as u16 != expected_hi {
+            continue;
+         }
+         let p = TaggedSlot::<V>::decode(word);
+         let entry = unsafe { &*p };
+         let state = entry.state.load(Ordering::Relaxed);
+         if stored_hash(state) != hash as u32 as u64 || !entry.key.eq_bytes(key) {
+            continue;
+         }
+         if state & (STATE_OCCUPIED | STATE_LOCK) != 0
+            || entry
+               .state
+               .compare_exchange(
+                  state,
+                  bump_seq(state) | STATE_LOCK,
+                  Ordering::Acquire,
+                  Ordering::Relaxed,
+               )
+               .is_err()
+         {
+            return None;
+         }
+         std::sync::atomic::fence(Ordering::Release);
+         self.snap.before_write(entry);
+         unsafe { (*entry.value.get()).write(value) };
+         let locked = entry.state.load(Ordering::Relaxed) | STATE_OCCUPIED;
+         entry.state.store(locked, Ordering::Release);
+         return Some((p, locked, false));
+      }
+      None
+   }
+
+   pub(crate) fn grow(&self) {
       let _lock = self.grow_lock.lock();
 
       let cur_table = self.table();

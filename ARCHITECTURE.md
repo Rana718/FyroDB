@@ -30,7 +30,7 @@ FyroDB is not end-to-end lock-free. Atomic table probing avoids a table-wide loo
 | Writes | Map write admission plus the entry write lock; snapshot pre-image capture before in-place mutation |
 | GET replies | Serialize directly to the output buffer, or guarded scatter/gather for eligible large batches; the kernel still transmits/copies data |
 | SET overwrite | Reuse existing SmallStr capacity; growth or encoding changes can allocate; selected large writes use fenced streaming copies |
-| Script/transaction isolation | Shared per-worker command guards for normal work; exclusive admission across all slots for atomic commands |
+| Script/transaction isolation | Shared per-worker command guards for normal work, including most `MSET`s and single-key transactions; exclusive admission across all slots for the other atomic commands |
 | Pub/Sub | Shared encoded frames, Arc subscriber snapshots, grouped per-worker queues and bounded delivery/backpressure |
 | Memory | Compact values, small initial shards, bounded stack batches, adaptive buffers and allocator maintenance; no universal RSS ceiling |
 
@@ -40,14 +40,14 @@ FyroDB is not end-to-end lock-free. Atomic table probing avoids a table-wide loo
 
 The current 64-bit build has a 24-byte CompactKey, 24-byte SmallStr, 24-byte FyroDB enum, 32-byte StoreValue and a **64-byte, cache-line-aligned Entry<StoreValue>** (`#[repr(C, align(64))]`). Compile-time and regression assertions cover these layouts. Payload allocations are additional memory.
 
-CompactKey stores up to twenty-three bytes inline and has a special inline representation for eligible twenty-four-byte keys; the key fills the space the entry's 64-byte alignment would otherwise leave as padding. SmallStr stores up to twenty-three value bytes inline. Longer strings allocate payload storage. Empty shards begin with 8,192 slots and grow as needed.
+CompactKey stores up to twenty-three bytes inline and has a special inline representation for eligible twenty-four-byte keys; the key fills the space the entry's 64-byte alignment would otherwise leave as padding. SmallStr stores up to twenty-three value bytes inline. Longer strings allocate payload storage. Shards grow independently from their initial capacity.
 
 CustomMap owns the map-level Access admission state, cache-padded shard metadata, published slot-table addresses, a write-observer hook and snapshot control. A shard has an insertion/growth gate and a growth mutex. Entries hold immutable keys, a packed atomic state and mutable values. The packed state carries occupied/lock bits, reader-count information, sequence/hash information and snapshot state.
 
 ### Protection layers
 
-1. **Command isolation:** normal commands acquire a shared worker slot. EVAL, EVALSHA, EXEC and WATCH use exclusive command admission, serializing atomic operations and waiting for ordinary commands to leave every slot. Nested redis.call/redis.pcall dispatch reuses that isolation scope.
-2. **Map read/write admission:** A writer registers on one of eight cache-padded counters before checking for readers. It withdraws if a reader has claimed an epoch. A multi-key MGET claims an epoch, waits for admitted writers to finish, and uses one expiry timestamp for the entire reply. Opportunistic GET batches can decline an epoch. Thread-local nesting avoids duplicate registration for an already-held map and preserves out-of-order drops across nested maps.
+1. **Command isolation:** normal commands acquire a shared worker slot. EVAL, EVALSHA, EXEC, MSETNX and WATCH use exclusive command admission, serializing atomic operations and waiting for ordinary commands to leave every slot. A script holds it only while it runs, not while it is compiled or its reply is encoded. An EXEC of nothing or of one single-key command, with no watched keys, needs only the shared slot. Under contention an exclusive holder passes the locked slots to the next one, at most four times in a row. An MSET of up to 64 distinct keys also runs under the shared slot: it locks all its entries, writes, then unlocks, and never waits for a lock indefinitely. A striped gate keeps it apart from commands that may look at several keys. If a multi-key command is running, an entry stays contended, a table must grow first, a key limit is set or cluster mode is on, it uses exclusive admission instead. Nested redis.call/redis.pcall dispatch reuses that isolation scope.
+2. **Map read/write admission:** A writer registers on one of sixteen cache-padded counters before checking for readers. It withdraws if a reader has claimed an epoch. A multi-key MGET claims an epoch, waits for admitted writers to finish, and uses one expiry timestamp for the entire reply. Standalone GET batches attempt optional admission at most once. Buffered reads release the epoch between replies when a writer is waiting. When the first GET value is at least 1 KiB, mixed traffic or failed admission makes the worker skip optional epochs for eight subsequent multi-key GET batches. Failed admission on a run of at least 16 GETs sets this countdown to 64 instead. A writer waiting after an epoch-protected send of at least 16 replies also triggers the 64-batch countdown. Single GETs and runs of one repeated key bypass the countdown. Thread-local nesting avoids duplicate registration for an already-held map and preserves out-of-order drops across nested maps.
 3. **Entry read/write guards:** ordinary value reads acquire a shared reader count in the packed entry state. Writers acquire the entry lock and wait for readers to leave. A map read epoch can replace repeated entry admission for an eligible batch, but it is not interchangeable with EBR.
 4. **EBR:** a pin keeps retired entries and tables alive while raw pointers are examined. EBR alone does not permit concurrently reading and mutating a Rust String, Vec or collection.
 5. **Snapshot and watch hooks:** writers capture required pre-images before mutation, publish completion with the existing ordering, then notify the observing hooks. WATCH invalidation includes direct and optimized batch writes.
@@ -64,14 +64,16 @@ When every MGET argument names the same key, the server serializes one guarded v
 
 A writer enters command isolation and map write admission, probes the entry, acquires its write lock, captures a snapshot pre-image if required, mutates the value, releases the entry state and issues write-observer/durability notifications. New inserts also coordinate with shard growth. In-place overwrites avoid allocation only when existing capacity and representation suffice.
 
+Cluster pipelines check each key’s slot independently. Plain GETs use point reads, so copying a reply does not hold a map read epoch. Without replication or AOF, up to 64 consecutive SETs share one write admission starting at the first local write. Each write still locks its own entry.
+
 Unrelated keys still share admission counters, allocator/cache/memory bandwidth and command-isolation machinery. Contended entry operations may spin, back off or yield. There is no wait-free lookup, bounded-retry, starvation-free or linear CPU-scaling guarantee for the complete value path.
 
 ### Retained large-payload algorithms
 
-- **Bounded scatter/gather GET:** eligible string runs use stack RESP headers and IoSlice arrays for up to 256 replies. Each unique entry has one read guard; a fixed 512-slot ownership index resolves duplicate pointers and validates key/hash aliases. The global read epoch is released after entry guards are acquired, while the EBR pin and entry guards retain payload lifetime.
+- **Bounded scatter/gather GET:** eligible string runs use stack RESP headers and IoSlice arrays for up to 256 replies. Runs of up to 32 replies can send under an admitted read epoch if no writer is waiting at the final check. Otherwise the server acquires one guard per unique entry and releases any map epoch before sending. Read-only runs of at least 16 GETs remain eligible for streaming at the usual size threshold during backoff. The EBR pin keeps entries alive throughout the send.
 - **Partial-write ownership:** send attempts are bounded. Bytes that were not accepted by the socket are copied into the connection-owned output buffer before payload guards drop, preserving response order through short writes, EINTR, WouldBlock and later mutations.
 - **Repeated-key routing:** multicore repeated large replies can use the guarded vectored path. Single-worker repeats retain the buffered copy/repeat path because the vectored alternative regressed that cohort.
-- **SET prefetch tiles:** small multicore payloads use a shorter prefetch tile; ordinary and large payloads retain the wider batch. Key/state checks, snapshot capture, write admission and per-entry locks remain in both paths.
+- **SET prefetch tiles:** a standalone run starting with a value of at least 1 KiB uses up to 64 entries of stack scratch space. Smaller first values select the 256-entry batch. Key/state checks, snapshot capture, write admission and per-entry locks remain in both paths.
 - Heap string overwrites reuse the allocation when the new value fits and the unused space is at most one eighth of the new length, capped at 255 bytes. Larger changes resize the allocation, and values up to 23 bytes move inline. In-place overwrites below 1 MiB use cached copies. At 1 MiB and above, x86-64 machines with AVX2 use aligned streaming stores for the body, copy the edges normally, and fence before releasing the writer guard. Other machines use the standard copy.
 - **Allocation discipline:** these changes use bounded local arrays rather than persistent per-key/per-connection metadata. Payload growth, fallback buffering and snapshots can still allocate.
 
@@ -85,11 +87,13 @@ Regression suites cover deep binary pipelines, malformed and partial packets, ne
 
 ### Dynamic Growth
 
-Every shard starts with 8,192 slots and grows only as keys arrive. When a shard reaches two-thirds occupancy:
+With unlimited keys and no explicit `FYRODB_SHARD_CAPACITY`, each standalone shard starts with 8,192 slots. Cluster nodes divide that starting capacity by the number of primaries that own slots at startup, round up to a power of two and use at least 1,024 slots per shard. An empty topology uses the standalone default. Explicit capacity and key limits retain their existing sizing rules.
+
+When a shard reaches its occupancy threshold, it follows these steps.
 
 1. Set GROWING flag in insert_gate (blocks new inserts)
 2. Wait for in-flight inserts to complete
-3. Allocate new SlotTable at 2× capacity
+3. Rebuild at the same capacity if removing tombstones frees enough slots. Otherwise grow by 4× through 32,768 slots and by at least 2× above that. An automatically downsized first table grows to at least 8,192 slots.
 4. Rehash live Entry pointers from their keys (skip tombstones); the slot tag is rebuilt from the fresh hash
 5. Atomic swap of table pointer
 6. Retire the old table and its unmigrated tombstones in one EBR callback

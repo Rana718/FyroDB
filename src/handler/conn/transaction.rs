@@ -27,6 +27,20 @@ impl Queue {
       }
       self.command_ends.push(self.arg_ends.len());
    }
+
+   /// Nothing, or one command on a single key, which is atomic by itself. One
+   /// that names several keys is only isolated under the exclusive guard.
+   fn needs_no_isolation(&self) -> bool {
+      match self.command_ends.len() {
+         0 => true,
+         1 => {
+            let cmd = &self.bytes[..self.arg_ends[0]];
+            crate::cluster::is_single_key(cmd)
+               && !is_multi_key(cmd_id(cmd), cmd, self.arg_ends.len())
+         }
+         _ => false,
+      }
+   }
 }
 
 pub(super) type Watches = foldhash::HashMap<String, WatchedKey>;
@@ -159,17 +173,23 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             unreachable!()
          };
          let store = conn.store;
-         let _guard = if store.cluster.enabled {
-            let (ticket, isolation) = store.begin_atomic_write(conn.worker);
-            (Some(ticket), isolation)
-         } else {
-            (None, store.atomic_command_guard())
-         };
          if tx.dirty {
             return out.extend_from_slice(
                b"-EXECABORT Transaction discarded because of previous errors.\r\n",
             );
          }
+         // A change seen now is final, so an abort needs no guard either.
+         if tx.watches.values().any(WatchedKey::changed) {
+            return out.extend_from_slice(b"*-1\r\n");
+         }
+         let _guard = if store.cluster.enabled {
+            let (ticket, isolation) = store.begin_atomic_write(conn.worker);
+            (Some(ticket), isolation)
+         } else if tx.watches.is_empty() && tx.queue.needs_no_isolation() {
+            (None, store.command_guard(conn.worker))
+         } else {
+            (None, store.atomic_command_guard())
+         };
          if tx.watches.values().any(WatchedKey::changed) {
             return out.extend_from_slice(b"*-1\r\n");
          }
