@@ -64,6 +64,8 @@ use Kind::{R, W, Wa, Ws};
 static TABLE: &[Spec] = &[
    spec("HSTRLEN", hash::hstrlen, First, R),
    spec("ZREMRANGEBYRANK", zset::zremrangebyrank, First, W),
+   spec("ZREMRANGEBYSCORE", zset::zremrangebyscore, First, W),
+   spec("ZREMRANGEBYLEX", zset::zremrangebylex, First, W),
    // Hash field expiration (Redis 7.4 / 8)
    spec("HEXPIRE", hash_ttl::hexpire, First, W),
    spec("HPEXPIRE", hash_ttl::hpexpire, First, W),

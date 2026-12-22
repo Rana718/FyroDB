@@ -132,8 +132,8 @@ impl<'a> Conn<'a> {
                   }
                   if id == CmdId::Other
                      && matches!(self.mode, ConnMode::Normal)
-                     && cmd.eq_ignore_ascii_case(b"MSET")
-                     && try_mset_shared(self, raw)
+                     && (cmd.eq_ignore_ascii_case(b"MSET") && try_mset_shared(self, raw)
+                        || cmd.eq_ignore_ascii_case(b"MSETNX") && msetnx_refused(self, raw))
                   {
                      continue;
                   }
@@ -142,13 +142,13 @@ impl<'a> Conn<'a> {
                         drop(batch_guard.take());
                      }
                      transaction::handle(self, raw);
-                     prefetched = self.parser.pos;
+                     self.forget_hints();
                      continue;
                   }
                   if transaction::is_atomic(cmd) {
                      drop(batch_guard.take());
                      dispatch_raw(self, raw);
-                     prefetched = self.parser.pos;
+                     self.forget_hints();
                      continue;
                   }
                }

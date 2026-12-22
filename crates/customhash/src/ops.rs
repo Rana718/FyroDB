@@ -405,6 +405,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       self.shards[shard].table().capacity()
    }
 
+   /// Live keys of one shard, expired ones included.
+   pub fn shard_live(&self, shard: usize) -> usize {
+      self.shards[shard].live.load(Ordering::Relaxed)
+   }
+
    pub fn shard_layout_matches(&self, capacities: &[usize]) -> bool {
       if capacities.len() != self.shards.len() {
          return false;
@@ -504,11 +509,17 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let start = (group as usize) << GROUP_BITS;
       let slots = t.slots();
       let line = &slots[start..(start + group_slots).min(slots.len())];
+      let mut empty = true;
       for slot in line {
          let entry = slot.load(Ordering::Relaxed);
          if !entry.is_null() {
+            empty = false;
             prefetch(entry.cast::<u8>());
          }
+      }
+      // A probe that starts here takes the first empty slot, so nothing did.
+      if empty {
+         return (end, line.len());
       }
       // A slot never empties within a table, so past the group's own slots the first
       // empty one ends every probe that started in it.

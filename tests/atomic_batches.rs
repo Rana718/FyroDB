@@ -380,3 +380,67 @@ fn intersections_match_a_plain_model() {
       assert_eq!(got, want, "step {step}");
    }
 }
+
+#[test]
+fn a_refused_msetnx_stops_no_worker_and_racing_ones_have_one_winner() {
+   let (store, connect) = server();
+   let mut client = connect();
+   client.call("SET held x");
+   let before = store.isolation_exclusive_total();
+   assert_eq!(client.call("MSETNX new 1 held 2"), ":0");
+   assert_eq!(client.call("GET new"), "nil");
+   assert_eq!(store.isolation_exclusive_total(), before);
+   for round in 0..200 {
+      let wins: usize = std::thread::scope(|scope| {
+         let tries: Vec<_> = (0..4)
+            .map(|t| {
+               let mut client = connect();
+               scope.spawn(move || {
+                  let reply = client.call(&format!("MSETNX x{round} {t} y{round} {t}"));
+                  usize::from(reply == ":1")
+               })
+            })
+            .collect();
+         tries.into_iter().map(|t| t.join().unwrap()).sum()
+      });
+      assert_eq!(wins, 1);
+      let pair = client.call(&format!("MGET x{round} y{round}"));
+      let (x, y) = pair.split_once(',').unwrap();
+      assert_eq!(x, y);
+   }
+}
+
+#[test]
+fn a_transaction_never_sees_what_another_client_queued() {
+   let (_store, connect) = server();
+   std::thread::scope(|scope| {
+      for t in 0..12 {
+         let connect = &connect;
+         scope.spawn(move || {
+            for round in 0..60 {
+               let mut client = connect();
+               client.call(&format!("SET own{t} {t}:{round}"));
+               assert_eq!(client.call("MULTI"), "+OK");
+               client.call(&format!("GET own{t}"));
+               client.call(&format!("SET left{t} secret"));
+               match (t + round) % 4 {
+                  // Leaves by closing, by DISCARD, by an error or by EXEC.
+                  0 => continue,
+                  1 => assert_eq!(client.call("DISCARD"), "+OK"),
+                  2 => {
+                     assert!(client.call("NOSUCH").starts_with("-ERR"));
+                     assert!(client.call("EXEC").starts_with("-EXECABORT"));
+                  }
+                  _ => assert_eq!(client.call("EXEC"), format!("{t}:{round},+OK")),
+               }
+               assert!(client.call("EXEC").starts_with("-ERR EXEC without"));
+               assert_eq!(client.call("MULTI"), "+OK");
+               assert_eq!(client.call("EXEC"), "");
+               assert_eq!(client.call("MULTI"), "+OK");
+               client.call(&format!("GET own{t}"));
+               assert_eq!(client.call("EXEC"), format!("{t}:{round}"));
+            }
+         });
+      }
+   });
+}

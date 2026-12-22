@@ -43,6 +43,31 @@ impl Queue {
    }
 }
 
+thread_local! {
+   /// The last transaction to end on this worker, emptied, for its buffers.
+   static SPARE: std::cell::Cell<Option<Box<Transaction>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Larger buffers go back to the allocator.
+const SPARE_BYTES: usize = 4096;
+
+fn retire(mut tx: Box<Transaction>) {
+   let queue = &mut tx.queue;
+   let args = SPARE_BYTES / size_of::<usize>();
+   if queue.bytes.capacity() > SPARE_BYTES
+      || queue.arg_ends.capacity() > args
+      || queue.command_ends.capacity() > args
+      || tx.watches.capacity() > 0
+   {
+      return;
+   }
+   queue.bytes.clear();
+   queue.arg_ends.clear();
+   queue.command_ends.clear();
+   (tx.dirty, tx.active, tx.executing) = (false, false, false);
+   SPARE.set(Some(tx));
+}
+
 pub(super) type Watches = foldhash::HashMap<String, WatchedKey>;
 
 #[inline]
@@ -70,7 +95,7 @@ pub(super) fn is_atomic(cmd: &[u8]) -> bool {
 
 fn session(mode: &mut ConnMode) -> &mut Transaction {
    if !matches!(mode, ConnMode::Transaction(_)) {
-      *mode = ConnMode::Transaction(Box::default());
+      *mode = ConnMode::Transaction(SPARE.take().unwrap_or_default());
    }
    match mode {
       ConnMode::Transaction(state) => state,
@@ -90,8 +115,10 @@ impl ConnMode {
    }
 
    pub(super) fn clear_transaction(&mut self) {
-      if matches!(self, Self::Transaction(_)) {
-         *self = Self::Normal;
+      if matches!(self, Self::Transaction(_))
+         && let Self::Transaction(tx) = std::mem::replace(self, Self::Normal)
+      {
+         retire(tx);
       }
    }
 }
@@ -214,6 +241,9 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             } else {
                dispatch_raw(conn, &raw);
             }
+         }
+         if let ConnMode::Transaction(tx) = &mut conn.mode {
+            tx.queue = queue;
          }
          conn.mode.clear_transaction();
          return;

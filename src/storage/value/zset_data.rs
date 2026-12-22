@@ -76,7 +76,7 @@ fn above(member: &[u8], min: &str, exclusive: bool) -> bool {
 
 #[inline(always)]
 fn below(member: &[u8], max: &str, exclusive: bool) -> bool {
-   max == "+" || member < max.as_bytes() || (!exclusive && member == max.as_bytes())
+   (max == "+" && !exclusive) || member < max.as_bytes() || (!exclusive && member == max.as_bytes())
 }
 
 #[derive(Clone)]

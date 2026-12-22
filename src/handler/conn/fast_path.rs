@@ -2137,6 +2137,34 @@ pub(super) fn try_mset_shared(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -
    true
 }
 
+/// Answers an `MSETNX` that some existing key refuses. Nothing is written, so
+/// seeing that key once settles it. `false`: it has to run under the exclusive
+/// guard, which alone can tell that every key is absent.
+pub(super) fn msetnx_refused(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   if raw.len() < 3
+      || raw.len().is_multiple_of(2)
+      || conn.store.cluster.enabled
+      || conn.store.at_key_capacity()
+   {
+      return false;
+   }
+   let pairs = raw[1..].as_chunks::<2>().0;
+   let mut valid = true;
+   let mut exists = false;
+   for &[key, value] in pairs {
+      let (key, value) = unsafe { (part_bytes(key), part_bytes(value)) };
+      valid &= std::str::from_utf8(value).is_ok();
+      match std::str::from_utf8(key) {
+         Ok(key) => exists = exists || conn.store.exists(key),
+         Err(_) => valid = false,
+      }
+   }
+   if valid && exists {
+      conn.parser.wbuf.extend_from_slice(crate::utils::resp::ZERO);
+   }
+   valid && exists
+}
+
 /// Whether a command of `args` parts may look at more than one key. Unknown
 /// commands count.
 #[inline]

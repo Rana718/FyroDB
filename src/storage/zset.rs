@@ -111,20 +111,39 @@ impl Store {
       }
    }
 
-   pub fn zremrangebyrank(&self, key: &str, start: i64, stop: i64) -> Result<usize, &'static str> {
+   fn remove_range(
+      &self,
+      key: &str,
+      remove: impl Fn(&mut ZSetData) -> usize,
+   ) -> Result<usize, &'static str> {
       self
          .update_collection(key, |val| {
             if val.is_expired() {
                return Ok(0);
             }
-            let zset = val.value.as_zset_mut().ok_or("WRONGTYPE")?;
-            Ok(
-               zset_range_bounds(start, stop, zset.len()).map_or(0, |(first, last)| {
-                  zset.remove_range_by_rank(first, last + 1)
-               }),
-            )
+            val.value.as_zset_mut().map(&remove).ok_or("WRONGTYPE")
          })
          .unwrap_or(Ok(0))
+   }
+
+   pub fn zremrangebyrank(&self, key: &str, start: i64, stop: i64) -> Result<usize, &'static str> {
+      self.remove_range(key, |zset| {
+         zset_range_bounds(start, stop, zset.len()).map_or(0, |(first, last)| {
+            zset.remove_range_by_rank(first, last + 1)
+         })
+      })
+   }
+
+   /// Both bounds are inclusive.
+   pub fn zremrangebyscore(&self, key: &str, min: f64, max: f64) -> Result<usize, &'static str> {
+      self.remove_range(key, |zset| zset.remove_range_by_score(min, max))
+   }
+
+   pub fn zremrangebylex(&self, key: &str, min: &str, max: &str) -> Result<usize, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
+      self.remove_range(key, |zset| {
+         zset.remove_lex_range(min, max, min_exc, max_exc)
+      })
    }
 
    #[inline]
@@ -813,15 +832,12 @@ impl ZAggregate {
 
 impl Store {
    pub fn zlexcount(&self, key: &str, min: &str, max: &str) -> Result<usize, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
       match self.data.get_ref(key) {
          None => Ok(0),
          Some(e) if e.is_expired() => Ok(0),
          Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
-               Ok(z.count_lex_range(min_val, max_val, min_exc, max_exc))
-            }
+            Some(z) => Ok(z.count_lex_range(min, max, min_exc, max_exc)),
             None => Err("WRONGTYPE"),
          },
       }
@@ -835,15 +851,14 @@ impl Store {
       offset: usize,
       count: usize,
    ) -> Result<Vec<String>, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
       match self.data.get_ref(key) {
          None => Ok(vec![]),
          Some(e) if e.is_expired() => Ok(vec![]),
          Some(e) => match e.value.as_zset() {
             Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
                let members: Vec<String> = z
-                  .lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count))
+                  .lex_range(min, max, min_exc, max_exc, offset, unlimited(count))
                   .into_iter()
                   .map(|entry| entry.member.to_string())
                   .collect();
@@ -863,6 +878,7 @@ impl Store {
       count: usize,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
       match self.data.get_ref(key) {
          None => {
             crate::utils::resp::write_array_header(out, 0);
@@ -874,10 +890,7 @@ impl Store {
          }
          Some(e) => match e.value.as_zset() {
             Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
-               let slice =
-                  z.lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count));
+               let slice = z.lex_range(min, max, min_exc, max_exc, offset, unlimited(count));
                crate::utils::resp::write_array_header(out, slice.len());
                for entry in slice {
                   entry.member.write_resp(out);
@@ -951,28 +964,30 @@ fn unlimited(count: usize) -> usize {
    if count == 0 { usize::MAX } else { count }
 }
 
-fn parse_lex_bound_min(s: &str) -> (&str, bool) {
-   if s == "-" {
-      ("", false)
-   } else if let Some(m) = s.strip_prefix('(') {
-      (m, true)
-   } else if let Some(m) = s.strip_prefix('[') {
-      (m, false)
-   } else {
-      (s, false)
-   }
-}
+type LexBound<'a> = (&'a str, bool);
 
-fn parse_lex_bound_max(s: &str) -> (&str, bool) {
-   if s == "+" {
-      ("+", false)
-   } else if let Some(m) = s.strip_prefix('(') {
-      (m, true)
-   } else if let Some(m) = s.strip_prefix('[') {
-      (m, false)
-   } else {
-      (s, false)
-   }
+/// The bounds of a lex range, each with whether it is exclusive, in the form
+/// `ZSetData` takes: there an inclusive `"+"` as the maximum has no upper limit.
+fn parse_lex_range<'a>(
+   min: &'a str,
+   max: &'a str,
+) -> Result<(LexBound<'a>, LexBound<'a>), &'static str> {
+   const INVALID: &str = "min or max not valid string range item";
+   const NOTHING: LexBound<'static> = ("", true);
+   let parse = |s: &'a str| match s.as_bytes().first() {
+      Some(b'(') => Ok((&s[1..], true)),
+      Some(b'[') => Ok((&s[1..], false)),
+      _ if s == "-" || s == "+" => Ok(("", false)),
+      _ => Err(INVALID),
+   };
+   let (low, high) = (parse(min)?, parse(max)?);
+   Ok(match (min, max) {
+      ("+", _) | (_, "-") => (low, NOTHING),
+      (_, "+") => (low, ("+", false)),
+      // The member "+" itself, not the sentinel.
+      (_, "[+") => (low, ("+\0", true)),
+      _ => (low, high),
+   })
 }
 
 #[inline]

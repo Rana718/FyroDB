@@ -34,7 +34,8 @@ fn names_key(c: &[u8]) -> bool {
       b'p' => matches!(c.len(), 4 | 7 | 10 | 12),
       b's' => matches!(c.len(), 6 | 8 | 9),
       b'u' => c.len() == 11,
-      b'e' | b'a' | b'i' => c.len() == 4,
+      b'e' => matches!(c.len(), 4 | 7),
+      b'a' | b'i' => c.len() == 4,
       b'h' | b'm' => c.len() == 5,
       b'c' => matches!(c.len(), 6 | 7),
       b'f' => matches!(c.len(), 7 | 9 | 12),
@@ -62,6 +63,9 @@ fn names_key(c: &[u8]) -> bool {
       b"COMMAND",
       b"MULTI",
       b"EXEC",
+      // Their first argument is the script.
+      b"EVAL",
+      b"EVALSHA",
       b"FT.SEARCH",
       b"FT.AGGREGATE",
       b"FT.HYBRID",
@@ -204,6 +208,16 @@ impl Default for PrefetchState {
 }
 
 impl Conn<'_> {
+   /// Drops what `prefetch_ahead` found, for when the keyspace may have changed
+   /// under it. What was read ahead is not read again.
+   #[inline]
+   pub(super) fn forget_hints(&mut self) {
+      if let Some(pf) = self.prefetch.as_mut() {
+         pf.hint_n = 0;
+         pf.hint_idx = 0;
+      }
+   }
+
    #[inline]
    pub(super) fn prefetch_ahead(&mut self) -> usize {
       let p = &self.parser;

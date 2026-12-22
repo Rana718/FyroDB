@@ -285,3 +285,25 @@ fn test_hscan_missing_key_ignores_bad_count_like_valkey() {
    s.hset("hk", &[("f", "1")]).unwrap();
    assert!(run(&["HSCAN", "hk", "0", "COUNT", "bad"]).starts_with("-ERR "));
 }
+
+#[test]
+fn a_pattern_that_matches_nothing_does_bounded_work_and_still_ends() {
+   let s = store();
+   for i in 0..5_000 {
+      s.set_string(&format!("key:{i}"), "v", 0);
+   }
+   s.set_string("needle", "v", 0);
+   let (mut cursor, mut calls, mut found) = (0, 0, Vec::new());
+   loop {
+      let (next, keys) = s.scan(cursor, Some("need*"), 10);
+      found.extend(keys);
+      calls += 1;
+      cursor = next;
+      if cursor == 0 {
+         break;
+      }
+      assert!(calls < 2_000, "the scan does not end");
+   }
+   assert_eq!(found, ["needle"]);
+   assert!(calls > 5, "one call walked the keyspace: {calls}");
+}

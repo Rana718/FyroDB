@@ -21,6 +21,8 @@ ZADD leaderboard CH 300 "alice"      # count changed (not just added)
 ```bash
 ZREM leaderboard "alice"
 ZREMRANGEBYRANK leaderboard 0 9
+ZREMRANGEBYSCORE leaderboard -inf (100
+ZREMRANGEBYLEX names [a (c
 ZCARD leaderboard
 ZSCORE leaderboard "alice"
 ZMSCORE leaderboard "alice" "bob"

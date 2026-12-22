@@ -1,9 +1,11 @@
 use crate::storage::store::Store;
 use crate::utils::util::glob_match;
 
-/// Slots one call may visit, so a pattern that matches little cannot walk
-/// the whole keyspace on a worker.
-const MIN_VISITS: usize = 1 << 18;
+/// Work one call may do whatever its `COUNT`, in slots passed, so a pattern that
+/// matches little holds a worker for microseconds and not for the whole keyspace.
+const MIN_WORK: usize = 1 << 14;
+/// Reading a key costs about as much as passing this many empty slots.
+const KEY_WORK: usize = 32;
 /// Marks a cursor whose low half is a position of `CustomMap::scan_group`.
 const POSITION: usize = 1 << 52;
 
@@ -30,19 +32,25 @@ impl Store {
          _ => ((cursor & (POSITION - 1)) >> 32, cursor as u64 & 0xFFFF_FFFF),
       };
       let count = count.max(1);
-      let mut visits = count.saturating_mul(10).max(MIN_VISITS);
+      let mut work = count.saturating_mul(4 * KEY_WORK).max(MIN_WORK);
       let mut found = 0;
       let mut group = Vec::new();
       let _pin = customhash::pin();
       while shard < shards {
+         if position == 0 && self.data.shard_live(shard) == 0 {
+            shard += 1;
+            continue;
+         }
          while position < customhash::SCAN_END {
-            if found >= count || visits == 0 {
+            if found >= count || work == 0 {
                return POSITION | (shard << 32) | position as usize;
             }
             let left = count - found;
+            let mut read = 0;
             let (next, slots) = self
                .data
                .scan_group(shard, position, left, &mut group, |k, v| {
+                  read += 1;
                   let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
                   if live {
                      emit(k);
@@ -50,7 +58,7 @@ impl Store {
                   }
                   live
                });
-            visits = visits.saturating_sub(slots);
+            work = work.saturating_sub(slots + read * KEY_WORK);
             position = next;
          }
          shard += 1;
