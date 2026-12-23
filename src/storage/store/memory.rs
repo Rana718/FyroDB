@@ -38,6 +38,27 @@ pub fn cgroup_memory_bytes() -> usize {
    .unwrap_or(0)
 }
 
+/// The memory this process may use: its cgroup's limit or all of the machine's,
+/// whichever is less. `None` when neither can be read.
+pub fn memory_limit_bytes() -> Option<usize> {
+   let cgroup = [
+      "/sys/fs/cgroup/memory.max",
+      "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+   ]
+   .iter()
+   .find_map(|path| std::fs::read_to_string(path).ok()?.trim().parse().ok());
+   let machine = std::fs::read_to_string("/proc/meminfo")
+      .ok()
+      .and_then(|info| {
+         let total = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+         let kb: usize = total.split_whitespace().next()?.parse().ok()?;
+         kb.checked_mul(1024)
+      });
+   cgroup.into_iter().chain(machine).min()
+}
+
 fn proc_status_kb(name: &str) -> usize {
    std::fs::read_to_string("/proc/self/status")
       .ok()

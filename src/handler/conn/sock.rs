@@ -6,6 +6,10 @@ impl<'a> Conn<'a> {
    const MAX_READ_AHEAD: usize = 128 * 1024;
    /// Bytes taken from one connection before the worker's others get a turn.
    const READ_TURN: usize = 512 * 1024;
+   /// Milliseconds of commands from one connection before the others get a turn.
+   const RUN_TURN_MS: u64 = 10;
+   /// Dispatches between two looks at the clock.
+   const CLOCK_DISPATCHES: u32 = 8;
    /// Dispatches per hold of the shared command guard.
    const GUARD_DISPATCHES: u32 = 64;
 
@@ -35,7 +39,16 @@ impl<'a> Conn<'a> {
       let raw_only = false;
 
       let mut taken = 0;
-      self.read_again = false;
+      // Commands left from the last turn come before anything new is read, or
+      // a slow pipeline would pile up in memory instead of in the socket.
+      if std::mem::take(&mut self.read_again) && self.parser.pending() != 0 {
+         if !self.run_buffered::<true>() {
+            return false;
+         }
+         if self.read_again {
+            return BATCH_SEND || self.store.has_unsettled_records() || self.do_write();
+         }
+      }
       loop {
          let (ptr, cap) = self.parser.read_spare();
          let n = match self.recv_raw(ptr, cap) {
@@ -56,6 +69,9 @@ impl<'a> Conn<'a> {
             && !self.run_buffered::<true>()
          {
             return false;
+         }
+         if self.read_again {
+            return BATCH_SEND || self.store.has_unsettled_records() || self.do_write();
          }
          if n < cap {
             break;
@@ -86,13 +102,14 @@ impl<'a> Conn<'a> {
    /// Parse and execute commands in read buffer, pausing if parked and
    /// preserving unparsed bytes. Returns false on protocol error.
    pub fn process_buffered(&mut self) -> bool {
-      self.process_buffered_inner::<false>()
+      self.process_buffered_inner::<false, false>()
    }
 
    /// `process_buffered` for a live socket: after a bad frame, the commands
-   /// before it have run, so their replies go out before the close.
+   /// before it have run, so their replies go out before the close. Sets
+   /// `read_again` when it stopped early to let other connections go on.
    pub(super) fn run_buffered<const STREAM_IO: bool>(&mut self) -> bool {
-      if self.process_buffered_inner::<STREAM_IO>() {
+      if self.process_buffered_inner::<STREAM_IO, true>() {
          return true;
       }
       if !self.over_limit {
@@ -103,10 +120,11 @@ impl<'a> Conn<'a> {
       false
    }
 
-   fn process_buffered_inner<const STREAM_IO: bool>(&mut self) -> bool {
+   fn process_buffered_inner<const STREAM_IO: bool, const TURNS: bool>(&mut self) -> bool {
       let _cap = (self.output_limit != usize::MAX).then(ReplyCap::new);
       let pin = customhash::pin();
       let store = self.store;
+      let mut turn_ends = None;
       let mut batch_guard = Some(store.command_guard(self.worker));
       // Kept over a run of multi-key commands, so a pipeline of them pays once.
       let mut multi_key: Option<crate::storage::store::MultiKeyGuard<'_>> = None;
@@ -119,6 +137,15 @@ impl<'a> Conn<'a> {
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
             drop(multi_key.take());
             drop(batch_guard.take());
+         }
+         if TURNS && dispatches.is_multiple_of(Self::CLOCK_DISPATCHES) {
+            let now = crate::cluster::lease::mono_ms();
+            if now >= *turn_ends.get_or_insert(now + Self::RUN_TURN_MS)
+               && self.parser.pending() != 0
+            {
+               self.read_again = true;
+               return true;
+            }
          }
          if batch_guard.is_none() {
             batch_guard = Some(store.command_guard(self.worker));
@@ -782,6 +809,48 @@ pub(super) mod tests {
                }
                assert!(reader.join().unwrap() == expected);
             });
+         });
+      }
+   }
+
+   #[test]
+   fn slow_commands_are_answered_in_turns() {
+      const COMMANDS: usize = 400;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      for i in 0..3000 {
+         store.set_string(&format!("key:{i}"), "v", 0);
+      }
+      let mut wire = Vec::new();
+      for i in 0..COMMANDS {
+         wire.extend_from_slice(&frame(&[b"KEYS", b"none*"]));
+         wire.extend_from_slice(&frame(&[b"ECHO", format!("{i:04}").as_bytes()]));
+      }
+      for leaves in [false, true] {
+         with_conn(&store, |conn, mut peer| {
+            peer.write_all(&wire).unwrap();
+            if leaves {
+               peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
+            loop {
+               let start = std::time::Instant::now();
+               assert!(conn.do_read());
+               longest = longest.max(start.elapsed());
+               turns += 1;
+               if !conn.read_again {
+                  break;
+               }
+               assert!(conn.in_use(), "left with commands unanswered");
+            }
+            assert!(turns > 1, "all in one turn of {longest:?}");
+            let mut expected = Vec::new();
+            for i in 0..COMMANDS {
+               expected.extend_from_slice(format!("*0\r\n$4\r\n{i:04}\r\n").as_bytes());
+            }
+            let mut got = vec![0; expected.len()];
+            std::io::Read::read_exact(&mut peer, &mut got).unwrap();
+            assert!(got == expected, "replies lost or out of order");
          });
       }
    }

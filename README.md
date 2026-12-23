@@ -337,7 +337,7 @@ All configuration options can be passed via command-line arguments or environmen
 | `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (automatic) | Initial slots per shard. With unlimited keys the default is 8,192 on a standalone server and 1,024–8,192 in a cluster, based on the number of primaries owning slots. |
 | `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`); a flag overrides the variable, and an empty password in effect stops the server |
 | `FYRODB_MAX_CLIENTS` | *N/A* | `10000` | Maximum simultaneous client connections |
-| `FYRODB_CLIENT_OUTPUT_LIMIT_MB` | *N/A* | `0` (no limit) | Disconnect a client with more than this many MiB of unread replies |
+| `FYRODB_CLIENT_OUTPUT_LIMIT_MB` | *N/A* | a quarter of the memory | Disconnect a client with more than this many MiB of unread replies (`0` = no limit) |
 | `FYRODB_RDB_PATH` | *N/A* | `fyrodb.rdb` | Target destination file for point-in-time snapshots |
 | `FYRODB_RDB_INTERVAL` | *N/A* | `300` | Seconds between background RDB snapshots (`0` = disabled) |
 | `FYRODB_AOF` | *N/A* | `false` | Enable Append-Only File durability (`1`/`yes`/`true`) |

@@ -46,6 +46,10 @@ SAVE
 LASTSAVE    # timestamp of last successful save
 ```
 
+`INFO` reports `rdb_bgsave_in_progress`, `rdb_last_save_time` and
+`rdb_last_bgsave_status` (`err` when the last save failed, for example on a full
+disk).
+
 ## TIME
 
 ```bash

@@ -62,6 +62,8 @@ pub struct Store {
    replica_in_sync: std::sync::atomic::AtomicBool,
    /// When its primary last sent this replica something, by the health clock.
    replica_fed_at_ms: AtomicU64,
+   /// Until when this node may accept writes as a primary, on `mono_ms`.
+   write_lease_until: AtomicU64,
    /// The keyspace is this node's own, not a copy of a primary's: it must be
    /// saved aside before a primary may replace it.
    own_data: std::sync::atomic::AtomicBool,
@@ -141,7 +143,7 @@ impl Store {
       let failure_quorum = cluster.failure_quorum;
       let cluster_state = crate::cluster::ClusterState::with_topology(
          failure_quorum,
-         std::time::Duration::from_secs(30),
+         crate::cluster::lease::report_lasts(cluster.heartbeat_interval, cluster.suspect_timeout),
          initial_topology,
       )
       .with_meet_timeout(cluster.pending_meet_timeout)
@@ -196,6 +198,7 @@ impl Store {
          replica_installs: AtomicU64::new(0),
          replica_in_sync: std::sync::atomic::AtomicBool::new(false),
          replica_fed_at_ms: AtomicU64::new(0),
+         write_lease_until: AtomicU64::new(0),
          own_data: std::sync::atomic::AtomicBool::new(false),
          moving: Default::default(),
          search,

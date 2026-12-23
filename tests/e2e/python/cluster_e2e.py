@@ -1,9 +1,12 @@
 """Exercise slot routing, migration and replication over real loopback connections."""
 
 from contextlib import ExitStack, contextmanager
+import errno
 import os
 from pathlib import Path
+import random
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -35,7 +38,7 @@ def node(binary, directory, port, cluster_env=None):
                     time.sleep(.05)
             else:
                 raise RuntimeError(f"{directory.name} failed to start")
-            yield
+            yield proc
             assert proc.poll() is None, f"{directory.name} exited during the test"
         except BaseException:
             log.seek(0)
@@ -364,6 +367,61 @@ def check_failover_and_back(binary, root):
     print("ok   a replaced primary follows the new one, and can take over again")
 
 
+def check_silent_primary_is_replaced(binary, root):
+    # A frozen or unplugged machine closes no connection. Its replica has to take
+    # over all the same, and once awake it must not accept a single write.
+    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
+    with cluster(binary, root, members, FYRODB_CLUSTER_SUSPECT_MS="1500",
+                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, _stop):
+        slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
+        assert a.call("SET", "k{bar}", "before") == "OK"
+        wait_caught_up(a, r)
+        frozen = cluster.procs[0]
+        frozen.send_signal(signal.SIGSTOP)
+        try:
+            wait_for(lambda: owner(r, slot) == owner(b, slot) == b"r", "a frozen primary was not replaced")
+            wait_for(lambda: r.call("SET", "k{bar}", "after") == "OK", "the new primary takes no writes")
+            # Waits in its socket, like that of a client that has not noticed.
+            a.send_pipeline([("SET", "k{bar}", "late")] * 50)
+        finally:
+            frozen.send_signal(signal.SIGCONT)
+        for _ in range(50):
+            reply = a.read()
+            assert isinstance(reply, Exception), f"a replaced primary confirmed a write: {reply!r}"
+        assert r.call("GET", "k{bar}") == b"after"
+        wait_for(lambda: owner(a, slot) == b"r", "the woken primary did not learn of the new one")
+    print("ok   a frozen primary is replaced, and confirms no write when it wakes up")
+
+
+def check_cut_off_primary_stops(binary, root):
+    # Most of the others and the replica gone: they may have replaced this node.
+    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
+    with cluster(binary, root, members, FYRODB_CLUSTER_SUSPECT_MS="1500",
+                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, _stop):
+        assert a.call("SET", "k{bar}", "v") == "OK"
+        others = cluster.procs[1:]
+        # A node counts once failure reports from before it was seen have expired.
+        time.sleep(1.5 + 2 * .3 + .5)
+        others[1].send_signal(signal.SIGSTOP)
+        try:
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                reply = a.call("SET", "k{bar}", "alone")
+                assert reply == "OK", f"a lost replica alone stopped writes: {reply!r}"
+                time.sleep(.01)
+            others[0].send_signal(signal.SIGSTOP)
+            wait_for(lambda: str(a.call("SET", "k{bar}", "x")).startswith("CLUSTERDOWN"),
+                     "a cut-off primary kept accepting writes", 3)
+            assert a.call("GET", "k{bar}") is not None, "reads go on"
+            assert b"cluster_state:fail" in a.call("CLUSTER", "INFO")
+        finally:
+            for proc in others:
+                proc.send_signal(signal.SIGCONT)
+        wait_for(lambda: a.call("SET", "k{bar}", "again") == "OK", "writes did not come back")
+        assert owner(a, 100) == b"a"
+    print("ok   a primary cut off from the others stops accepting writes, and resumes")
+
+
 def check_unsynced_replica_is_not_promoted(binary, root):
     root.mkdir()
     files = {name: str(root / f"{name}.rdb") for name in "abr"}
@@ -577,6 +635,17 @@ def complete_config(config):
     return config + f"# fyrodb-file-meta 0 {checksum:016x}\n"
 
 
+def bind_restartable(sock):
+    # Below the range for outgoing connections: one of those could take the port
+    # of a stopped node, which then cannot start again.
+    while True:
+        try:
+            return sock.bind(("127.0.0.1", random.randrange(12000, 32000)))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+
+
 @contextmanager
 def cluster(binary, root, members, binaries=None, files=None, member_env=None, **settings):
     # `binaries` optionally maps a node name to a different server binary,
@@ -586,13 +655,14 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, *
         count = len(members)
         sockets = [stack.enter_context(socket.socket()) for _ in range(2 * count)]
         for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
+            bind_restartable(sock)
         ports = [sock.getsockname()[1] for sock in sockets]
         config = "".join(f"{name} 127.0.0.1:{ports[i]}@127.0.0.1:{ports[i+count]} "
                          f"{role} 1 0 connected {slots}\n"
                          for i, (name, role, slots) in enumerate(members))
         stop = []
         envs = []
+        procs = []
         for i, (name, _, _) in enumerate(members):
             conf = root / f"{name}.conf"
             conf.write_text(complete_config(config))
@@ -608,11 +678,16 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, *
                 **({"FYRODB_RDB_PATH": files[name]} if files else {}),
                 **(member_env or {}).get(name, {}),
             })
-            lifetime.enter_context(node((binaries or {}).get(name, binary), root / name, ports[i], envs[i]))
+            procs.append(lifetime.enter_context(
+                node((binaries or {}).get(name, binary), root / name, ports[i], envs[i])))
         clients = [stack.enter_context(Client(port=p, binary=True, timeout=10))
                    for p in ports[:count]]
         for client, (name, _, _) in zip(clients, members):
             assert client.call("CLUSTER", "MYID") == name.encode()
+        # A primary with a replica takes writes once it is in touch with the others.
+        for client, (_, role, _) in zip(clients, members):
+            if role.startswith("master"):
+                wait_for(lambda: b"cluster_state:ok" in client.call("INFO"), "a primary did not get ready")
         restarts = []
 
         @contextmanager
@@ -624,6 +699,7 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, *
                 yield client
 
         cluster.restart = restart
+        cluster.procs = procs
         yield clients, ports[:count], stop
 
 
@@ -664,6 +740,8 @@ def main(binary):
         check_replica_reads(binary, root / "reads")
         check_failover_and_back(binary, root / "back")
         check_unsynced_replica_is_not_promoted(binary, root / "unsynced")
+        check_silent_primary_is_replaced(binary, root / "silent")
+        check_cut_off_primary_stops(binary, root / "cutoff")
 
         timeout_ms = 6000
         with cluster(binary, root / "startup", [*primaries, ("r", "slave a", "")],

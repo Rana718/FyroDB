@@ -1,6 +1,7 @@
 mod config;
 mod failure;
 mod hash;
+pub(crate) mod lease;
 mod replication;
 mod routing;
 mod server;

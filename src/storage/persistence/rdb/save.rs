@@ -75,6 +75,37 @@ fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<
 }
 
 static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Unix time of the last snapshot that succeeded; before any, of the start.
+static LAST_SAVE: AtomicU64 = AtomicU64::new(0);
+static LAST_SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn unix_seconds() -> u64 {
+   let now = std::time::SystemTime::now();
+   now.duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |since| since.as_secs())
+}
+
+pub fn last_save() -> u64 {
+   match LAST_SAVE.load(Ordering::Relaxed) {
+      0 => {
+         let _ =
+            LAST_SAVE.compare_exchange(0, unix_seconds(), Ordering::Relaxed, Ordering::Relaxed);
+         LAST_SAVE.load(Ordering::Relaxed)
+      }
+      at => at,
+   }
+}
+
+pub fn last_save_failed() -> bool {
+   LAST_SAVE_FAILED.load(Ordering::Relaxed)
+}
+
+pub fn note_save_result(ok: bool) {
+   LAST_SAVE_FAILED.store(!ok, Ordering::Relaxed);
+   if ok {
+      LAST_SAVE.store(unix_seconds(), Ordering::Relaxed);
+   }
+}
 
 struct SnapshotGuard<'a>(&'a Store);
 
@@ -124,6 +155,12 @@ fn write_keyspace(
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
+   let result = save_snapshot(store, path);
+   note_save_result(result.is_ok());
+   result
+}
+
+fn save_snapshot(store: &Store, path: &str) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
    let replica_mark = store.replica_save_mark();
    let mut aof_mark = None;
@@ -169,8 +206,20 @@ fn write_file(
    on_begin: impl FnOnce(),
 ) -> io::Result<()> {
    let tmp = format!("{path}.tmp");
+   write_whole(store, &tmp, boundary, on_begin)
+      .and_then(|()| fs::rename(&tmp, path))
+      // On a full disk, what was written would keep it full.
+      .inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+fn write_whole(
+   store: &Store,
+   tmp: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+   on_begin: impl FnOnce(),
+) -> io::Result<()> {
    {
-      let f = File::create(&tmp)?;
+      let f = File::create(tmp)?;
       let out = CrcFile {
          file: f,
          crc: crc32fast::Hasher::new(),
@@ -186,9 +235,8 @@ fn write_file(
       w.flush()?;
       let mut out = w.into_inner().map_err(|e| e.into_error())?;
       out.file.write_all(&out.crc.finalize().to_le_bytes())?;
-      fsync_file(&out.file)?;
+      fsync_file(&out.file)
    }
-   fs::rename(&tmp, path)
 }
 
 pub fn encode_string_value(bytes: &[u8], expires_ms: u64) -> Vec<u8> {

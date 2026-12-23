@@ -14,6 +14,7 @@ use super::{
    Frame, FrameCodec, MessageType, PeerConnection, PeerHealthSnapshot, RequestError,
    RequestRegistry, decode_topology,
 };
+use crate::cluster::lease;
 use crate::cluster::server::stable_id;
 use crate::cluster::{
    ClusterConfig, ClusterState, MeetHandshakeOutcome, NodeInfo, ReplicationCoordinator,
@@ -47,6 +48,7 @@ struct PeerManagerInner {
    nodes_config_file: String,
    peer_queue_capacity: usize,
    heartbeat_interval: Duration,
+   suspect_timeout: Duration,
    connect_timeout: Duration,
    auth_token: Option<String>,
    state: ClusterState,
@@ -162,7 +164,8 @@ impl PeerManagerInner {
       let local_id = self.local_id.clone();
       let nodes_config_file = self.nodes_config_file.clone();
       let worker_state = self.state.clone();
-      let heartbeat_interval = self.heartbeat_interval;
+      let suspect_timeout = self.suspect_timeout;
+      let heartbeat_interval = lease::ping_interval(self.heartbeat_interval, suspect_timeout);
       let connect_timeout = self.connect_timeout;
       let auth_token = self.auth_token.clone();
       let worker_reconnect_count = Arc::clone(&self.reconnect_count);
@@ -182,6 +185,7 @@ impl PeerManagerInner {
                nodes_config_file: &nodes_config_file,
                state: worker_state,
                heartbeat_interval,
+               suspect_timeout,
                connect_timeout,
                auth_token: auth_token.as_deref(),
             };
@@ -403,6 +407,59 @@ impl PeerManager {
          .map(|peer| peer.health.snapshot())
    }
 
+   /// `health`, after counting `peer_id` as lost if it fell silent.
+   fn checked_health(&self, peer_id: &str, timeout: Duration) -> Option<PeerHealthSnapshot> {
+      let peers = self.inner.peers.load();
+      let health = &peers.get(&stable_id(peer_id))?.health;
+      health.note_silence(timeout);
+      Some(health.snapshot())
+   }
+
+   /// Until when this node may accept writes as a primary, on the `mono_ms`
+   /// clock. Past `now`: it cannot have been replaced without knowing.
+   pub(crate) fn write_lease(&self, now: u64) -> u64 {
+      let inner = &self.inner;
+      let lasts = lease::answer_lasts(inner.suspect_timeout);
+      let free = now + lasts;
+      let topology = inner.state.topology_arc();
+      // The caller may have looked just before this node was replaced.
+      let leads = |node: &NodeInfo| {
+         node.id == inner.local_id && node.role == crate::cluster::NodeRole::Primary
+      };
+      if !topology.nodes.iter().any(leads) {
+         return 0;
+      }
+      let votes = inner.state.votes_needed();
+      // With fewer votes than a majority, both sides of a cut can go on, and
+      // whoever set that prefers it to stopping.
+      if votes < inner.state.majority() {
+         return free;
+      }
+      let settled = lease::report_lasts(inner.heartbeat_interval, inner.suspect_timeout);
+      let settled = settled.as_millis() as u64;
+      let took_over_at = inner.state.took_over_at();
+      let peers = inner.peers.load();
+      let others: Vec<lease::Contact> = topology
+         .nodes
+         .iter()
+         .filter(|node| node.id != inner.local_id)
+         .map(|node| {
+            let seen = peers
+               .get(&stable_id(&node.id))
+               .and_then(|peer| peer.health.in_touch());
+            lease::Contact {
+               until: seen.map_or(0, |(last, _)| last + lasts),
+               shaky: seen.is_none_or(|(_, steady_since)| {
+                  // A takeover begins an epoch, and reports of earlier ones are void.
+                  steady_since > took_over_at && now < steady_since + settled
+               }),
+               follows_us: follows(node, &inner.local_id),
+            }
+         })
+         .collect();
+      lease::lease_until(&others, votes, free)
+   }
+
    pub fn record_failure_report(&self, payload: &[u8]) -> bool {
       decode_failure_report(payload).is_some_and(|report| self.inner.state.record_failure(report))
    }
@@ -510,6 +567,7 @@ pub(crate) fn start_peer_manager_with_connect_timeout(
       nodes_config_file: config.nodes_config_file.clone(),
       peer_queue_capacity: config.peer_queue_capacity,
       heartbeat_interval: config.heartbeat_interval,
+      suspect_timeout: config.suspect_timeout,
       connect_timeout,
       auth_token: config.auth_token.clone(),
       state,
@@ -999,7 +1057,7 @@ pub fn start_health_monitor(
                .iter()
                .filter(|node| node.id != config.local_id)
             {
-               let Some(health) = manager.health(&node.id) else {
+               let Some(health) = manager.checked_health(&node.id, config.suspect_timeout) else {
                   continue;
                };
                if health.unavailable_for(Instant::now(), config.suspect_timeout) {
@@ -1039,9 +1097,9 @@ pub fn start_health_monitor(
                      reported.insert(node.id.clone(), Instant::now());
                   }
                   // Tried again every time: a replica may be fit only later.
-                  if let Some(topology) =
-                     state.promote_replica_if(&node.id, epoch, |id| store.can_be_promoted(id))
-                  {
+                  if let Some(topology) = state.take_over(&config.local_id, &node.id, epoch, |id| {
+                     store.can_be_promoted(id)
+                  }) {
                      store.persist_cluster_topology();
                      manager.send_topology(&topology);
                   }
@@ -1077,6 +1135,7 @@ struct PeerWorkerContext<'a> {
    nodes_config_file: &'a str,
    state: ClusterState,
    heartbeat_interval: Duration,
+   suspect_timeout: Duration,
    connect_timeout: Duration,
    auth_token: Option<&'a str>,
 }
@@ -1153,16 +1212,15 @@ fn run_peer_worker(
 ) {
    let mut peer: Option<PeerConnection> = None;
    let mut backoff = MIN_BACKOFF;
-   let mut request_id = 1u64;
+   // Apart from the ids of requests, which others number from 1.
+   let mut request_id = 1u64 << 63;
    let mut connected_once = false;
    let mut batch: Vec<Frame> = Vec::with_capacity(64);
    let mut scratch: Vec<[u8; 48]> = Vec::new();
    let mut pushed_version = 0u64;
    let mut target_id = node.id.clone();
    let mut active_meet = initial_meet;
-   let mut next_ping = Instant::now()
-      .checked_add(ctx.heartbeat_interval)
-      .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
+   let mut next_ping = Instant::now();
 
    loop {
       if shutdown.load(Ordering::Acquire) {
@@ -1196,6 +1254,7 @@ fn run_peer_worker(
       // By the clock, not when idle: a peer that is always sent something
       // would never be asked for a sign of life.
       if batch.is_empty() || Instant::now() >= next_ping {
+         health.ping_sent(request_id);
          batch.push(Frame {
             message_type: MessageType::Ping,
             flags: 0,
@@ -1205,7 +1264,7 @@ fn run_peer_worker(
             epoch: ctx.state.epoch(),
             payload: Vec::new(),
          });
-         request_id = request_id.wrapping_add(1).max(1);
+         request_id = request_id.wrapping_add(1).max(1 << 63);
          next_ping = Instant::now()
             .checked_add(ctx.heartbeat_interval)
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
@@ -1333,14 +1392,20 @@ fn run_peer_worker(
                      connection.shutdown();
                      break;
                   }
+                  // An unplugged machine never answers and never closes.
+                  let _ = connection.set_unanswered_limit(ctx.suspect_timeout * 2);
                   let generation = health.connected();
                   if !id_replaced && let Ok(reader) = connection.try_clone() {
                      let pending = requests.clone();
                      let peer_health = health.clone();
+                     let state = ctx.state.clone();
+                     let lasts = lease::answer_lasts(ctx.suspect_timeout);
                      thread::Builder::new()
                         .name(format!("fyrodb-cluster-in-{}", node.id))
                         .stack_size(64 * 1024)
-                        .spawn(move || read_replies(reader, pending, peer_health, generation))
+                        .spawn(move || {
+                           read_replies(reader, pending, peer_health, generation, &state, lasts)
+                        })
                         .ok();
                   }
                   peer = Some(connection);
@@ -1434,9 +1499,15 @@ fn read_replies(
    requests: RequestRegistry,
    health: PeerHealth,
    generation: u64,
+   state: &ClusterState,
+   answer_lasts: u64,
 ) {
    while let Ok(frame) = peer.receive() {
       if frame.message_type == MessageType::Pong {
+         // A peer that is ahead may know of a new primary in this one's place.
+         if frame.epoch <= state.epoch() {
+            health.ping_answered(frame.request_id, answer_lasts);
+         }
          health.pong(
             generation,
             frame.flags & crate::cluster::FLAG_CANNOT_TAKE_OVER == 0,

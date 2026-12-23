@@ -99,7 +99,11 @@ impl Store {
          let (lag_total, lag_max) = self.cluster_replication_lag();
          format!(
             "# Cluster\r\ncluster_enabled:1\r\ncluster_state:{}\r\ncluster_my_id:{}\r\ncluster_current_epoch:{}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\ncluster_slots_assigned:{}\r\ncluster_replication_log_len:{}\r\ncluster_replication_log_bytes:{}\r\ncluster_replication_log_byte_limit:{}\r\ncluster_replication_next_offset:{}\r\ncluster_replication_appended:{}\r\ncluster_peer_total:{}\r\ncluster_peer_healthy:{}\r\ncluster_peer_suspect:{}\r\ncluster_peer_queue_full_total:{}\r\ncluster_peer_reconnect_total:{}\r\ncluster_snapshot_attempts:{}\r\ncluster_replication_lag_total:{}\r\ncluster_replication_lag_max:{}\r\ncluster_replica_applied_offset:{}\r\n\r\n",
-            if topology.is_complete() { "ok" } else { "fail" },
+            if topology.is_complete() && !self.is_cut_off() {
+               "ok"
+            } else {
+               "fail"
+            },
             self.cluster.local_id,
             topology.epoch,
             topology.nodes.len(),
@@ -129,6 +133,9 @@ impl Store {
              aof_enabled:{}\r\n\
              aof_failed:{}\r\n\
              aof_fsync:{}\r\n\
+             rdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{}\r\n\
+             rdb_last_bgsave_status:{}\r\n\
              isolation_exclusive_total:{}\r\n\
              \r\n",
          crate::storage::persistence::aof::enabled(),
@@ -138,6 +145,13 @@ impl Store {
             Some(crate::storage::persistence::aof::Fsync::EverySec) => "everysec",
             Some(crate::storage::persistence::aof::Fsync::No) => "no",
             None => "none",
+         },
+         u8::from(crate::commands::connection::bgsave_in_progress()),
+         crate::storage::rdb::last_save(),
+         if crate::storage::rdb::last_save_failed() {
+            "err"
+         } else {
+            "ok"
          },
          self.isolation_exclusive_total()
       );

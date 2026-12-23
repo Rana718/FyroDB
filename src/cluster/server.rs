@@ -67,7 +67,8 @@ pub fn start_listener(
                   let peer_timeout = peer_timeout;
                   let _ = thread::Builder::new()
                      .name("fyrodb-cluster-peer".into())
-                     .stack_size(64 * 1024)
+                     // It writes whole records; 64 KiB overflows in debug builds.
+                     .stack_size(512 * 1024)
                      .spawn(move || {
                         let _permit = permit;
                         let ctx = PeerContext {
@@ -186,6 +187,9 @@ fn handle_peer(
       let current_epoch = state.epoch();
       match frame.message_type {
          MessageType::Ping => {
+            if source_allowed {
+               store.note_replica_fed();
+            }
             let _ = peer.send(&Frame {
                message_type: MessageType::Pong,
                flags: if store.can_take_over() {
@@ -218,7 +222,7 @@ fn handle_peer(
                   let confirmed = state.record_failure(report.clone());
                   if confirmed
                      && state
-                        .promote_replica_if(&report.target_id, report.epoch, |id| {
+                        .take_over(ctx.local_id, &report.target_id, report.epoch, |id| {
                            store.can_be_promoted(id)
                         })
                         .is_some()

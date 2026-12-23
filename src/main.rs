@@ -164,6 +164,10 @@ fn main() {
          config.bind, config.port
       );
    }
+   match config.output_limit {
+      0 => println!("  client_output_limit=off"),
+      limit => println!("  client_output_limit={}MB", limit >> 20),
+   }
    println!(
       "  max_keys={} shards={} max_clients={} rdb_path={} rdb_interval={}s",
       if config.max_keys == usize::MAX {
@@ -454,7 +458,10 @@ impl Config {
          shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
-         output_limit: env_usize("FYRODB_CLIENT_OUTPUT_LIMIT_MB", 0).saturating_mul(1024 * 1024),
+         output_limit: env::var("FYRODB_CLIENT_OUTPUT_LIMIT_MB")
+            .ok()
+            .and_then(|mb| mb.parse::<usize>().ok())
+            .map_or_else(default_output_limit, |mb| mb.saturating_mul(1024 * 1024)),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),
          rdb_interval: Duration::from_secs(env_u64("FYRODB_RDB_INTERVAL", 300)),
          auth,
@@ -462,6 +469,13 @@ impl Config {
          dbcache,
       }
    }
+}
+
+/// A quarter of the memory this server may use, so that one client that does
+/// not read its replies cannot take all of it; no limit when that is unknown.
+fn default_output_limit() -> usize {
+   const LEAST: usize = 32 * 1024 * 1024;
+   fyro_db::storage::store::memory_limit_bytes().map_or(0, |limit| (limit / 4).max(LEAST))
 }
 
 fn env_u16(key: &str, default: u16) -> u16 {

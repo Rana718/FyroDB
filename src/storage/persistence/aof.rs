@@ -679,6 +679,21 @@ impl Aof {
    }
 
    pub fn compact_before(&self, epoch: u64, keep_from: u64) -> io::Result<()> {
+      let result = self.compact(epoch, keep_from);
+      if result.is_err() {
+         // On a full disk, what was written would keep it full.
+         let _ = fs::remove_file(self.dir.join("aof-base.tmp"));
+         let _ = fs::remove_file(self.carry_path().with_extension("tmp"));
+      }
+      result
+   }
+
+   fn carry_path(&self) -> PathBuf {
+      let generation = self.epoch.load(Ordering::Acquire);
+      self.dir.join(format!("aof-{generation:08}-carry.log"))
+   }
+
+   fn compact(&self, epoch: u64, keep_from: u64) -> io::Result<()> {
       write_base(&self.dir, keep_from)?;
       let writers: Vec<_> = self.writers.lock().clone();
       for w in &writers {
@@ -693,8 +708,7 @@ impl Aof {
       if old.is_empty() {
          return Ok(());
       }
-      let generation = self.epoch.load(Ordering::Acquire);
-      let path = self.dir.join(format!("aof-{generation:08}-carry.log"));
+      let path = self.carry_path();
       let tmp = path.with_extension("tmp");
       let mut carry = None;
       merged(&old, false, |rec| {

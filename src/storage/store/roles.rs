@@ -223,7 +223,7 @@ impl Store {
       let silence = monotonic_ms().saturating_sub(self.replica_fed_at_ms.load(Ordering::Acquire));
       self.replica_in_sync.load(Ordering::Acquire)
          && self.may_follow()
-         && silence >= self.cluster.suspect_timeout.as_millis() as u64 / 2
+         && silence >= self.cluster.suspect_timeout.as_millis() as u64
    }
 
    /// Whether replica `id` can take over from its primary without losing data
@@ -232,9 +232,40 @@ impl Store {
       if id == self.cluster.local_id {
          return self.can_take_over();
       }
-      self
-         .peer_health(id)
-         .is_some_and(|peer| peer.can_take_over && peer.state == crate::cluster::PeerState::Healthy)
+      self.peer_health(id).is_some_and(|peer| {
+         peer.can_take_over
+            && peer.state == crate::cluster::PeerState::Healthy
+            && peer.unavailable_since.is_none()
+      })
+   }
+
+   /// Whether this primary may still accept writes: `false` once most nodes and
+   /// a replica have been out of reach for so long that they may replace it.
+   #[inline]
+   pub(crate) fn holds_write_lease(&self) -> bool {
+      crate::cluster::lease::mono_ms() < self.write_lease_until.load(Ordering::Relaxed)
+         || self.renew_write_lease()
+   }
+
+   #[cold]
+   #[inline(never)]
+   fn renew_write_lease(&self) -> bool {
+      let Some(manager) = self.peer_manager.get() else {
+         return true;
+      };
+      let now = crate::cluster::lease::mono_ms();
+      let until = manager.write_lease(now);
+      self.write_lease_until.store(until, Ordering::Relaxed);
+      now < until
+   }
+
+   /// A primary that had to stop accepting writes.
+   pub(crate) fn is_cut_off(&self) -> bool {
+      self.cluster.enabled
+         && self.cluster_topology_arc().nodes.iter().any(|node| {
+            node.id == self.cluster.local_id && node.role == crate::cluster::NodeRole::Primary
+         })
+         && !self.holds_write_lease()
    }
 
    /// Sends the current topology to every peer.

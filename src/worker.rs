@@ -30,6 +30,14 @@ pub fn initiate_shutdown() {
    SHUTDOWN.store(true, Ordering::Release);
 }
 
+/// Notes a connection that stopped before it was through with its commands.
+fn take_turn_later(conns: &[Option<Conn<'_>>], unread: &mut Vec<usize>, id: usize) {
+   let waits = conns[id].as_ref().is_some_and(|conn| conn.read_again);
+   if waits && !unread.contains(&id) {
+      unread.push(id);
+   }
+}
+
 pub fn run_worker(
    store: &Arc<Store>,
    pubsub: &PubSub,
@@ -217,6 +225,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                   };
                   if keep {
                      dirty.push(token);
+                     take_turn_later(&conns, &mut unread, token);
                   } else {
                      close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
                   }
@@ -267,7 +276,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                   if !keep {
                      close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                   } else {
-                     if conn.read_again {
+                     if conn.read_again && !unread.contains(&id) {
                         unread.push(id);
                      }
                      if conn.has_pending_write() {
@@ -374,6 +383,7 @@ fn worker_loop<const BATCH_SEND: bool>(
             };
             if keep {
                dirty.push(token);
+               take_turn_later(&conns, &mut unread, token);
             } else {
                close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
             }

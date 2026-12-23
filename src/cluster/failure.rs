@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,17 +8,13 @@ pub struct FailureReport {
    pub epoch: u64,
 }
 
-struct Evidence {
-   reporters: HashSet<String>,
-   updated_at: Instant,
-}
-
 /// Collects bounded, epoch-scoped failure evidence. It never mutates topology;
 /// failover code must separately apply fencing and slot-ownership rules.
 pub struct FailureTracker {
    quorum: usize,
    retention: Duration,
-   evidence: HashMap<(String, u64), Evidence>,
+   /// When each reporter last said so, per target and epoch.
+   evidence: HashMap<(String, u64), HashMap<String, Instant>>,
 }
 
 impl FailureTracker {
@@ -33,23 +29,22 @@ impl FailureTracker {
    pub fn report(&mut self, report: FailureReport) -> bool {
       let now = Instant::now();
       self.expire_at(now);
-      let evidence = self
+      let reporters = self
          .evidence
          .entry((report.target_id, report.epoch))
-         .or_insert_with(|| Evidence {
-            reporters: HashSet::new(),
-            updated_at: now,
-         });
-      evidence.updated_at = now;
-      evidence.reporters.insert(report.reporter_id);
-      evidence.reporters.len() >= self.quorum
+         .or_default();
+      reporters.insert(report.reporter_id, now);
+      reporters.len() >= self.quorum
    }
 
    pub fn report_count(&self, target_id: &str, epoch: u64) -> usize {
       self
          .evidence
          .get(&(target_id.to_owned(), epoch))
-         .map_or(0, |value| value.reporters.len())
+         .map_or(0, |reporters| {
+            let fresh = |at: &&Instant| at.elapsed() <= self.retention;
+            reporters.values().filter(fresh).count()
+         })
    }
 
    pub fn quorum(&self) -> usize {
@@ -62,9 +57,11 @@ impl FailureTracker {
 
    fn expire_at(&mut self, now: Instant) {
       let retention = self.retention;
-      self
-         .evidence
-         .retain(|_, value| now.duration_since(value.updated_at) <= retention);
+      // Each on its own: a fresh report must not keep an outdated one alive.
+      self.evidence.retain(|_, reporters| {
+         reporters.retain(|_, at| now.duration_since(*at) <= retention);
+         !reporters.is_empty()
+      });
    }
 }
 
@@ -122,6 +119,22 @@ mod tests {
       assert!(!tracker.report(report("a")));
       assert!(tracker.report(report("c")));
       assert_eq!(tracker.report_count("b", 4), 2);
+   }
+
+   #[test]
+   fn a_fresh_report_does_not_keep_an_outdated_one() {
+      let mut tracker = FailureTracker::new(2, Duration::from_millis(40));
+      let report = |reporter: &str| FailureReport {
+         target_id: "b".into(),
+         reporter_id: reporter.into(),
+         epoch: 4,
+      };
+      tracker.report(report("a"));
+      std::thread::sleep(Duration::from_millis(25));
+      tracker.report(report("c"));
+      std::thread::sleep(Duration::from_millis(25));
+      assert!(tracker.report_count("b", 4) <= 1);
+      assert!(!tracker.report(report("c")));
    }
 
    #[test]

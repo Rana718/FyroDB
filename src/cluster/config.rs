@@ -22,6 +22,7 @@ pub struct ClusterConfig {
    pub pending_meet_timeout: Duration,
    pub tombstone_window_limit: usize,
    pub tombstone_window: Duration,
+   /// Nodes that have to report a primary; 0 for a majority of all nodes.
    pub failure_quorum: usize,
    pub max_inbound_peers: usize,
    /// Bus password from `FYRODB_CLUSTER_AUTH`; `None` when it is unset.
@@ -56,7 +57,7 @@ impl ClusterConfig {
          pending_meet_timeout: DEFAULT_PENDING_MEET_TIMEOUT,
          tombstone_window_limit: DEFAULT_TOMBSTONE_WINDOW_LIMIT,
          tombstone_window: DEFAULT_TOMBSTONE_WINDOW,
-         failure_quorum: 2,
+         failure_quorum: 0,
          max_inbound_peers: 1024,
          auth_token: None,
          replication_log_capacity: 100_000,
@@ -125,7 +126,7 @@ impl ClusterConfig {
          DEFAULT_TOMBSTONE_WINDOW.as_millis() as u64,
       )?;
       let peer_queue_capacity = env_usize("FYRODB_CLUSTER_QUEUE_CAPACITY", 1024)?.max(1);
-      let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 2)?.max(1);
+      let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 0)?;
       let max_inbound_peers = env_usize("FYRODB_CLUSTER_MAX_INBOUND", 1024)?.max(1);
       let replication_log_capacity = env_usize("FYRODB_REPLICATION_LOG_CAPACITY", 100_000)?.max(1);
       if suspect_timeout <= heartbeat_interval {
@@ -153,6 +154,14 @@ impl ClusterConfig {
          )
       };
       validate_primary_ranges(&topology)?;
+      if failure_quorum != 0 && failure_quorum <= topology.nodes.len() / 2 {
+         eprintln!(
+            "[cluster] FYRODB_CLUSTER_FAILURE_QUORUM={failure_quorum} is below a majority of the \
+             {} nodes: a primary that is cut off from them keeps accepting writes, and these are \
+             lost when it is replaced",
+            topology.nodes.len()
+         );
+      }
       let is_replica = topology
          .nodes
          .iter()

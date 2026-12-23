@@ -71,6 +71,10 @@ struct PublishedTopology {
 
 #[derive(Clone)]
 pub struct ClusterState {
+   /// Votes needed to replace a primary; 0 for a majority of the known nodes.
+   votes: usize,
+   /// When this node last took over from its primary, on the `mono_ms` clock.
+   took_over_at: Arc<AtomicU64>,
    failures: Arc<Mutex<FailureTracker>>,
    published: Arc<RwLock<PublishedTopology>>,
    persist_lock: Arc<Mutex<()>>,
@@ -118,6 +122,8 @@ impl ClusterState {
       let routing = super::RoutingTable::build(&topology);
       let epoch = topology.epoch;
       Self {
+         votes: quorum,
+         took_over_at: Arc::default(),
          failures: Arc::new(Mutex::new(FailureTracker::new(quorum, retention))),
          published: Arc::new(RwLock::new(PublishedTopology {
             topology: Arc::new(topology),
@@ -657,6 +663,22 @@ impl ClusterState {
       true
    }
 
+   /// How many nodes have to report a primary before it is replaced.
+   pub fn votes_needed(&self) -> usize {
+      match self.votes {
+         0 => self.majority(),
+         votes => votes,
+      }
+   }
+
+   pub(crate) fn took_over_at(&self) -> u64 {
+      self.took_over_at.load(Ordering::Relaxed)
+   }
+
+   pub(crate) fn majority(&self) -> usize {
+      self.published.read().topology.nodes.len() / 2 + 1
+   }
+
    pub fn promote_replica(&self, failed_id: &str, epoch: u64) -> Option<super::Topology> {
       self.promote_replica_if(failed_id, epoch, |_| true)
    }
@@ -670,11 +692,38 @@ impl ClusterState {
       epoch: u64,
       eligible: impl Fn(&str) -> bool,
    ) -> Option<super::Topology> {
-      let failures = self.failures.lock();
-      if failures.report_count(failed_id, epoch) < failures.quorum() {
+      self.promote(failed_id, epoch, eligible, None)
+   }
+
+   /// `promote_replica_if`, but only when `local_id` is the one to promote. It
+   /// alone knows whether the primary is still in touch with it, and two nodes
+   /// cannot pick different replicas.
+   pub(crate) fn take_over(
+      &self,
+      local_id: &str,
+      failed_id: &str,
+      epoch: u64,
+      eligible: impl Fn(&str) -> bool,
+   ) -> Option<super::Topology> {
+      let promoted = self.promote(failed_id, epoch, eligible, Some(local_id));
+      if promoted.is_some() {
+         let now = super::lease::mono_ms();
+         self.took_over_at.store(now, Ordering::Relaxed);
+      }
+      promoted
+   }
+
+   fn promote(
+      &self,
+      failed_id: &str,
+      epoch: u64,
+      eligible: impl Fn(&str) -> bool,
+      only: Option<&str>,
+   ) -> Option<super::Topology> {
+      let votes = self.votes_needed();
+      if self.failure_report_count(failed_id, epoch) < votes {
          return None;
       }
-      drop(failures);
       let mut snapshot = self.published.write();
       let mut topology = snapshot.topology.as_ref().clone();
       if topology.epoch != epoch {
@@ -698,6 +747,9 @@ impl ClusterState {
          })
          .max_by_key(|(_, node)| (node.epoch, std::cmp::Reverse(node.id.as_str())))
          .map(|(index, _)| index)?;
+      if only.is_some_and(|id| topology.nodes[replica_index].id != id) {
+         return None;
+      }
       let slots = topology.nodes[failed_index].slots.clone();
       let next_epoch = epoch.saturating_add(1);
       let promoted_id = topology.nodes[replica_index].id.clone();
@@ -751,7 +803,11 @@ impl ClusterState {
    }
 
    pub fn record_failure(&self, report: FailureReport) -> bool {
-      self.failures.lock().report(report)
+      let votes = self.votes_needed();
+      let (target, epoch) = (report.target_id.clone(), report.epoch);
+      let mut failures = self.failures.lock();
+      failures.report(report);
+      failures.report_count(&target, epoch) >= votes
    }
 
    pub fn failure_report_count(&self, target_id: &str, epoch: u64) -> usize {
@@ -1302,6 +1358,41 @@ mod tests {
          epoch: 1,
       });
       state
+   }
+
+   #[test]
+   fn by_default_a_majority_has_to_report_and_the_replica_promotes_itself() {
+      let mut nodes = topology();
+      for id in ["x", "y"] {
+         let mut node = nodes.nodes[1].clone();
+         (node.id, node.role, node.replica_of) = (id.into(), super::super::NodeRole::Primary, None);
+         node.slots.clear();
+         nodes.nodes.push(node);
+      }
+      let total = nodes.nodes.len();
+      let replica = nodes.nodes[1].id.clone();
+      let state = ClusterState::with_topology(0, Duration::from_secs(30), nodes);
+      let votes = total / 2 + 1;
+      assert_eq!(state.votes_needed(), votes);
+      for vote in 1..=votes {
+         assert!(
+            state
+               .take_over(&replica, "p", 1, |id| id == replica)
+               .is_none()
+         );
+         let confirmed = state.record_failure(FailureReport {
+            target_id: "p".into(),
+            reporter_id: format!("voter-{vote}"),
+            epoch: 1,
+         });
+         assert_eq!(confirmed, vote == votes);
+      }
+      assert!(state.take_over("x", "p", 1, |id| id == replica).is_none());
+      assert!(
+         state
+            .take_over(&replica, "p", 1, |id| id == replica)
+            .is_some()
+      );
    }
 
    #[test]

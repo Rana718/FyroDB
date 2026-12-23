@@ -179,12 +179,12 @@ done
 | `FYRODB_CLUSTER_PORT`           | `18000`              | Cluster bus port (clients never use it)                |
 | `FYRODB_ADVERTISE_ADDR`         | `FYRODB_BIND`        | Address used when there is no `nodes.conf`             |
 | `FYRODB_CLUSTER_CONFIG_FILE`    | `fyrodb-nodes.conf`  | Topology file, Redis `nodes.conf` format               |
-| `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Ping interval on the bus                               |
-| `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | Continuous peer outage before a failure vote, including at startup. Must exceed the heartbeat interval. |
+| `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Failure check interval, and the longest time between two pings (they are sent at least six times per suspect timeout). Use the same value on every node. |
+| `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | How long a peer has to be disconnected or silent before a failure vote, including at startup. Must exceed the heartbeat interval. Use the same value on every node. |
 | `FYRODB_CLUSTER_MEET_TIMEOUT_MS`| `30000`              | Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff) |
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window (cap `100000`); excess returns an error; reload without window history exhausts one window |
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; `4096` retained FORGET exclusions maximum, never evicted (oversized files refuse startup) |
-| `FYRODB_CLUSTER_FAILURE_QUORUM` | `2`                  | Reports needed to confirm a failure                    |
+| `FYRODB_CLUSTER_FAILURE_QUORUM` | `0` (majority)       | Nodes that have to report a primary before it is replaced. `0` is more than half of all nodes. A lower number lets a smaller group replace a primary, but one that is cut off then keeps accepting writes that are lost afterwards. |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |
 | `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake; set but empty stops the node |
@@ -303,14 +303,25 @@ save covers.
 
 ## Failover
 
-When a quorum of nodes has lost a primary for `FYRODB_CLUSTER_SUSPECT_MS`, one of
-its replicas takes over its slots. The lost node and its other replicas become
+When more than half of all nodes have not heard from a primary for
+`FYRODB_CLUSTER_SUSPECT_MS`, one of its replicas takes over its slots. It makes no
+difference whether the primary crashed, froze or lost its network. The lost node and its other replicas become
 replicas of the promoted one, so the data has a second copy again as soon as the
 lost node returns.
 
 - **Only an up-to-date replica is promoted**: one that the primary told it has
   everything, and that has stopped hearing from the primary. If there is none, the
   slots stay with the lost primary until it returns.
+- **A primary that is cut off stops accepting writes**: when it has heard from
+  neither enough nodes to outvote a takeover nor all of its replicas for half the
+  suspect timeout, writes get `CLUSTERDOWN` and `cluster_state` is `fail`. Reads
+  go on, and can be outdated. Writes resume when the contact is back. The same
+  applies for a moment after a start. A primary without a replica never stops,
+  because nothing can replace it.
+- **What can still be lost**: writes that the primary confirmed between the cut
+  and that moment, at most half the suspect timeout.
+- **Nodes that are gone for good still count** toward the majority. Remove them
+  with `CLUSTER FORGET`. Two nodes alone cannot fail over; use at least three.
 - **Replication is asynchronous**: writes a primary accepted but did not send
   before it was lost are not on the promoted replica. Before a returning primary
   takes over the new primary's data, it saves its own to

@@ -7,6 +7,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static BGSAVE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Ends the background save however it ends, also when it never began.
+struct BgsaveRunning;
+
+impl Drop for BgsaveRunning {
+   fn drop(&mut self) {
+      BGSAVE_IN_PROGRESS.store(false, Ordering::Release);
+   }
+}
+
+pub(crate) fn bgsave_in_progress() -> bool {
+   BGSAVE_IN_PROGRESS.load(Ordering::Relaxed)
+}
+
 pub fn ping(parts: &[&str], out: &mut Vec<u8>) {
    match parts {
       [_] => out.extend_from_slice(resp::PONG),
@@ -96,17 +109,24 @@ pub fn bgsave(store: &Arc<Store>, out: &mut Vec<u8>) {
    }
    let store = Arc::clone(store);
    let path = std::env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string());
-   std::thread::Builder::new()
+   let running = BgsaveRunning;
+   let started = std::thread::Builder::new()
       .name("fyrodb-bgsave".into())
       .spawn(move || {
+         let _running = running;
          match rdb::save(&store, &path) {
             Ok(()) => eprintln!("[rdb] BGSAVE complete"),
             Err(e) => eprintln!("[rdb] BGSAVE error: {e}"),
          }
-         BGSAVE_IN_PROGRESS.store(false, Ordering::Release);
-      })
-      .ok();
-   resp::write_simple(out, "Background saving started");
+      });
+   match started {
+      Ok(_) => resp::write_simple(out, "Background saving started"),
+      Err(e) => {
+         rdb::note_save_result(false);
+         eprintln!("[rdb] BGSAVE could not start: {e}");
+         resp::write_err(out, &format!("Background save could not start: {e}"));
+      }
+   }
 }
 
 pub fn time(_parts: &[&str], out: &mut Vec<u8>) {
@@ -142,12 +162,7 @@ pub fn save(store: &Arc<Store>, out: &mut Vec<u8>) {
 }
 
 pub fn lastsave(_parts: &[&str], out: &mut Vec<u8>) {
-   use std::time::{SystemTime, UNIX_EPOCH};
-   let ts = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .unwrap_or_default()
-      .as_secs();
-   resp::write_integer(out, ts as i64);
+   resp::write_integer(out, rdb::last_save() as i64);
 }
 
 pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
@@ -325,7 +340,7 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          } else if store
             .cluster_state_ref()
             .failure_report_count(&node.id, topology.epoch)
-            >= cluster.failure_quorum
+            >= store.cluster_state_ref().votes_needed()
          {
             failed += slots;
          } else {
@@ -333,11 +348,12 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          }
       }
       let assigned = healthy + suspect + failed;
-      let state_str = if suspect == 0 && failed == 0 && topology.is_complete() {
-         "ok"
-      } else {
-         "fail"
-      };
+      let state_str =
+         if suspect == 0 && failed == 0 && topology.is_complete() && !store.is_cut_off() {
+            "ok"
+         } else {
+            "fail"
+         };
       let total_nodes = topology.nodes.len();
       let info = format!(
          "cluster_enabled:1\r\ncluster_state:{state_str}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{healthy}\r\ncluster_slots_pfail:{suspect}\r\ncluster_slots_fail:{failed}\r\ncluster_known_nodes:{total_nodes}\r\ncluster_size:{primary_count}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\ntotal_cluster_links_established:{links}\r\n",

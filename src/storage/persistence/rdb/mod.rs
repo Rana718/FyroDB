@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 mod ext;
@@ -24,7 +25,10 @@ pub use index::{apply_indexes, encode_indexes};
 pub use load::{decode_single_value, load, load_strict, restore, salvage};
 pub use meta::*;
 pub(crate) use save::write_single_value;
-pub use save::{background_save_loop, encode_single_value, encode_string_value, save, save_copy};
+pub use save::{
+   background_save_loop, encode_single_value, encode_string_value, last_save, last_save_failed,
+   note_save_result, save, save_copy,
+};
 use stream::*;
 
 #[cfg(test)]

@@ -2216,6 +2216,13 @@ fn cluster_admits(
       return false;
    }
 
+   if cluster_is_write && !conn.store.holds_write_lease() {
+      conn.parser.wbuf.extend_from_slice(
+         b"-CLUSTERDOWN The cluster is down: this primary cannot reach most of the nodes\r\n",
+      );
+      return false;
+   }
+
    let asking = std::mem::take(&mut conn.asking);
 
    // The argument slice is materialized only for multi-key commands;

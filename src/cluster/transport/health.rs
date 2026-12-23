@@ -1,4 +1,6 @@
+use crate::cluster::lease::mono_ms;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,20 +33,74 @@ impl PeerHealthSnapshot {
    }
 }
 
+/// Proof that a peer was in touch with this node, for the write lease.
+#[derive(Default)]
+struct Answers {
+   /// Pings on their way: id, and when each was sent.
+   pings: VecDeque<(u64, u64)>,
+   /// When the last ping that was answered had been sent.
+   last: Option<u64>,
+   /// Answered without a gap since.
+   steady_since: u64,
+}
+
 #[derive(Clone)]
-pub(crate) struct PeerHealth(Arc<Mutex<PeerHealthSnapshot>>);
+pub(crate) struct PeerHealth(Arc<Mutex<PeerHealthSnapshot>>, Arc<Mutex<Answers>>);
 
 impl PeerHealth {
    pub fn new() -> Self {
-      Self(Arc::new(Mutex::new(PeerHealthSnapshot {
-         state: PeerState::Disconnected,
-         connected_at: None,
-         last_pong_at: None,
-         consecutive_failures: 0,
-         generation: 0,
-         unavailable_since: Some(Instant::now()),
-         can_take_over: false,
-      })))
+      Self(
+         Arc::new(Mutex::new(PeerHealthSnapshot {
+            state: PeerState::Disconnected,
+            connected_at: None,
+            last_pong_at: None,
+            consecutive_failures: 0,
+            generation: 0,
+            unavailable_since: Some(Instant::now()),
+            can_take_over: false,
+         })),
+         Arc::default(),
+      )
+   }
+
+   pub fn ping_sent(&self, request_id: u64) {
+      const MOST_IN_FLIGHT: usize = 16;
+      let mut answers = self.1.lock();
+      if answers.pings.len() == MOST_IN_FLIGHT {
+         answers.pings.pop_front();
+      }
+      answers.pings.push_back((request_id, mono_ms()));
+   }
+
+   /// The peer answered ping `request_id`. That counts from when it was sent: a
+   /// node that was frozen finds old answers waiting, and they prove nothing.
+   pub fn ping_answered(&self, request_id: u64, lasts: u64) {
+      let mut answers = self.1.lock();
+      let Some(at) = answers.pings.iter().position(|(id, _)| *id == request_id) else {
+         return;
+      };
+      let (_, sent) = answers.pings[at];
+      answers.pings.drain(..=at);
+      if answers.last.is_none_or(|last| sent >= last + lasts) {
+         answers.steady_since = mono_ms();
+      }
+      answers.last = Some(sent);
+   }
+
+   /// When the last answered ping was sent, and since when there was no gap.
+   pub fn in_touch(&self) -> Option<(u64, u64)> {
+      let answers = self.1.lock();
+      answers.last.map(|last| (last, answers.steady_since))
+   }
+
+   /// Counts a connected peer that has not answered for `timeout` as lost. An
+   /// unplugged or frozen machine does not close its connections.
+   pub fn note_silence(&self, timeout: Duration) {
+      let mut health = self.0.lock();
+      let last = health.last_pong_at.or(health.connected_at);
+      if health.unavailable_since.is_none() && last.is_some_and(|at| at.elapsed() >= timeout) {
+         health.unavailable_since = last;
+      }
    }
 
    pub fn connecting(&self) {
@@ -69,6 +125,7 @@ impl PeerHealth {
       }
       health.state = PeerState::Healthy;
       health.last_pong_at = Some(Instant::now());
+      health.unavailable_since = None;
       health.can_take_over = can_take_over;
       health.consecutive_failures = 0;
    }
@@ -128,6 +185,49 @@ mod tests {
       assert_eq!(health.unavailable_since, Some(start));
       assert!(!health.unavailable_for(start + timeout - Duration::from_nanos(1), timeout));
       assert!(health.unavailable_for(start + timeout, timeout));
+   }
+
+   #[test]
+   fn a_connected_peer_that_stops_answering_is_lost_until_it_answers() {
+      let timeout = Duration::from_millis(30);
+      let peer = PeerHealth::new();
+      let generation = peer.connected();
+      peer.pong(generation, true);
+      peer.note_silence(timeout);
+      assert_eq!(peer.snapshot().unavailable_since, None);
+      std::thread::sleep(timeout);
+      peer.note_silence(timeout);
+      let health = peer.snapshot();
+      assert_eq!(health.unavailable_since, health.last_pong_at);
+      assert!(health.unavailable_for(Instant::now(), timeout));
+      // Closing the connection at last does not start the outage anew.
+      peer.disconnected(Some(generation));
+      assert_eq!(peer.snapshot().unavailable_since, health.last_pong_at);
+      let generation = peer.connected();
+      peer.pong(generation, true);
+      assert_eq!(peer.snapshot().unavailable_since, None);
+   }
+
+   #[test]
+   fn an_answer_counts_from_when_its_ping_was_sent() {
+      let peer = PeerHealth::new();
+      assert_eq!(peer.in_touch(), None);
+      let before = mono_ms();
+      peer.ping_sent(1);
+      std::thread::sleep(Duration::from_millis(60));
+      peer.ping_answered(9, 1000);
+      assert_eq!(peer.in_touch(), None, "not a ping of ours");
+      peer.ping_answered(1, 1000);
+      let (sent, steady) = peer.in_touch().unwrap();
+      assert!(sent < before + 30 && steady >= before + 30);
+      peer.ping_answered(1, 1000);
+      peer.ping_sent(2);
+      peer.ping_answered(2, 1000);
+      assert_eq!(peer.in_touch().unwrap().1, steady, "no gap");
+      std::thread::sleep(Duration::from_millis(20));
+      peer.ping_sent(3);
+      peer.ping_answered(3, 0);
+      assert!(peer.in_touch().unwrap().1 > steady, "a gap starts it anew");
    }
 
    #[test]
