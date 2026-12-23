@@ -292,6 +292,9 @@ acknowledgement per batch instead of per write) to replicas that advertise
 support for them, and single entries to older replicas. Nodes can therefore be
 upgraded in any order.
 
+Older nodes cannot tell that a primary is frozen or unplugged, so until most nodes
+are upgraded only a primary that crashed is replaced.
+
 ## When a replica gets a full snapshot
 
 A replica continues from the primary's log if the log still holds everything

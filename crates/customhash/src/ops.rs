@@ -33,11 +33,29 @@ fn scan_position(hash: u32) -> u32 {
 #[inline(always)]
 fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl FnMut(&str, &V)) {
    const LOOKAHEAD: usize = 128;
+   const GROUP: usize = 1 << GROUP_BITS;
+   /// Slots per key from which most groups are empty.
+   const SPARSE: usize = 16;
+   // Counts every slot in use before its insert returns, unlike `live`.
+   let used = shard.len.load(Ordering::Relaxed);
+   if used == 0 {
+      return;
+   }
    let _guard = ebr::pin();
    let slots = shard.table().slots();
+   let sparse = used.saturating_mul(SPARSE) < slots.len();
    let mut index = 0;
+   // One loop for both, so that `f` is inlined.
    while index < slots.len() {
-      if let Some(ahead) = slots.get(index + LOOKAHEAD) {
+      if sparse {
+         if index.is_multiple_of(GROUP)
+            && let Some(group) = slots.get(index..index + GROUP)
+            && TaggedSlot::all_empty(group)
+         {
+            index += GROUP;
+            continue;
+         }
+      } else if let Some(ahead) = slots.get(index + LOOKAHEAD) {
          let entry = ahead.load(Ordering::Relaxed);
          if !entry.is_null() {
             prefetch(entry.cast::<u8>());
@@ -591,6 +609,38 @@ mod tests {
 
    /// Regression: cursor defrag must visit each slot at most once per pass
    /// and honour the budget exactly.
+   #[test]
+   fn a_walk_visits_every_key_however_full_the_table_is() {
+      for (shards, slots) in [(1, 1_024), (1, 4), (64, 1_024)] {
+         let map = CustomMap::<usize>::with_initial_capacity(shards, usize::MAX, Some(slots));
+         let mut expected = std::collections::BTreeSet::new();
+         let check = |expected: &std::collections::BTreeSet<String>| {
+            let mut seen = map.keys();
+            seen.sort_unstable();
+            assert!(seen.iter().eq(expected.iter()), "{} keys", expected.len());
+         };
+         check(&expected);
+         for i in 0..3_000 {
+            map.insert(format!("k{i}"), i);
+            expected.insert(format!("k{i}"));
+            if i < 100 || i % 97 == 0 {
+               check(&expected);
+            }
+         }
+         for i in 0..2_990 {
+            map.remove(&format!("k{i}"));
+            expected.remove(&format!("k{i}"));
+         }
+         check(&expected);
+         (0..shards).for_each(|shard| map.compact_shard(shard));
+         check(&expected);
+         map.clear();
+         check(&std::collections::BTreeSet::new());
+         map.insert("again".to_owned(), 1);
+         assert_eq!(map.keys(), ["again"]);
+      }
+   }
+
    #[test]
    fn cursor_defrag_covers_every_value_within_budget() {
       let map = CustomMap::with_capacity(1, 512);

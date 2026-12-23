@@ -422,6 +422,60 @@ def check_cut_off_primary_stops(binary, root):
     print("ok   a primary cut off from the others stops accepting writes, and resumes")
 
 
+def check_split_has_one_primary(binary, root):
+    # The nodes cannot reach `a`, and its clients still can. Before another node
+    # accepts a write to its slots, `a` must have confirmed its last.
+    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
+    network = Network()
+    with cluster(binary, root, members, network=network, FYRODB_CLUSTER_SUSPECT_MS="1500",
+                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), ports, _stop):
+        slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
+        assert a.call("SET", "before{bar}", "v") == "OK"
+        wait_caught_up(a, r)
+        for turn in range(3):
+            primary, replica = (a, r) if turn % 2 == 0 else (r, a)
+            name, successor = ("a", b"r") if turn % 2 == 0 else ("r", b"a")
+            time.sleep(1.5 + 2 * .3 + 1)  # until all are settled, and the replica is known to be in sync
+            stop, last, refused, problems = threading.Event(), [time.monotonic()], [], []
+
+            def write():
+                try:
+                    with Client(port=ports[0 if primary is a else 2], binary=True, timeout=10) as client:
+                        while not stop.is_set():
+                            reply = client.call("SET", "k{bar}", "x")
+                            if reply == "OK":
+                                last[0] = time.monotonic()
+                            else:
+                                refused.append(str(reply).split()[0])
+                except Exception as error:
+                    problems.append(repr(error))
+
+            writer = threading.Thread(target=write)
+            writer.start()
+            try:
+                time.sleep(.3)
+                network.cut(name)
+                since = time.monotonic()
+                wait_for(lambda: replica.call("SET", "k{bar}", "new") == "OK", "nobody took over", 15)
+                first = time.monotonic()
+                assert last[0] < first, "two primaries accepted writes at once"
+                time.sleep(1)
+                assert last[0] < first, "the old primary went on"
+                assert last[0] - since < 1.5, f"it stopped only after {last[0] - since:.2f} s"
+                assert refused and set(refused) == {"CLUSTERDOWN"}, set(refused)
+                network.heal()
+                wait_for(lambda: owner(primary, slot) == owner(b, slot) == successor, "the old primary did not learn")
+                wait_for(lambda: primary.call("CLUSTER", "MYID") and b"cluster_state:ok" in b.call("INFO"), "not healthy")
+            finally:
+                network.heal()
+                stop.set()
+                writer.join()
+            assert not problems, problems
+            assert replica.call("GET", "k{bar}") == b"new" and replica.call("GET", "before{bar}") == b"v"
+            wait_caught_up(replica, primary)
+    print("ok   a split never has two primaries that accept writes, and heals")
+
+
 def check_unsynced_replica_is_not_promoted(binary, root):
     root.mkdir()
     files = {name: str(root / f"{name}.rdb") for name in "abr"}
@@ -646,10 +700,98 @@ def bind_restartable(sock):
                 raise
 
 
+class Network:
+    """Passes the cluster bus on, and can cut a node off without closing anything."""
+
+    HEADER = 48
+
+    def __init__(self):
+        self.names, self.cut_off, self.healed = {}, None, threading.Event()
+        self.healed.set()
+
+    def cut(self, name):
+        self.cut_off = name
+        self.healed.clear()
+
+    def heal(self):
+        self.cut_off = None
+        self.healed.set()
+
+    @staticmethod
+    def stable_id(name):
+        value = 0xcbf29ce484222325
+        for byte in name.encode():
+            value = (value ^ byte) * 0x1000000001b3 % 2**64
+        return value
+
+    @contextmanager
+    def link(self, name, port):
+        self.names[self.stable_id(name)] = name
+        open_sockets = []
+        with socket.socket() as listener:
+            bind_restartable(listener)
+            listener.listen(64)
+            threading.Thread(target=self.accept, args=(listener, name, port, open_sockets), daemon=True).start()
+            try:
+                yield listener.getsockname()[1]
+            finally:
+                self.heal()
+                # `close` alone does not wake the threads that wait in them.
+                for sock in [listener, *open_sockets]:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+    def accept(self, listener, name, port, open_sockets):
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+            open_sockets.append(client)
+            threading.Thread(target=self.serve, args=(client, name, port, open_sockets), daemon=True).start()
+
+    def serve(self, client, name, port, open_sockets):
+        # Every frame names its sender, by the hash that `stable_id` in server.rs makes.
+        try:
+            header = client.recv(self.HEADER, socket.MSG_WAITALL)
+            source = self.names[int.from_bytes(header[16:24], "big")]
+            self.wait_if_cut(name, source)
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            return client.close()
+        server.settimeout(None)
+        open_sockets.append(server)
+        threading.Thread(target=self.pump, args=(server, client, b"", name, source), daemon=True).start()
+        self.pump(client, server, header, name, source)
+
+    def wait_if_cut(self, *ends):
+        while self.cut_off and self.cut_off in ends:
+            self.healed.wait()
+
+    def pump(self, reader, writer, data, *ends):
+        try:
+            while True:
+                self.wait_if_cut(*ends)
+                writer.sendall(data)
+                data = reader.recv(65536)
+                if not data:
+                    break
+        except OSError:
+            pass
+        for sock in (reader, writer):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 @contextmanager
-def cluster(binary, root, members, binaries=None, files=None, member_env=None, **settings):
+def cluster(binary, root, members, binaries=None, files=None, member_env=None, network=None, **settings):
     # `binaries` optionally maps a node name to a different server binary,
-    # for mixed-version (rolling upgrade) checks.
+    # for mixed-version (rolling upgrade) checks. `network` puts a `Network`
+    # between the nodes.
     root.mkdir()
     with ExitStack() as stack:
         count = len(members)
@@ -657,7 +799,10 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, *
         for sock in sockets:
             bind_restartable(sock)
         ports = [sock.getsockname()[1] for sock in sockets]
-        config = "".join(f"{name} 127.0.0.1:{ports[i]}@127.0.0.1:{ports[i+count]} "
+        bus = ports[count:]
+        if network:
+            bus = [stack.enter_context(network.link(name, port)) for (name, *_), port in zip(members, bus)]
+        config = "".join(f"{name} 127.0.0.1:{ports[i]}@127.0.0.1:{bus[i]} "
                          f"{role} 1 0 connected {slots}\n"
                          for i, (name, role, slots) in enumerate(members))
         stop = []
@@ -742,6 +887,7 @@ def main(binary):
         check_unsynced_replica_is_not_promoted(binary, root / "unsynced")
         check_silent_primary_is_replaced(binary, root / "silent")
         check_cut_off_primary_stops(binary, root / "cutoff")
+        check_split_has_one_primary(binary, root / "split")
 
         timeout_ms = 6000
         with cluster(binary, root / "startup", [*primaries, ("r", "slave a", "")],

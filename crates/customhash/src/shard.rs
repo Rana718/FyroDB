@@ -391,6 +391,15 @@ impl<V> TaggedSlot<V> {
       }
    }
 
+   /// Whether none of `slots` has ever been used.
+   #[inline(always)]
+   pub(crate) fn all_empty(slots: &[Self]) -> bool {
+      let words = slots
+         .iter()
+         .map(|slot| slot.0.load(Ordering::Relaxed) as usize);
+      words.fold(0, |all, word| all | word) == 0
+   }
+
    /// Load the slot's entry pointer, tag stripped and safe to dereference.
    #[inline(always)]
    pub(crate) fn load(&self, order: Ordering) -> *mut Entry<V> {

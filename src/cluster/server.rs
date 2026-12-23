@@ -170,6 +170,7 @@ fn handle_peer(
    let mut snapshot_file: Option<std::fs::File> = None;
    let mut snapshot_header: Option<(u64, u64)> = None;
    let mut tells_up_to_date = false;
+   let mut old_primary = false;
    // One Arc + version per connection; a topology clone only happens when the
    // generation actually changes, not on every inbound frame.
    let Some((mut topology_version, mut current_topology, _)) = state.topology_if_newer(0) else {
@@ -275,7 +276,8 @@ fn handle_peer(
                store.set_replica_applied_offset(replica_applier.applied_offset());
             }
             if last.is_some_and(|last| replica_applier.applied_offset() >= last)
-               && frame.flags & super::FLAG_UP_TO_DATE != 0
+               // With an older one, having applied what it sent has to do.
+               && (old_primary || frame.flags & super::FLAG_UP_TO_DATE != 0)
             {
                store.set_replica_in_sync(true);
             }
@@ -468,6 +470,7 @@ fn handle_peer(
                store.note_replica_fed();
                // An older primary does not tell when all has been sent.
                tells_up_to_date = frame.flags & super::FLAG_TELLS_UP_TO_DATE != 0;
+               old_primary = !tells_up_to_date;
                let up_to_date = !tells_up_to_date
                   || (frame.flags & super::FLAG_UP_TO_DATE != 0
                      && store.replica_applied_offset() >= from_offset);
@@ -537,6 +540,7 @@ fn auth_matches(expected: Option<&str>, received: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
    use std::net::{TcpListener, TcpStream};
+   use std::sync::Arc;
    use std::thread;
 
    use super::{
@@ -561,7 +565,7 @@ mod tests {
 
    #[test]
    fn hello_handshake_and_ping_pong_work() {
-      let reply = begin_reply(Some("node-b".into()));
+      let (reply, _) = begin_reply(Some("node-b".into()), 0);
       assert_ne!(reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES, 0);
       assert_eq!(
          reply.payload.len(),
@@ -572,15 +576,27 @@ mod tests {
 
    #[test]
    fn only_its_own_primary_can_feed_a_node() {
-      let reply = begin_reply(None);
+      let (reply, _) = begin_reply(None, 0);
       assert_ne!(reply.flags & crate::cluster::FLAG_REPLICA_NOT_READY, 0);
       assert!(reply.payload.is_empty());
    }
 
-   /// What node-a, a replica of `source`, answers to a stream from node-b.
-   fn begin_reply(source: Option<String>) -> Frame {
+   #[test]
+   fn a_replica_of_an_older_primary_is_in_sync_once_it_has_applied_its_writes() {
+      // Newer ones tell when they have sent everything, v0.7.0 does not.
+      let source = || Some("node-b".to_owned());
+      assert!(begin_reply(source(), 0).1);
+      assert!(!begin_reply(source(), crate::cluster::FLAG_TELLS_UP_TO_DATE).1);
+   }
+
+   /// What node-a, a replica of `source`, answers to a stream from node-b, and
+   /// whether it is in sync after a first write.
+   fn begin_reply(source: Option<String>, flags: u16) -> (Frame, bool) {
+      let fed = source.is_some();
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
+      let store = Arc::new(Store::with_config(1, 16));
+      let replica = Arc::clone(&store);
       let server = thread::spawn(move || {
          let (stream, _) = listener.accept().unwrap();
          let ctx = PeerContext {
@@ -610,7 +626,7 @@ mod tests {
             &ctx,
             &live,
             &ClusterState::with_topology(2, std::time::Duration::from_secs(30), live.clone()),
-            &Store::with_config(1, 16),
+            &replica,
          );
       });
 
@@ -665,7 +681,7 @@ mod tests {
       peer
          .send(&Frame {
             message_type: MessageType::ReplicationBegin,
-            flags: 0,
+            flags,
             request_id: 14,
             source_id: stable_id("node-b"),
             target_id: stable_id("node-a"),
@@ -676,8 +692,35 @@ mod tests {
       let reply = peer.receive().unwrap();
       assert_eq!(reply.message_type, MessageType::ReplicationAck);
       assert_eq!(reply.request_id, 14);
+      if fed {
+         let key = b"k".to_vec();
+         let value = crate::storage::rdb::encode_string_value(b"v", 0);
+         let mut record = crate::cluster::MutationRecord::replace(
+            crate::cluster::hash_slot(&key),
+            key,
+            value,
+            None,
+         );
+         record.offset = 1;
+         let payload = crate::cluster::encode_replication_message(
+            &crate::cluster::ReplicationMessage::Entry(Arc::new(record)),
+         )
+         .unwrap();
+         peer
+            .send(&Frame {
+               message_type: MessageType::ReplicationEntry,
+               flags: 0,
+               request_id: 15,
+               source_id: stable_id("node-b"),
+               target_id: stable_id("node-a"),
+               epoch: 7,
+               payload,
+            })
+            .unwrap();
+         assert_eq!(peer.receive().unwrap().request_id, 15, "not applied");
+      }
       drop(peer);
       server.join().unwrap();
-      reply
+      (reply, store.is_replica_in_sync())
    }
 }

@@ -474,8 +474,12 @@ impl Config {
 /// A quarter of the memory this server may use, so that one client that does
 /// not read its replies cannot take all of it; no limit when that is unknown.
 fn default_output_limit() -> usize {
+   output_limit_for(fyro_db::storage::store::memory_limit_bytes())
+}
+
+fn output_limit_for(memory: Option<usize>) -> usize {
    const LEAST: usize = 32 * 1024 * 1024;
-   fyro_db::storage::store::memory_limit_bytes().map_or(0, |limit| (limit / 4).max(LEAST))
+   memory.map_or(0, |limit| (limit / 4).max(LEAST))
 }
 
 fn env_u16(key: &str, default: u16) -> u16 {
@@ -781,4 +785,21 @@ fn parse_ttl_duration(val: &str) -> Option<u64> {
 
 mod libc {
    pub use ::libc::*;
+}
+
+#[cfg(test)]
+mod tests {
+   use super::output_limit_for;
+
+   #[test]
+   fn unread_replies_may_take_a_quarter_of_the_memory() {
+      const MB: usize = 1024 * 1024;
+      assert_eq!(output_limit_for(Some(1024 * MB)), 256 * MB);
+      assert_eq!(output_limit_for(Some(64 * MB)), 32 * MB, "room for a reply");
+      assert_eq!(output_limit_for(None), 0, "no limit when unknown");
+      let memory = fyro_db::storage::store::memory_limit_bytes();
+      #[cfg(target_os = "linux")]
+      assert!(memory.is_some_and(|limit| limit > MB));
+      let _ = memory;
+   }
 }

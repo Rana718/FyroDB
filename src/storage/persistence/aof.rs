@@ -754,17 +754,46 @@ mod tests {
       }
    }
 
-   #[test]
-   fn successive_writes_get_distinct_sequence_numbers() {
-      let aof = Aof {
-         dir: PathBuf::new(),
+   fn aof_in(dir: PathBuf) -> Aof {
+      Aof {
+         dir,
          fsync: Fsync::No,
          seq: AtomicU64::new(1),
          epoch: AtomicU64::new(1),
          next_id: AtomicUsize::new(0),
          writers: Mutex::new(Vec::new()),
          failed: AtomicBool::new(false),
-      };
+      }
+   }
+
+   #[test]
+   fn a_failed_compaction_leaves_no_partial_file_behind() {
+      let dir = std::env::temp_dir().join(format!("fyrodb-aof-tmp-{}", std::process::id()));
+      let written = |name: &str| dir.join(name).exists();
+      // A directory in the target's place: all is written, and cannot be moved there.
+      let blocked = |name: &str| fs::create_dir_all(dir.join(name).join("occupied")).unwrap();
+      let aof = aof_in(dir.clone());
+
+      blocked("aof-base");
+      assert!(aof.compact_before(0, 1).is_err());
+      assert!(!written("aof-base.tmp"));
+      fs::remove_dir_all(dir.join("aof-base")).unwrap();
+
+      let mut log = Vec::new();
+      encode(&mut log, 7, "k", Some(b"abc"));
+      let segment = "aof-00000001-0000.log";
+      fs::write(dir.join(segment), &log).unwrap();
+      aof.epoch.store(2, Ordering::Release);
+      blocked("aof-00000002-carry.log");
+      assert!(aof.compact_before(1, 5).is_err());
+      assert!(!written("aof-00000002-carry.tmp"));
+      assert!(written(segment), "the log it was made from is still needed");
+      fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn successive_writes_get_distinct_sequence_numbers() {
+      let aof = aof_in(PathBuf::new());
       std::thread::scope(|scope| {
          scope
             .spawn(|| {
