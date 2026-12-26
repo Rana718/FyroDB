@@ -39,6 +39,10 @@ pub trait BlockingOp: Send {
    fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt;
    /// Keys whose writes can satisfy this command.
    fn keys(&self) -> Vec<String>;
+   /// Whether it is about keys, which another node may own by now.
+   fn is_routed(&self) -> bool {
+      true
+   }
    /// Whether serving it changes a key.
    fn writes(&self) -> bool {
       true
@@ -211,7 +215,7 @@ impl<'a> Conn<'a> {
             let served = {
                let _guard = store.command_guard(self.worker);
                let _multi_key = store.multi_key_guard(self.worker);
-               let clustered = store.cluster.enabled;
+               let clustered = store.cluster.enabled && blocked.op.is_routed();
                let _ticket = clustered.then(|| store.begin_write(self.worker));
                let writes = blocked.op.writes();
                (clustered && !fast_path::admits_blocked(self, &blocked.keys, writes))
@@ -300,6 +304,84 @@ fn pop_any<K: AsRef<str>>(store: &Store, keys: &[K], right: bool, out: &mut Vec<
       }
    }
    Attempt::Wait
+}
+
+/// What clients in `WAIT` wait on; any client may use a key of that name.
+pub(crate) const WAIT_KEY: &str = "\0wait";
+
+/// `WAIT`: serves once `needed` replicas have everything up to `offset`.
+struct Replicated {
+   store: Arc<Store>,
+   /// The `log_term` that `offset` belongs to.
+   term: u64,
+   offset: u64,
+   needed: usize,
+}
+
+impl BlockingOp for Replicated {
+   fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt {
+      if store.log_term() != self.term || !store.is_primary() {
+         // Another node has the say now, and may not have these writes.
+         out.extend_from_slice(
+            b"-UNBLOCKED force unblock from blocking operation, instance state changed\r\n",
+         );
+         return Attempt::Served;
+      }
+      let replicas = store.replicas_with(self.offset);
+      if replicas < self.needed {
+         return Attempt::Wait;
+      }
+      resp::write_integer(out, replicas as i64);
+      Attempt::Served
+   }
+   fn keys(&self) -> Vec<String> {
+      vec![WAIT_KEY.to_owned()]
+   }
+   fn is_routed(&self) -> bool {
+      false
+   }
+   fn timeout_reply(&self, out: &mut Vec<u8>) {
+      resp::write_integer(out, self.store.replicas_with(self.offset) as i64);
+   }
+}
+
+/// `WAIT numreplicas timeout`: how many replicas have all writes made so far.
+pub(super) fn dispatch_wait(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
+   let store = conn.store;
+   let out = &mut conn.parser.wbuf;
+   let &[_, needed, timeout] = raw else {
+      return resp::write_wrong_args(out, "wait");
+   };
+   let Ok(needed) = part_key(needed).parse::<i64>() else {
+      return resp::write_err(out, "value is not an integer or out of range");
+   };
+   let Ok(timeout) = part_key(timeout).parse::<i64>() else {
+      return resp::write_err(out, "timeout is not an integer or out of range");
+   };
+   if timeout < 0 {
+      return resp::write_err(out, "timeout is negative");
+   }
+   if store.cluster.enabled {
+      conn.refresh_topology();
+      if !conn.local_primary {
+         let out = &mut conn.parser.wbuf;
+         return resp::write_err(out, "WAIT cannot be used with replica instances.");
+      }
+   }
+   let term = store.log_term();
+   let Some(offset) = store.last_write_offset() else {
+      // No replica can come: waiting for one would only take time.
+      return resp::write_integer(&mut conn.parser.wbuf, 0);
+   };
+   let op = Replicated {
+      store: Arc::clone(store),
+      term,
+      offset,
+      needed: usize::try_from(needed).unwrap_or(0),
+   };
+   store.hurry_replicas();
+   let timeout = (timeout != 0).then(|| Duration::from_millis(timeout as u64));
+   conn.start_blocking(Box::new(op), timeout);
 }
 
 struct Pop {

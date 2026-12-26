@@ -49,6 +49,8 @@ struct PeerManagerInner {
    peer_queue_capacity: usize,
    heartbeat_interval: Duration,
    suspect_timeout: Duration,
+   /// How old a replica's data may be, where writes need replicas.
+   min_replicas_max_lag: Option<Duration>,
    connect_timeout: Duration,
    auth_token: Option<String>,
    state: ClusterState,
@@ -71,6 +73,67 @@ struct PeerHandle {
    requests: RequestRegistry,
    health: PeerHealth,
    replication_lag: Arc<AtomicU64>,
+   replication: Arc<Followed>,
+}
+
+/// How far a replica of this node has followed it.
+#[derive(Default)]
+struct Followed {
+   /// The connection on which it confirmed what follows; without that one, it
+   /// may have restarted with less.
+   connection: AtomicU64,
+   /// The last offset it has confirmed, 0 for nothing.
+   offset: AtomicU64,
+   /// When it had everything, on the `mono_ms` clock.
+   complete_at: AtomicU64,
+   /// It has everything, as long as it is in touch.
+   complete: AtomicBool,
+   /// The thread that feeds it.
+   stream: Mutex<Option<thread::Thread>>,
+}
+
+impl PeerHandle {
+   /// When this replica last had everything, on the `mono_ms` clock.
+   fn complete_at(&self) -> u64 {
+      let known = self.replication.complete_at.load(Ordering::Acquire);
+      if !self.replication.complete.load(Ordering::Acquire) {
+         return known;
+      }
+      // In this order, the answer is one of the connection that is checked.
+      let seen = self.health.in_touch();
+      let seen = seen.filter(|_| self.is_same_connection());
+      known.max(seen.map_or(0, |(last, _)| last))
+   }
+
+   fn is_same_connection(&self) -> bool {
+      self.health.connection() == Some(self.replication.connection.load(Ordering::Acquire))
+   }
+
+   /// What it has for certain; 0 for nothing.
+   fn confirmed_offset(&self) -> u64 {
+      if self.is_same_connection() {
+         self.replication.offset.load(Ordering::Acquire)
+      } else {
+         0
+      }
+   }
+
+   /// It confirmed everything that was written before `at`.
+   fn had_everything(&self, at: u64) {
+      self.replication.complete_at.fetch_max(at, Ordering::AcqRel);
+   }
+
+   /// It has nothing that counts until it confirms something.
+   fn starts_over(&self) {
+      self.replication.complete.store(false, Ordering::Release);
+      self.replication.offset.store(0, Ordering::Release);
+   }
+
+   /// There is something it does not have yet, or may not have.
+   fn is_behind(&self) {
+      self.had_everything(self.complete_at());
+      self.replication.complete.store(false, Ordering::Release);
+   }
 }
 
 impl Drop for PeerManager {
@@ -160,12 +223,18 @@ impl PeerManagerInner {
          requests: requests.clone(),
          health: health.clone(),
          replication_lag,
+         replication: Arc::default(),
       };
       let local_id = self.local_id.clone();
       let nodes_config_file = self.nodes_config_file.clone();
       let worker_state = self.state.clone();
       let suspect_timeout = self.suspect_timeout;
-      let heartbeat_interval = lease::ping_interval(self.heartbeat_interval, suspect_timeout);
+      let mut heartbeat_interval = lease::ping_interval(self.heartbeat_interval, suspect_timeout);
+      if let Some(lag) = self.min_replicas_max_lag {
+         heartbeat_interval = heartbeat_interval
+            .min(lag / 4)
+            .max(Duration::from_millis(1));
+      }
       let connect_timeout = self.connect_timeout;
       let auth_token = self.auth_token.clone();
       let worker_reconnect_count = Arc::clone(&self.reconnect_count);
@@ -494,6 +563,70 @@ impl PeerManager {
          })
    }
 
+   fn peer(&self, id: &str) -> Option<PeerHandle> {
+      self.inner.peers.load().get(&stable_id(id)).cloned()
+   }
+
+   /// The connection to `peer`, unless the peer was forgotten and added again.
+   fn connection(&self, peer: &PeerHandle) -> Option<u64> {
+      let peers = self.inner.peers.load();
+      let current = peers.get(&stable_id(&peer.id))?;
+      Arc::ptr_eq(&current.replication, &peer.replication)
+         .then(|| current.health.connection())
+         .flatten()
+   }
+
+   /// `f` of every replica of this node.
+   fn of_replicas<T>(&self, f: impl Fn(&PeerHandle) -> T) -> Vec<T> {
+      let inner = &self.inner;
+      let topology = inner.state.topology_arc();
+      let peers = inner.peers.load();
+      let followers = topology
+         .nodes
+         .iter()
+         .filter(|node| follows(node, &inner.local_id));
+      followers
+         .filter_map(|node| peers.get(&stable_id(&node.id)).map(&f))
+         .collect()
+   }
+
+   /// How many replicas have confirmed everything up to `offset`. A log without
+   /// records says nothing about what this node holds, so 0 does not count.
+   pub(crate) fn replicas_with(&self, offset: u64) -> usize {
+      let offsets = self.of_replicas(PeerHandle::confirmed_offset);
+      offsets.iter().filter(|&&has| has >= offset.max(1)).count()
+   }
+
+   /// The last time at which `count` replicas had everything; 0 for never.
+   pub(crate) fn replicated_at(&self, count: usize) -> u64 {
+      let mut times = self.of_replicas(PeerHandle::complete_at);
+      times.sort_unstable_by(|a, b| b.cmp(a));
+      count
+         .checked_sub(1)
+         .and_then(|last| times.get(last).copied())
+         .unwrap_or(0)
+   }
+
+   /// Whether enough nodes are there to vote this one out, and a replica that
+   /// had everything lately, which alone may take over.
+   pub(crate) fn would_be_replaced(&self) -> bool {
+      let inner = &self.inner;
+      let healthy =
+         |peer: &&PeerHandle| peer.health.snapshot().state == crate::cluster::PeerState::Healthy;
+      let voters = inner.peers.load().values().filter(healthy).count();
+      let lately = inner.suspect_timeout.as_millis() as u64;
+      voters >= inner.state.votes_needed() && lease::mono_ms() < self.replicated_at(1) + lately
+   }
+
+   /// Has the replicas fed now, for a client that waits for them.
+   pub(crate) fn hurry_replicas(&self) {
+      self.of_replicas(|peer| {
+         if let Some(stream) = peer.replication.stream.lock().as_ref() {
+            stream.unpark();
+         }
+      });
+   }
+
    fn set_replication_lag(&self, peer_id: &str, lag: u64) {
       if let Some(peer) = self.inner.peers.load().get(&stable_id(peer_id)) {
          peer.replication_lag.store(lag, Ordering::Relaxed);
@@ -568,6 +701,7 @@ pub(crate) fn start_peer_manager_with_connect_timeout(
       peer_queue_capacity: config.peer_queue_capacity,
       heartbeat_interval: config.heartbeat_interval,
       suspect_timeout: config.suspect_timeout,
+      min_replicas_max_lag: (config.min_replicas != 0).then_some(config.min_replicas_max_lag),
       connect_timeout,
       auth_token: config.auth_token.clone(),
       state,
@@ -686,6 +820,10 @@ fn start_replication_stream(
                 let mut next_to_send = 0u64;
                 let mut next_to_ack = 0u64;
                 let mut pending: VecDeque<(u64, u64)> = VecDeque::new();
+                // An end of the log, and a time by which all before it was written.
+                let mut mark: Option<(u64, u64)> = None;
+                // The connection that the replica was last asked on.
+                let mut connection = None;
                 // Whether this replica accepts batched entries; learned from
                 // its reply to every ReplicationBegin.
                 let mut replica_batches = false;
@@ -694,6 +832,7 @@ fn start_replication_stream(
                 // The offset at which the replica had everything, if it did.
                 let mut up_to_date_at = None;
                 let mut told_up_to_date = false;
+                let mut peer: Option<PeerHandle> = None;
                 loop {
                     if let Some((version, topology, _)) =
                         store.cluster_state_ref().topology_if_newer(topology_version)
@@ -705,16 +844,36 @@ fn start_replication_stream(
                             node.id == local_id && node.role == crate::cluster::NodeRole::Primary
                         });
                         if !still_fed {
-                            for (request_id, _) in pending.drain(..) {
+                            for (request_id, ..) in pending.drain(..) {
                                 manager.cancel_request(&replica_id, request_id);
                             }
                             manager.set_replication_lag(&replica_id, 0);
+                            if let Some(peer) = manager.peer(&replica_id) {
+                                peer.starts_over();
+                            }
                             return;
                         }
                     }
                     // Frames carry the live epoch; a startup epoch made peers
                     // drop every frame after the first topology change.
                     let epoch = store.cluster_state_ref().epoch();
+                    let now_on = peer.as_ref().and_then(|peer| manager.connection(peer));
+                    if next_to_send != 0 && now_on != connection {
+                        // It may have restarted: ask it where it is.
+                        for (request_id, ..) in pending.drain(..) {
+                            manager.cancel_request(&replica_id, request_id);
+                        }
+                        next_to_send = 0;
+                    }
+                    if next_to_send == 0 {
+                        peer = manager.peer(&replica_id);
+                        if let Some(peer) = &peer {
+                            *peer.replication.stream.lock() = Some(thread::current());
+                            peer.is_behind();
+                        }
+                        connection = peer.as_ref().and_then(|peer| manager.connection(peer));
+                        mark = None;
+                    }
                     if next_to_send == 0 {
                         pending.clear();
                         let mut begin = Vec::with_capacity(33);
@@ -737,14 +896,26 @@ fn start_replication_stream(
                             continue;
                         }
                         replica_batches = reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
+                        let started_over;
                         let applied = (reply.payload.len() == 24 && reply.payload[..16] == identity)
                             .then(|| u64::from_be_bytes(reply.payload[16..24].try_into().unwrap()));
                         if let Some(offset) = applied.filter(|&offset| can_resume(&log, offset)) {
                             next_to_send = offset.saturating_add(1);
                             next_to_ack = next_to_send;
-                        } else if let Some(snapshot_offset) = send_snapshot(&manager, &replica_id, &local_id, epoch, timeout, &store, &log) {
+                            confirmed(&store, peer.as_ref(), connection, offset);
+                        } else if let Some(snapshot_offset) = {
+                            started_over = lease::mono_ms();
+                            if let Some(peer) = &peer {
+                                peer.starts_over();
+                            }
+                            send_snapshot(&manager, &replica_id, &local_id, epoch, timeout, &store, &log)
+                        } {
+                            if let Some(peer) = &peer {
+                                peer.had_everything(started_over);
+                            }
                             next_to_send = snapshot_offset.saturating_add(1);
                             next_to_ack = next_to_send;
+                            confirmed(&store, peer.as_ref(), connection, snapshot_offset);
                         } else {
                             thread::sleep(Duration::from_millis(100));
                         }
@@ -755,6 +926,7 @@ fn start_replication_stream(
                     while pending.len() < REPLICATION_WINDOW {
                         // Ship the log up to a batch bound: lone writes leave immediately, bursts leave as one frame with one ack.
                         let max_records = if replica_batches { REPLICATION_BATCH_RECORDS } else { 1 };
+                        let taken_at = lease::mono_ms();
                         let end = log.next_offset();
                         let (mut batch, behind) =
                             take_replication_batch(&log, next_to_send, max_records, REPLICATION_BATCH_BYTES);
@@ -784,6 +956,10 @@ fn start_replication_stream(
                             },
                         ) {
                             Ok(request_id) => {
+                                mark.get_or_insert((end, taken_at));
+                                if let Some(peer) = &peer {
+                                    peer.is_behind();
+                                }
                                 pending.push_back((request_id, last));
                                 next_to_send = last.saturating_add(1);
                             }
@@ -793,7 +969,7 @@ fn start_replication_stream(
                     }
 
                     if fell_behind {
-                        for (request_id, _) in pending.drain(..) {
+                        for (request_id, ..) in pending.drain(..) {
                             manager.cancel_request(&replica_id, request_id);
                         }
                         eprintln!(
@@ -801,6 +977,11 @@ fn start_replication_stream(
                             next_to_send,
                             log.first_retained_offset()
                         );
+                        let started_over = lease::mono_ms();
+                        if let Some(peer) = &peer {
+                            peer.starts_over();
+                        }
+                        mark = None;
                         if let Some(snapshot_offset) = send_snapshot(
                             &manager,
                             &replica_id,
@@ -810,8 +991,12 @@ fn start_replication_stream(
                             &store,
                             &log,
                         ) {
+                            if let Some(peer) = &peer {
+                                peer.had_everything(started_over);
+                            }
                             next_to_send = snapshot_offset.saturating_add(1);
                             next_to_ack = next_to_send;
+                            confirmed(&store, peer.as_ref(), connection, snapshot_offset);
                         }
                         thread::sleep(Duration::from_millis(100));
                         continue;
@@ -819,13 +1004,16 @@ fn start_replication_stream(
 
                     let Some(&(request_id, record_offset)) = pending.front() else {
                         let caught_up = next_to_ack == log.next_offset();
+                        if let Some(peer) = &peer {
+                            peer.replication.complete.store(caught_up, Ordering::Release);
+                        }
                         if last_reply.elapsed() >= IDLE_REPLICA_CHECK || (caught_up && !told_up_to_date) {
                             // It may have restarted with less data since.
                             up_to_date_at = caught_up.then(|| next_to_ack.saturating_sub(1));
                             next_to_send = 0;
                             continue;
                         }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::park_timeout(Duration::from_millis(10));
                         continue;
                     };
                     match manager.wait_request(&replica_id, request_id, timeout) {
@@ -842,9 +1030,15 @@ fn start_replication_stream(
                                         .saturating_sub(applied_offset.saturating_add(1)),
                                 );
                                 next_to_ack = applied_offset.saturating_add(1);
+                                if let Some((_, at)) = mark.take_if(|(end, _)| next_to_ack >= *end)
+                                    && let Some(peer) = &peer
+                                {
+                                    peer.had_everything(at);
+                                }
+                                confirmed(&store, peer.as_ref(), connection, applied_offset);
                             } else {
                                 // Replica acked where it is: resend from there, but back off if it made no progress since the last ack.
-                                for (request_id, _) in pending.drain(..) {
+                                for (request_id, ..) in pending.drain(..) {
                                     manager.cancel_request(&replica_id, request_id);
                                 }
                                 if let Ok(ReplicationMessage::Ack { applied_offset }) =
@@ -854,6 +1048,7 @@ fn start_replication_stream(
                                         thread::sleep(pause);
                                     }
                                     let went_back = applied_offset.saturating_add(1) < next_to_ack;
+                                    confirmed(&store, peer.as_ref(), connection, applied_offset);
                                     next_to_ack = applied_offset.saturating_add(1);
                                     // It restarted with less data: 0 begins the stream anew.
                                     next_to_send = if went_back { 0 } else { next_to_ack };
@@ -864,7 +1059,7 @@ fn start_replication_stream(
                         }
                         Err(_) => {
                             // The replica may have restarted: ask it where it is.
-                            for (request_id, _) in pending.drain(..) {
+                            for (request_id, ..) in pending.drain(..) {
                                 manager.cancel_request(&replica_id, request_id);
                             }
                             next_to_send = 0;
@@ -873,6 +1068,22 @@ fn start_replication_stream(
                     }
                 }
             })
+}
+
+/// Notes that a replica has everything up to `offset`, for `WAIT`.
+fn confirmed(
+   store: &crate::storage::store::Store,
+   replica: Option<&PeerHandle>,
+   connection: Option<u64>,
+   offset: u64,
+) {
+   if let (Some(replica), Some(connection)) = (replica, connection) {
+      let state = &replica.replication;
+      // Read the other way round: the connection never goes with an older offset.
+      state.offset.store(offset, Ordering::Release);
+      state.connection.store(connection, Ordering::Release);
+      store.blocking.signal(crate::handler::conn::park::WAIT_KEY);
+   }
 }
 
 /// Returns consecutive records starting at `from` within `max_records` and
@@ -942,7 +1153,7 @@ fn send_snapshot(
       // Offset 0 is a replica without data, so a snapshot needs a later one.
       log.require_snapshot();
    }
-   let path = std::env::temp_dir().join(format!("fyrodb-repl-{local_id}-{replica_id}.rdb"));
+   let path = store.snapshot_transfer_path("to", replica_id);
    let boundary = store.command_guard(usize::MAX);
    // Read first: entries are whole values, so one that is also in the snapshot
    // may be replayed, while a skipped one would be lost. A record follows its
@@ -2042,6 +2253,8 @@ mod tests {
          peer_queue_capacity: 16,
          heartbeat_interval: Duration::from_secs(2),
          suspect_timeout: Duration::from_secs(6),
+         min_replicas: 0,
+         min_replicas_max_lag: Duration::from_secs(1),
          pending_meet_timeout: crate::cluster::DEFAULT_PENDING_MEET_TIMEOUT,
          tombstone_window_limit: crate::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
          tombstone_window: crate::cluster::DEFAULT_TOMBSTONE_WINDOW,

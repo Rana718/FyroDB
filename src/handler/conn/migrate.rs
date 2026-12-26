@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cluster::{MutationRecord, PeerRequestError, Slot, hash_slot};
+use crate::storage::persistence::aof;
 use crate::utils::resp;
 use std::time::Duration;
 
@@ -196,6 +197,10 @@ fn hand_over(
    target: &str,
    batch: &[MutationRecord],
 ) -> Result<usize, String> {
+   if !request.copy && aof::is_full() {
+      let refusal = String::from_utf8_lossy(aof::FULL_REPLY);
+      return Err(refusal.trim_start_matches('-').trim_end().to_owned());
+   }
    let manager = store
       .peer_manager()
       .ok_or("CLUSTERDOWN The cluster bus is not running")?;
@@ -214,8 +219,17 @@ fn hand_over(
             store.del_bytes(&record.key);
          }
       }
+      // Threads of the pool are reused: what an earlier job left does not count.
+      aof::replies_dropped();
       store.settle_records();
       store.write_replication_journal();
+      if aof::withholds_replies() {
+         aof::replies_dropped();
+         return Err(
+            "IOERR the target node has the keys, but the disk is full: this node may find them again after a restart"
+               .to_owned(),
+         );
+      }
    }
    Ok(batch.len())
 }

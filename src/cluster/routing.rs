@@ -743,6 +743,8 @@ mod tests {
          tombstone_window_limit: crate::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
          tombstone_window: crate::cluster::DEFAULT_TOMBSTONE_WINDOW,
          failure_quorum: 2,
+         min_replicas: 0,
+         min_replicas_max_lag: std::time::Duration::from_secs(1),
          max_inbound_peers: 16,
          auth_token: None,
          replication_log_capacity: 16,

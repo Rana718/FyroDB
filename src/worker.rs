@@ -391,6 +391,15 @@ fn worker_loop<const BATCH_SEND: bool>(
       }
 
       store.settle_records();
+      if crate::storage::persistence::aof::withholds_replies() {
+         // Their clients must not take for saved what is not.
+         for id in dirty.drain(..) {
+            if conns.get(id).is_some_and(Option::is_some) {
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+            }
+         }
+         crate::storage::persistence::aof::replies_dropped();
+      }
       store.write_replication_journal();
       if dirty.len() == 2 {
          if dirty[0] == dirty[1] {
@@ -729,7 +738,10 @@ fn make_listener(port: u16, bind: &str, worker_index: usize) -> Listener {
       return Listener::Unix(make_unix_listener(path, worker_index));
    }
 
-   let addr: SocketAddr = format!("{}:{}", bind, port).parse().unwrap();
+   let addr: SocketAddr = format!("{bind}:{port}").parse().unwrap_or_else(|error| {
+      eprintln!("fyrodb: cannot listen on {bind}:{port}: {error}");
+      std::process::exit(1);
+   });
    Listener::Tcp(make_tcp_listener(addr, worker_index))
 }
 
@@ -760,8 +772,10 @@ fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
          let _ = socket.set_recv_buffer_size(bytes);
       }
    }
-   socket.bind(&addr.into()).unwrap();
-   socket.listen(8192).unwrap();
+   if let Err(error) = socket.bind(&addr.into()).and_then(|()| socket.listen(8192)) {
+      eprintln!("fyrodb: cannot listen on {addr}: {error}");
+      std::process::exit(1);
+   }
    TcpListener::from_std(std::net::TcpListener::from(socket))
 }
 

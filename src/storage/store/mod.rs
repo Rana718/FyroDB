@@ -64,6 +64,8 @@ pub struct Store {
    replica_fed_at_ms: AtomicU64,
    /// Until when this node may accept writes as a primary, on `mono_ms`.
    write_lease_until: AtomicU64,
+   /// Until when enough replicas are known to follow, on the same clock.
+   replicas_until: AtomicU64,
    /// The keyspace is this node's own, not a copy of a primary's: it must be
    /// saved aside before a primary may replace it.
    own_data: std::sync::atomic::AtomicBool,
@@ -128,7 +130,10 @@ impl Store {
    ) -> Self {
       rust_zmalloc::configure_allocator();
       let (cluster, persisted) = crate::cluster::ClusterConfig::from_env_with_state()
-         .unwrap_or_else(|error| panic!("invalid cluster configuration: {error}"));
+         .unwrap_or_else(|error| {
+            eprintln!("fyrodb: invalid cluster configuration: {error}");
+            std::process::exit(1);
+         });
       // An all-primary topology has no replication destination. Avoid
       // allocating and maintaining a mutation log that no peer can consume.
       let replication_enabled = cluster.local_node().is_some_and(|local| {
@@ -199,6 +204,7 @@ impl Store {
          replica_in_sync: std::sync::atomic::AtomicBool::new(false),
          replica_fed_at_ms: AtomicU64::new(0),
          write_lease_until: AtomicU64::new(0),
+         replicas_until: AtomicU64::new(0),
          own_data: std::sync::atomic::AtomicBool::new(false),
          moving: Default::default(),
          search,
@@ -487,10 +493,30 @@ impl Store {
          .probe_and_prefetch_entries_write(tables, hashes, entries);
    }
 
-   /// Single relaxed load, constant-false with no limit configured.
+   /// Whether some writes are refused: the keys are at their limit, or the
+   /// append-only file cannot take more.
    #[inline(always)]
    pub fn at_key_capacity(&self) -> bool {
-      self.data.is_full()
+      self.data.is_full() || crate::storage::persistence::aof::is_full()
+   }
+
+   /// The answer to `cmd` when it cannot run now. A transaction was checked as
+   /// a whole when it `began`, for a full disk.
+   #[inline(always)]
+   pub(crate) fn refusal(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
+      if !self.at_key_capacity() {
+         return None;
+      }
+      self.refusal_of(cmd, began)
+   }
+
+   #[cold]
+   fn refusal_of(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
+      use crate::storage::{capacity, persistence::aof};
+      if !began && aof::is_full() && crate::cluster::is_write_command(cmd) {
+         return Some(aof::FULL_REPLY);
+      }
+      (self.data.is_full() && capacity::is_denyoom_command(cmd)).then_some(capacity::OOM_REPLY)
    }
 
    pub fn map_shard_slot_count(&self, shard: usize) -> usize {

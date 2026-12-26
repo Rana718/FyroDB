@@ -163,17 +163,27 @@ pub fn save(store: &Store, path: &str) -> io::Result<()> {
 fn save_snapshot(store: &Store, path: &str) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
    let replica_mark = store.replica_save_mark();
-   let mut aof_mark = None;
-   write_file(store, path, store.command_guard(usize::MAX), || {
-      aof_mark = crate::storage::persistence::aof::get().map(|aof| aof.rotate());
+   let (mut aof_mark, mut logged) = (None, 0);
+   let boundary = store.command_guard(usize::MAX);
+   // Read first, as for a snapshot that goes to a replica.
+   let log_mark = store.replication_log_mark();
+   let on_written = |tmp: &str| store.note_log_position(path, tmp, log_mark);
+   write_file(store, path, boundary, on_written, || {
+      aof_mark = crate::storage::persistence::aof::get().map(|aof| {
+         logged = aof.logged_bytes();
+         aof.rotate()
+      });
    })?;
    store.persist_replica_offset(path, replica_mark);
+   store.note_log_position(path, path, log_mark);
    sync_parent(path);
    if let (Some(aof), Some((epoch, keep_from))) =
       (crate::storage::persistence::aof::get(), aof_mark)
-      && let Err(e) = aof.compact_before(epoch, keep_from)
    {
-      eprintln!("[aof] rewrite after snapshot failed: {e}");
+      match aof.compact_before(epoch, keep_from) {
+         Ok(()) => aof.forget_logged(logged),
+         Err(e) => eprintln!("[aof] rewrite after snapshot failed: {e}"),
+      }
    }
    Ok(())
 }
@@ -186,7 +196,7 @@ pub fn save_copy(
    boundary: crate::storage::store::CommandGuard<'_>,
 ) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
-   write_file(store, path, boundary, || {})?;
+   write_file(store, path, boundary, |_| {}, || {})?;
    sync_parent(path);
    Ok(())
 }
@@ -203,11 +213,15 @@ fn write_file(
    store: &Store,
    path: &str,
    boundary: crate::storage::store::CommandGuard<'_>,
+   on_written: impl FnOnce(&str),
    on_begin: impl FnOnce(),
 ) -> io::Result<()> {
    let tmp = format!("{path}.tmp");
    write_whole(store, &tmp, boundary, on_begin)
-      .and_then(|()| fs::rename(&tmp, path))
+      .and_then(|()| {
+         on_written(&tmp);
+         fs::rename(&tmp, path)
+      })
       // On a full disk, what was written would keep it full.
       .inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
@@ -318,15 +332,49 @@ pub(crate) fn write_single_value(out: &mut Vec<u8>, value: &StoreValue) -> io::R
    Ok(())
 }
 
-pub fn background_save_loop(store: &Store, path: &str, interval: Duration) {
-   if interval.is_zero() {
+/// Saves every `interval`, if it is not zero, and when the append-only file has
+/// grown by the size of the last snapshot, but at least by `aof_growth` bytes
+/// (0 for never), because a snapshot lets it start over.
+pub fn background_save_loop(store: &Store, path: &str, interval: Duration, aof_growth: u64) {
+   const CHECK: Duration = Duration::from_secs(1);
+   const AFTER_FAILURE: Duration = Duration::from_secs(30);
+   let aof = crate::storage::persistence::aof::get().filter(|_| aof_growth != 0);
+   if interval.is_zero() && aof.is_none() {
       return;
    }
+   let mut waited = Duration::ZERO;
+   let mut rest = Duration::ZERO;
    loop {
-      std::thread::sleep(interval);
+      let step = match aof {
+         Some(_) if interval.is_zero() => CHECK,
+         Some(_) => CHECK.min(interval - waited),
+         None => interval,
+      };
+      std::thread::sleep(step);
+      waited += step;
+      rest = rest.saturating_sub(step);
+      let grown = rest.is_zero()
+         && aof.is_some_and(|aof| {
+            let snapshot = fs::metadata(path).map_or(0, |file| file.len());
+            aof.logged_bytes() >= snapshot.max(aof_growth)
+         });
+      if !grown && (interval.is_zero() || waited < interval) {
+         continue;
+      }
+      waited = Duration::ZERO;
+      let started = std::time::Instant::now();
       match save(store, path) {
-         Ok(()) => {}
-         Err(e) => eprintln!("[rdb] background save error: {e}"),
+         // Not more than a tenth of the time, however fast the file grows.
+         Ok(()) => {
+            rest = started.elapsed() * 9;
+            if aof.is_some_and(|aof| aof.is_stuck()) {
+               rest = rest.max(AFTER_FAILURE);
+            }
+         }
+         Err(e) => {
+            rest = AFTER_FAILURE;
+            eprintln!("[rdb] background save error: {e}");
+         }
       }
       if let Some(log) = store.replication_coordinator() {
          log.flush_journal();

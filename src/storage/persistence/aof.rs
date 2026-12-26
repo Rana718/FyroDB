@@ -38,6 +38,8 @@ struct Writer {
    file: Option<File>,
    /// Bytes of `file` that hold whole records.
    written: u64,
+   /// Every record in `file` has a lower sequence number.
+   below: u64,
    buf: Vec<u8>,
 }
 
@@ -49,6 +51,47 @@ pub struct Aof {
    next_id: AtomicUsize,
    writers: Mutex<Vec<Arc<Mutex<Writer>>>>,
    failed: AtomicBool,
+   /// How often a write found the disk full.
+   refused: AtomicU64,
+   /// Bytes written since the last snapshot made the log start over.
+   logged: AtomicU64,
+   /// The epoch of this start. Files of earlier ones are in memory as far as
+   /// they could be read, and so in every snapshot.
+   first_epoch: u64,
+   /// Files that are written no more, and what `Writer::below` was for each.
+   closed: Mutex<Vec<(PathBuf, u64)>>,
+   /// The last compaction failed, so the log did not start over.
+   stuck: AtomicBool,
+}
+
+/// The disk is full: records wait in memory and no new writes are accepted.
+static FULL: AtomicBool = AtomicBool::new(false);
+/// A replica can go on in this server's place, so a full disk stops it.
+static REPLACEABLE: AtomicBool = AtomicBool::new(false);
+/// Records that may wait for room, per thread that writes.
+const MOST_WAITING: usize = 64 * 1024 * 1024;
+
+pub const FULL_REPLY: &[u8] =
+   b"-MISCONF The disk of the append-only file is full, so writes are disabled until it has room\r\n";
+
+#[inline(always)]
+pub fn is_full() -> bool {
+   FULL.load(Ordering::Relaxed)
+}
+
+pub fn set_replaceable(by_a_replica: bool) {
+   REPLACEABLE.store(by_a_replica, Ordering::Relaxed);
+}
+
+/// Whether records of this thread could not be written, so that what it did
+/// since `replies_dropped` must not be confirmed.
+#[inline(always)]
+pub fn withholds_replies() -> bool {
+   WITHHOLD.get()
+}
+
+pub fn replies_dropped() {
+   WITHHOLD.set(false);
 }
 
 static AOF: OnceLock<Aof> = OnceLock::new();
@@ -58,6 +101,7 @@ thread_local! {
     /// This thread calls `commit_before_reply`, so records may wait for it.
     static COMMITS: Cell<bool> = const { Cell::new(false) };
     static UNCOMMITTED: Cell<bool> = const { Cell::new(false) };
+    static WITHHOLD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Lets `appendfsync always` group the records of one reply batch into one
@@ -68,7 +112,7 @@ pub fn commit_with_replies() {
 
 #[inline(always)]
 pub fn has_uncommitted() -> bool {
-   UNCOMMITTED.get()
+   UNCOMMITTED.get() || WITHHOLD.get()
 }
 
 /// Hands this thread's records to the OS, or to the disk if `always`, so a
@@ -377,21 +421,40 @@ fn merged(
    Ok(max_seq)
 }
 
-fn read_base(dir: &Path) -> u64 {
-   fs::read(dir.join("aof-base"))
-      .ok()
-      .and_then(|b| {
-         b.get(..8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .filter(|&base| base != u64::MAX)
-      })
-      .unwrap_or(0)
+/// The first sequence number that no snapshot holds. A checksum follows it,
+/// which files of older versions do not have.
+fn read_base(dir: &Path, salvage: bool) -> io::Result<u64> {
+   let path = dir.join("aof-base");
+   let bytes = match fs::read(&path) {
+      Ok(bytes) => bytes,
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+      Err(e) => return Err(e),
+   };
+   if let Some((base, checksum)) = bytes.split_first_chunk::<8>()
+      && (checksum.is_empty() || checksum == crc32fast::hash(base).to_le_bytes())
+   {
+      let base = u64::from_le_bytes(*base);
+      return Ok(if base == u64::MAX { 0 } else { base });
+   }
+   if !salvage {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidData,
+         format!("{} is damaged", path.display()),
+      ));
+   }
+   eprintln!(
+      "[aof] {} is damaged: every record is replayed",
+      path.display()
+   );
+   Ok(0)
 }
 
 fn write_base(dir: &Path, base: u64) -> io::Result<()> {
    let tmp = dir.join("aof-base.tmp");
    let mut f = File::create(&tmp)?;
-   f.write_all(&base.to_le_bytes())?;
+   let base = base.to_le_bytes();
+   f.write_all(&base)?;
+   f.write_all(&crc32fast::hash(&base).to_le_bytes())?;
    f.sync_data()?;
    fs::rename(tmp, dir.join("aof-base"))
 }
@@ -402,7 +465,7 @@ pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
 
 fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, usize)> {
    let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
-   let base = read_base(dir);
+   let base = read_base(dir, salvage)?;
    let mut applied = 0usize;
    let max_seq = merged(&files, salvage, |rec| {
       if rec.seq < base {
@@ -441,31 +504,24 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, us
 pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Result<usize> {
    fs::create_dir_all(dir)?;
    let (max_seq, applied) = replay_files(store, dir, salvage)?;
-   let max_seq = max_seq.max(read_base(dir));
+   let max_seq = max_seq.max(read_base(dir, salvage)?);
    let epoch = open_all(dir)?
       .last()
       .map_or(0, |(g, _)| *g)
       .saturating_add(1);
-   let aof = Aof {
-      dir: dir.to_path_buf(),
-      fsync,
-      seq: AtomicU64::new(max_seq + 1),
-      epoch: AtomicU64::new(epoch),
-      next_id: AtomicUsize::new(0),
-      writers: Mutex::new(Vec::new()),
-      failed: AtomicBool::new(false),
-   };
+   let mut aof = Aof::new(dir.to_path_buf(), fsync, max_seq + 1, epoch);
+   *aof.logged.get_mut() = dir_bytes(dir);
    if AOF.set(aof).is_err() {
       return Err(io::Error::other("AOF already open"));
    }
-   if fsync == Fsync::EverySec {
+   if fsync != Fsync::Always {
       std::thread::Builder::new()
          .name("fyrodb-aof".into())
          .spawn(|| {
             loop {
                std::thread::sleep(Duration::from_secs(1));
                if let Some(a) = get() {
-                  a.sync_all();
+                  a.write_waiting();
                }
             }
          })?;
@@ -473,7 +529,30 @@ pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Resul
    Ok(applied)
 }
 
+fn dir_bytes(dir: &Path) -> u64 {
+   let files = open_all(dir).unwrap_or_default();
+   let size = |(_, path): &(u64, PathBuf)| fs::metadata(path).map_or(0, |meta| meta.len());
+   files.iter().map(size).sum()
+}
+
 impl Aof {
+   fn new(dir: PathBuf, fsync: Fsync, seq: u64, epoch: u64) -> Self {
+      Self {
+         dir,
+         fsync,
+         seq: AtomicU64::new(seq),
+         epoch: AtomicU64::new(epoch),
+         next_id: AtomicUsize::new(0),
+         writers: Mutex::new(Vec::new()),
+         failed: AtomicBool::new(false),
+         refused: AtomicU64::new(0),
+         logged: AtomicU64::new(0),
+         first_epoch: epoch,
+         closed: Mutex::new(Vec::new()),
+         stuck: AtomicBool::new(false),
+      }
+   }
+
    fn local(&self) -> Arc<Mutex<Writer>> {
       LOCAL.with(|l| {
          let mut l = l.borrow_mut();
@@ -485,6 +564,7 @@ impl Aof {
             epoch: 0,
             file: None,
             written: 0,
+            below: 0,
             buf: Vec::with_capacity(FLUSH_BYTES),
          }));
          self.writers.lock().push(Arc::clone(&w));
@@ -494,9 +574,52 @@ impl Aof {
    }
 
    fn write_out(&self, w: &mut Writer) {
-      self
-         .try_write_out(w)
-         .unwrap_or_else(|e| self.stop_on_error("write", e));
+      let Err(e) = self.try_write_out(w) else {
+         return;
+      };
+      let full = matches!(
+         e.kind(),
+         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+      );
+      if !full
+         || self.fsync == Fsync::Always
+         || w.buf.len() > MOST_WAITING
+         || REPLACEABLE.load(Ordering::Relaxed)
+      {
+         self.stop_on_error("write", e);
+      }
+      WITHHOLD.set(true);
+      self.refused.fetch_add(1, Ordering::SeqCst);
+      if !FULL.swap(true, Ordering::SeqCst) {
+         eprintln!(
+            "[aof] {} has no room: writes are refused until it has",
+            self.dir.display()
+         );
+      }
+   }
+
+   /// Writes what waits for room, and accepts writes again once all of it fits.
+   fn write_waiting(&self) {
+      let refused = self.refused.load(Ordering::Acquire);
+      if self.fsync == Fsync::EverySec {
+         self.sync_all();
+      } else if is_full() {
+         let writers: Vec<_> = self.writers.lock().clone();
+         writers.iter().for_each(|w| self.write_out(&mut w.lock()));
+      }
+      if is_full() && self.refused.load(Ordering::Acquire) == refused {
+         FULL.store(false, Ordering::SeqCst);
+         if self.refused.load(Ordering::SeqCst) == refused {
+            eprintln!("[aof] there is room again: writes are accepted");
+         } else {
+            // Another write was refused in between, and may have been undone.
+            FULL.store(true, Ordering::SeqCst);
+         }
+      }
+   }
+
+   pub fn logged_bytes(&self) -> u64 {
+      self.logged.load(Ordering::Relaxed)
    }
 
    fn try_write_out(&self, w: &mut Writer) -> io::Result<()> {
@@ -508,18 +631,31 @@ impl Aof {
       if new_segment {
          let path = self.dir.join(file_name(epoch, w.id));
          let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+         if w.file.is_some() {
+            let before = self.dir.join(file_name(w.epoch, w.id));
+            self.closed.lock().push((before, w.below));
+         }
          w.written = 0;
          w.file = Some(file);
          w.epoch = epoch;
       }
+      // Read after the epoch, so that it exceeds the start of a snapshot only if
+      // that began meanwhile.
+      w.below = self.seq.load(Ordering::Acquire);
       let f = w.file.as_mut().expect("file");
       if let Err(e) = f.write_all(&w.buf) {
-         if let Err(truncate_error) = f.set_len(w.written) {
-            eprintln!("[aof] could not truncate partial record: {truncate_error}");
-         }
-         return Err(e);
+         // Or the next attempt would leave a hole in the file.
+         let undone = f
+            .set_len(w.written)
+            .and_then(|()| f.seek(io::SeekFrom::Start(w.written)));
+         // Not reported as a full disk, which would be tried again.
+         return Err(match undone {
+            Ok(_) => e,
+            Err(undo) => io::Error::other(format!("{e}, and could not undo it: {undo}")),
+         });
       }
       w.written += w.buf.len() as u64;
+      self.logged.fetch_add(w.buf.len() as u64, Ordering::Relaxed);
       w.buf.clear();
       if self.fsync == Fsync::Always {
          f.sync_data()?;
@@ -678,6 +814,11 @@ impl Aof {
       (old, self.seq.load(Ordering::Acquire))
    }
 
+   /// The first `bytes` that were logged are in a snapshot now.
+   pub fn forget_logged(&self, bytes: u64) {
+      self.logged.fetch_sub(bytes, Ordering::Relaxed);
+   }
+
    pub fn compact_before(&self, epoch: u64, keep_from: u64) -> io::Result<()> {
       let result = self.compact(epoch, keep_from);
       if result.is_err() {
@@ -685,7 +826,12 @@ impl Aof {
          let _ = fs::remove_file(self.dir.join("aof-base.tmp"));
          let _ = fs::remove_file(self.carry_path().with_extension("tmp"));
       }
+      self.stuck.store(result.is_err(), Ordering::Relaxed);
       result
+   }
+
+   pub fn is_stuck(&self) -> bool {
+      self.stuck.load(Ordering::Relaxed)
    }
 
    fn carry_path(&self) -> PathBuf {
@@ -696,22 +842,36 @@ impl Aof {
    fn compact(&self, epoch: u64, keep_from: u64) -> io::Result<()> {
       write_base(&self.dir, keep_from)?;
       let writers: Vec<_> = self.writers.lock().clone();
+      let mut known = Vec::new();
       for w in &writers {
          let mut w = w.lock();
          self.write_out(&mut w);
+         if w.file.is_some() {
+            known.push((self.dir.join(file_name(w.epoch, w.id)), w.below));
+         }
       }
-      let old: Vec<PathBuf> = open_all(&self.dir)?
-         .into_iter()
-         .filter(|(g, _)| *g <= epoch)
-         .map(|(_, p)| p)
-         .collect();
+      known.extend(self.closed.lock().iter().cloned());
+      let mut old = open_all(&self.dir)?;
+      old.retain(|(g, _)| *g <= epoch);
       if old.is_empty() {
          return Ok(());
       }
+      // Hardly ever is there one that the snapshot does not cover as a whole.
+      let is_covered = |(g, path): &&(u64, PathBuf)| {
+         *g < self.first_epoch
+            || known
+               .iter()
+               .any(|(file, below)| file == path && *below <= keep_from)
+      };
+      let needed: Vec<PathBuf> = old
+         .iter()
+         .filter(|file| !is_covered(file))
+         .map(|(_, path)| path.clone())
+         .collect();
       let path = self.carry_path();
       let tmp = path.with_extension("tmp");
       let mut carry = None;
-      merged(&old, false, |rec| {
+      merged(&needed, false, |rec| {
          if rec.seq >= keep_from {
             if carry.is_none() {
                carry = Some(BufWriter::with_capacity(FLUSH_BYTES, File::create(&tmp)?));
@@ -729,9 +889,11 @@ impl Aof {
          fs::rename(tmp, path)?;
          File::open(&self.dir)?.sync_all()?;
       }
-      for p in old {
-         fs::remove_file(p)?;
+      for (_, path) in &old {
+         fs::remove_file(path)?;
       }
+      let mut closed = self.closed.lock();
+      closed.retain(|(file, _)| file.exists());
       Ok(())
    }
 }
@@ -755,15 +917,7 @@ mod tests {
    }
 
    fn aof_in(dir: PathBuf) -> Aof {
-      Aof {
-         dir,
-         fsync: Fsync::No,
-         seq: AtomicU64::new(1),
-         epoch: AtomicU64::new(1),
-         next_id: AtomicUsize::new(0),
-         writers: Mutex::new(Vec::new()),
-         failed: AtomicBool::new(false),
-      }
+      Aof::new(dir, Fsync::No, 1, 1)
    }
 
    #[test]
@@ -789,6 +943,34 @@ mod tests {
       assert!(!written("aof-00000002-carry.tmp"));
       assert!(written(segment), "the log it was made from is still needed");
       fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn a_compaction_keeps_what_the_snapshot_does_not_cover() {
+      let dir = std::env::temp_dir().join(format!("fyro-aof-keep-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).unwrap();
+      let aof = aof_in(dir.clone());
+      commit_with_replies();
+      for key in ["a", "b", "c"] {
+         aof.record_encoded(key, Some(b"1"));
+         aof.flush_local();
+      }
+      // As if the snapshot had begun before the last of them was numbered.
+      aof.epoch.store(2, Ordering::Release);
+      aof.compact_before(1, 3).unwrap();
+      assert_eq!(sequences(&dir, false).unwrap(), [3]);
+      aof.record_encoded("d", Some(b"1"));
+      aof.flush_local();
+      let (epoch, keep_from) = aof.rotate();
+      // Covered as a whole, so nothing in it is read.
+      fs::write(dir.join(file_name(2, 0)), b"damaged").unwrap();
+      aof.record_encoded("e", Some(b"1"));
+      // The carry file is one that no writer wrote.
+      aof.compact_before(epoch, keep_from).unwrap();
+      assert_eq!(sequences(&dir, false).unwrap(), [5]);
+      assert!(aof.closed.lock().is_empty());
+      let _ = fs::remove_dir_all(&dir);
    }
 
    #[test]
@@ -921,19 +1103,37 @@ mod tests {
    }
 
    #[test]
+   fn a_damaged_base_is_noticed_and_one_without_a_checksum_is_read() {
+      let dir = std::env::temp_dir().join(format!("fyro-aof-base-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).unwrap();
+      assert_eq!(read_base(&dir, false).unwrap(), 0);
+      write_base(&dir, 77).unwrap();
+      assert_eq!(read_base(&dir, false).unwrap(), 77);
+      let path = dir.join("aof-base");
+      let whole = fs::read(&path).unwrap();
+      for bit in 0..whole.len() * 8 {
+         let mut damaged = whole.clone();
+         damaged[bit / 8] ^= 1 << (bit % 8);
+         fs::write(&path, &damaged).unwrap();
+         assert!(read_base(&dir, false).is_err(), "bit {bit}");
+         assert_eq!(read_base(&dir, true).unwrap(), 0);
+      }
+      for len in (0..whole.len()).filter(|&len| len != 8) {
+         fs::write(&path, &whole[..len]).unwrap();
+         assert!(read_base(&dir, false).is_err(), "{len} bytes");
+      }
+      fs::write(&path, &whole[..8]).unwrap();
+      assert_eq!(read_base(&dir, false).unwrap(), 77);
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
    fn replay_keeps_acknowledged_records_when_a_failed_write_leaves_a_torn_tail() {
       let dir = std::env::temp_dir().join(format!("fyro-aof-retry-{}", std::process::id()));
       let _ = fs::remove_dir_all(&dir);
       fs::create_dir_all(&dir).unwrap();
-      let aof = Aof {
-         dir: dir.clone(),
-         fsync: Fsync::No,
-         seq: AtomicU64::new(1),
-         epoch: AtomicU64::new(1),
-         next_id: AtomicUsize::new(0),
-         writers: Mutex::new(Vec::new()),
-         failed: AtomicBool::new(false),
-      };
+      let aof = Aof::new(dir.clone(), Fsync::No, 1, 1);
       commit_with_replies();
       aof.record_encoded("a", Some(b"1"));
       aof.flush_local();

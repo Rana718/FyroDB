@@ -356,6 +356,9 @@ impl<'a> Conn<'a> {
       }
 
       self.store.settle_records();
+      if crate::storage::persistence::aof::withholds_replies() {
+         return false;
+      }
       loop {
          match self.stream.write(&self.parser.wbuf[self.write_offset..]) {
             Ok(0) => return false,

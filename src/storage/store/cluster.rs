@@ -221,8 +221,9 @@ impl Store {
       }
       self.cluster_meta_path.store(Some(Arc::new(path)));
       let _ = self.persist_cluster_metadata();
+      self.remove_snapshot_transfers();
       match self.replication.get() {
-         Some(log) => self.open_replication_journal(log),
+         Some(log) => self.restore_replication_journal(log),
          // Writes made from here on are in no log, so nothing may go on from it.
          None => self.remove_replication_journal(),
       }

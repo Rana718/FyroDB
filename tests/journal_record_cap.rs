@@ -36,7 +36,7 @@ static ALLOCATOR: Counted = Counted;
 
 fn journal_with_tail(name: &str, tail: &[u8]) -> String {
    let path = std::env::temp_dir().join(format!("fyrodb-{name}-{}.journal", std::process::id()));
-   let mut bytes = b"FLRJ\x01".to_vec();
+   let mut bytes = b"FLRJ\x02".to_vec();
    bytes.extend_from_slice(&[9; 16]);
    bytes.extend_from_slice(tail);
    std::fs::write(&path, bytes).unwrap();

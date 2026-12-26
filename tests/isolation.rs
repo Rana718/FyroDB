@@ -12,7 +12,7 @@ fn zero_interval_disables_background_snapshots() {
    let (done, result) = mpsc::channel();
    let worker = std::thread::spawn(move || {
       let store = Store::with_config(2, usize::MAX);
-      rdb::background_save_loop(&store, output.to_str().unwrap(), Duration::ZERO);
+      rdb::background_save_loop(&store, output.to_str().unwrap(), Duration::ZERO, 0);
       done.send(()).unwrap();
    });
    result.recv_timeout(Duration::from_secs(2)).unwrap();

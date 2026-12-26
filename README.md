@@ -343,6 +343,7 @@ All configuration options can be passed via command-line arguments or environmen
 | `FYRODB_AOF` | *N/A* | `false` | Enable Append-Only File durability (`1`/`yes`/`true`) |
 | `FYRODB_AOF_DIR` | *N/A* | `aof` (next to RDB) | Directory for AOF segment files |
 | `FYRODB_AOF_FSYNC` | *N/A* | `everysec` | AOF fsync policy (`always`, `everysec`, `no`) |
+| `FYRODB_AOF_REWRITE_MB` | *N/A* | `64` | Take a snapshot and start the AOF over once it has grown by the last snapshot's size and at least this many MiB (`0` = off) |
 | `FYRODB_RECOVER` | *N/A* | `false` | Copy damaged RDB/AOF (`<file>.damaged-<ms>`) and load readable data |
 | `FYRODB_SCRIPT_TIME_LIMIT_MS` | *N/A* | `10000` | Lua script execution limit in ms (`0` = unlimited) |
 | `FYRODB_IO_URING` | *N/A* | `false` | Enable Linux `io_uring` batched socket sends |

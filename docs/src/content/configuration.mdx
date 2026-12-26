@@ -24,6 +24,7 @@ FyroDB is configured with environment variables, and a few common settings also 
 | `FYRODB_AOF`          | `false`         | Enable Append-Only File durability (`1`/`yes`/`true`)                       |
 | `FYRODB_AOF_DIR`      | `aof` (next to RDB) | Directory for AOF segment files                                         |
 | `FYRODB_AOF_FSYNC`    | `everysec`      | AOF fsync mode: `always`, `everysec`, or `no`                               |
+| `FYRODB_AOF_REWRITE_MB` | `64`          | Take a snapshot, which lets the AOF start over, when the AOF has grown by the size of the last snapshot and at least this many MiB; `0` = only when a snapshot is taken for another reason |
 | `FYRODB_RECOVER`      | `false`         | Copy damaged snapshot/AOF (`<file>.damaged-<ms>`) and load readable data (`1`/`yes`/`true`) |
 | `FYRODB_SCRIPT_TIME_LIMIT_MS` | `10000` | Lua script timeout in milliseconds (`0` = no limit; earlier writes are kept) |
 | `FYRODB_WORKER_STACK_KB` | `128` (release) | Worker thread stack size in KiB                                          |

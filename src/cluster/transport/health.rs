@@ -93,6 +93,13 @@ impl PeerHealth {
       answers.last.map(|last| (last, answers.steady_since))
    }
 
+   /// Which connection there is now, if any. After a new one the peer may be a
+   /// process that has lost what it had.
+   pub fn connection(&self) -> Option<u64> {
+      let health = self.0.lock();
+      matches!(health.state, PeerState::Connected | PeerState::Healthy).then_some(health.generation)
+   }
+
    /// Counts a connected peer that has not answered for `timeout` as lost. An
    /// unplugged or frozen machine does not close its connections.
    pub fn note_silence(&self, timeout: Duration) {

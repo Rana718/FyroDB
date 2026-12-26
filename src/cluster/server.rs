@@ -165,8 +165,7 @@ fn handle_peer(
       return;
    }
    let mut replica_applier = ReplicaApplier::new(store.replica_applied_offset());
-   let snapshot_path =
-      std::env::temp_dir().join(format!("fyrodb-replica-{}-{remote_id}.rdb", ctx.local_id));
+   let snapshot_path = store.snapshot_transfer_path("from", remote_id);
    let mut snapshot_file: Option<std::fs::File> = None;
    let mut snapshot_header: Option<(u64, u64)> = None;
    let mut tells_up_to_date = false;
@@ -338,6 +337,8 @@ fn handle_peer(
             }
             // The sender deletes them once told they are here.
             store.settle_records();
+            applied &= !crate::storage::persistence::aof::withholds_replies();
+            crate::storage::persistence::aof::replies_dropped();
             if applied {
                let _ = peer.send(&Frame {
                   message_type: MessageType::ReplicationAck,
@@ -389,9 +390,10 @@ fn handle_peer(
                continue;
             }
             if frame.flags & 1 != 0 {
+               // An earlier connection may still have the file open.
+               let _ = std::fs::remove_file(&snapshot_path);
                snapshot_file = OpenOptions::new()
-                  .create(true)
-                  .truncate(true)
+                  .create_new(true)
                   .write(true)
                   .open(&snapshot_path)
                   .ok();
@@ -413,6 +415,9 @@ fn handle_peer(
                let _ = file.sync_all();
                snapshot_file = None;
                snapshot_header = None;
+               // What it had is gone, also if the snapshot cannot be loaded.
+               replica_applier.reset(0);
+               store.set_replica_applied_offset(0);
                store.flush();
                let result =
                   crate::storage::rdb::load_strict(store, snapshot_path.to_str().unwrap_or(""));

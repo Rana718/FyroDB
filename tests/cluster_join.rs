@@ -53,12 +53,18 @@ impl Drop for ClusterNode {
    }
 }
 
+/// Below the range for outgoing connections, so that none takes the port
+/// before the node does.
 fn free_port() -> u16 {
-   TcpListener::bind("127.0.0.1:0")
-      .unwrap()
-      .local_addr()
-      .unwrap()
-      .port()
+   use std::sync::atomic::{AtomicU32, Ordering};
+   static NEXT: AtomicU32 = AtomicU32::new(0);
+   loop {
+      let next = NEXT.fetch_add(1, Ordering::Relaxed);
+      let port = 12_000 + (std::process::id().wrapping_mul(97).wrapping_add(next)) % 20_000;
+      if TcpListener::bind(("127.0.0.1", port as u16)).is_ok() {
+         return port as u16;
+      }
+   }
 }
 
 fn start_node(node_id: Option<&str>) -> ClusterNode {

@@ -75,5 +75,67 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
 
+      # The full-disk test mounts a small filesystem in a user namespace.
+      - name: Allow User Namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run Protocol Regression Suites
         run: python3 tests/e2e/python/run.py target/debug/fyro_db
+
+  io-uring:
+    name: Protocol Verification (io_uring)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked --features io-uring
+        env:
+          CARGO_INCREMENTAL: "0"
+
+      - name: Allow User Namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # The suites start servers without inherited FYRODB_* variables.
+      - name: Run Protocol Regression Suites
+        run: |
+          printf '#!/bin/sh\nFYRODB_IO_URING=true exec "%s" "$@"\n' "$PWD/target/debug/fyro_db" > target/fyro_uring
+          chmod +x target/fyro_uring
+          # Without a ring the server falls back to plain writes and only says so.
+          FYRODB_RDB_PATH="$(mktemp -d)/d.rdb" timeout -s TERM 3 target/fyro_uring > uring.log 2>&1 || true
+          cat uring.log
+          grep -q "running on" uring.log && ! grep -q "io_uring unavailable" uring.log
+          python3 tests/e2e/python/run.py target/fyro_uring
+
+  upgrade:
+    name: Upgrade From The Last Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Both Versions
+        run: |
+          cargo build --locked
+          git worktree add ../released v0.7.0
+          cargo build --locked --manifest-path ../released/Cargo.toml --target-dir target/released
+        env:
+          CARGO_INCREMENTAL: "0"
+
+      - name: Run Upgrade Suite
+        run: python3 tests/e2e/python/upgrade_e2e.py target/released/debug/fyro_db target/debug/fyro_db

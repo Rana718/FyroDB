@@ -67,16 +67,18 @@ FYRODB_AOF_FSYNC=everysec       # always | everysec | no
 - **One set of files per server**: segment files in `FYRODB_AOF_DIR` are merged by sequence number on startup; each record carries a CRC.
 - **Covered commands**: `EVAL` writes, `BITFIELD`, `JSON.FORGET`, `PSETEX`, `SORT ... STORE`, `SET ... GET`, and `FT.CREATE`/`FT.ALTER`/`FT.DROPINDEX` are all recorded in AOF.
 - **Crash durability**: across all three `FYRODB_AOF_FSYNC` modes (`always`, `everysec`, `no`), acknowledged writes reach the OS before the client reply (`always` also calls `fsync`). In `kill -9` tests (48 runs, 4.80M acknowledged writes, with and without `SAVE`), 0 acknowledged writes were lost. With `everysec`, a power cut can still lose up to about one second of data.
-- **Compaction**: `BGREWRITEAOF` is not supported (unknown command); AOF compaction happens with snapshots (not with those a primary makes for a new replica).
+- **Compaction**: `BGREWRITEAOF` is not supported (unknown command); AOF compaction happens with snapshots (not with those a primary makes for a new replica). A snapshot is also taken when the AOF has grown by the size of the last one and at least `FYRODB_AOF_REWRITE_MB` (default `64`), even with `FYRODB_RDB_INTERVAL=0`.
 
 ## Replication journal (cluster mode)
 
 When a cluster primary has configured replicas, mutations are buffered in `1 MiB` chunks and appended to `<FYRODB_RDB_PATH>.repllog` (flushed on worker loop passes and `SAVE`) so restarted primaries can resume replica sync without a full snapshot:
 
+- **After a crash**: `<FYRODB_RDB_PATH>.logpos` tells which records the last snapshot has. Without an AOF, a restarted primary applies the later ones, so it has the writes since that snapshot again. If the journal does not hold all of them (it is damaged, or more was written than it keeps), the primary goes on with what it has and its replicas get a full snapshot of that. Writes made since the last snapshot can then be lost on the replicas as well: use the AOF if that matters.
+- **Checksums**: Each record has a CRC. A damaged journal is not continued.
 - **Bounded reads & record size cap**: On startup, the journal is read in bounded `64 KiB` chunks rather than buffering the entire file in memory. Each record is capped at `16 MiB` (matching the cluster frame payload limit); declared sizes above `16 MiB` are rejected before allocating, and oversized mutations write a placeholder entry so older replica offsets fall back to a snapshot.
 - **Out-of-order restoration**: Startup validates every record and checks offset order in a first pass. Records in monotonic offset order stream directly into the replication log; out-of-order journals are sorted by offset before restoring.
-- **Bounded size**: Once the file reaches `64 MiB` it is renamed to `<FYRODB_RDB_PATH>.repllog.1`, replacing the one before, and a new file is started. Two files hold everything the in-memory log retains.
-- **Torn-tail behavior**: A partial 4-byte length prefix at EOF ends reading cleanly without error, while a torn record payload fails `open_journal` with the original `UnexpectedEof` (`"failed to fill whole buffer"`) without truncating the file (on primary startup, a failed journal open removes and recreates the journal so startup continues).
+- **Bounded size**: Once the file reaches `64 MiB` it is renamed to `<FYRODB_RDB_PATH>.repllog.1`, replacing the one before, and a new file is started. Two files hold everything the in-memory log retains, which is 64 MiB, or an eighth of the memory (at least 8 MiB) where that is less.
+- **Torn-tail behavior**: A partial 4-byte length prefix at EOF ends reading cleanly without error, while a torn record fails `open_journal` with the original `UnexpectedEof` (`"failed to fill whole buffer"`) without truncating the file (on primary startup, a failed journal open removes and recreates the journal so startup continues).
 
 ## Upgrade note
 
@@ -84,7 +86,9 @@ Files written by this release (RDB v5 snapshots and AOF index records) cannot be
 
 ## Known limits
 
-- **AOF failures**: FyroDB logs the filesystem error and exits if an AOF write or sync fails. A batch whose log write or required sync fails receives no successful reply.
+- **AOF failures**: FyroDB logs the filesystem error and exits if an AOF write or sync fails. A batch whose log write or required sync fails receives no successful reply: its connections are closed.
+- **Full disk**: with `everysec` and `no`, a full disk does not stop the server. Writes get `MISCONF`, reads go on (except `EVAL`, `SORT`, `GETEX` and `BITFIELD`, which can write), and writes are accepted again within about a second of there being room. `INFO` shows `aof_last_write_status:err` meanwhile. The server still exits with `always`, when more than 64 MiB wait for the disk, and when it is a cluster primary that a replica can take over from, which also needs a majority of the nodes.
+- **Damaged `aof-base`**: this small file says where the log starts. It carries a checksum, and a server refuses to start with a damaged one unless `FYRODB_RECOVER=1` is set.
 - **Large values**: AOF records are limited to 2 GiB. An oversized record stops an AOF-enabled instance before it acknowledges the write. A single field over 4 GiB makes `SAVE` fail.
 - **Search aliases**: full-text aliases (`FT.ALIASADD`) are not persisted.
 - **Expired keys**: expired keys are skipped without allocation during load.

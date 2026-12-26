@@ -370,8 +370,11 @@ fn dispatch_pinned_get<const STREAM_IO: bool>(
       && value.len() >= super::bulk::DIRECT_SEND_MIN
       && conn.write_offset == conn.parser.wbuf.len()
    {
-      send_large_value(conn, value.as_bytes());
-      return;
+      conn.store.settle_records();
+      if !crate::storage::persistence::aof::withholds_replies() {
+         send_large_value(conn, value.as_bytes());
+         return;
+      }
    }
    value.write_resp(&mut conn.parser.wbuf);
 }
@@ -379,7 +382,6 @@ fn dispatch_pinned_get<const STREAM_IO: bool>(
 fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    use std::io::IoSlice;
 
-   conn.store.settle_records();
    let mut hdr = [0u8; 24];
    let hl = crate::utils::resp::format_bulk_header(payload.len(), &mut hdr);
    let total = hl + payload.len() + 2;
@@ -1770,11 +1772,8 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    // command is a write.
    let cluster_is_write = conn.store.cluster.enabled && crate::cluster::is_write_command(cmd);
 
-   if conn.store.at_key_capacity() && crate::storage::capacity::is_denyoom_command(cmd) {
-      conn
-         .parser
-         .wbuf
-         .extend_from_slice(crate::storage::capacity::OOM_REPLY);
+   if cmd.len() == 4 && cmd.eq_ignore_ascii_case(b"WAIT") && !conn.mode.executing_transaction() {
+      park::dispatch_wait(conn, raw);
       return;
    }
 
@@ -1795,6 +1794,11 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       && !conn.mode.executing_transaction()
       && !cluster_admits(conn, id, cmd, raw, cluster_is_write)
    {
+      return;
+   }
+   // Only now: the node that a client is sent to may have room.
+   if let Some(refusal) = store.refusal(cmd, conn.mode.executing_transaction()) {
+      conn.parser.wbuf.extend_from_slice(refusal);
       return;
    }
 
@@ -2223,6 +2227,14 @@ fn cluster_admits(
       return false;
    }
 
+   if cluster_is_write && !conn.store.has_enough_replicas() {
+      conn
+         .parser
+         .wbuf
+         .extend_from_slice(b"-NOREPLICAS Not enough good replicas to write.\r\n");
+      return false;
+   }
+
    let asking = std::mem::take(&mut conn.asking);
 
    // The argument slice is materialized only for multi-key commands;
@@ -2320,19 +2332,16 @@ pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
    let store = conn.store;
    // Held from routing to the last write: a slot handoff waits for it.
    let _ticket = SET.then(|| store.begin_write(conn.worker));
-   if SET && store.at_key_capacity() {
-      conn
-         .parser
-         .wbuf
-         .extend_from_slice(crate::storage::capacity::OOM_REPLY);
-      return;
-   }
    let (id, cmd): (_, &[u8]) = if SET {
       (CmdId::Set, b"SET")
    } else {
       (CmdId::Get, b"GET")
    };
    if !cluster_admits(conn, id, cmd, first, SET) {
+      return;
+   }
+   if SET && let Some(refusal) = store.refusal(cmd, false) {
+      conn.parser.wbuf.extend_from_slice(refusal);
       return;
    }
    // The run ends before the first key that needs a redirect.

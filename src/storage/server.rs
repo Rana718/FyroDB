@@ -133,6 +133,8 @@ impl Store {
              aof_enabled:{}\r\n\
              aof_failed:{}\r\n\
              aof_fsync:{}\r\n\
+             aof_last_write_status:{}\r\n\
+             aof_logged_bytes:{}\r\n\
              rdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\n\
              rdb_last_bgsave_status:{}\r\n\
@@ -146,6 +148,12 @@ impl Store {
             Some(crate::storage::persistence::aof::Fsync::No) => "no",
             None => "none",
          },
+         if crate::storage::persistence::aof::is_full() {
+            "err"
+         } else {
+            "ok"
+         },
+         crate::storage::persistence::aof::get().map_or(0, |aof| aof.logged_bytes()),
          u8::from(crate::commands::connection::bgsave_in_progress()),
          crate::storage::rdb::last_save(),
          if crate::storage::rdb::last_save_failed() {

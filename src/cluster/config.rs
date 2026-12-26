@@ -24,6 +24,10 @@ pub struct ClusterConfig {
    pub tombstone_window: Duration,
    /// Nodes that have to report a primary; 0 for a majority of all nodes.
    pub failure_quorum: usize,
+   /// Replicas that must have had everything within `min_replicas_max_lag`
+   /// for a primary to accept writes; 0 for none.
+   pub min_replicas: usize,
+   pub min_replicas_max_lag: Duration,
    pub max_inbound_peers: usize,
    /// Bus password from `FYRODB_CLUSTER_AUTH`; `None` when it is unset.
    pub auth_token: Option<String>,
@@ -58,6 +62,8 @@ impl ClusterConfig {
          tombstone_window_limit: DEFAULT_TOMBSTONE_WINDOW_LIMIT,
          tombstone_window: DEFAULT_TOMBSTONE_WINDOW,
          failure_quorum: 0,
+         min_replicas: 0,
+         min_replicas_max_lag: Duration::from_secs(1),
          max_inbound_peers: 1024,
          auth_token: None,
          replication_log_capacity: 100_000,
@@ -127,6 +133,13 @@ impl ClusterConfig {
       )?;
       let peer_queue_capacity = env_usize("FYRODB_CLUSTER_QUEUE_CAPACITY", 1024)?.max(1);
       let failure_quorum = env_usize("FYRODB_CLUSTER_FAILURE_QUORUM", 0)?;
+      let min_replicas = env_usize("FYRODB_CLUSTER_MIN_REPLICAS", 0)?;
+      let min_replicas_max_lag = env_duration("FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS", 1000)?;
+      if min_replicas != 0 && min_replicas_max_lag.is_zero() {
+         return Err(ClusterConfigError(
+            "FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS must not be 0".into(),
+         ));
+      }
       let max_inbound_peers = env_usize("FYRODB_CLUSTER_MAX_INBOUND", 1024)?.max(1);
       let replication_log_capacity = env_usize("FYRODB_REPLICATION_LOG_CAPACITY", 100_000)?.max(1);
       if suspect_timeout <= heartbeat_interval {
@@ -178,6 +191,8 @@ impl ClusterConfig {
          tombstone_window_limit,
          tombstone_window,
          failure_quorum,
+         min_replicas,
+         min_replicas_max_lag,
          max_inbound_peers,
          auth_token,
          replication_log_capacity,

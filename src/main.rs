@@ -243,7 +243,8 @@ fn main() {
          .name("fyrodb-rdb-saver".into())
          .stack_size(64 * 1024)
          .spawn_scoped(scope, || {
-            rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval)
+            let aof_growth = env_u64("FYRODB_AOF_REWRITE_MB", 64).saturating_mul(1 << 20);
+            rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval, aof_growth)
          })
          .expect("failed to spawn RDB saver thread");
       std::thread::Builder::new()
@@ -551,6 +552,7 @@ fn load_snapshot(store: &Store, path: &str) {
    store.flush();
    // What is lost here, a primary has to send again.
    let _ = std::fs::remove_file(format!("{path}.repl"));
+   let _ = std::fs::remove_file(format!("{path}.logpos"));
    let read = rdb::salvage(store, path);
    eprintln!(
       "fyrodb: snapshot {path} is damaged ({e}); {} keys recovered, {}",

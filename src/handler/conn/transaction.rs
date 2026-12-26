@@ -269,6 +269,17 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
                }
             }
          }
+         if crate::storage::persistence::aof::is_full() {
+            let mut commands = queue.commands();
+            while commands.next_into(&mut raw) {
+               if crate::cluster::is_write_command(unsafe { part_bytes(raw[0]) }) {
+                  let refusal = crate::storage::persistence::aof::FULL_REPLY;
+                  conn.parser.wbuf.extend_from_slice(refusal);
+                  conn.mode.clear_transaction();
+                  return;
+               }
+            }
+         }
          crate::utils::resp::write_array_header(&mut conn.parser.wbuf, queue.command_ends.len());
          let mut commands = queue.commands();
          while commands.next_into(&mut raw) {
@@ -301,9 +312,9 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
          ),
       );
    }
-   if conn.store.at_key_capacity() && crate::storage::capacity::is_denyoom_command(cmd) {
+   if let Some(refusal) = conn.store.refusal(cmd, false) {
       session(&mut conn.mode).dirty = true;
-      return out.extend_from_slice(crate::storage::capacity::OOM_REPLY);
+      return out.extend_from_slice(refusal);
    }
    if conn.store.cluster.enabled && !fast_path::admits_queued(conn, raw) {
       session(&mut conn.mode).dirty = true;

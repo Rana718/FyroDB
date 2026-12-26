@@ -193,6 +193,17 @@ pub const FLAG_UP_TO_DATE: u16 = 1 << 12;
 /// Caps RSS consumption when values are large, independent of Store capacity.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 
+/// What the log may take: less than `MAX_LOG_BYTES` where memory is short.
+fn log_byte_limit() -> usize {
+   const LEAST: usize = 8 * 1024 * 1024;
+   static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+   *LIMIT.get_or_init(|| {
+      crate::storage::store::memory_limit_bytes().map_or(MAX_LOG_BYTES, |memory| {
+         (memory / 8).clamp(LEAST, MAX_LOG_BYTES)
+      })
+   })
+}
+
 pub fn encode_replication_message(
    message: &ReplicationMessage,
 ) -> Result<Vec<u8>, ReplicationCodecError> {
@@ -450,7 +461,7 @@ impl ReplicationJournal {
       if written == 0 {
          let mut header = Vec::with_capacity(JOURNAL_HEADER_LEN as usize);
          header.extend_from_slice(JOURNAL_MAGIC);
-         header.push(1);
+         header.push(JOURNAL_VERSION);
          header.extend_from_slice(&identity);
          file.write_all(&header)?;
          file.flush()?;
@@ -518,8 +529,8 @@ pub(crate) fn is_oversized(record: &MutationRecord) -> bool {
    1 + mutation_wire_len(record) > crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD
 }
 
-/// Appends journal record as `u32 length || mutation || key || value` to the
-/// journal's buffer.
+/// Appends journal record as `u32 length || u32 crc || mutation || key || value`
+/// to the journal's buffer; the length counts what the checksum covers.
 fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord) {
    let placeholder;
    let record = if is_oversized(record) {
@@ -538,8 +549,10 @@ fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord
    };
    let encoded_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
    let out = &mut journal.pending;
-   out.reserve(4 + encoded_len);
+   out.reserve(8 + encoded_len);
    out.extend_from_slice(&(encoded_len as u32).to_le_bytes());
+   out.extend_from_slice(&[0; 4]);
+   let start = out.len();
    out.extend_from_slice(&record.offset.to_be_bytes());
    out.extend_from_slice(&record.slot.value().to_be_bytes());
    out.push(record.kind as u8);
@@ -548,6 +561,8 @@ fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord
    out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
    out.extend_from_slice(&record.key);
    out.extend_from_slice(&record.value);
+   let checksum = crc32fast::hash(&out[start..]);
+   out[start - 4..start].copy_from_slice(&checksum.to_le_bytes());
    journal.pending_through = record.offset;
    if journal.pending.len() >= JOURNAL_BUFFER_BYTES {
       journal.write_pending();
@@ -677,7 +692,7 @@ impl ReplicationCoordinator {
       self.state.lock().log.bytes()
    }
    pub fn retained_byte_limit(&self) -> usize {
-      MAX_LOG_BYTES
+      log_byte_limit()
    }
 
    /// Flushes buffered journal entries once per worker pass (before AOF writes)
@@ -729,7 +744,7 @@ impl ReplicationCoordinator {
             } else {
                existing == identity
             };
-         if &header[..4] != JOURNAL_MAGIC || header[4] != 1 || !known {
+         if &header[..4] != JOURNAL_MAGIC || header[4] != JOURNAL_VERSION || !known {
             return Err(std::io::Error::new(
                std::io::ErrorKind::InvalidData,
                "replication journal identity mismatch",
@@ -777,8 +792,51 @@ impl ReplicationCoordinator {
    }
 }
 
+/// Whether the journal at `path` holds every change made since record `offset`,
+/// so that the log can go on from it. `apply` gets each of those changes, up to
+/// the first that is missing, damaged, or that no record describes.
+pub(crate) fn replay_journal(
+   path: &std::path::Path,
+   identity: [u8; 16],
+   offset: u64,
+   mut apply: impl FnMut(&MutationRecord) -> bool,
+) -> bool {
+   let mut next = offset + 1;
+   let (mut last, mut whole) = (0, true);
+   for path in [older_journal(path), path.to_owned()] {
+      let Ok(mut file) = std::fs::File::open(path) else {
+         continue;
+      };
+      let mut header = [0u8; JOURNAL_HEADER_LEN as usize];
+      whole &= file.read_exact(&mut header).is_ok()
+         && &header[..4] == JOURNAL_MAGIC
+         && header[4] == JOURNAL_VERSION
+         && header[5..] == identity;
+      if !whole {
+         return false;
+      }
+      let read = read_journal_records(&mut file, |record| {
+         last = record.offset;
+         if !whole || record.offset < next {
+            return;
+         }
+         let described =
+            record.kind != MutationKind::Delete || record.expire_at_ms != Some(PLACEHOLDER);
+         whole = record.offset == next && described && apply(&record);
+         next += 1;
+      });
+      whole &= read.is_ok();
+      if !whole {
+         return false;
+      }
+   }
+   last >= offset
+}
+
 const JOURNAL_HEADER_LEN: u64 = 21;
 const JOURNAL_MAGIC: &[u8; 4] = b"FLRJ";
+/// Version 1 had no checksums; its journals are not continued.
+const JOURNAL_VERSION: u8 = 2;
 
 /// A record takes more memory than journal space, so a file this long holds
 /// everything the log retains.
@@ -828,6 +886,8 @@ fn read_journal_records(
             "oversized replication journal record",
          ));
       }
+      let mut checksum = [0u8; 4];
+      reader.read_exact(&mut checksum)?;
       // The buffer grows with the bytes actually present, not with the declared size.
       payload.clear();
       payload.reserve(length.min(64 * 1024));
@@ -838,6 +898,12 @@ fn read_journal_records(
          return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "failed to fill whole buffer",
+         ));
+      }
+      if crc32fast::hash(&payload).to_le_bytes() != checksum {
+         return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "damaged replication journal record",
          ));
       }
       each(decode_mutation(&payload).map_err(|_| {
@@ -873,7 +939,7 @@ impl MutationLog {
       self.next_offset = self.next_offset.saturating_add(1);
       self.bytes = self.bytes.saturating_add(record_memory_bytes(&record));
       self.records.push_back(Arc::new(record));
-      while self.records.len() > self.capacity || self.bytes > MAX_LOG_BYTES {
+      while self.records.len() > self.capacity || self.bytes > log_byte_limit() {
          if let Some(old) = self.records.pop_front() {
             self.bytes = self.bytes.saturating_sub(record_memory_bytes(&old));
          } else {
@@ -1153,7 +1219,7 @@ mod tests {
       let path =
          std::env::temp_dir().join(format!("fyrodb-journal-order-{}.log", std::process::id()));
       let path_str = path.to_str().unwrap().to_owned();
-      let mut bytes = b"FLRJ\x01".to_vec();
+      let mut bytes = b"FLRJ\x02".to_vec();
       bytes.extend_from_slice(&[4; 16]);
       let mut journal = ReplicationJournal::open(&path, [4; 16]).unwrap();
       for offset in [3u64, 1, 2] {
@@ -1309,7 +1375,7 @@ mod tests {
       );
       // The replication sender's first read writes every buffered entry.
       assert!(coordinator.record_at(1).unwrap().is_some());
-      let entry = 4 + MUTATION_HEADER_LEN + 2 + 8;
+      let entry = 8 + MUTATION_HEADER_LEN + 2 + 8;
       assert_eq!(
          std::fs::metadata(&path).unwrap().len(),
          header + 10 * entry as u64
@@ -1434,15 +1500,16 @@ mod tests {
          expected.offset = 1;
          encode_mutation(&expected).unwrap()
       };
-      // The journal is the 21-byte header followed by one length-prefixed
-      // mutation that must match the replication wire encoding byte for byte.
+      // The journal is the 21-byte header followed by the length and checksum
+      // of one mutation that must match the replication wire encoding byte for byte.
       let bytes = std::fs::read(&path).unwrap();
       let body = &bytes[21..];
       assert_eq!(
          u32::from_le_bytes(body[..4].try_into().unwrap()) as usize,
          expected.len()
       );
-      assert_eq!(&body[4..], &expected[..]);
+      assert_eq!(body[4..8], crc32fast::hash(&expected).to_le_bytes());
+      assert_eq!(&body[8..], &expected[..]);
 
       let reopened = ReplicationCoordinator::new(16);
       reopened.open_journal(&path_str, [9; 16]).unwrap();

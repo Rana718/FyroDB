@@ -1,6 +1,8 @@
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
+import random
 import socket
 import subprocess
 import time
@@ -9,9 +11,17 @@ PORT = int(os.environ.get("FYRODB_PORT", "8000"))
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Below the range for outgoing connections, so that none takes the port
+    # before the server does.
+    while True:
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", random.randrange(12000, 32000)))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                return s.getsockname()[1]
 
 
 @contextmanager

@@ -185,6 +185,8 @@ done
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window (cap `100000`); excess returns an error; reload without window history exhausts one window |
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; `4096` retained FORGET exclusions maximum, never evicted (oversized files refuse startup) |
 | `FYRODB_CLUSTER_FAILURE_QUORUM` | `0` (majority)       | Nodes that have to report a primary before it is replaced. `0` is more than half of all nodes. A lower number lets a smaller group replace a primary, but one that is cut off then keeps accepting writes that are lost afterwards. |
+| `FYRODB_CLUSTER_MIN_REPLICAS`   | `0` (off)            | A primary accepts writes only while this many of its replicas have received everything lately; otherwise writes get `NOREPLICAS`. |
+| `FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS` | `1000`      | How long ago that may be                               |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |
 | `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake; set but empty stops the node |
@@ -282,7 +284,8 @@ $ redis-cli -p 8000 mget a b
 - **Transactions**: A queued command whose key is on another node is answered with `MOVED` and `EXEC` then returns `EXECABORT`. If a slot moves before `EXEC`, `EXEC` itself returns the redirect. Either way, none of the commands has run.
 - **Blocked clients**: A client blocked on a key (`BLPOP`, `XREADGROUP BLOCK`) gets `MOVED` when the key's slot moves away.
 - **Writes and scripts on replicas**: All writes and all Lua scripts (`EVAL`/`EVALSHA`, even `return 1`) return `READONLY` on a replica.
-- **Missing cluster commands**: `WAIT`, `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
+- **`WAIT`**: Not available inside `MULTI` or scripts. It counts connected replicas only, and returns `UNBLOCKED` when the node stops being a primary meanwhile.
+- **Missing cluster commands**: `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
 - **No TLS**: Client connections and the cluster bus are unencrypted; `FYRODB_CLUSTER_AUTH` travels in clear text.
 
 ## Upgrading a cluster
@@ -323,6 +326,12 @@ lost node returns.
   because nothing can replace it.
 - **What can still be lost**: writes that the primary confirmed between the cut
   and that moment, at most half the suspect timeout.
+- **To lose less**, set `FYRODB_CLUSTER_MIN_REPLICAS=1`: a primary that is alone
+  then stops accepting writes after `FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS`. The
+  price is that a primary whose replicas are all down accepts no writes.
+- **To know that a write is safe**, send `WAIT <replicas> <timeout-ms>` after it on
+  the same connection. It returns how many replicas have every write made on this
+  node so far. Only a write that all replicas have is sure to survive a failover.
 - **Nodes that are gone for good still count** toward the majority. Remove them
   with `CLUSTER FORGET`. Two nodes alone cannot fail over; use at least three.
 - **Replication is asynchronous**: writes a primary accepted but did not send

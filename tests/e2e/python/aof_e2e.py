@@ -2,6 +2,9 @@
 
 import os
 import resource
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -63,7 +66,136 @@ def check_save_that_cannot_start(binary):
     check(True, "a background save that cannot start is reported, and the next one works")
 
 
+def small_disk(binary, work, megabytes):
+    """A command that runs the server with its own small filesystem at `work`/disk."""
+    disk = work / "disk"
+    disk.mkdir()
+    script = work / "server.sh"
+    script.write_text(f"""#!/bin/sh
+exec unshare --user --map-root-user --mount sh -c '
+    mount -t tmpfs -o size={megabytes}m tmpfs "$1" && exec "$2"' sh {shlex.quote(str(disk))} {shlex.quote(binary)}
+""")
+    script.chmod(0o755)
+    probe = ["unshare", "--user", "--map-root-user", "--mount", "mount", "-t", "tmpfs", "tmpfs", str(disk)]
+    try:
+        works = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        works = False
+    return (str(script), disk) if works else (None, disk)
+
+
+def check_full_disk(binary, fsync):
+    # Writes are refused, reads go on, nothing that was confirmed is lost, and
+    # writes come back by themselves.
+    with tempfile.TemporaryDirectory(prefix="fyro-full-e2e-") as tmp:
+        work = Path(tmp)
+        command, disk = small_disk(binary, work, 8)
+        if command is None:
+            return print("skip a full disk: needs a user namespace to mount a small one")
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(disk / "aof"), "FYRODB_AOF_FSYNC": fsync,
+               "FYRODB_RDB_PATH": str(disk / "dump.rdb"), "FYRODB_AOF_REWRITE_MB": "0"}
+        with start_server(command, work / "run", extra_env=env) as (proc, port):
+            inside = Path(f"/proc/{proc.pid}/root{disk}")
+            ballast = inside / "ballast"
+            ballast.write_bytes(bytes(4 << 20))
+            confirmed, refused, dropped, turn = {}, 0, 0, 0
+            client = Client(port=port, timeout=10)
+            while refused < 20:
+                turn += 1
+                assert turn < 3000, "the disk never got full"
+                key, value = f"k{turn % 300}", f"{turn}:" + "x" * 5000
+                try:
+                    reply = client.call("SET", key, value)
+                except (OSError, ValueError):
+                    # Neither confirmed nor refused: it may be there.
+                    dropped += 1
+                    confirmed.pop(key, None)
+                    client = Client(port=port, timeout=10)
+                    continue
+                if reply == "OK":
+                    confirmed[key] = value
+                else:
+                    assert str(reply).startswith("MISCONF"), reply
+                    refused += 1
+            assert dropped >= 1, "the write that found the disk full was confirmed"
+            assert str(client.call("DEL", "k1")).startswith("MISCONF")
+            assert client.call("MULTI") == "OK"
+            assert str(client.call("SET", "k1", "v")).startswith("MISCONF")
+            assert str(client.call("EXEC")).startswith("EXECABORT")
+            assert all(client.call("GET", key) == value for key, value in confirmed.items())
+            assert "aof_last_write_status:err" in client.call("INFO")
+
+            ballast.unlink()
+            deadline = time.monotonic() + 10
+            while str(client.call("SET", "again", "v")).startswith("MISCONF"):
+                assert time.monotonic() < deadline, "writes did not come back"
+                time.sleep(.05)
+            confirmed["again"] = "v"
+            assert "aof_last_write_status:ok" in client.call("INFO")
+            saved = work / "saved"
+            shutil.copytree(inside / "aof", saved)
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(saved)}
+        with start_server(binary, work / "again", extra_env=env) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            wrong = [key for key, value in confirmed.items() if client.call("GET", key) != value]
+            assert not wrong, f"the log lost confirmed writes: {wrong[:5]}"
+    check(True, f"a full disk ({fsync}) refuses writes, keeps reads and loses nothing confirmed")
+
+
+def check_log_starts_over(binary):
+    # Without snapshots by the clock, only its growth keeps the log short.
+    with tempfile.TemporaryDirectory(prefix="fyro-growth-e2e-") as tmp:
+        work = Path(tmp)
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(work / "aof"), "FYRODB_AOF_REWRITE_MB": "2"}
+        size = lambda: sum(file.stat().st_size for file in (work / "aof").glob("*.log") if file.exists())
+        with start_server(binary, work, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            for turn in range(1500):
+                assert client.call("SET", f"k{turn % 50}", f"{turn}:" + "x" * 8000) == "OK"
+            deadline = time.monotonic() + 15
+            while size() > 2 << 20:
+                assert time.monotonic() < deadline, f"the log keeps growing: {size()} bytes"
+                time.sleep(.1)
+            assert client.call("SET", "last", "v") == "OK"
+        with start_server(binary, work, extra_env=env) as (_proc, port), Client(port=port, timeout=10) as client:
+            assert client.call("DBSIZE") == 51 and client.call("GET", "last") == "v"
+            assert all(client.call("GET", f"k{turn % 50}").startswith(f"{turn}:") for turn in range(1450, 1500))
+    check(True, "the log starts over once it has grown enough, and keeps everything")
+
+
+def check_log_starts_over_after_recovery(binary):
+    # The damaged part must not make every later rewrite of the log fail.
+    with tempfile.TemporaryDirectory(prefix="fyro-recover-e2e-") as tmp:
+        work = Path(tmp)
+        logs = lambda: [file for file in (work / "aof").glob("*.log")]
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(work / "aof"), "FYRODB_AOF_REWRITE_MB": "0"}
+        with start_server(binary, work, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            for turn in range(400):
+                assert client.call("SET", f"k{turn}", "x" * 5000) == "OK"
+        log = max(logs(), key=lambda file: file.stat().st_size)
+        data = bytearray(log.read_bytes())
+        data[len(data) // 2] ^= 255
+        log.write_bytes(data)
+        env |= {"FYRODB_AOF_REWRITE_MB": "1", "FYRODB_RECOVER": "1"}
+        with start_server(binary, work, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            deadline = time.monotonic() + 15
+            while sum(file.stat().st_size for file in logs()) > 0:
+                assert time.monotonic() < deadline, "the log did not start over"
+                time.sleep(.1)
+            assert client.call("DBSIZE") == 399
+        del env["FYRODB_RECOVER"]
+        with start_server(binary, work, extra_env=env) as (_proc, port), Client(port=port, timeout=10) as client:
+            assert client.call("DBSIZE") == 399
+    check(True, "a recovered log starts over like any other")
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("CARGO_TARGET_DIR", "target"), "release", "fyro_db")
     main(str(Path(bin_path).resolve()))
     check_save_that_cannot_start(str(Path(bin_path).resolve()))
+    check_log_starts_over(str(Path(bin_path).resolve()))
+    check_log_starts_over_after_recovery(str(Path(bin_path).resolve()))
+    for policy in ("everysec", "no"):
+        check_full_disk(str(Path(bin_path).resolve()), policy)

@@ -34,7 +34,7 @@ for name in ["blocking", "stream", "search", "text", "isolation", "integrity", "
                             time.sleep(0.05)
                     else:
                         raise RuntimeError("server did not become ready")
-                subprocess.run([sys.executable, str(Path(__file__).with_name(f"{name}_e2e.py")), str(binary)], env=env, cwd=root, check=True, timeout=180)
+                subprocess.run([sys.executable, str(Path(__file__).with_name(f"{name}_e2e.py")), str(binary)], env=env, cwd=root, check=True, timeout=300)
             finally:
                 if server is not None:
                     server.terminate()

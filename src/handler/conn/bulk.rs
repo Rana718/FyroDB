@@ -213,6 +213,9 @@ pub(super) unsafe fn try_stream_get_run(
       return false;
    }
    conn.store.settle_records();
+   if crate::storage::persistence::aof::withholds_replies() {
+      return false;
+   }
    if count <= 32
       && let Some(guard) = epoch.as_ref()
    {
