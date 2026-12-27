@@ -12,18 +12,19 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A port no other test in this file has had, as `bind(:0)` can repeat one. The socket never listens, so a copy that a
-/// sibling test's child holds until `exec` cannot take a connection meant for the server.
+/// A port no other test in this file has had, free on every address. It is below the range for
+/// outgoing connections, as one of those from any address keeps a server from `0.0.0.0`.
 fn free_port() -> u16 {
+   use std::hash::BuildHasher;
    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
    loop {
+      let random = std::hash::RandomState::new().hash_one(0);
+      let port = 12000 + (random % 20000) as u16;
+      // It never listens, so a copy that a sibling's child holds until `exec` takes no connection.
       let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
       socket.set_reuse_address(true).unwrap();
-      socket
-         .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
-         .unwrap();
-      let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-      if GIVEN.lock().unwrap().insert(port) {
+      let address = SocketAddr::from(([0, 0, 0, 0], port));
+      if socket.bind(&address.into()).is_ok() && GIVEN.lock().unwrap().insert(port) {
          return port;
       }
    }
@@ -373,4 +374,98 @@ fn a_memory_limit_without_a_valid_value_is_refused() {
    let mut command = server(&dir, port);
    command.env("FYRODB_MAXMEMORY", "");
    assert!(refused(command, port).contains("FYRODB_MAXMEMORY"));
+}
+
+/// Waits until exactly one of `servers` runs on, and returns it.
+fn the_one_that_stays(mut servers: Vec<Running>) -> Running {
+   let deadline = Instant::now() + WAIT;
+   while servers.len() > 1 {
+      servers.retain_mut(|server| server.0.try_wait().unwrap().is_none());
+      assert!(Instant::now() < deadline, "{} share it", servers.len());
+      std::thread::sleep(Duration::from_millis(5));
+   }
+   servers.pop().expect("one gets the port")
+}
+
+#[test]
+fn a_second_server_cannot_share_the_port() {
+   let dir = work_dir("same-port");
+   for address in ["127.0.0.1", "0.0.0.0"] {
+      let port = free_port();
+      let command = || {
+         let mut command = server(&dir, port);
+         command.env("FYRODB_WORKERS", "4").stderr(Stdio::null());
+         command
+      };
+      let mut first = Running(command().spawn().unwrap());
+      let _client = connect(port);
+      let mut second = command();
+      second
+         .env("FYRODB_BIND", address)
+         .env("FYRODB_RDB_PATH", dir.join("second.rdb"));
+      let output = second.stderr(Stdio::piped()).output().unwrap();
+      let error = String::from_utf8_lossy(&output.stderr);
+      assert!(!output.status.success(), "{error}");
+      assert!(error.contains("in use"), "{error}");
+      assert!(first.0.try_wait().unwrap().is_none());
+      // With a client connected, it can start again right after a crash.
+      drop(first);
+      let _again = Running(command().spawn().unwrap());
+      connect(port);
+   }
+   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn of_servers_that_start_together_one_gets_the_port() {
+   let dir = work_dir("port-race");
+   for _ in 0..10 {
+      let port = free_port();
+      let start = |id: usize| {
+         let mut command = server(&dir, port);
+         command
+            .env("FYRODB_WORKERS", "4")
+            .env("FYRODB_RDB_PATH", dir.join(format!("{id}.rdb")))
+            .stderr(Stdio::null());
+         Running(command.spawn().unwrap())
+      };
+      let _one = the_one_that_stays((0..4).map(start).collect());
+      connect(port);
+   }
+   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "unix-sockets")]
+#[test]
+fn a_second_server_cannot_take_the_unix_socket() {
+   use std::os::unix::net::UnixStream;
+   let dir = work_dir("same-socket");
+   let path = dir.join("server.sock");
+   let command = || {
+      let mut command = server(&dir, 0);
+      command.env("FYRODB_BIND", format!("unix:{}", path.display()));
+      command
+   };
+   let wait = || {
+      let deadline = Instant::now() + WAIT;
+      while UnixStream::connect(&path).is_err() {
+         assert!(Instant::now() < deadline, "the server did not start");
+         std::thread::sleep(Duration::from_millis(20));
+      }
+   };
+   let first = Running(command().stderr(Stdio::null()).spawn().unwrap());
+   wait();
+   let output = command().output().unwrap();
+   let error = String::from_utf8_lossy(&output.stderr);
+   assert!(
+      !output.status.success() && error.contains("in use"),
+      "{error}"
+   );
+   wait();
+   // The file that a killed server leaves behind is in nobody's way.
+   drop(first);
+   assert!(path.exists());
+   let _again = Running(command().stderr(Stdio::null()).spawn().unwrap());
+   wait();
+   let _ = std::fs::remove_dir_all(&dir);
 }

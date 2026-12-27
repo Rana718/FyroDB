@@ -316,11 +316,14 @@ pub fn start_proxy_listener_mio_with_addr(
          Some(Protocol::TCP),
       )?;
       sock.set_reuse_address(true)?;
-      #[cfg(unix)]
-      sock.set_reuse_port(true)?;
       sock.set_nonblocking(true)?;
+      // The first listens before it can be shared, so no other process has the port.
+      #[cfg(unix)]
+      sock.set_reuse_port(i != 0)?;
       sock.bind(&addr.into())?;
       sock.listen(1024)?;
+      #[cfg(unix)]
+      sock.set_reuse_port(true)?;
 
       let std_listener: TcpListener = sock.into();
       if i == 0 {

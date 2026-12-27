@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/public/lon_i.png" alt="FyroDB Banner" width="100%" />
+  <img src="docs/public/brand/banner.png" alt="FyroDB Banner" width="100%" />
 </p>
 
 <h1 align="center">⚡ FyroDB</h1>

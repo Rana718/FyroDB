@@ -14,13 +14,16 @@ ECHO "test"
 
 ## INFO
 
-`INFO` ignores its section argument and always prints all available sections (including `aof_enabled`, `aof_fsync`, `aof_failed`, memory, and client metrics; `# Replication` and `# Keyspace` sections are not present):
+`INFO` ignores its section argument and always prints all available sections (including `aof_enabled`, `aof_fsync`, `aof_failed`, memory, eviction and client metrics; `# Replication` and `# Keyspace` sections are not present):
 
 ```bash
 INFO
 # fyrodb_version:...
 # connected_clients:5
 # used_memory:12345678
+# maxmemory:104857600
+# maxmemory_policy:allkeys-lru
+# evicted_keys:42
 # total_keys:50000
 ```
 

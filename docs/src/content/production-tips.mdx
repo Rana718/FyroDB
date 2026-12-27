@@ -36,7 +36,8 @@ FYRODB_MAX_CLIENTS=50000
 FYRODB_WORKERS=2
 FYRODB_SHARDS=512
 FYRODB_SHARD_CAPACITY=1024
-FYRODB_MAX_KEYS=1000000
+FYRODB_MAXMEMORY=256mb               # leaves room for buffers, saves and fragmentation
+FYRODB_MAXMEMORY_POLICY=allkeys-lru  # a cache; keep noeviction if keys must not go
 FYRODB_MAX_CLIENTS=5000
 ```
 
@@ -59,7 +60,7 @@ services:
       - "8000:8000"
     environment:
       - FYRODB_WORKERS=0
-      - FYRODB_MAX_KEYS=5000000
+      - FYRODB_MAXMEMORY=1gb
       - FYRODB_RDB_PATH=/data/fyrodb.rdb
       - FYRODB_MALLOC_PURGE_DELAY_MS=0
     volumes:

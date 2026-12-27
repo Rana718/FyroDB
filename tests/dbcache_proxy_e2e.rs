@@ -2315,6 +2315,27 @@ fn start_errors(config: &DbCacheConfig) -> [Option<String>; 2] {
 }
 
 #[test]
+fn a_second_proxy_cannot_share_the_port() {
+   use fyro_dbcache::proxy::{start_proxy_listener_mio_with_addr, start_proxy_listener_with_addr};
+   let config = |port: u16| DbCacheConfig {
+      listen_addr: format!("127.0.0.1:{port}"),
+      sync_interval_ms: 0,
+      bus_path: None,
+      proxy_workers: 2,
+      ..DbCacheConfig::default()
+   };
+   let manager = || Arc::new(DbCacheManager::new(Arc::new(Store::new())));
+   let threaded = |port| start_proxy_listener_with_addr(config(port), manager()).map(|(a, _)| a);
+   let mio = |port| start_proxy_listener_mio_with_addr(config(port), manager()).map(|(a, _)| a);
+   for first in [threaded(0), mio(0)] {
+      let port = first.expect("its own workers can share it").port();
+      for second in [threaded(port), mio(port)] {
+         assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+      }
+   }
+}
+
+#[test]
 fn an_ambiguous_url_with_a_port_that_is_no_number_stops_the_proxy() {
    let configured = |url: &str| DbCacheConfig {
       upstream_addr: Some(url.to_string()),

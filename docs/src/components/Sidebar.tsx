@@ -23,7 +23,7 @@ import {
 import { SiGo, SiNodedotjs, SiOpenjdk, SiPython, SiRust } from "react-icons/si";
 
 /** The current release: the sidebar header badge and the first Changelog entry both point at it. */
-const LATEST = { version: "v0.7.0", slug: "changelog-0-7-0" };
+const LATEST = { version: "v0.8.0", slug: "changelog-0-8-0" };
 
 const sections = [
    {
@@ -85,6 +85,7 @@ const sections = [
          { label: `${LATEST.version} — Latest`, slug: LATEST.slug, icon: FiFileText },
       ],
       history: [
+         { label: "v0.7.0", slug: "changelog-0-7-0", icon: FiFileText },
          { label: "v0.6.0", slug: "changelog-0-6-0", icon: FiFileText },
          { label: "v0.5.0", slug: "changelog-0-5-0", icon: FiFileText },
          { label: "v0.4.0", slug: "changelog-0-4-0", icon: FiFileText },

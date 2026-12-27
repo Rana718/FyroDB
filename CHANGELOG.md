@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
 ### Security
 - **DB cache proxy: action needed if your upstream URL has no user or password and an `@` after the host** (a database such as `sales@east`, or `?application_name=me@host`). Write that `@` as `%40` before upgrading, or the proxy does not start. An unencoded `/` or `?` in a password cuts a URL short of its user, which let every name in; the `@` is what gives it away. URLs with a user or password are read as before.
 - **DB cache proxy: `--db-upstream` replaces the URL from the environment, user and all.** The replaced URL's user was still let in. A password in the users variables now wins over the one in a `--db-upstream` URL, as it already did over the environment's.
@@ -21,9 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DB cache proxy: `--db-port` keeps the bind address** (may break existing setups). It took the address from the legacy `FYRODB_DB_BIND` alone, `0.0.0.0` when that was unset, whatever `FYRODB_PROXY_BIND` said; it now changes only the port. **A proxy that was reachable from other hosts despite a loopback `FYRODB_PROXY_BIND` no longer is.** When both variables are set and differ, `FYRODB_PROXY_BIND` now wins here, as it does everywhere else, **which can widen a loopback listener**: beside `FYRODB_PROXY_BIND=0.0.0.0`, both `FYRODB_DB_BIND=127.0.0.1` and an empty `FYRODB_DB_BIND` (with which the proxy did not start) now give a listener on every interface. **Remove whichever of the two is stale before upgrading.**
 
 ### Added
-- `ZREMRANGEBYSCORE` and `ZREMRANGEBYLEX`.
+- **Memory limit with eviction**: `FYRODB_MAXMEMORY`, `FYRODB_MAXMEMORY_POLICY` (`noeviction`, `volatile-lru`, `allkeys-lru`, `volatile-ttl`) and `FYRODB_MAXMEMORY_SAMPLES`, with flags of the same names and `CONFIG SET` / `CONFIG GET`. `INFO` shows `maxmemory`, `maxmemory_policy` and `evicted_keys`.
+- **RESP3**: `HELLO 3` switches a connection to RESP3 replies. It used to change only the reply to `HELLO` itself.
+- **`SET` options** `KEEPTTL`, `EXAT`, `PXAT`, `IFEQ` and `IFNE`, **`EXPIRE` options** `NX`, `XX`, `GT` and `LT`, and `DELIFEQ`.
+- `HSTRLEN`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX` and `ZREVRANGEBYLEX`, and all options of `ZRANGE`, `ZRANGESTORE` and `SORT`.
+- **`WAIT`**, and `FYRODB_CLUSTER_MIN_REPLICAS` with `FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS`, which refuse writes (`NOREPLICAS`) while too few replicas keep up.
+- **Replica reads** after `READONLY`, until `READWRITE` or `RESET`.
+- **`MIGRATE`** moves the keys of a slot while clients are served, so `redis-cli --cluster reshard` works.
+- **`FYRODB_CLIENT_OUTPUT_LIMIT_MB`** disconnects a client with too many unread replies. The default is a quarter of the memory, at least 32 MiB (may break existing setups).
+- **`FYRODB_AOF_REWRITE_MB`** (default `64`): the AOF is rewritten when it has grown by the size of the last snapshot and at least this much.
 
 ### Changed
+- **Two servers cannot share a port** (may break existing setups). The second one exits with `Address already in use` before it loads any data. Both used to run and split the clients between them. A second server on the same Unix socket is refused too, where it used to delete the first one's socket.
+- **Failover needs more than half of all nodes** (may break existing setups). `FYRODB_CLUSTER_FAILURE_QUORUM` was `2` by default.
+- **A primary that is cut off stops accepting writes** (`CLUSTERDOWN`) after half the suspect timeout, so that it does not confirm writes that are lost when a replica takes over.
+- **`GET`, `GETEX` and `INCR` return `WRONGTYPE`** for a key that is not a string (may break existing setups).
+- **Faster pipelined `DEL`**: up to 64 in a row are parsed, hashed and looked up as one batch, for 33% less CPU per key at 128 per pipeline.
+- **Slow commands and long pipelines take turns**, so one busy client no longer freezes the others on its worker.
+- **`KEYS`** skips empty parts of the table.
 - **Fewer commands stop every worker.** `MSET` of up to 64 distinct keys now normally runs beside other traffic and stays atomic. `EXEC` with at most one single-key command and no `WATCH` does too. Scripts are compiled, and their replies encoded, outside the global lock.
 - **Faster large lists and set intersections**: `LSET` and `LINSERT` edit a list chunk in place when the result fits, and `SINTER` walks small sorted sets together.
 - **Less memory for small collections**: lists, sets and hashes are created and grown closer to their real size.
@@ -32,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`PFCOUNT`** sums a dense HyperLogLog with vector instructions.
 
 ### Fixed
+- **Frozen or unplugged primaries** are replaced. Only a crash was noticed.
+- **After a failover**, the old primary and the other replicas follow the new one. Before it does, the old primary saves its data to `<FYRODB_RDB_PATH>.replaced`.
+- **Cluster transactions** run in full or not at all when a slot moves, and clients blocked on a key are redirected with its slot.
+- **Multi-key commands in a cluster** are all routed by their keys.
+- **Binary data** is accepted in keys and in every collection.
+- **Commands sent before a close or a malformed frame** are answered.
+- **Full disk**: with `everysec` and `no`, the server refuses writes (`MISCONF`) and serves reads until there is room. It used to confirm writes that were not in the AOF.
+- **A killed primary took its journal for damaged** if it died while the journal switched files, and waited for a little more than twice `FYRODB_CLUSTER_SUSPECT_MS` before it served again. No data was lost.
+- **Joining replicas** no longer make the primary's AOF start over.
+- **Failed saves** leave no files behind, and `INFO` reports them (`rdb_last_bgsave_status`).
 - **HNSW**: documents indexed in parallel could end up with no link leading to them, so KNN and `VECTOR_RANGE` never returned them (about 0.4% of a 3,000-document index). Indexes that were saved with such documents are repaired when they are loaded.
 - **`VECTOR_RANGE`**: walks the graph once with the radius as its bound, which finds more of the matches and is faster when there are many. On quantized fields, matches whose estimated distance was just outside the radius are no longer dropped.
 - **Queries while a vector index is built** compare all vectors instead of walking the unfinished graph, which missed documents in indexes of more than 20,000. Documents written during the build are found as well.

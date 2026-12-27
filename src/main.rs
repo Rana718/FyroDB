@@ -5,7 +5,7 @@ use fyro_db::{
       store::{self, Policy, Store},
    },
    utils::util::parse_memory_size,
-   worker::{initiate_shutdown, run_worker, set_max_clients},
+   worker::{check_address, claim_address, initiate_shutdown, run_worker, set_max_clients},
 };
 use rust_zmalloc::Zmalloc;
 use std::env;
@@ -78,6 +78,10 @@ fn main() {
       println!("  RAW_ARRIVAL=enabled (pure network-to-parser ingress benchmark mode)");
    }
    let config = Config::from_env();
+   let serves = config.dbcache.mode != fyro_dbcache::DbProxyMode::CacheOnly;
+   if serves {
+      check_address(config.port, &config.bind);
+   }
    rust_zmalloc::configure_allocator();
    #[cfg(feature = "profiling")]
    start_profiler();
@@ -236,6 +240,9 @@ fn main() {
    }
 
    start_semantic_cache(&store);
+   if serves {
+      claim_address(config.port, &config.bind);
+   }
 
    std::thread::scope(|scope| {
       let store_ref: &Arc<Store> = &store;
@@ -267,7 +274,7 @@ fn main() {
          .spawn_scoped(scope, || signal_loop(store_ref, &config.rdb_path))
          .expect("failed to spawn signal thread");
 
-      if config.dbcache.mode == fyro_dbcache::DbProxyMode::CacheOnly {
+      if !serves {
          println!(
             "  cache_only=enabled (Redis port {} suspended)",
             config.port

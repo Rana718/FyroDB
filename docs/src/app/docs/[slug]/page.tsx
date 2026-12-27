@@ -37,10 +37,10 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
          description,
          images: [
             {
-               url: `${BASE_URL}/logo.png`,
-               width: 512,
-               height: 512,
-               alt: "FyroDB Logo",
+               url: `${BASE_URL}/brand/social-preview.png`,
+               width: 2560,
+               height: 1280,
+               alt: "FyroDB",
             },
          ],
          locale: "en_US",
@@ -49,7 +49,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
          card: "summary_large_image",
          title,
          description,
-         images: [`${BASE_URL}/logo.png`],
+         images: [`${BASE_URL}/brand/social-preview.png`],
       },
    };
 }

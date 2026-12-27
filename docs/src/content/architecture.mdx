@@ -8,7 +8,7 @@ order: 15
 
 FyroDB combines seven key architectural decisions:
 
-1. **Thread-per-core I/O** — one epoll loop per configured worker via `mio`, with `SO_REUSEPORT` for TCP and `dup` socket cloning for Unix domain sockets
+1. **Thread-per-core I/O** — one epoll loop per configured worker via `mio`, with `SO_REUSEPORT` for TCP, which only the workers of one server can share, and `dup` socket cloning for Unix domain sockets
 2. **Guarded concurrent hash map** — sharded open addressing with atomic table publication, EBR lifetime protection, map admission and per-entry read/write guards; shard count defaults to `max(512, workers × 32)` (power of 2) and initial table capacity defaults to 8,192 slots (`FYRODB_SHARD_CAPACITY`)
 3. **Borrowed parsing and direct replies** — parse from the read buffer and serialize protected values directly; eligible large replies use bounded scatter/gather
 4. **Batched writes & run coalescing** — all epoll events processed before flushing responses; `try_fast_tail` parses write runs directly into stack arrays
@@ -74,7 +74,7 @@ CustomMap owns the map-level Access admission state, cache-padded shard metadata
 
 ### Protection layers
 
-1. **Command isolation:** normal commands acquire a shared worker slot. EVAL, EVALSHA, EXEC and WATCH use exclusive command admission, serializing atomic operations and waiting for ordinary commands to leave every slot. Nested redis.call/redis.pcall dispatch reuses that isolation scope.
+1. **Command isolation:** normal commands acquire a shared worker slot. EVAL, EVALSHA, WATCH and most EXEC calls use exclusive command admission, serializing atomic operations and waiting for ordinary commands to leave every slot. An EXEC with at most one single-key command and no WATCH, and an MSET of up to 64 distinct keys, normally run beside other traffic and stay atomic. Nested redis.call/redis.pcall dispatch reuses that isolation scope.
 2. **Map read/write admission:** try_read_epoch admits a read-only batch only when no writer has registered; its second check pairs with writer registration. Writers register before waiting for admitted readers to drain. Existing writers may proceed concurrently on different entries. Thread-local nesting avoids duplicate registration for an already-held map and preserves out-of-order drops across nested maps.
 3. **Entry read/write guards:** ordinary value reads acquire a shared reader count in the packed entry state. Writers acquire the entry lock and wait for readers to leave. A map read epoch can replace repeated entry admission for an eligible batch, but it is not interchangeable with EBR. For inline strings (≤ 23 bytes), an optimistic seqlock read path clones the 24-byte SmallStr onto the caller's stack and validates state sequence consistency before serializing, bypassing reader-count CAS increments entirely while guaranteeing zero tearing under concurrent writes.
 4. **EBR:** a pin keeps retired entries and tables alive while raw pointers are examined. EBR alone does not permit concurrently reading and mutating a Rust String, Vec or collection.
@@ -96,6 +96,7 @@ Unrelated keys still share admission counters, allocator/cache/memory bandwidth 
 - **Partial-write ownership:** send attempts are bounded. Bytes that were not accepted by the socket are copied into the connection-owned output buffer before payload guards drop, preserving response order through short writes, EINTR, WouldBlock and later mutations.
 - **Repeated-key routing:** multicore repeated large replies can use the guarded vectored path. Single-worker repeats retain the buffered copy/repeat path because the vectored alternative regressed that cohort.
 - **SET prefetch tiles:** small multicore payloads use a shorter prefetch tile; ordinary and large payloads retain the wider batch. Key/state checks, snapshot capture, write admission and per-entry locks remain in both paths.
+- **Pipelined DEL:** up to 64 DEL commands in a row are parsed together, their keys hashed once and their entries prefetched, as for GET and SET. The batch lives on the stack.
 - **Large overwrite copies:** selected values of at least 8 KiB can use an AVX non-temporal copy on supported x86-64 CPUs. Alignment/tails are handled and streaming stores are fenced before completion is published. Consecutive duplicates or hash repetition select cached copying conservatively; unsupported CPUs use the ordinary copy.
 - **Allocation discipline:** these changes use bounded local arrays rather than persistent per-key/per-connection metadata. Payload growth, fallback buffering and snapshots can still allocate.
 

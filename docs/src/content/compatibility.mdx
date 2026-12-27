@@ -9,7 +9,7 @@ FyroDB speaks the Redis RESP2 and RESP3 protocols for the documented command set
 ## Silent differences
 
 > **Warning — behaviors that do not return an error:**
-> - **Cluster `SUNION` / `EVAL`**: `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`. Always use `{...}` hash tags.
+> - **Cluster `SUNION` / `EVAL`**: `SUNION`, `EVAL` and similar commands with keys in different slots run without `CROSSSLOT` if the node owns all of those slots. Always use `{...}` hash tags.
 
 ## Accepted stubs
 
@@ -24,11 +24,11 @@ The following commands return `OK` or fixed values without full Redis functional
 
 The following commands return an unknown command error:
 
-- **Keys / Server**: `DUMP`, `RESTORE`, `DEBUG`, `MEMORY`, `MOVE`, `SWAPDB`, `SORT_RO`, `BGREWRITEAOF`, `MONITOR`, `LATENCY`, `SHUTDOWN`, `LOLWUT`
+- **Keys / Server**: `DUMP`, `RESTORE`, `DEBUG`, `MEMORY`, `MOVE`, `SWAPDB`, `SORT_RO`, `WAITAOF`, `BGREWRITEAOF`, `MONITOR`, `LATENCY`, `SHUTDOWN`, `LOLWUT`
 - **Cluster / Replication**: `FAILOVER`, `REPLICAOF`, `ROLE`, `SPUBLISH`, `SSUBSCRIBE`
-- **Lists / Sets / ZSets**: `LMPOP`, `BLMPOP`, `LPUSHX`, `ZMPOP`, `ZINTERCARD`, `ZADD ... INCR`, `ZRANK ... WITHSCORE`
-- **Scripting**: `EVAL_RO`, `FUNCTION`, `FCALL`
-- **Geo / Bitmap / HLL / Stream / JSON**: `GEORADIUS`, `BITFIELD_RO`, `PFDEBUG`, `XSETID`, `XINFO HELP`, `JSON.MERGE`
+- **Lists / Sets / ZSets**: `LMPOP`, `BLMPOP`, `LPUSHX`, `RPUSHX`, `ZMPOP`, `BZMPOP`, `ZINTERCARD`, `ZADD ... INCR`, `ZRANK ... WITHSCORE`
+- **Scripting**: `EVAL_RO`, `EVALSHA_RO`, `FUNCTION`, `FCALL`
+- **Geo / Bitmap / HLL / Stream / JSON**: `GEORADIUS`, `BITFIELD_RO`, `PFDEBUG`, `XSETID`, `XINFO HELP`, `JSON.MERGE`, `JSON.MSET`
 - **Probabilistic / Search / Vector**: `BF.SCANDUMP`, `BF.LOADCHUNK`, `VLINKS`, `VRANGE`, `FT._LIST`, `FT.TAGVALS`, `FT.EXPLAIN`, `FT.PROFILE`, `FT.DICT*`, `FT.SUG*`, `FT.SYN*`, t-digest, time series
 
 ## Operational limits

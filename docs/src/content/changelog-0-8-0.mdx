@@ -1,0 +1,76 @@
+---
+title: Changelog v0.8.0
+description: Memory limit with eviction, RESP3, majority failover with WAIT and replica reads, crash-safe replication journal, faster pipelined DEL, and a stricter DB cache proxy.
+order: 86
+---
+
+Released: December 2026
+
+## Before you upgrade
+
+These changes can affect a setup that works with 0.7.0:
+
+- **Two servers on one port**: the second one now refuses to start. Before, both ran and split the clients between them. A restart that relied on this has to stop the old server first.
+- **Empty settings**: `FYRODB_AUTH`, `FYRODB_CLUSTER_AUTH`, `FYRODB_BIND` and `FYRODB_UNIX_SOCKET` that are set to nothing stop the server, as do `--requirepass`, `--bind` and `--unix-socket` without a value. Remove them instead, `${VAR:-}` lines in Compose files included.
+- **Unread replies**: a client that leaves more than a quarter of the memory unread (at least 32 MiB) is disconnected. `FYRODB_CLIENT_OUTPUT_LIMIT_MB` changes that, and `0` turns it off.
+- **Failover needs a majority**: `FYRODB_CLUSTER_FAILURE_QUORUM` now defaults to more than half of all nodes, not to `2`. Use at least three nodes.
+- **Primaries that are cut off** from the other nodes stop accepting writes (`CLUSTERDOWN`) until they are back in touch.
+- **Wrong types**: `GET`, `GETEX` and `INCR` on a key that is not a string return `WRONGTYPE`.
+- **Sorted set bounds**: a score bound that is not a number, and a lex bound without `[`, `(`, `-` or `+`, are errors.
+- **DB cache proxy**: roles it was not given are refused, a mistyped `sslmode` or an empty bind address keeps it from starting, and `--db-port` keeps the configured bind address. List every role your applications use in `FYRODB_PROXY_USERS`. Proxies that share a bus should be upgraded together.
+
+A cluster can be upgraded from 0.7.0 one node at a time; see [Upgrading a cluster](/docs/cluster#upgrading-a-cluster).
+
+## Memory limit and eviction
+
+- **`FYRODB_MAXMEMORY`** (`--maxmemory`): a memory ceiling such as `100mb`. Over it, writes evict keys as `FYRODB_MAXMEMORY_POLICY` says: `noeviction` (the default), `volatile-lru`, `allkeys-lru` or `volatile-ttl`. `FYRODB_MAXMEMORY_SAMPLES` sets how close to exact LRU that is.
+- `CONFIG SET` and `CONFIG GET` work for all three, and `INFO` shows `maxmemory`, `maxmemory_policy` and `evicted_keys`.
+
+## Commands and protocol
+
+- **RESP3**: `HELLO 3` switches a connection to RESP3, with its types for nulls, maps, sets, doubles, booleans and pub/sub messages.
+- **`SET`**: `KEEPTTL`, `EXAT`, `PXAT`, `IFEQ` and `IFNE`. **`EXPIRE`** and its variants: `NX`, `XX`, `GT` and `LT`.
+- **New commands**: `DELIFEQ`, `HSTRLEN`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX` and `ZREVRANGEBYLEX`, and for clusters `WAIT`, `MIGRATE`, `READONLY` and `READWRITE`.
+- **`ZRANGE`, `ZRANGESTORE` and `SORT`** take all their options.
+- **Any bytes** are accepted in keys and in the contents of lists, sets, hashes, sorted sets and streams.
+- **Fixed**: exclusive score bounds such as `(5` returned the excluded score, some lex ranges and `LIMIT` counts gave wrong members, and commands sent just before a close or a malformed frame got no reply.
+
+## Cluster and failover
+
+- **More failures are noticed**: a primary that froze or lost its network is replaced, not only one that crashed. Only a replica that has everything is promoted.
+- **No split brain by default**: failover needs a majority, and a primary that is cut off stops accepting writes.
+- **Safer writes**: `WAIT` tells how many replicas have your writes, and `FYRODB_CLUSTER_MIN_REPLICAS` refuses writes while too few replicas keep up.
+- **Replica reads** after `READONLY`.
+- **Slot migration**: `MIGRATE` moves keys while clients are served, and `redis-cli --cluster reshard` works.
+- **Transactions** run in full or not at all when slots move, and blocked clients are redirected.
+- **Replicas** follow again about a second after a restart.
+
+## Durability
+
+- **Killed servers**: without an AOF, a cluster primary has every confirmed write back from its replication journal after a crash, or lets a replica that has them take over.
+- **A false alarm is gone**: a primary killed while its journal switched files took it for damaged, and waited for a little more than twice `FYRODB_CLUSTER_SUSPECT_MS` before it served again.
+- **Full disk**: the server refuses writes with `MISCONF` and goes on serving reads, and accepts writes again once there is room. [Some cases](/docs/persistence) still stop it.
+- **Power failures**: the journal is synced once a second.
+- **AOF**: it is rewritten by size (`FYRODB_AOF_REWRITE_MB`), and a segment that is missing, emptied or cut is noticed at startup.
+
+## Performance
+
+- **Pipelined `DEL`** runs in batches: 33% less CPU per key and 45% more deletes per second at 128 per pipeline in our tests. A single `DEL` takes as long as before.
+- **Fewer commands stop every worker**: `MSET` of up to 64 distinct keys and `EXEC` with a single one-key command normally run beside other traffic.
+- **No client freezes the others**: slow commands and long pipelines take turns.
+- **Faster** `LSET`, `LINSERT`, `SINTER`, `PFCOUNT`, `KEYS`, `SCAN` with a rare `MATCH`, and pipelines with transactions or scripts.
+- **Small collections** take less memory.
+
+## Vector search
+
+- Documents that were indexed in parallel could be missing from results; saved indexes with such documents are repaired when they are loaded.
+- Queries while an index is built find every document, and `VECTOR_RANGE` finds more matches, faster.
+- [Recall on public datasets](/docs/benchmarks) is now measured.
+
+## DB cache proxy
+
+- **Security**: unknown users are refused, the upstream password is no longer logged, and a pooled session cannot reach another client on the wrong database.
+- **Writes that bypass the proxy** are noticed again, by polling PostgreSQL every `FYRODB_PROXY_SYNC_MS` (default `5000`).
+- **Stale or shared results**: sessions that PostgreSQL tells apart no longer share cached results, sessions that may hold temporary tables are not cached, and views redefined behind the proxy are noticed.
+
+Every change is listed in [CHANGELOG.md](https://github.com/Rana718/FyroDB/blob/main/CHANGELOG.md).

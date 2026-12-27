@@ -79,7 +79,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    customhash::bind_thread_stripe(worker_index);
    crate::storage::persistence::aof::commit_with_replies();
    Store::defer_bulky_records(true);
-   let mut listener = make_listener(port, bind, worker_index);
+   let mut listener = make_listener(port, bind);
 
    let mut poll = Poll::new().unwrap();
    let mut events = Events::with_capacity(256);
@@ -701,7 +701,7 @@ fn parse_unix_path(bind: &str) -> Option<&str> {
 }
 
 #[cfg(feature = "unix-sockets")]
-fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
+fn make_unix_listener(path: &str) -> UnixListener {
    use std::os::unix::net::UnixListener as StdUnixListener;
 
    let mut lock = UNIX_LISTENERS.lock();
@@ -714,6 +714,9 @@ fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
       return UnixListener::from_std(clone);
    }
 
+   if unix_socket_in_use(path) {
+      cannot_listen(path, &std::io::ErrorKind::AddrInUse.into());
+   }
    let _ = std::fs::remove_file(path);
    let std_listener = StdUnixListener::bind(path).unwrap_or_else(|e| {
       panic!("failed to bind unix socket at {path}: {e}");
@@ -727,7 +730,76 @@ fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
    UnixListener::from_std(clone)
 }
 
-fn make_listener(port: u16, bind: &str, worker_index: usize) -> Listener {
+/// Whether a server answers there, and it is not just a file that one left behind.
+#[cfg(feature = "unix-sockets")]
+fn unix_socket_in_use(path: &str) -> bool {
+   let (Ok(socket), Ok(address)) = (
+      Socket::new(Domain::UNIX, Type::STREAM, None),
+      socket2::SockAddr::unix(path),
+   ) else {
+      return false;
+   };
+   // Not to wait for a server that is too busy to accept.
+   let _ = socket.set_nonblocking(true);
+   match socket.connect(&address) {
+      Ok(()) => true,
+      Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+   }
+}
+
+fn cannot_listen(address: &str, error: &std::io::Error) -> ! {
+   eprintln!("fyrodb: cannot listen on {address}: {error}");
+   std::process::exit(1);
+}
+
+fn parse_address(port: u16, bind: &str) -> SocketAddr {
+   format!("{bind}:{port}").parse().unwrap_or_else(|error| {
+      eprintln!("fyrodb: cannot listen on {bind}:{port}: {error}");
+      std::process::exit(1);
+   })
+}
+
+/// Ends the process if another server has the address; to be called before any data is
+/// touched. The port is not held yet, or clients would wait while the data loads.
+pub fn check_address(port: u16, bind: &str) {
+   if bind.starts_with("unix:") {
+      #[cfg(feature = "unix-sockets")]
+      if let Some(path) = parse_unix_path(bind)
+         && unix_socket_in_use(path)
+      {
+         cannot_listen(path, &std::io::ErrorKind::AddrInUse.into());
+      }
+      return;
+   }
+   let addr = parse_address(port, bind);
+   if let Err(error) = tcp_socket(false).and_then(|socket| socket.bind(&addr.into())) {
+      cannot_listen(&addr.to_string(), &error);
+   }
+}
+
+/// The listener that holds the port, until a worker takes it.
+static CLAIMED: parking_lot::Mutex<Option<(SocketAddr, Socket)>> = parking_lot::Mutex::new(None);
+
+/// Takes the port for this process, before its workers share it, or ends the process.
+pub fn claim_address(port: u16, bind: &str) {
+   if bind.starts_with("unix:") {
+      return;
+   }
+   let addr = parse_address(port, bind);
+   // It listens before it can be shared: of two servers only one gets that far.
+   let claimed = tcp_socket(false).and_then(|socket| {
+      socket.bind(&addr.into())?;
+      socket.listen(8192)?;
+      socket.set_reuse_port(true)?;
+      Ok(socket)
+   });
+   match claimed {
+      Ok(socket) => *CLAIMED.lock() = Some((addr, socket)),
+      Err(error) => cannot_listen(&addr.to_string(), &error),
+   }
+}
+
+fn make_listener(port: u16, bind: &str) -> Listener {
    #[cfg(not(feature = "unix-sockets"))]
    if bind.starts_with("unix:") || bind.starts_with("unix://") {
       panic!("Unix socket support is disabled; enable with feature 'unix-sockets'");
@@ -735,21 +807,18 @@ fn make_listener(port: u16, bind: &str, worker_index: usize) -> Listener {
 
    #[cfg(feature = "unix-sockets")]
    if let Some(path) = parse_unix_path(bind) {
-      return Listener::Unix(make_unix_listener(path, worker_index));
+      return Listener::Unix(make_unix_listener(path));
    }
 
-   let addr: SocketAddr = format!("{bind}:{port}").parse().unwrap_or_else(|error| {
-      eprintln!("fyrodb: cannot listen on {bind}:{port}: {error}");
-      std::process::exit(1);
-   });
-   Listener::Tcp(make_tcp_listener(addr, worker_index))
+   Listener::Tcp(make_tcp_listener(parse_address(port, bind)))
 }
 
-fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
-   let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-   socket.set_reuse_address(true).unwrap();
-   socket.set_reuse_port(true).unwrap();
-   socket.set_nonblocking(true).unwrap();
+/// With `shared`, other sockets with it can have the same address.
+fn tcp_socket(shared: bool) -> std::io::Result<Socket> {
+   let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+   socket.set_reuse_address(true)?;
+   socket.set_reuse_port(shared)?;
+   socket.set_nonblocking(true)?;
    #[cfg(target_os = "linux")]
    {
       // TCP_DEFER_ACCEPT delays wakeup until payload arrives.
@@ -772,11 +841,24 @@ fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
          let _ = socket.set_recv_buffer_size(bytes);
       }
    }
-   if let Err(error) = socket.bind(&addr.into()).and_then(|()| socket.listen(8192)) {
-      eprintln!("fyrodb: cannot listen on {addr}: {error}");
-      std::process::exit(1);
+   Ok(socket)
+}
+
+fn make_tcp_listener(addr: SocketAddr) -> TcpListener {
+   let claimed = CLAIMED.lock().take_if(|(claimed, _)| *claimed == addr);
+   let socket = claimed.map_or_else(
+      || {
+         let socket = tcp_socket(true)?;
+         socket.bind(&addr.into())?;
+         socket.listen(8192)?;
+         Ok(socket)
+      },
+      |(_, socket)| Ok(socket),
+   );
+   match socket {
+      Ok(socket) => TcpListener::from_std(std::net::TcpListener::from(socket)),
+      Err(error) => cannot_listen(&addr.to_string(), &error),
    }
-   TcpListener::from_std(std::net::TcpListener::from(socket))
 }
 
 /// Kernel autotuning caused user-space backpressure (~22 MiB RSS, 3-6% slower
