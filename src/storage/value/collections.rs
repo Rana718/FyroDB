@@ -9,65 +9,6 @@ const INTSET_MAX_ENTRIES: usize = 2048;
 /// Ascending appends do not shift; keep the compact i64 array up to this limit.
 const INTSET_APPEND_MAX_ENTRIES: usize = 65_536;
 
-#[cfg(test)]
-mod allocation_tests {
-   use super::*;
-
-   #[test]
-   fn hash_overwrites_reuse_heap_values_and_preserve_clones() {
-      for fields in [3, COMPACT_THRESHOLD + 1] {
-         let mut hash = HashInner::new();
-         for i in 0..fields {
-            assert!(hash.insert_bytes(&format!("field:{i}"), &[b'a'; 256]));
-         }
-         let snapshot = hash.clone();
-         let ptr = hash.get("field:0").unwrap().as_bytes().as_ptr();
-         assert!(!hash.insert_bytes("field:0", &[255; 256]));
-         assert_eq!(hash.get("field:0").unwrap().as_bytes().as_ptr(), ptr);
-         assert_eq!(hash.get("field:0").unwrap().as_bytes(), &[255; 256]);
-         assert_eq!(snapshot.get("field:0").unwrap().as_bytes(), &[b'a'; 256]);
-         assert!(!hash.insert_ref("field:0", "short"));
-         assert_eq!(hash.get("field:0").unwrap().as_str(), "short");
-         assert!(hash.insert_ref("new", "value"));
-         assert_eq!(hash.len(), fields + 1);
-         assert_eq!(hash.get("field:1").unwrap().as_bytes(), &[b'a'; 256]);
-      }
-   }
-
-   #[test]
-   fn intset_conversion_at_both_limits_and_non_int() {
-      let mut asc = SetInner::new();
-      for i in 0..INTSET_APPEND_MAX_ENTRIES {
-         assert!(asc.insert(i.to_string()));
-      }
-      assert!(matches!(asc, SetInner::Integers(_)));
-      // Duplicate out-of-order member must not trigger promotion.
-      assert!(!asc.insert("42".into()));
-      assert!(matches!(asc, SetInner::Integers(_)));
-      assert!(asc.insert(INTSET_APPEND_MAX_ENTRIES.to_string()));
-      assert!(matches!(asc, SetInner::Full(_)));
-      assert_eq!(asc.len(), INTSET_APPEND_MAX_ENTRIES + 1);
-
-      let mut ooo = SetInner::new();
-      for i in 0..INTSET_MAX_ENTRIES {
-         assert!(ooo.insert(i.to_string()));
-      }
-      assert!(matches!(ooo, SetInner::Integers(_)));
-      assert!(ooo.insert("-1".into()));
-      assert!(matches!(ooo, SetInner::Full(_)));
-      assert_eq!(ooo.len(), INTSET_MAX_ENTRIES + 1);
-
-      let mut non_int = SetInner::new();
-      for i in 0..COMPACT_THRESHOLD {
-         assert!(non_int.insert(i.to_string()));
-      }
-      assert!(matches!(non_int, SetInner::Integers(_)));
-      assert!(non_int.insert("alpha".into()));
-      assert!(matches!(non_int, SetInner::Full(_)));
-      assert_eq!(non_int.len(), COMPACT_THRESHOLD + 1);
-   }
-}
-
 #[derive(Clone)]
 pub enum HashInner {
    Compact(Vec<SmallStr>),
@@ -964,4 +905,63 @@ pub fn canonical_i64(value: &str) -> Option<i64> {
       return None;
    }
    value.parse::<i64>().ok()
+}
+
+#[cfg(test)]
+mod allocation_tests {
+   use super::*;
+
+   #[test]
+   fn hash_overwrites_reuse_heap_values_and_preserve_clones() {
+      for fields in [3, COMPACT_THRESHOLD + 1] {
+         let mut hash = HashInner::new();
+         for i in 0..fields {
+            assert!(hash.insert_bytes(&format!("field:{i}"), &[b'a'; 256]));
+         }
+         let snapshot = hash.clone();
+         let ptr = hash.get("field:0").unwrap().as_bytes().as_ptr();
+         assert!(!hash.insert_bytes("field:0", &[255; 256]));
+         assert_eq!(hash.get("field:0").unwrap().as_bytes().as_ptr(), ptr);
+         assert_eq!(hash.get("field:0").unwrap().as_bytes(), &[255; 256]);
+         assert_eq!(snapshot.get("field:0").unwrap().as_bytes(), &[b'a'; 256]);
+         assert!(!hash.insert_ref("field:0", "short"));
+         assert_eq!(hash.get("field:0").unwrap().as_str(), "short");
+         assert!(hash.insert_ref("new", "value"));
+         assert_eq!(hash.len(), fields + 1);
+         assert_eq!(hash.get("field:1").unwrap().as_bytes(), &[b'a'; 256]);
+      }
+   }
+
+   #[test]
+   fn intset_conversion_at_both_limits_and_non_int() {
+      let mut asc = SetInner::new();
+      for i in 0..INTSET_APPEND_MAX_ENTRIES {
+         assert!(asc.insert(i.to_string()));
+      }
+      assert!(matches!(asc, SetInner::Integers(_)));
+      // Duplicate out-of-order member must not trigger promotion.
+      assert!(!asc.insert("42".into()));
+      assert!(matches!(asc, SetInner::Integers(_)));
+      assert!(asc.insert(INTSET_APPEND_MAX_ENTRIES.to_string()));
+      assert!(matches!(asc, SetInner::Full(_)));
+      assert_eq!(asc.len(), INTSET_APPEND_MAX_ENTRIES + 1);
+
+      let mut ooo = SetInner::new();
+      for i in 0..INTSET_MAX_ENTRIES {
+         assert!(ooo.insert(i.to_string()));
+      }
+      assert!(matches!(ooo, SetInner::Integers(_)));
+      assert!(ooo.insert("-1".into()));
+      assert!(matches!(ooo, SetInner::Full(_)));
+      assert_eq!(ooo.len(), INTSET_MAX_ENTRIES + 1);
+
+      let mut non_int = SetInner::new();
+      for i in 0..COMPACT_THRESHOLD {
+         assert!(non_int.insert(i.to_string()));
+      }
+      assert!(matches!(non_int, SetInner::Integers(_)));
+      assert!(non_int.insert("alpha".into()));
+      assert!(matches!(non_int, SetInner::Full(_)));
+      assert_eq!(non_int.len(), COMPACT_THRESHOLD + 1);
+   }
 }
