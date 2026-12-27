@@ -879,20 +879,29 @@ def check_journal_is_saved_before_it_is_dropped(binary, root):
     files = {name: str(root / f"{name}.rdb") for name in "ar"}
     with cluster(binary, root / "nodes", PAIR, files=files) as ((a, _r), _, _stop):
         value = "x" * 100_000
-        for turn in range(5):
+
+        def write(turn):
             assert a.call("SET", f"turn{turn}", "v") == "OK"
             for start in range(0, 1000, 20):
-                a.send_pipeline([("SET", f"k{start + i}", f"{turn}{value}") for i in range(20)])
+                a.send_pipeline([("SET", f"k{start + i}", f"{turn}-{value}") for i in range(20)])
                 assert all(a.read() == "OK" for _ in range(20))
-            # Time for a save, except at the end.
-            time.sleep(2 if turn < 4 else 0)
-        kept = sum(file.stat().st_size for file in root.glob("a.rdb.repllog*"))
-        assert kept < 400 << 20, f"nothing of the journal is dropped: {kept}"
+            return sum(file.stat().st_size for file in root.glob("a.rdb.repllog*"))
+
+        # 100 MB a turn. After a slow save, the server waits longer for the next.
+        turn = 0
+        while write(turn) >= 300 << 20 or turn < 3:
+            assert turn < 20, "nothing of the journal is dropped"
+            turn += 1
+            time.sleep(2)
+        # No time for a save of the last one.
+        turn += 1
+        write(turn)
         assert Path(files["a"]).is_file(), "nothing was saved"
         cluster.kill(0)
         with cluster.restart(0) as a:
-            assert a.call("DBSIZE") == 1005, a.call("DBSIZE")
-            assert all(a.call("GET", f"k{i}")[:2] == b"4x" for i in range(1000)), "older values came back"
+            assert a.call("DBSIZE") == 1001 + turn, a.call("DBSIZE")
+            last = f"{turn}-".encode()
+            assert all(a.call("GET", f"k{i}").startswith(last) for i in range(1000)), "older values came back"
     shutil.rmtree(root)  # hundreds of megabytes
     print("ok   a killed primary has every write back, however many there were")
 

@@ -11,8 +11,15 @@ binary = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FYRODB_BIN",
 if not binary.is_file():
     raise SystemExit(f"Server binary does not exist: {binary}")
 
-for name in ["blocking", "stream", "search", "text", "isolation", "integrity", "cluster", "cluster_join",
-             "aof", "pubsub", "expiry", "types"]:
+suites = ["blocking", "stream", "search", "text", "isolation", "integrity", "cluster", "cluster_join",
+          "aof", "pubsub", "expiry", "types"]
+# `run.py <binary> cluster` runs only that suite, `run.py <binary> -cluster` all others.
+chosen = sys.argv[2:]
+unknown = {name.removeprefix("-") for name in chosen} - set(suites)
+if unknown:
+    raise SystemExit(f"Unknown suites: {', '.join(sorted(unknown))}")
+only = [name for name in chosen if not name.startswith("-")]
+for name in [name for name in only or suites if f"-{name}" not in chosen]:
     print(f"=== Running {name}_e2e.py ===", flush=True)
     with tempfile.TemporaryDirectory(prefix="fyrodb-e2e-") as work:
         with socket.socket() as reservation:
@@ -50,4 +57,4 @@ for name in ["blocking", "stream", "search", "text", "isolation", "integrity", "
                     print(f"Server log saved to {root / 'server_failure.log'}")
                 else:
                     print("Server log not found")
-print("All Python end-to-end suites passed")
+print("All chosen Python end-to-end suites passed")

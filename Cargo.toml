@@ -23,6 +23,10 @@ debug = 1
 incremental = true
 codegen-units = 256
 
+# Its tests build large indexes and take minutes without optimization.
+[profile.dev.package.fyro-vector]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

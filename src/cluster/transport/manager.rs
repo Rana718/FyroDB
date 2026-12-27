@@ -3387,6 +3387,7 @@ mod tests {
       let _ = trickle_thread.join();
 
       // 3. Hung DNS lookup respects both deadline and shutdown cancellation.
+      let _guard = dns_test_guard();
       let t_dns = Instant::now();
       let resolved = super::resolve_with_deadline(
          "slow-dns.invalid:18000",
@@ -3512,7 +3513,6 @@ mod tests {
          .count()
    }
 
-   #[cfg(target_os = "linux")]
    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
       let deadline = Instant::now() + timeout;
       loop {
@@ -3528,7 +3528,15 @@ mod tests {
 
    fn dns_test_guard() -> std::sync::MutexGuard<'static, ()> {
       static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-      LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+      let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+      // Lookups that a test gave up on hold the shared slots until they return.
+      let is_free =
+         || super::shared_dns_permits().load(Ordering::SeqCst) == super::DNS_MAX_CONCURRENT;
+      assert!(
+         wait_until(Duration::from_secs(30), is_free),
+         "another test's lookups never returned"
+      );
+      guard
    }
 
    #[cfg(target_os = "linux")]

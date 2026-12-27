@@ -315,15 +315,44 @@ impl SmallStr {
    pub fn write_resp(&self, out: &mut Vec<u8>) {
       let len = self.len as usize;
       let old_len = out.len();
-      if len <= SMALL_STR_CAP && old_len + (7 + len).max(16) <= out.capacity() {
-         // SAFETY: an inline string takes at most its length and 7 bytes, or 16.
+      // Short strings have their own check: `GET` spends much of its time here.
+      if len < 10 {
+         if old_len + 16 <= out.capacity() {
+            // SAFETY: a string this short takes at most 16 bytes.
+            unsafe {
+               self.write_short_resp(out.as_mut_ptr().add(old_len));
+               out.set_len(old_len + 6 + len);
+            }
+            return;
+         }
+      } else if len <= SMALL_STR_CAP && old_len + 7 + len <= out.capacity() {
+         // SAFETY: an inline string of 10 bytes or more takes its length and 7 bytes.
          unsafe {
-            let written = self.write_resp_raw(out.as_mut_ptr().add(old_len));
-            out.set_len(old_len + written);
+            self.write_resp_raw(out.as_mut_ptr().add(old_len));
+            out.set_len(old_len + 7 + len);
          }
          return;
       }
       crate::utils::resp::write_bulk_bytes(out, self.as_bytes());
+   }
+
+   /// # Safety
+   /// The string must be shorter than 10 bytes, and `p` have 16 writable bytes.
+   #[inline(always)]
+   unsafe fn write_short_resp(&self, p: *mut u8) {
+      let len = self.len as usize;
+      debug_assert!(len < 10);
+      unsafe {
+         let header = 0x0A0D_3024u32 | ((len as u32) << 8);
+         p.cast::<u32>().write_unaligned(header);
+         p.add(4)
+            .cast::<u64>()
+            .write_unaligned(self.data.as_ptr().cast::<u64>().read_unaligned());
+         if len == 9 {
+            *p.add(12) = *self.data.as_ptr().add(8);
+         }
+         p.add(4 + len).cast::<u16>().write_unaligned(CRLF_U16);
+      }
    }
 
    /// # Safety
@@ -333,17 +362,8 @@ impl SmallStr {
       unsafe {
          let len = self.len as usize;
          if len < 10 {
-            let total = 6 + len;
-            let header = 0x0A0D_3024u32 | ((len as u32) << 8);
-            p.cast::<u32>().write_unaligned(header);
-            p.add(4)
-               .cast::<u64>()
-               .write_unaligned(self.data.as_ptr().cast::<u64>().read_unaligned());
-            if len == 9 {
-               *p.add(12) = *self.data.as_ptr().add(8);
-            }
-            p.add(4 + len).cast::<u16>().write_unaligned(CRLF_U16);
-            total
+            self.write_short_resp(p);
+            6 + len
          } else if len <= SMALL_STR_CAP {
             let total = 7 + len;
             let (d1, d2) = if len >= 20 {
