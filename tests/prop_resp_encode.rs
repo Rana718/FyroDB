@@ -42,7 +42,7 @@ proptest! {
    fn integer_writer_matches_reference(n in proptest::num::i64::ANY) {
       let mut got = Vec::new();
       write_integer(&mut got, n);
-      prop_assert_eq!(got, format!(":{}\r\n", n).into_bytes());
+      prop_assert_eq!(got, format!(":{n}\r\n").into_bytes());
    }
 
    /// write_i64 (bare digits, used for RESP3-ish inline numbers).
@@ -50,7 +50,7 @@ proptest! {
    fn write_i64_matches_reference(n in proptest::num::i64::ANY) {
       let mut got = Vec::new();
       write_i64(&mut got, n);
-      prop_assert_eq!(got, format!("{}", n).into_bytes());
+      prop_assert_eq!(got, format!("{n}").into_bytes());
    }
 
    /// write_usize matches decimal digits for all sizes.
@@ -81,15 +81,15 @@ proptest! {
       // Upstream v0.6.0 hardening: CR/LF inside reply payloads are sanitized
       // to spaces (response-splitting prevention).
       let sanitized = msg.replace(['\r', '\n'], " ");
-      prop_assert_eq!(out, format!("+{}\r\n", sanitized).into_bytes());
+      prop_assert_eq!(out, format!("+{sanitized}\r\n").into_bytes());
 
       let mut out = Vec::new();
       write_err(&mut out, &msg);
-      prop_assert_eq!(out, format!("-ERR {}\r\n", sanitized).into_bytes());
+      prop_assert_eq!(out, format!("-ERR {sanitized}\r\n").into_bytes());
 
       let mut out = Vec::new();
       write_wrong_args(&mut out, &cmd);
-      prop_assert_eq!(out, format!("-ERR wrong number of arguments for '{}' command\r\n", cmd).into_bytes());
+      prop_assert_eq!(out, format!("-ERR wrong number of arguments for '{cmd}' command\r\n").into_bytes());
 
       let mut out = Vec::new();
       write_wrong_type(&mut out);
@@ -104,16 +104,16 @@ proptest! {
       write_store_err(&mut out, "WRONGTYPE");
       prop_assert_eq!(out, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_vec());
 
-      let err = format!("{} {}", code, suffix);
+      let err = format!("{code} {suffix}");
       let mut out = Vec::new();
       write_store_err(&mut out, &err);
       let sanitized = err.replace(['\r', '\n'], " ");
-      prop_assert_eq!(out, format!("-{}\r\n", sanitized).into_bytes());
+      prop_assert_eq!(out, format!("-{sanitized}\r\n").into_bytes());
 
       let mut out = Vec::new();
       write_store_err(&mut out, &suffix);
       let sanitized = suffix.replace(['\r', '\n'], " ");
-      prop_assert_eq!(out, format!("-ERR {}\r\n", sanitized).into_bytes());
+      prop_assert_eq!(out, format!("-ERR {sanitized}\r\n").into_bytes());
    }
 
    /// Arrays and optional arrays.
@@ -150,7 +150,7 @@ proptest! {
       let mut got = Vec::new();
       write_opt_bulk(&mut got, items.first().cloned());
       let mut got2 = Vec::new();
-      write_opt_bulk_ref(&mut got2, items.first().map(|s| s.as_str()));
+      write_opt_bulk_ref(&mut got2, items.first().map(std::string::String::as_str));
       prop_assert_eq!(got, got2);
    }
 
@@ -188,14 +188,14 @@ proptest! {
 
       let mut out = Vec::new();
       write_big_number(&mut out, &bignum);
-      prop_assert_eq!(out, format!("({}\r\n", bignum).into_bytes());
+      prop_assert_eq!(out, format!("({bignum}\r\n").into_bytes());
 
       let total = encoding.len() + 1 + data.len();
       let mut out = Vec::new();
       write_verbatim_string(&mut out, &encoding, &data);
       prop_assert_eq!(
          out,
-         format!("={}\r\n{}:{}\r\n", total, encoding, data).into_bytes()
+         format!("={total}\r\n{encoding}:{data}\r\n").into_bytes()
       );
 
       for (writer, tag) in [

@@ -552,11 +552,7 @@ impl DbCacheConfig {
    /// The URL clients connect to. It is logged at startup, so it never carries
    /// the password.
    pub fn client_url(&self) -> String {
-      let port = self
-         .listen_addr
-         .rsplit_once(':')
-         .map(|(_, p)| p)
-         .unwrap_or("5433");
+      let port = self.listen_addr.rsplit_once(':').map_or("5433", |(_, p)| p);
       let url = self.upstream_addr.as_deref();
       let target = url.map(UpstreamTarget::parse);
       let target = target.as_ref();

@@ -12,6 +12,42 @@ pub struct CompactKey {
    tag: u8,
 }
 
+/// Copies up to 24 bytes without a call.
+///
+/// # Safety
+/// `src` must be readable and `dst` writable for `len` bytes, which is at most 24.
+#[inline(always)]
+pub unsafe fn copy_short(src: *const u8, dst: *mut u8, len: usize) {
+   #[inline(always)]
+   unsafe fn copy<T>(src: *const u8, dst: *mut u8, at: usize) {
+      unsafe { (dst.add(at).cast::<T>()).write_unaligned(src.add(at).cast::<T>().read_unaligned()) }
+   }
+   debug_assert!(len <= 24);
+   unsafe {
+      match len {
+         16.. => {
+            copy::<u64>(src, dst, 0);
+            copy::<u64>(src, dst, 8);
+            copy::<u64>(src, dst, len - 8);
+         }
+         8.. => {
+            copy::<u64>(src, dst, 0);
+            copy::<u64>(src, dst, len - 8);
+         }
+         4.. => {
+            copy::<u32>(src, dst, 0);
+            copy::<u32>(src, dst, len - 4);
+         }
+         2.. => {
+            copy::<u16>(src, dst, 0);
+            copy::<u16>(src, dst, len - 2);
+         }
+         1 => *dst = *src,
+         0 => {}
+      }
+   }
+}
+
 impl CompactKey {
    #[inline(always)]
    fn fits_full_width(s: &str) -> bool {
@@ -92,36 +128,8 @@ impl CompactKey {
       let len = key.len();
       if len <= INLINE_CAP {
          let mut data = [0u8; INLINE_CAP];
-         unsafe {
-            let src = key.as_ptr();
-            let dst = data.as_mut_ptr();
-            if len > 16 {
-               std::ptr::copy_nonoverlapping(src, dst, len);
-            } else if len >= 8 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w2);
-            } else if len >= 4 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u32>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 4).cast::<u32>());
-               std::ptr::write_unaligned(dst.cast::<u32>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 4).cast::<u32>(), w2);
-            } else if len == 1 {
-               *dst = *src;
-            } else if len == 2 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-            } else if len == 3 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-               *dst.add(2) = *src.add(2);
-            }
-         }
+         // SAFETY: `len` is at most `INLINE_CAP`.
+         unsafe { copy_short(key.as_ptr(), data.as_mut_ptr(), len) };
          Self {
             data,
             tag: len as u8,

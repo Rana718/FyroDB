@@ -727,7 +727,7 @@ pub(crate) fn is_single_key(command: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::cluster::{NodeInfo, NodeRole, SlotRange, Topology};
+   use crate::cluster::{NodeInfo, SlotRange, Topology};
 
    fn config() -> ClusterConfig {
       let local_slot = hash_slot(b"local");
@@ -753,24 +753,20 @@ mod tests {
          topology: Topology::new(
             1,
             vec![
-               NodeInfo {
-                  id: "a".into(),
-                  address: "a:8000".into(),
-                  cluster_address: "a:18000".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![SlotRange::new(local_slot, local_slot).unwrap()],
-               },
-               NodeInfo {
-                  id: "b".into(),
-                  address: "b:8000".into(),
-                  cluster_address: "b:18000".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![SlotRange::new(remote_slot, remote_slot).unwrap()],
-               },
+               NodeInfo::primary(
+                  "a",
+                  "a:8000",
+                  "a:18000",
+                  1,
+                  vec![SlotRange::new(local_slot, local_slot).unwrap()],
+               ),
+               NodeInfo::primary(
+                  "b",
+                  "b:8000",
+                  "b:18000",
+                  1,
+                  vec![SlotRange::new(remote_slot, remote_slot).unwrap()],
+               ),
             ],
          ),
       }

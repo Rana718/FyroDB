@@ -111,7 +111,10 @@ fn race(
          .into_iter()
          .map(|mut read| scope.spawn(move || (0..rounds).for_each(|_| read())))
          .collect();
-      let results: Vec<_> = readers.into_iter().map(|r| r.join()).collect();
+      let results: Vec<_> = readers
+         .into_iter()
+         .map(std::thread::ScopedJoinHandle::join)
+         .collect();
       stop.store(true, Ordering::Relaxed);
       results.into_iter().for_each(|r| r.unwrap());
    });

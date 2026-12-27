@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossbeam_utils::CachePadded;
 use foldhash::fast::RandomState;
-pub use key::CompactKey;
+pub use key::{CompactKey, copy_short};
 use std::hash::{BuildHasher, Hasher};
 
 use shard::*;
@@ -178,6 +178,17 @@ pub struct LockedInsert<V> {
    locked: u64,
    shard: usize,
    grow: bool,
+}
+
+/// The results of eight copies of `$body`, for `$i` from 0 to 7. Unlike in a loop, the
+/// processor predicts the branches of each copy by themselves.
+macro_rules! unroll {
+   ($i:ident => $body:expr) => {
+      unroll!(@each $i $body, 0 1 2 3 4 5 6 7)
+   };
+   (@each $i:ident $body:expr, $($at:literal)*) => {
+      [$({ let $i = $at; $body }),*]
+   };
 }
 
 #[inline(always)]
@@ -418,9 +429,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline(always)]
    pub fn probe_entry_matching_str(&self, hash: u64, idx: usize, key: &str) -> *mut Entry<V> {
-      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
-      let (slots, mask) = sf.layout();
-      unsafe { TaggedSlot::probe_entry_matching_str(slots, mask, hash, key) }
+      self.probe_entry_matching_bytes(hash, idx, key.as_bytes())
    }
 
    #[inline(always)]
@@ -437,89 +446,45 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hashes: &mut [u64],
       tables: &mut [*const ()],
    ) {
+      self.prefetch_slots_with(keys, hashes, tables, prefetch_line);
+   }
+
+   #[inline(always)]
+   fn prefetch_slots_with<K: AsRef<[u8]>>(
+      &self,
+      keys: &[K],
+      hashes: &mut [u64],
+      tables: &mut [*const ()],
+      prefetch: impl Fn(*const TaggedSlot<V>),
+   ) {
+      let locate = |key: &K| {
+         let (hash, idx) = self.locate_bytes(key.as_ref());
+         (hash, unsafe { &*self.shard_fast.as_ptr().add(idx) })
+      };
       let n = keys.len().min(hashes.len()).min(tables.len());
-      let sf_base = self.shard_fast.as_ptr();
-      let k_ptr = keys.as_ptr();
-      let h_ptr = hashes.as_mut_ptr();
-      let t_ptr = tables.as_mut_ptr();
-      let mut i = 0;
-      while i + 8 <= n {
-         unsafe {
-            let (h0, idx0) = self.locate_bytes((*k_ptr.add(i)).as_ref());
-            let (h1, idx1) = self.locate_bytes((*k_ptr.add(i + 1)).as_ref());
-            let (h2, idx2) = self.locate_bytes((*k_ptr.add(i + 2)).as_ref());
-            let (h3, idx3) = self.locate_bytes((*k_ptr.add(i + 3)).as_ref());
-            let (h4, idx4) = self.locate_bytes((*k_ptr.add(i + 4)).as_ref());
-            let (h5, idx5) = self.locate_bytes((*k_ptr.add(i + 5)).as_ref());
-            let (h6, idx6) = self.locate_bytes((*k_ptr.add(i + 6)).as_ref());
-            let (h7, idx7) = self.locate_bytes((*k_ptr.add(i + 7)).as_ref());
-
-            *h_ptr.add(i) = h0;
-            *h_ptr.add(i + 1) = h1;
-            *h_ptr.add(i + 2) = h2;
-            *h_ptr.add(i + 3) = h3;
-            *h_ptr.add(i + 4) = h4;
-            *h_ptr.add(i + 5) = h5;
-            *h_ptr.add(i + 6) = h6;
-            *h_ptr.add(i + 7) = h7;
-
-            let sf0 = &*sf_base.add(idx0);
-            let sf1 = &*sf_base.add(idx1);
-            let sf2 = &*sf_base.add(idx2);
-            let sf3 = &*sf_base.add(idx3);
-            let sf4 = &*sf_base.add(idx4);
-            let sf5 = &*sf_base.add(idx5);
-            let sf6 = &*sf_base.add(idx6);
-            let sf7 = &*sf_base.add(idx7);
-
-            let (slots0, mask0) = sf0.layout();
-            let s0 = safe_probe_slot(slots0, mask0, h0);
-            let (slots1, mask1) = sf1.layout();
-            let s1 = safe_probe_slot(slots1, mask1, h1);
-            let (slots2, mask2) = sf2.layout();
-            let s2 = safe_probe_slot(slots2, mask2, h2);
-            let (slots3, mask3) = sf3.layout();
-            let s3 = safe_probe_slot(slots3, mask3, h3);
-            let (slots4, mask4) = sf4.layout();
-            let s4 = safe_probe_slot(slots4, mask4, h4);
-            let (slots5, mask5) = sf5.layout();
-            let s5 = safe_probe_slot(slots5, mask5, h5);
-            let (slots6, mask6) = sf6.layout();
-            let s6 = safe_probe_slot(slots6, mask6, h6);
-            let (slots7, mask7) = sf7.layout();
-            let s7 = safe_probe_slot(slots7, mask7, h7);
-
-            prefetch_line(s0);
-            prefetch_line(s1);
-            prefetch_line(s2);
-            prefetch_line(s3);
-            prefetch_line(s4);
-            prefetch_line(s5);
-            prefetch_line(s6);
-            prefetch_line(s7);
-
-            *t_ptr.add(i) = s0.cast();
-            *t_ptr.add(i + 1) = s1.cast();
-            *t_ptr.add(i + 2) = s2.cast();
-            *t_ptr.add(i + 3) = s3.cast();
-            *t_ptr.add(i + 4) = s4.cast();
-            *t_ptr.add(i + 5) = s5.cast();
-            *t_ptr.add(i + 6) = s6.cast();
-            *t_ptr.add(i + 7) = s7.cast();
-         }
-         i += 8;
+      let (keys, hashes, tables) = (&keys[..n], &mut hashes[..n], &mut tables[..n]);
+      let (keys, last_keys) = keys.as_chunks::<8>();
+      let (hashes, last_hashes) = hashes.as_chunks_mut::<8>();
+      let (tables, last_tables) = tables.as_chunks_mut::<8>();
+      for ((keys, hashes), tables) in keys.iter().zip(hashes).zip(tables) {
+         let located = unroll!(i => locate(&keys[i]));
+         let slots = unroll!(i => {
+            hashes[i] = located[i].0;
+            let (slots, mask) = located[i].1.layout();
+            safe_probe_slot(slots, mask, hashes[i])
+         });
+         unroll!(i => {
+            prefetch(slots[i]);
+            tables[i] = slots[i].cast();
+         });
       }
-      while i < n {
-         unsafe {
-            let (h, idx) = self.locate_bytes((*k_ptr.add(i)).as_ref());
-            *h_ptr.add(i) = h;
-            let sf = &*sf_base.add(idx);
-            let (slots, mask) = sf.layout();
-            let s = safe_probe_slot(slots, mask, h);
-            prefetch_line(s);
-            *t_ptr.add(i) = s.cast();
-         }
-         i += 1;
+      for ((key, hash), table) in last_keys.iter().zip(last_hashes).zip(last_tables) {
+         let (h, shard) = locate(key);
+         *hash = h;
+         let (slots, mask) = shard.layout();
+         let slot = safe_probe_slot(slots, mask, h);
+         prefetch(slot);
+         *table = slot.cast();
       }
    }
 
@@ -530,90 +495,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hashes: &mut [u64],
       tables: &mut [*const ()],
    ) {
-      let n = keys.len().min(hashes.len()).min(tables.len());
-      let sf_base = self.shard_fast.as_ptr();
-      let k_ptr = keys.as_ptr();
-      let h_ptr = hashes.as_mut_ptr();
-      let t_ptr = tables.as_mut_ptr();
-      let mut i = 0;
-      while i + 8 <= n {
-         unsafe {
-            let (h0, idx0) = self.locate_bytes((*k_ptr.add(i)).as_ref());
-            let (h1, idx1) = self.locate_bytes((*k_ptr.add(i + 1)).as_ref());
-            let (h2, idx2) = self.locate_bytes((*k_ptr.add(i + 2)).as_ref());
-            let (h3, idx3) = self.locate_bytes((*k_ptr.add(i + 3)).as_ref());
-            let (h4, idx4) = self.locate_bytes((*k_ptr.add(i + 4)).as_ref());
-            let (h5, idx5) = self.locate_bytes((*k_ptr.add(i + 5)).as_ref());
-            let (h6, idx6) = self.locate_bytes((*k_ptr.add(i + 6)).as_ref());
-            let (h7, idx7) = self.locate_bytes((*k_ptr.add(i + 7)).as_ref());
-
-            *h_ptr.add(i) = h0;
-            *h_ptr.add(i + 1) = h1;
-            *h_ptr.add(i + 2) = h2;
-            *h_ptr.add(i + 3) = h3;
-            *h_ptr.add(i + 4) = h4;
-            *h_ptr.add(i + 5) = h5;
-            *h_ptr.add(i + 6) = h6;
-            *h_ptr.add(i + 7) = h7;
-
-            let sf0 = &*sf_base.add(idx0);
-            let sf1 = &*sf_base.add(idx1);
-            let sf2 = &*sf_base.add(idx2);
-            let sf3 = &*sf_base.add(idx3);
-            let sf4 = &*sf_base.add(idx4);
-            let sf5 = &*sf_base.add(idx5);
-            let sf6 = &*sf_base.add(idx6);
-            let sf7 = &*sf_base.add(idx7);
-
-            let (slots0, mask0) = sf0.layout();
-            let s0 = safe_probe_slot(slots0, mask0, h0);
-            let (slots1, mask1) = sf1.layout();
-            let s1 = safe_probe_slot(slots1, mask1, h1);
-            let (slots2, mask2) = sf2.layout();
-            let s2 = safe_probe_slot(slots2, mask2, h2);
-            let (slots3, mask3) = sf3.layout();
-            let s3 = safe_probe_slot(slots3, mask3, h3);
-            let (slots4, mask4) = sf4.layout();
-            let s4 = safe_probe_slot(slots4, mask4, h4);
-            let (slots5, mask5) = sf5.layout();
-            let s5 = safe_probe_slot(slots5, mask5, h5);
-            let (slots6, mask6) = sf6.layout();
-            let s6 = safe_probe_slot(slots6, mask6, h6);
-            let (slots7, mask7) = sf7.layout();
-            let s7 = safe_probe_slot(slots7, mask7, h7);
-
-            prefetch_line_write(s0);
-            prefetch_line_write(s1);
-            prefetch_line_write(s2);
-            prefetch_line_write(s3);
-            prefetch_line_write(s4);
-            prefetch_line_write(s5);
-            prefetch_line_write(s6);
-            prefetch_line_write(s7);
-
-            *t_ptr.add(i) = s0.cast();
-            *t_ptr.add(i + 1) = s1.cast();
-            *t_ptr.add(i + 2) = s2.cast();
-            *t_ptr.add(i + 3) = s3.cast();
-            *t_ptr.add(i + 4) = s4.cast();
-            *t_ptr.add(i + 5) = s5.cast();
-            *t_ptr.add(i + 6) = s6.cast();
-            *t_ptr.add(i + 7) = s7.cast();
-         }
-         i += 8;
-      }
-      while i < n {
-         unsafe {
-            let (h, idx) = self.locate_bytes((*k_ptr.add(i)).as_ref());
-            *h_ptr.add(i) = h;
-            let sf = &*sf_base.add(idx);
-            let (slots, mask) = sf.layout();
-            let s = safe_probe_slot(slots, mask, h);
-            prefetch_line_write(s);
-            *t_ptr.add(i) = s.cast();
-         }
-         i += 1;
-      }
+      self.prefetch_slots_with(keys, hashes, tables, prefetch_line_write);
    }
 
    #[inline(always)]
@@ -623,77 +505,25 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hashes: &[u64],
       entries: &mut [*const ()],
    ) {
-      let n = tables.len().min(hashes.len()).min(entries.len());
-      let t_ptr = tables.as_ptr();
-      let h_ptr = hashes.as_ptr();
-      let e_ptr = entries.as_mut_ptr();
-      let mut i = 0;
-      while i + 8 <= n {
-         unsafe {
-            let b0 = (*t_ptr.add(i)).cast::<TaggedSlot<V>>();
-            let b1 = (*t_ptr.add(i + 1)).cast::<TaggedSlot<V>>();
-            let b2 = (*t_ptr.add(i + 2)).cast::<TaggedSlot<V>>();
-            let b3 = (*t_ptr.add(i + 3)).cast::<TaggedSlot<V>>();
-            let b4 = (*t_ptr.add(i + 4)).cast::<TaggedSlot<V>>();
-            let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
-            let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
-            let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
+      self.probe_and_prefetch_with(tables, hashes, entries, prefetch_entry);
+   }
 
-            if b0.is_null()
-               || b1.is_null()
-               || b2.is_null()
-               || b3.is_null()
-               || b4.is_null()
-               || b5.is_null()
-               || b6.is_null()
-               || b7.is_null()
-            {
-               break;
-            }
-
-            let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
-            let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
-            let p2 = TaggedSlot::probe_from_base(b2, *h_ptr.add(i + 2), 16);
-            let p3 = TaggedSlot::probe_from_base(b3, *h_ptr.add(i + 3), 16);
-            let p4 = TaggedSlot::probe_from_base(b4, *h_ptr.add(i + 4), 16);
-            let p5 = TaggedSlot::probe_from_base(b5, *h_ptr.add(i + 5), 16);
-            let p6 = TaggedSlot::probe_from_base(b6, *h_ptr.add(i + 6), 16);
-            let p7 = TaggedSlot::probe_from_base(b7, *h_ptr.add(i + 7), 16);
-
-            *e_ptr.add(i) = p0.cast();
-            *e_ptr.add(i + 1) = p1.cast();
-            *e_ptr.add(i + 2) = p2.cast();
-            *e_ptr.add(i + 3) = p3.cast();
-            *e_ptr.add(i + 4) = p4.cast();
-            *e_ptr.add(i + 5) = p5.cast();
-            *e_ptr.add(i + 6) = p6.cast();
-            *e_ptr.add(i + 7) = p7.cast();
-
-            prefetch_entry(p0);
-            prefetch_entry(p1);
-            prefetch_entry(p2);
-            prefetch_entry(p3);
-            prefetch_entry(p4);
-            prefetch_entry(p5);
-            prefetch_entry(p6);
-            prefetch_entry(p7);
-         }
-         i += 8;
-      }
-      while i < n {
-         unsafe {
-            let s_ptr = *t_ptr.add(i);
-            let h = *h_ptr.add(i);
-            let p = if s_ptr.is_null() {
-               self.probe_slot_entry(h, self.shard_of(h))
-            } else {
-               let base = s_ptr.cast::<TaggedSlot<V>>();
-               TaggedSlot::probe_from_base(base, h, 16)
-            };
-            *e_ptr.add(i) = p.cast();
-            prefetch_entry(p);
-         }
-         i += 1;
+   #[inline(always)]
+   fn probe_and_prefetch_with(
+      &self,
+      tables: &[*const ()],
+      hashes: &[u64],
+      entries: &mut [*const ()],
+      prefetch: impl Fn(*const Entry<V>),
+   ) {
+      for ((&table, &hash), entry) in tables.iter().zip(hashes).zip(entries) {
+         let p = if table.is_null() {
+            self.probe_slot_entry(hash, self.shard_of(hash))
+         } else {
+            unsafe { TaggedSlot::<V>::probe_from_base(table.cast(), hash, 16) }
+         };
+         *entry = p.cast();
+         prefetch(p);
       }
    }
 
@@ -704,78 +534,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hashes: &[u64],
       entries: &mut [*const ()],
    ) {
-      let n = tables.len().min(hashes.len()).min(entries.len());
-      let t_ptr = tables.as_ptr();
-      let h_ptr = hashes.as_ptr();
-      let e_ptr = entries.as_mut_ptr();
-      let mut i = 0;
-      while i + 8 <= n {
-         unsafe {
-            let b0 = (*t_ptr.add(i)).cast::<TaggedSlot<V>>();
-            let b1 = (*t_ptr.add(i + 1)).cast::<TaggedSlot<V>>();
-            let b2 = (*t_ptr.add(i + 2)).cast::<TaggedSlot<V>>();
-            let b3 = (*t_ptr.add(i + 3)).cast::<TaggedSlot<V>>();
-            let b4 = (*t_ptr.add(i + 4)).cast::<TaggedSlot<V>>();
-            let b5 = (*t_ptr.add(i + 5)).cast::<TaggedSlot<V>>();
-            let b6 = (*t_ptr.add(i + 6)).cast::<TaggedSlot<V>>();
-            let b7 = (*t_ptr.add(i + 7)).cast::<TaggedSlot<V>>();
-
-            if b0.is_null()
-               || b1.is_null()
-               || b2.is_null()
-               || b3.is_null()
-               || b4.is_null()
-               || b5.is_null()
-               || b6.is_null()
-               || b7.is_null()
-            {
-               break;
-            }
-
-            let p0 = TaggedSlot::probe_from_base(b0, *h_ptr.add(i), 16);
-            let p1 = TaggedSlot::probe_from_base(b1, *h_ptr.add(i + 1), 16);
-            let p2 = TaggedSlot::probe_from_base(b2, *h_ptr.add(i + 2), 16);
-            let p3 = TaggedSlot::probe_from_base(b3, *h_ptr.add(i + 3), 16);
-            let p4 = TaggedSlot::probe_from_base(b4, *h_ptr.add(i + 4), 16);
-            let p5 = TaggedSlot::probe_from_base(b5, *h_ptr.add(i + 5), 16);
-            let p6 = TaggedSlot::probe_from_base(b6, *h_ptr.add(i + 6), 16);
-            let p7 = TaggedSlot::probe_from_base(b7, *h_ptr.add(i + 7), 16);
-
-            *e_ptr.add(i) = p0.cast();
-            *e_ptr.add(i + 1) = p1.cast();
-            *e_ptr.add(i + 2) = p2.cast();
-            *e_ptr.add(i + 3) = p3.cast();
-            *e_ptr.add(i + 4) = p4.cast();
-            *e_ptr.add(i + 5) = p5.cast();
-            *e_ptr.add(i + 6) = p6.cast();
-            *e_ptr.add(i + 7) = p7.cast();
-
-            prefetch_entry_write(p0);
-            prefetch_entry_write(p1);
-            prefetch_entry_write(p2);
-            prefetch_entry_write(p3);
-            prefetch_entry_write(p4);
-            prefetch_entry_write(p5);
-            prefetch_entry_write(p6);
-            prefetch_entry_write(p7);
-         }
-         i += 8;
-      }
-      while i < n {
-         unsafe {
-            let s_ptr = *t_ptr.add(i);
-            let h = *h_ptr.add(i);
-            let p = if s_ptr.is_null() {
-               self.probe_slot_entry(h, self.shard_of(h))
-            } else {
-               let base = s_ptr.cast::<TaggedSlot<V>>();
-               TaggedSlot::probe_from_base(base, h, 16)
-            };
-            *e_ptr.add(i) = p.cast();
-            prefetch_entry_write(p);
-         }
-         i += 1;
-      }
+      self.probe_and_prefetch_with(tables, hashes, entries, prefetch_entry_write);
    }
 
    /// Hold a caller-owned pin across this call and any subsequent use of the returned entry hints.
@@ -807,12 +566,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline(always)]
    pub fn probe_entry_fast(&self, key: &str, hash: u64, idx: usize) -> Option<*const Entry<V>> {
-      let p = self.probe_entry_matching_str(hash, idx, key);
-      if !p.is_null() {
-         Some(p as *const Entry<V>)
-      } else {
-         None
-      }
+      self.probe_entry_fast_bytes(key.as_bytes(), hash, idx)
    }
 
    /// Bytes-key twin of the probe chain (audit S-2): probes by tag and
@@ -825,11 +579,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       idx: usize,
    ) -> Option<*const Entry<V>> {
       let p = self.probe_entry_matching_bytes(hash, idx, key);
-      if !p.is_null() {
-         Some(p as *const Entry<V>)
-      } else {
-         None
-      }
+      (!p.is_null()).then_some(p.cast_const())
    }
 
    /// Bytes-key pinned read: find by full byte comparison under an EBR pin.
@@ -852,31 +602,49 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       &self,
       key: &[u8],
       hash: Option<u64>,
+      f: impl FnMut(&mut V) -> R,
+   ) -> Option<R> {
+      self.update_entry(key, hash, f, || self.touched_bytes(key))
+   }
+
+   fn update_entry<R>(
+      &self,
+      key: &[u8],
+      hash: Option<u64>,
       mut f: impl FnMut(&mut V) -> R,
+      touch: impl FnOnce(),
    ) -> Option<R> {
       let _write_epoch = self.write_epoch();
-      let (h, idx) = match hash {
+      let (h, idx) = self.locate_hinted(key, hash);
+      let _guard = ebr::pin();
+      let entry = self.find_occupied_locked(key, h, idx)?;
+      self.snap_before_write(entry);
+      write_begin(&entry.state);
+      let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
+      write_end(&entry.state, true);
+      touch();
+      Some(result)
+   }
+
+   #[inline(always)]
+   fn locate_hinted(&self, key: &[u8], hash: Option<u64>) -> (u64, usize) {
+      match hash {
          Some(h) => (h, self.shard_of(h)),
          None => self.locate_bytes(key),
-      };
-      let _guard = ebr::pin();
-      let entry = {
-         let shard = unsafe { self.shards.get_unchecked(idx) };
-         let table = shard.table();
-         Shard::find_fast_bytes(table.slots, table.mask, key, h)?
-      };
+      }
+   }
 
+   /// The entry of a key that exists, with its lock held. Needs an EBR pin.
+   #[inline(always)]
+   fn find_occupied_locked(&self, key: &[u8], hash: u64, idx: usize) -> Option<&Entry<V>> {
+      let table = unsafe { self.shards.get_unchecked(idx) }.table();
+      let entry = Shard::find_fast_bytes(table.slots, table.mask, key, hash)?;
       state_lock(&entry.state);
       if !state_occupied(&entry.state, Ordering::Relaxed) {
          state_unlock(&entry.state);
          return None;
       }
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
-      write_end(&entry.state, true);
-      self.touched_bytes(key);
-      Some(result)
+      Some(entry)
    }
 
    #[inline]
@@ -886,36 +654,33 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline]
    pub fn remove_if_bytes(&self, key: &[u8], predicate: impl FnOnce(&V) -> bool) -> bool {
+      let take = |value: &V| predicate(value).then_some(());
+      let taken = self.take_entry(key, take, || self.touched_bytes(key));
+      taken.is_some()
+   }
+
+   /// Removes the key unless `f` returns `None`.
+   fn take_entry<R>(
+      &self,
+      key: &[u8],
+      f: impl FnOnce(&V) -> Option<R>,
+      touch: impl FnOnce(),
+   ) -> Option<R> {
       let _write_epoch = self.write_epoch();
       let (h, idx) = self.locate_bytes(key);
       let _guard = ebr::pin();
-      let entry = {
-         let shard = unsafe { self.shards.get_unchecked(idx) };
-         let table = shard.table();
-         match Shard::find_fast_bytes(table.slots, table.mask, key, h) {
-            Some(e) => e,
-            None => return false,
-         }
+      let entry = self.find_occupied_locked(key, h, idx)?;
+      let Some(result) = f(unsafe { (*entry.value.get()).assume_init_ref() }) else {
+         state_unlock(&entry.state);
+         return None;
       };
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return false;
-      }
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return false;
-      }
-      if !predicate(unsafe { (*entry.value.get()).assume_init_ref() }) {
-         state_unlock(&entry.state);
-         return false;
-      }
       self.snap_before_write(entry);
       write_begin(&entry.state);
       unsafe { (*entry.value.get()).assume_init_drop() };
       write_end(&entry.state, false);
       self.bump(idx, false);
-      self.touched_bytes(key);
-      true
+      touch();
+      Some(result)
    }
 
    #[inline(always)]
@@ -926,12 +691,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       idx: usize,
       f: impl FnOnce(&V) -> R,
    ) -> Option<R> {
-      let _guard = ebr::pin();
-      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
-      let (slots, mask) = sf.layout();
-      let entry = Shard::find_fast(slots, mask, key, hash)?;
-      let read = entry.read()?;
-      Some(f(&read))
+      self.with_entry_pinned_bytes(key.as_bytes(), hash, idx, f)
    }
 
    #[inline(always)]
@@ -973,17 +733,13 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      Shard::find_fast(slots, mask, key, h)
+      Shard::find_fast_bytes(slots, mask, key.as_bytes(), h)
          .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
    }
 
    #[inline(always)]
    pub fn get(&self, key: &str) -> Option<V> {
-      let (h, idx) = self.locate(key);
-      let _guard = ebr::pin();
-      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
-      let (slots, mask) = sf.layout();
-      Shard::get_pinned_fast(slots, mask, key, h)
+      self.get_pinned(key, &ebr::pin())
    }
 
    /// Like `get` without re-pinning EBR when caller already holds a Guard.
@@ -992,7 +748,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let (h, idx) = self.locate(key);
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      Shard::get_pinned_fast(slots, mask, key, h)
+      let read = Shard::find_fast_bytes(slots, mask, key.as_bytes(), h)?.read()?;
+      Some(read.clone())
    }
 
    /// Like `get_ref` when caller holds an EBR Guard for returned reference lifetime.
@@ -1005,7 +762,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let (h, idx) = self.locate(key);
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      let e = Shard::find_fast(slots, mask, key, h)?;
+      let e = Shard::find_fast_bytes(slots, mask, key.as_bytes(), h)?;
       let read = e.read()?;
       Some(ValueRef {
          read,
@@ -1022,7 +779,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
-      let Some(e) = Shard::find_fast(slots, mask, key, h) else {
+      let Some(e) = Shard::find_fast_bytes(slots, mask, key.as_bytes(), h) else {
          return Peeked::Missing;
       };
       let state = e.state.load(Ordering::Acquire);
@@ -1079,17 +836,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline]
    pub fn get_ref(&self, key: &str) -> Option<ValueRef<'_, V>> {
-      let (h, idx) = self.locate(key);
-      let guard = ebr::pin();
-      let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
-      let (slots, mask) = sf.layout();
-      let e = Shard::find_fast(slots, mask, key, h)?;
-      let read = e.read()?;
-      Some(ValueRef {
-         read,
-         _guard: guard,
-         _map: PhantomData,
-      })
+      self.get_ref_bytes(key.as_bytes())
    }
 
    #[inline]
@@ -1206,35 +953,22 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
    }
 
+   fn check_room(&self, key: &str) -> Result<(), Full> {
+      if self.is_full() && !self.contains_key(key) {
+         return Err(Full);
+      }
+      Ok(())
+   }
+
    #[inline]
    pub fn try_insert(&self, key: String, value: V) -> Result<bool, Full> {
-      if self.is_full() {
-         let (h, idx) = self.locate(&key);
-         let exists = ebr::with_pin(|_| {
-            unsafe { self.shards.get_unchecked(idx) }
-               .find(&key, h)
-               .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-         });
-         if !exists {
-            return Err(Full);
-         }
-      }
+      self.check_room(&key)?;
       Ok(self.insert(key, value))
    }
 
    #[inline]
    pub fn try_insert_str(&self, key: &str, value: V) -> Result<bool, Full> {
-      if self.is_full() {
-         let (h, idx) = self.locate(key);
-         let exists = ebr::with_pin(|_| {
-            unsafe { self.shards.get_unchecked(idx) }
-               .find(key, h)
-               .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-         });
-         if !exists {
-            return Err(Full);
-         }
-      }
+      self.check_room(key)?;
       Ok(self.insert_str(key, value))
    }
 
@@ -1243,36 +977,15 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       self.set_compact(key, value, || CompactKey::from_string(key_owned()))
    }
 
-   /// Borrowed-key `set`: no key allocation for inline (≤15B) keys,
-   /// and only when actually absent.
+   /// Borrowed-key `set`: allocates only for a key that is absent and not inline.
    #[inline]
    pub fn set_str(&self, key: &str, value: V) -> bool {
-      let (h, idx) = self.locate(key);
-      let pin = ebr::pin();
-      let _write_epoch = self.write_epoch();
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      match shard.insert_or_update_slot_fast(h, key, value, &pin) {
-         InsertFastResult::Inserted => {
-            self.bump(idx, true);
-            self.touched(key);
-            true
-         }
-         InsertFastResult::Updated => {
-            self.touched(key);
-            false
-         }
-         InsertFastResult::Fallback(val) => {
-            self.set_located_pinned(key, h, idx, val, || CompactKey::from_str(key))
-         }
-      }
+      self.insert_str(key, value)
    }
 
    #[inline]
    pub fn set_str_hinted(&self, key: &str, hash: Option<u64>, value: V) -> bool {
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate(key),
-      };
+      let (h, idx) = self.locate_hinted(key.as_bytes(), hash);
       self.set_located(key, h, idx, value, || CompactKey::from_str(key))
    }
 
@@ -1315,16 +1028,8 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       epoch: &WriteEpochGuard<'_>,
       pin: &ebr::Guard,
    ) -> bool {
-      debug_assert!(epoch.guards(&self.access));
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      match shard.insert_or_update_slot_fast(hash, key, value, pin) {
-         InsertFastResult::Inserted => {
-            self.bump(idx, true);
-            true
-         }
-         InsertFastResult::Updated => true,
-         InsertFastResult::Fallback(_) => false,
-      }
+      let key = key.as_bytes();
+      unsafe { self.insert_slot_fast_located_pinned_bytes(hash, idx, key, value, epoch, pin) }
    }
 
    /// # Safety
@@ -1359,12 +1064,12 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       debug_assert!(epoch.guards(&self.access));
       let shard = unsafe { self.shards.get_unchecked(idx) };
       match shard.insert_or_update_slot_fast_bytes_with(hash, key, make_value, pin) {
-         Some(true) => {
+         Ok(true) => {
             self.bump(idx, true);
             true
          }
-         Some(false) => true,
-         None => false,
+         Ok(false) => true,
+         Err(_) => false,
       }
    }
 
@@ -1449,18 +1154,30 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline]
    pub fn insert_if_absent_bytes_hinted(&self, key: &[u8], hash: Option<u64>, value: V) -> bool {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate_bytes(key),
-      };
       let _guard = ebr::pin();
+      let at = self.locate_hinted(key, hash);
+      let make_key = || CompactKey::from_bytes(key);
+      self.set_entry(key, at, value, false, make_key, || self.touched_bytes(key))
+   }
+
+   /// Needs an EBR pin.
+   #[inline(always)]
+   fn set_entry(
+      &self,
+      key: &[u8],
+      (hash, idx): (u64, usize),
+      value: V,
+      overwrite: bool,
+      make_key: impl FnOnce() -> CompactKey,
+      touch: impl FnOnce(),
+   ) -> bool {
+      let _write_epoch = self.write_epoch();
       let shard = unsafe { self.shards.get_unchecked(idx) };
-      let is_new = shard.set_key_with_overwrite_bytes(key, h, value, false);
+      let is_new = shard.set_key(Some(key), None, make_key, hash, value, overwrite);
       if is_new {
          self.bump(idx, true);
       }
-      self.touched_bytes(key);
+      touch();
       is_new
    }
 
@@ -1470,72 +1187,63 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    where
       F: FnOnce() -> V,
    {
-      let _pin = ebr::pin();
-      let _write_epoch = self.write_epoch();
-      let idx = self.shard_of(hash);
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      let outcome = shard.probe_or_insert(hash, key, make_value);
-      if matches!(outcome, FastSet::Inserted) {
-         self.bump(idx, true);
-      }
-      outcome
+      self.probe_or_insert_fast_bytes(hash, key.as_bytes(), make_value)
    }
 
    #[inline(always)]
    pub fn set_str_hinted_pinned(&self, key: &str, hash: Option<u64>, value: V) -> bool {
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate(key),
-      };
+      let (h, idx) = self.locate_hinted(key.as_bytes(), hash);
       self.set_located_pinned(key, h, idx, value, || CompactKey::from_str(key))
    }
 
    /// Bytes-key set (set_str_hinted_pinned twin, audit S-2).
    #[inline(always)]
    pub fn set_bytes_hinted_pinned(&self, key: &[u8], hash: Option<u64>, value: V) -> bool {
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate_bytes(key),
-      };
+      let (h, idx) = self.locate_hinted(key, hash);
       self.set_located_pinned_bytes(key, h, idx, value)
    }
 
    #[inline(always)]
    pub(crate) fn set_located_pinned_bytes(&self, key: &[u8], h: u64, idx: usize, value: V) -> bool {
-      let _write_epoch = self.write_epoch();
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      let is_new = shard.set_key_with_overwrite_bytes(key, h, value, true);
-      if is_new {
-         self.bump(idx, true);
+      let make_key = || CompactKey::from_bytes(key);
+      self.set_entry(key, (h, idx), value, true, make_key, || {
+         self.touched_bytes(key)
+      })
+   }
+
+   /// Locks an entry whose state was `current`, unless it has changed.
+   #[inline(always)]
+   fn try_lock_entry(&self, e: &Entry<V>, current: u64) -> Option<u64> {
+      let locked = bump_seq(current) | STATE_LOCK;
+      (e.state)
+         .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
+         .ok()?;
+      std::sync::atomic::fence(Ordering::Release);
+      self.snap_before_write(e);
+      Some(locked)
+   }
+
+   /// The entry behind `hint` with its lock held, if it is the key's and free.
+   #[inline(always)]
+   fn lock_hinted(&self, key: &str, hash: u64, hint: *const ()) -> Option<(&Entry<V>, u64)> {
+      let e = unsafe { hint.cast::<Entry<V>>().as_ref() }?;
+      let current = e.state.load(Ordering::Relaxed);
+      let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
+      if (current & STATE_MATCH_MASK) != expected || !e.key.eq_str(key) {
+         return None;
       }
-      self.touched_bytes(key);
-      is_new
+      Some((e, self.try_lock_entry(e, current)?))
    }
 
    #[inline(always)]
    pub fn set_with_hint(&self, key: &str, hash: u64, entry_hint: *const (), value: V) -> bool {
       let _write_epoch = self.write_epoch();
-      if !entry_hint.is_null() {
-         let p = entry_hint.cast::<Entry<V>>();
-         let e = unsafe { &*p };
-         let current = e.state.load(Ordering::Relaxed);
-         let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
-         if (current & STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
-            let locked = bump_seq(current) | STATE_LOCK;
-            if e
-               .state
-               .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
-               .is_ok()
-            {
-               std::sync::atomic::fence(Ordering::Release);
-               self.snap_before_write(e);
-               unsafe { (*e.value.get()).assume_init_drop() };
-               unsafe { (*e.value.get()).write(value) };
-               unlock_write(&e.state, locked, true);
-               self.touched(key);
-               return false;
-            }
-         }
+      if let Some((e, locked)) = self.lock_hinted(key, hash, entry_hint) {
+         unsafe { (*e.value.get()).assume_init_drop() };
+         unsafe { (*e.value.get()).write(value) };
+         unlock_write(&e.state, locked, true);
+         self.touched(key);
+         return false;
       }
       let idx = self.shard_of(hash);
       self.set_located_pinned(key, hash, idx, value, || CompactKey::from_str(key))
@@ -1550,47 +1258,19 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       f: impl FnOnce(&mut V) -> R,
    ) -> Option<R> {
       let _write_epoch = self.write_epoch();
-      if !entry_hint.is_null() {
-         let p = entry_hint.cast::<Entry<V>>();
-         let e = unsafe { &*p };
+      let (e, locked) = self.lock_hinted(key, hash, entry_hint).or_else(|| {
+         let shard = unsafe { self.shards.get_unchecked(self.shard_of(hash)) };
+         let e = shard.find(key, hash)?;
          let current = e.state.load(Ordering::Relaxed);
-         let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
-         if (current & STATE_MATCH_MASK) == expected && e.key.eq_str(key) {
-            let locked = bump_seq(current) | STATE_LOCK;
-            if e
-               .state
-               .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
-               .is_ok()
-            {
-               std::sync::atomic::fence(Ordering::Release);
-               self.snap_before_write(e);
-               let res = f(unsafe { (*e.value.get()).assume_init_mut() });
-               unlock_write(&e.state, locked, true);
-               self.touched(key);
-               return Some(res);
-            }
+         if (current & (STATE_OCCUPIED | STATE_LOCK)) != STATE_OCCUPIED {
+            return None;
          }
-      }
-      let idx = self.shard_of(hash);
-      if let Some(e) = unsafe { self.shards.get_unchecked(idx) }.find(key, hash) {
-         let current = e.state.load(Ordering::Relaxed);
-         if (current & (STATE_OCCUPIED | STATE_LOCK)) == STATE_OCCUPIED {
-            let locked = bump_seq(current) | STATE_LOCK;
-            if e
-               .state
-               .compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed)
-               .is_ok()
-            {
-               std::sync::atomic::fence(Ordering::Release);
-               self.snap_before_write(e);
-               let res = f(unsafe { (*e.value.get()).assume_init_mut() });
-               unlock_write(&e.state, locked, true);
-               self.touched(key);
-               return Some(res);
-            }
-         }
-      }
-      None
+         Some((e, self.try_lock_entry(e, current)?))
+      })?;
+      let res = f(unsafe { (*e.value.get()).assume_init_mut() });
+      unlock_write(&e.state, locked, true);
+      self.touched(key);
+      Some(res)
    }
 
    fn set_compact(&self, key: &str, value: V, key_owned: impl FnOnce() -> CompactKey) -> bool {
@@ -1620,14 +1300,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       value: V,
       key_owned: impl FnOnce() -> CompactKey,
    ) -> bool {
-      let _write_epoch = self.write_epoch();
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      let is_new = shard.set_key(key, h, value, key_owned);
-      if is_new {
-         self.bump(idx, true);
-      }
-      self.touched(key);
-      is_new
+      self.set_entry(key.as_bytes(), (h, idx), value, true, key_owned, || {
+         self.touched(key)
+      })
    }
 
    #[inline]
@@ -1637,17 +1312,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       value: V,
       key_owned: impl FnOnce() -> String,
    ) -> Result<bool, Full> {
-      if self.is_full() {
-         let (h, idx) = self.locate(key);
-         let exists = ebr::with_pin(|_| {
-            unsafe { self.shards.get_unchecked(idx) }
-               .find(key, h)
-               .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-         });
-         if !exists {
-            return Err(Full);
-         }
-      }
+      self.check_room(key)?;
       Ok(self.set(key, value, key_owned))
    }
 
@@ -1655,42 +1320,13 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    /// byte) keys.
    #[inline]
    pub fn try_set_str(&self, key: &str, value: V) -> Result<bool, Full> {
-      if self.is_full() {
-         let (h, idx) = self.locate(key);
-         let exists = ebr::with_pin(|_| {
-            unsafe { self.shards.get_unchecked(idx) }
-               .find(key, h)
-               .is_some_and(|e| state_occupied(&e.state, Ordering::Acquire))
-         });
-         if !exists {
-            return Err(Full);
-         }
-      }
+      self.check_room(key)?;
       Ok(self.set_str(key, value))
    }
 
    #[inline]
    pub fn remove(&self, key: &str) -> Option<V> {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = self.locate(key);
-      let _guard = ebr::pin();
-      let entry = unsafe { self.shards.get_unchecked(idx) }.find(key, h)?;
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return None;
-      }
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return None;
-      }
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      let value = unsafe { (*entry.value.get()).assume_init_ref().clone() };
-      unsafe { (*entry.value.get()).assume_init_drop() };
-      write_end(&entry.state, false);
-      self.bump(idx, false);
-      self.touched(key);
-      Some(value)
+      self.remove_with(key, V::clone)
    }
 
    #[inline]
@@ -1700,78 +1336,19 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline]
    pub fn remove_if(&self, key: &str, predicate: impl FnOnce(&V) -> bool) -> bool {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = self.locate(key);
-      let _guard = ebr::pin();
-      let entry = match unsafe { self.shards.get_unchecked(idx) }.find(key, h) {
-         Some(e) => e,
-         None => return false,
-      };
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return false;
-      }
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return false;
-      }
-      if !predicate(unsafe { (*entry.value.get()).assume_init_ref() }) {
-         state_unlock(&entry.state);
-         return false;
-      }
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      unsafe { (*entry.value.get()).assume_init_drop() };
-      write_end(&entry.state, false);
-      self.bump(idx, false);
-      self.touched(key);
-      true
+      let take = |value: &V| predicate(value).then_some(());
+      let taken = self.take_entry(key.as_bytes(), take, || self.touched(key));
+      taken.is_some()
    }
 
    #[inline]
    pub fn remove_with<R>(&self, key: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = self.locate(key);
-      let _guard = ebr::pin();
-      let entry = unsafe { self.shards.get_unchecked(idx) }.find(key, h)?;
-      if !state_occupied(&entry.state, Ordering::Acquire) {
-         return None;
-      }
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return None;
-      }
-      let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      unsafe { (*entry.value.get()).assume_init_drop() };
-      write_end(&entry.state, false);
-      self.bump(idx, false);
-      self.touched(key);
-      Some(result)
+      self.take_entry(key.as_bytes(), |value| Some(f(value)), || self.touched(key))
    }
 
    #[inline]
    pub fn update<R>(&self, key: &str, mut f: impl FnMut(&V) -> (V, R)) -> Option<R> {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = self.locate(key);
-      let _guard = ebr::pin();
-      let entry = unsafe { self.shards.get_unchecked(idx) }.find(key, h)?;
-
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return None;
-      }
-      let (new_val, result) = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      unsafe { (*entry.value.get()).assume_init_drop() };
-      unsafe { (*entry.value.get()).write(new_val) };
-      write_end(&entry.state, true);
-      self.touched(key);
-      Some(result)
+      self.try_update(key, |value| Some(f(value)))
    }
 
    #[inline]
@@ -1779,29 +1356,18 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _write_epoch = self.write_epoch();
       let (h, idx) = self.locate(key);
       let _guard = ebr::pin();
-      let entry = unsafe { self.shards.get_unchecked(idx) }.find(key, h)?;
-
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
+      let entry = self.find_occupied_locked(key.as_bytes(), h, idx)?;
+      let Some((new_val, result)) = f(unsafe { (*entry.value.get()).assume_init_ref() }) else {
          state_unlock(&entry.state);
          return None;
-      }
-      let result = f(unsafe { (*entry.value.get()).assume_init_ref() });
-      match result {
-         Some((new_val, r)) => {
-            self.snap_before_write(entry);
-            write_begin(&entry.state);
-            unsafe { (*entry.value.get()).assume_init_drop() };
-            unsafe { (*entry.value.get()).write(new_val) };
-            write_end(&entry.state, true);
-            self.touched(key);
-            Some(r)
-         }
-         None => {
-            state_unlock(&entry.state);
-            None
-         }
-      }
+      };
+      self.snap_before_write(entry);
+      write_begin(&entry.state);
+      unsafe { (*entry.value.get()).assume_init_drop() };
+      unsafe { (*entry.value.get()).write(new_val) };
+      write_end(&entry.state, true);
+      self.touched(key);
+      Some(result)
    }
 
    #[inline]
@@ -1814,27 +1380,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       &self,
       key: &str,
       hash: Option<u64>,
-      mut f: impl FnMut(&mut V) -> R,
+      f: impl FnMut(&mut V) -> R,
    ) -> Option<R> {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate(key),
-      };
-      let _guard = ebr::pin();
-      let entry = unsafe { self.shards.get_unchecked(idx) }.find(key, h)?;
-
-      state_lock(&entry.state);
-      if !state_occupied(&entry.state, Ordering::Relaxed) {
-         state_unlock(&entry.state);
-         return None;
-      }
-      self.snap_before_write(entry);
-      write_begin(&entry.state);
-      let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
-      write_end(&entry.state, true);
-      self.touched(key);
-      Some(result)
+      self.update_entry(key.as_bytes(), hash, f, || self.touched(key))
    }
 
    #[inline]
@@ -1859,7 +1407,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _guard = ebr::pin();
       let shard = unsafe { self.shards.get_unchecked(idx) };
       let observed = self.observing().then(|| key.clone());
-      let is_new = shard.set_compact_key(CompactKey::from_string(key), h, value, false);
+      let is_new = shard.set_key(
+         None,
+         Some(CompactKey::from_string(key)),
+         || unreachable!(),
+         h,
+         value,
+         false,
+      );
       if is_new {
          self.bump(idx, true);
       }
@@ -1878,19 +1433,12 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline]
    pub fn insert_if_absent_str_hinted(&self, key: &str, hash: Option<u64>, value: V) -> bool {
-      let _write_epoch = self.write_epoch();
-      let (h, idx) = match hash {
-         Some(h) => (h, self.shard_of(h)),
-         None => self.locate(key),
-      };
       let _guard = ebr::pin();
-      let shard = unsafe { self.shards.get_unchecked(idx) };
-      let is_new = shard.set_key_with_overwrite(key, h, value, false, || CompactKey::from_str(key));
-      if is_new {
-         self.bump(idx, true);
-      }
-      self.touched(key);
-      is_new
+      let at = self.locate_hinted(key.as_bytes(), hash);
+      let make_key = || CompactKey::from_str(key);
+      self.set_entry(key.as_bytes(), at, value, false, make_key, || {
+         self.touched(key)
+      })
    }
 
    #[inline]
@@ -2139,9 +1687,7 @@ mod tests {
                         let mut spins = 0;
                         while map.update_with("counter", |v| *v += 1).is_none() {
                            spins += 1;
-                           if spins > 1_000_000 {
-                              panic!("update never succeeded after lost race");
-                           }
+                           assert!(spins <= 1_000_000, "update never succeeded after lost race")
                         }
                      }
                   }
@@ -2382,7 +1928,7 @@ mod tests {
                for round in 0..20_000 {
                   let key = format!("key-{}", round % KEYS);
                   // Reads must never observe a torn or freed value.
-                  if let Some(value) = map.read_consistent(&key, |v| v.clone()) {
+                  if let Some(value) = map.read_consistent(&key, std::clone::Clone::clone) {
                      assert!(value.starts_with("value-"), "torn read: {value:?}");
                   }
                }

@@ -211,41 +211,8 @@ impl SmallStr {
    pub fn overwrite_bytes(&mut self, s: &[u8]) {
       let len = s.len();
       if (self.len as usize) <= SMALL_STR_CAP && len <= SMALL_STR_CAP {
-         unsafe {
-            let src = s.as_ptr();
-            let dst = self.data.as_mut_ptr();
-            if len >= 16 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(8).cast::<u64>());
-               let w3 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(8).cast::<u64>(), w2);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w3);
-            } else if len >= 8 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w2);
-            } else if len >= 4 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u32>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 4).cast::<u32>());
-               std::ptr::write_unaligned(dst.cast::<u32>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 4).cast::<u32>(), w2);
-            } else if len == 1 {
-               *dst = *src;
-            } else if len == 2 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-            } else if len == 3 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-               *dst.add(2) = *src.add(2);
-            }
-         }
+         // SAFETY: both hold `len` bytes, at most `SMALL_STR_CAP`.
+         unsafe { customhash::copy_short(s.as_ptr(), self.data.as_mut_ptr(), len) };
          self.len = Tag::inline(len);
          return;
       }
@@ -347,65 +314,13 @@ impl SmallStr {
    #[inline(always)]
    pub fn write_resp(&self, out: &mut Vec<u8>) {
       let len = self.len as usize;
-      if len < 10 {
-         let old_len = out.len();
-         if old_len + 16 <= out.capacity() {
-            let total = 6 + len;
-            unsafe {
-               let p = out.as_mut_ptr().add(old_len);
-               let header = 0x0A0D_3024u32 | ((len as u32) << 8);
-               p.cast::<u32>().write_unaligned(header);
-               p.add(4)
-                  .cast::<u64>()
-                  .write_unaligned(self.data.as_ptr().cast::<u64>().read_unaligned());
-               if len == 9 {
-                  *p.add(12) = *self.data.as_ptr().add(8);
-               }
-               p.add(4 + len).cast::<u16>().write_unaligned(CRLF_U16);
-               out.set_len(old_len + total);
-            }
-            return;
+      let old_len = out.len();
+      if len <= SMALL_STR_CAP && old_len + (7 + len).max(16) <= out.capacity() {
+         // SAFETY: an inline string takes at most its length and 7 bytes, or 16.
+         unsafe {
+            let written = self.write_resp_raw(out.as_mut_ptr().add(old_len));
+            out.set_len(old_len + written);
          }
-         crate::utils::resp::write_bulk_bytes(out, self.as_bytes());
-         return;
-      }
-      if len <= SMALL_STR_CAP {
-         let old_len = out.len();
-         let total = 7 + len;
-         if old_len + total <= out.capacity() {
-            unsafe {
-               let p = out.as_mut_ptr().add(old_len);
-               let (d1, d2) = if len >= 20 {
-                  (b'2', b'0' + (len - 20) as u8)
-               } else {
-                  (b'1', b'0' + (len - 10) as u8)
-               };
-               let header = 0x0D00_0024u32 | ((d1 as u32) << 8) | ((d2 as u32) << 16);
-               p.cast::<u32>().write_unaligned(header);
-               *p.add(4) = b'\n';
-
-               let src = self.data.as_ptr();
-               let dst = p.add(5);
-               if len >= 16 {
-                  let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-                  let w2 = std::ptr::read_unaligned(src.add(8).cast::<u64>());
-                  let w3 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-                  std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-                  std::ptr::write_unaligned(dst.add(8).cast::<u64>(), w2);
-                  std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w3);
-               } else {
-                  let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-                  let w2 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-                  std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-                  std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w2);
-               }
-
-               p.add(5 + len).cast::<u16>().write_unaligned(CRLF_U16);
-               out.set_len(old_len + total);
-            }
-            return;
-         }
-         crate::utils::resp::write_bulk_bytes(out, self.as_bytes());
          return;
       }
       crate::utils::resp::write_bulk_bytes(out, self.as_bytes());
@@ -440,21 +355,7 @@ impl SmallStr {
             p.cast::<u32>().write_unaligned(header);
             *p.add(4) = b'\n';
 
-            let src = self.data.as_ptr();
-            let dst = p.add(5);
-            if len >= 16 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(8).cast::<u64>());
-               let w3 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(8).cast::<u64>(), w2);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w3);
-            } else {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w2);
-            }
+            customhash::copy_short(self.data.as_ptr(), p.add(5), len);
 
             p.add(5 + len).cast::<u16>().write_unaligned(CRLF_U16);
             total
@@ -486,41 +387,8 @@ impl SmallStr {
       let len = bytes.len();
       if len <= SMALL_STR_CAP {
          let mut data = [0u8; SMALL_STR_CAP];
-         unsafe {
-            let src = bytes.as_ptr();
-            let dst = data.as_mut_ptr();
-            if len >= 16 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(8).cast::<u64>());
-               let w3 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(8).cast::<u64>(), w2);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w3);
-            } else if len >= 8 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u64>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
-               std::ptr::write_unaligned(dst.cast::<u64>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), w2);
-            } else if len >= 4 {
-               let w1 = std::ptr::read_unaligned(src.cast::<u32>());
-               let w2 = std::ptr::read_unaligned(src.add(len - 4).cast::<u32>());
-               std::ptr::write_unaligned(dst.cast::<u32>(), w1);
-               std::ptr::write_unaligned(dst.add(len - 4).cast::<u32>(), w2);
-            } else if len == 1 {
-               *dst = *src;
-            } else if len == 2 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-            } else if len == 3 {
-               std::ptr::write_unaligned(
-                  dst.cast::<u16>(),
-                  std::ptr::read_unaligned(src.cast::<u16>()),
-               );
-               *dst.add(2) = *src.add(2);
-            }
-         }
+         // SAFETY: both hold `len` bytes, at most `SMALL_STR_CAP`.
+         unsafe { customhash::copy_short(bytes.as_ptr(), data.as_mut_ptr(), len) };
          Self {
             data,
             len: Tag::inline(len),

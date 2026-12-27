@@ -186,7 +186,7 @@ proptest! {
    fn tokenizer_invariants(text in "[ -~\u{00C0}-\u{00FF}]{0,120}") {
       for token in tokens(&text) {
          prop_assert!(!token.is_empty());
-         prop_assert!(token.chars().all(|c| c.is_alphanumeric()));
+         prop_assert!(token.chars().all(char::is_alphanumeric));
          let lowered = token.to_lowercase();
          prop_assert_eq!(token.clone(), lowered);
          prop_assert!(!is_stopword(&token));

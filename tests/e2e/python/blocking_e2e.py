@@ -3,18 +3,13 @@
 
     FYRODB_PORT=8000 python3 tests/e2e/python/blocking_e2e.py
 """
-import os
-import socket
 import threading
 import time
-
-PORT = int(os.environ.get("FYRODB_PORT", "8000"))
-
 
 from client import Client, check
 
 
-def main():
+def main(n=200):
     c = Client()
     c.call("FLUSHALL")
 
@@ -82,7 +77,7 @@ def main():
     res = {}
     th = threading.Thread(target=lambda: res.setdefault("v", z.call("BZPOPMIN", "zs", "5")))
     th.start()
-    time.sleep(0.5) # Increased sleep
+    time.sleep(0.5)
     c.call("ZADD", "zs", "3", "m3", "1", "m1")
     th.join(2)
     popped = res.get("v")
@@ -107,13 +102,11 @@ def main():
     check(c.call("LRANGE", "gone", "0", "-1") == ["kept"], "nobody consumed it")
 
     # Many waiters across workers: each push serves exactly one.
-    n = 200 # Reduced from 1000 to avoid extreme contention in test environment
     clients = [Client() for _ in range(n)]
     results = []
     lock = threading.Lock()
 
     def one(cl):
-        # Increased timeout to 60 seconds
         v = cl.call("BLPOP", "fan", "60")
         with lock:
             results.append(v)
@@ -122,9 +115,8 @@ def main():
     for t in threads:
         t.start()
 
-    # Wait until all threads are actually waiting in the server
-    # We can use INFO blocked_clients to check
-    for _ in range(120): # Increased from 30
+    # Wait until all of them are blocked in the server.
+    for _ in range(120):
         info = c.call("INFO")
         blocked = 0
         for line in info.split('\r\n'):

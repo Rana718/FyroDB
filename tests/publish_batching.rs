@@ -1,65 +1,11 @@
 //! E2E: same-channel PUBLISH runs batch into one publish_batch while
 //! replies and in-order delivery stay byte-identical.
 
-use std::io::{BufRead, BufReader, Read, Write};
+mod wire;
+
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::time::Duration;
-
-fn spawn_server() -> u16 {
-   let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-   let port = probe.local_addr().unwrap().port();
-   drop(probe);
-
-   let store = Arc::new(fyro_db::storage::store::Store::with_config(2, usize::MAX));
-   let pubsub = Arc::new(fyro_db::pubsub::PubSub::new());
-   for idx in 0..2 {
-      let store = Arc::clone(&store);
-      let pubsub = Arc::clone(&pubsub);
-      std::thread::Builder::new()
-         .name(format!("pub-test-worker-{idx}"))
-         .stack_size(512 * 1024)
-         .spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, idx))
-         .unwrap();
-   }
-   std::thread::sleep(Duration::from_millis(500));
-   port
-}
-
-fn conn(port: u16) -> (TcpStream, BufReader<TcpStream>) {
-   let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-   s.set_nodelay(true).unwrap();
-   s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-   let r = BufReader::new(s.try_clone().unwrap());
-   (s, r)
-}
-
-fn cmd(parts: &[&str]) -> Vec<u8> {
-   let mut out = format!("*{}\r\n", parts.len()).into_bytes();
-   for p in parts {
-      out.extend_from_slice(format!("${}\r\n{}\r\n", p.len(), p).as_bytes());
-   }
-   out
-}
-
-fn read_reply(r: &mut BufReader<TcpStream>) -> Vec<u8> {
-   let mut out = Vec::new();
-   let mut line = String::new();
-   r.read_line(&mut line).unwrap();
-   out.extend_from_slice(line.as_bytes());
-   if line.starts_with('$') && line.trim() != "$-1" {
-      let n: usize = line.get(1..).unwrap().trim().parse().unwrap();
-      let mut payload = vec![0u8; n + 2];
-      r.read_exact(&mut payload).unwrap();
-      out.extend_from_slice(&payload);
-   } else if line.starts_with('*') {
-      let n: usize = line.get(1..).unwrap().trim().parse().unwrap();
-      for _ in 0..n {
-         out.extend_from_slice(&read_reply(r));
-      }
-   }
-   out
-}
+use wire::{cmd, conn, read_reply, spawn_server};
 
 /// Read one `message`-type delivery frame and return the payload.
 fn read_delivery(r: &mut BufReader<TcpStream>) -> String {
@@ -83,7 +29,7 @@ fn binary_command(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn long_channel_direct_and_pattern_deliveries_keep_binary_payloads_and_order() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let channel = "n".repeat(65);
    let pattern = format!("{}*", "n".repeat(60));
    let (mut sub, mut reader) = conn(port);
@@ -123,7 +69,7 @@ fn long_channel_direct_and_pattern_deliveries_keep_binary_payloads_and_order() {
 
 #[test]
 fn a_slow_subscriber_is_disconnected_without_unbounded_backlog_or_server_failure() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut sub, mut reader) = conn(port);
    let small_receive = 4096i32;
    use std::os::fd::AsRawFd;
@@ -170,7 +116,7 @@ fn a_slow_subscriber_is_disconnected_without_unbounded_backlog_or_server_failure
 
 #[test]
 fn batched_publishes_deliver_in_order_to_all_subscribers() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
 
    // Two subscribers.
    let mut subs = Vec::new();
@@ -195,7 +141,7 @@ fn batched_publishes_deliver_in_order_to_all_subscribers() {
    }
 
    // Both subscribers receive all 200 messages in publish order.
-   for (_, r) in subs.iter_mut() {
+   for (_, r) in &mut subs {
       for i in 0..200 {
          assert_eq!(read_delivery(r), format!("m{i}"), "out of order at {i}");
       }
@@ -204,7 +150,7 @@ fn batched_publishes_deliver_in_order_to_all_subscribers() {
 
 #[test]
 fn publish_run_breaks_on_channel_change_and_trailing_command() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
    s.write_all(&cmd(&["SUBSCRIBE", "a"])).unwrap();
    let _ = read_reply(&mut r);
@@ -227,7 +173,7 @@ fn publish_run_breaks_on_channel_change_and_trailing_command() {
 
 #[test]
 fn no_subscribers_batch_replies_zero() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut p, mut pr) = conn(port);
    let mut wire = Vec::new();
    for i in 0..50 {
@@ -241,7 +187,7 @@ fn no_subscribers_batch_replies_zero() {
 
 #[test]
 fn pattern_subscriber_still_receives_batched_messages() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
    s.write_all(&cmd(&["PSUBSCRIBE", "news.*"])).unwrap();
    let _ = read_reply(&mut r); // confirmation
@@ -268,7 +214,7 @@ fn pattern_subscriber_still_receives_batched_messages() {
 
 #[test]
 fn batched_subscription_generates_incrementing_answers() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
    s.write_all(&cmd(&["SUBSCRIBE", "a", "b"])).unwrap();
    let ans = read_reply(&mut r);
@@ -285,7 +231,7 @@ fn batched_subscription_generates_incrementing_answers() {
 
 #[test]
 fn batched_unsubscription_generates_decrementing_answers() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
    s.write_all(&cmd(&["SUBSCRIBE", "a", "b"])).unwrap();
    let _ = read_reply(&mut r);

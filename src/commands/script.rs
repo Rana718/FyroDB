@@ -2,84 +2,37 @@ use crate::storage::store::Store;
 use crate::utils::resp;
 use std::sync::Arc;
 
-pub fn eval(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
+/// The keys and arguments behind the script of `EVAL` or `EVALSHA`; writes the error if they are wrong.
+fn script_args<'a, 'b>(
+   parts: &'a [&'b str],
+   name: &str,
+   out: &mut Vec<u8>,
+) -> Option<(&'a [&'b str], &'a [&'b str])> {
    if parts.len() < 3 {
-      resp::write_wrong_args(out, "eval");
-      return;
+      resp::write_wrong_args(out, name);
+      return None;
    }
-
-   if parts.len() == 3 && parts[2] == "0" {
-      crate::scripting::eval_script(parts[1], &[], &[], store, out);
-      return;
-   }
-
-   let numkeys: usize = match parts[2] {
-      "0" => 0,
-      "1" => 1,
-      "2" => 2,
-      "3" => 3,
-      "4" => 4,
-      "5" => 5,
-      other => match other.parse() {
-         Ok(n) => n,
-         Err(_) => {
-            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
-            return;
-         }
-      },
+   let Ok(numkeys) = parts[2].parse::<usize>() else {
+      out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+      return None;
    };
-
-   if numkeys > parts.len() - 3 {
+   let args = parts[3..].split_at_checked(numkeys);
+   if args.is_none() {
       out.extend_from_slice(b"-ERR Number of keys can't be greater than number of args\r\n");
-      return;
    }
+   args
+}
 
-   let script = parts[1];
-   let keys = &parts[3..3 + numkeys];
-   let argv = &parts[3 + numkeys..];
-
-   crate::scripting::eval_script(script, keys, argv, store, out);
+pub fn eval(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
+   if let Some((keys, argv)) = script_args(parts, "eval", out) {
+      crate::scripting::eval_script(parts[1], keys, argv, store, out);
+   }
 }
 
 pub fn evalsha(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
-   if parts.len() < 3 {
-      resp::write_wrong_args(out, "evalsha");
-      return;
-   }
-
-   if parts.len() == 3 && parts[2] == "0" {
-      if !crate::scripting::eval_sha(parts[1], &[], &[], store, out) {
-         out.extend_from_slice(b"-NOSCRIPT No matching script. Please use EVAL.\r\n");
-      }
-      return;
-   }
-
-   let numkeys: usize = match parts[2] {
-      "0" => 0,
-      "1" => 1,
-      "2" => 2,
-      "3" => 3,
-      "4" => 4,
-      "5" => 5,
-      other => match other.parse() {
-         Ok(n) => n,
-         Err(_) => {
-            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
-            return;
-         }
-      },
-   };
-
-   if numkeys > parts.len() - 3 {
-      out.extend_from_slice(b"-ERR Number of keys can't be greater than number of args\r\n");
-      return;
-   }
-
-   let sha1 = parts[1];
-   let keys = &parts[3..3 + numkeys];
-   let argv = &parts[3 + numkeys..];
-
-   if !crate::scripting::eval_sha(sha1, keys, argv, store, out) {
+   if let Some((keys, argv)) = script_args(parts, "evalsha", out)
+      && !crate::scripting::eval_sha(parts[1], keys, argv, store, out)
+   {
       out.extend_from_slice(b"-NOSCRIPT No matching script. Please use EVAL.\r\n");
    }
 }

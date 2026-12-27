@@ -290,6 +290,21 @@ fn socket_addrs_match(
    false
 }
 
+fn parse_slots(parts: &[&str]) -> Option<Vec<crate::cluster::Slot>> {
+   let slot = |raw: &&str| crate::cluster::Slot::new(raw.parse().ok()?);
+   parts.iter().map(slot).collect()
+}
+
+/// Every slot of the `start end` pairs, `None` for a number past the last slot.
+fn parse_slot_ranges(parts: &[&str]) -> Option<Vec<Option<crate::cluster::Slot>>> {
+   let mut slots = Vec::new();
+   for [start, end] in parts.as_chunks::<2>().0 {
+      let range = start.parse::<u16>().ok()?..=end.parse().ok()?;
+      slots.extend(range.map(crate::cluster::Slot::new));
+   }
+   Some(slots)
+}
+
 pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let cluster = &store.cluster;
    if !cluster.enabled {
@@ -504,15 +519,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          return resp::write_ok(out);
       }
 
-      let new_node = crate::cluster::NodeInfo {
-         id: new_id.clone(),
-         address,
-         cluster_address,
-         role: crate::cluster::NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: Vec::new(),
-      };
+      let new_node =
+         crate::cluster::NodeInfo::primary(new_id.clone(), address, cluster_address, 1, Vec::new());
       match store.cluster_state_ref().try_meet_node(new_node) {
          Ok(Some(_)) => {
             store.persist_cluster_topology();
@@ -528,16 +536,9 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 3 {
          return resp::write_wrong_args(out, "cluster addslots");
       }
-      let mut slots = Vec::new();
-      for raw in &parts[2..] {
-         match raw.parse::<u16>() {
-            Ok(n) => match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            },
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         }
-      }
+      let Some(slots) = parse_slots(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       match store
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
@@ -554,25 +555,11 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
          return resp::write_wrong_args(out, "cluster addslotsrange");
       }
-      let mut slots = Vec::new();
-      let mut i = 2;
-      while i + 1 < parts.len() {
-         let start: u16 = match parts[i].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         let end: u16 = match parts[i + 1].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         for n in start..=end {
-            match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            }
-         }
-         i += 2;
-      }
+      let Some(slots) = parse_slot_ranges(&parts[2..])
+         .and_then(|slots| slots.into_iter().collect::<Option<Vec<_>>>())
+      else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       match store
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
@@ -589,16 +576,9 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 3 {
          return resp::write_wrong_args(out, "cluster delslots");
       }
-      let mut slots = Vec::new();
-      for raw in &parts[2..] {
-         match raw.parse::<u16>() {
-            Ok(n) => match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            },
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         }
-      }
+      let Some(slots) = parse_slots(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
@@ -613,24 +593,10 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
          return resp::write_wrong_args(out, "cluster delslotsrange");
       }
-      let mut slots = Vec::new();
-      let mut i = 2;
-      while i + 1 < parts.len() {
-         let start: u16 = match parts[i].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         let end: u16 = match parts[i + 1].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         for n in start..=end {
-            if let Some(s) = crate::cluster::Slot::new(n) {
-               slots.push(s);
-            }
-         }
-         i += 2;
-      }
+      let Some(slots) = parse_slot_ranges(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
+      let slots: Vec<_> = slots.into_iter().flatten().collect();
       if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
@@ -1246,7 +1212,7 @@ fn sort_lookup(
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::cluster::{NodeInfo, NodeRole, Topology};
+   use crate::cluster::{NodeInfo, Topology};
    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
    #[test]
@@ -1302,15 +1268,13 @@ mod tests {
       store.cluster.nodes_config_file = String::new();
       store.cluster.topology = Topology::new(
          1,
-         vec![NodeInfo {
-            id: "wild-local".into(),
-            address: format!("0.0.0.0:{client_port}"),
-            cluster_address: format!("0.0.0.0:{bus_port}"),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }],
+         vec![NodeInfo::primary(
+            "wild-local",
+            format!("0.0.0.0:{client_port}"),
+            format!("0.0.0.0:{bus_port}"),
+            1,
+            vec![],
+         )],
       );
       assert!(
          store

@@ -60,8 +60,7 @@ impl DbResultSet {
                DbValue::Bool(b) => serde_json::Value::Bool(*b),
                DbValue::Int(i) => serde_json::Value::Number((*i).into()),
                DbValue::Float(f) => serde_json::Number::from_f64(*f)
-                  .map(serde_json::Value::Number)
-                  .unwrap_or(serde_json::Value::Null),
+                  .map_or(serde_json::Value::Null, serde_json::Value::Number),
                DbValue::Text(t) => serde_json::Value::String(t.clone()),
             };
             map.insert(col.name.clone(), v);

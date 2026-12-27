@@ -99,7 +99,7 @@ impl Client {
 
    fn run(&mut self, parts: &[&str]) -> String {
       self
-         .pipeline(&[parts.iter().map(|p| p.to_string()).collect()])
+         .pipeline(&[parts.iter().map(std::string::ToString::to_string).collect()])
          .remove(0)
    }
 

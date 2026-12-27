@@ -191,24 +191,14 @@ fn shuttle_cluster_state_slot_operations_consistent() {
       let topology = Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "a".into(),
-               address: "a:8000".into(),
-               cluster_address: "a:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-            },
-            NodeInfo {
-               id: "b".into(),
-               address: "b:8000".into(),
-               cluster_address: "b:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            },
+            NodeInfo::primary(
+               "a",
+               "a:8000",
+               "a:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+            ),
+            NodeInfo::primary("b", "b:8000", "b:18000", 1, vec![]),
          ],
       );
       let state = Arc::new(ClusterState::with_topology(

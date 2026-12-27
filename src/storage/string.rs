@@ -185,52 +185,8 @@ impl Store {
    }
 
    pub fn get(&self, key: &str) -> Option<String> {
-      let (h, idx) = self.data.locate_key(key);
-      let _guard = customhash::pin();
-      let p = self.data.probe_slot_entry(h, idx);
-      if !p.is_null() {
-         let e = unsafe { &*p };
-         let expected = ((h as u32 as u64) << 32) | customhash::STATE_OCCUPIED;
-         let state1 = e.state.load(std::sync::atomic::Ordering::Acquire);
-         if (state1 & customhash::STATE_MATCH_MASK) == expected
-            && e.key.eq_str(key)
-            && let Some(val) = e.peek(state1)
-            && (val.expires_ms == 0 || !val.is_expired())
-            && let FyroDB::String(s) = &val.value
-            && s.is_inline()
-         {
-            return Some(String::from_utf8_lossy(s.as_bytes()).into_owned());
-         }
-         if state1 & (0xFFFF_FFFF_0000_0000 | customhash::STATE_OCCUPIED) == expected
-            && e.key.eq_str(key)
-            && let Some(read) = e.read()
-         {
-            if read.is_expired() {
-               drop(read);
-               if !self.data.read_epoch_active() {
-                  self.data.remove_if(key, |value| value.is_expired());
-               }
-               return None;
-            }
-            if let crate::storage::value::FyroDB::String(s) = &read.value {
-               return Some(String::from_utf8_lossy(s.as_bytes()).into_owned());
-            }
-            return None;
-         }
-      }
-      let result = self.data.get_locked(key, |val| {
-         if val.is_expired() {
-            return Err(());
-         }
-         Ok(val.value.as_string().map(|s| s.to_string()))
-      })?;
-      match result {
-         Err(()) => {
-            self.data.remove_if(key, |value| value.is_expired());
-            None
-         }
-         Ok(v) => v,
-      }
+      let value = self.get_small_str(key)?;
+      Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
    }
 
    #[inline]

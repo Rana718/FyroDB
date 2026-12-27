@@ -1,11 +1,14 @@
 //! SCAN, HSCAN, SSCAN and ZSCAN return every element that is present from the first
 //! call to the last, whatever else is written meanwhile.
 
+mod wire;
+
 use fyro_db::storage::store::Store;
 use fyro_db::storage::value::StoreValue;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use wire::page;
 
 struct Rng(u64);
 
@@ -28,22 +31,6 @@ fn run(store: &Arc<Store>, parts: &[&str]) -> String {
    let reply = String::from_utf8(out).unwrap();
    assert!(!reply.starts_with('-'), "{parts:?}: {reply}");
    reply
-}
-
-/// Cursor and elements of a scan reply.
-fn page(reply: &str) -> (String, Vec<String>) {
-   let mut bulks = reply
-      .split("\r\n")
-      .skip(1)
-      .filter(|l| !l.starts_with(['$', '*']));
-   let cursor = bulks.next().unwrap().to_string();
-   (
-      cursor,
-      bulks
-         .filter(|l| !l.is_empty())
-         .map(str::to_string)
-         .collect(),
-   )
 }
 
 fn set(store: &Arc<Store>, key: &str) {

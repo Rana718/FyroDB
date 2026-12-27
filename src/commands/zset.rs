@@ -747,17 +747,20 @@ pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_integer(out, count as i64);
 }
 
-pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+fn bzpop(
+   parts: &[&str],
+   name: &str,
+   pop: impl Fn(&str) -> Result<Vec<(String, f64)>, &'static str>,
+   out: &mut Vec<u8>,
+) {
    if parts.len() < 3 {
-      return resp::write_wrong_args(out, "bzpopmin");
+      return resp::write_wrong_args(out, name);
    }
    let keys = &parts[1..parts.len() - 1];
    for &k in keys {
-      let items = match store.zpopmin(k, 1) {
-         Ok(v) => v,
-         Err(_) => continue,
-      };
-      if !items.is_empty() {
+      if let Ok(items) = pop(k)
+         && !items.is_empty()
+      {
          resp::write_array_header(out, 3);
          resp::write_bulk(out, k);
          resp::write_bulk(out, &items[0].0);
@@ -768,23 +771,10 @@ pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_nil(out);
 }
 
+pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   bzpop(parts, "bzpopmin", |key| store.zpopmin(key, 1), out);
+}
+
 pub fn bzpopmax(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   if parts.len() < 3 {
-      return resp::write_wrong_args(out, "bzpopmax");
-   }
-   let keys = &parts[1..parts.len() - 1];
-   for &k in keys {
-      let items = match store.zpopmax(k, 1) {
-         Ok(v) => v,
-         Err(_) => continue,
-      };
-      if !items.is_empty() {
-         resp::write_array_header(out, 3);
-         resp::write_bulk(out, k);
-         resp::write_bulk(out, &items[0].0);
-         resp::write_float(out, items[0].1);
-         return;
-      }
-   }
-   resp::write_nil(out);
+   bzpop(parts, "bzpopmax", |key| store.zpopmax(key, 1), out);
 }

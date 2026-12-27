@@ -284,12 +284,14 @@ fn main() {
          let stack_size = env::var("FYRODB_WORKER_STACK_KB")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .map(|kb| kb.saturating_mul(1024))
-            .unwrap_or(if cfg!(debug_assertions) {
-               1024 * 1024
-            } else {
-               128 * 1024
-            });
+            .map_or(
+               if cfg!(debug_assertions) {
+                  1024 * 1024
+               } else {
+                  128 * 1024
+               },
+               |kb| kb.saturating_mul(1024),
+            );
          std::thread::Builder::new()
             .name("fyrodb-worker".into())
             .stack_size(stack_size)
@@ -576,15 +578,16 @@ fn open_aof(store: &Store, rdb_path: &str) {
    if !on {
       return;
    }
-   let dir = env::var("FYRODB_AOF_DIR")
-      .map(std::path::PathBuf::from)
-      .unwrap_or_else(|_| {
+   let dir = env::var("FYRODB_AOF_DIR").map_or_else(
+      |_| {
          std::path::Path::new(rdb_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .join("aof")
-      });
+      },
+      std::path::PathBuf::from,
+   );
    let fsync = match env::var("FYRODB_AOF_FSYNC").as_deref() {
       Ok("always") => aof::Fsync::Always,
       Ok("no") => aof::Fsync::No,

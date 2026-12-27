@@ -1161,8 +1161,7 @@ impl Session {
       let statement = self
          .portals
          .get(portal_name)
-         .map(|p| p.statement.clone())
-         .unwrap_or_default();
+         .map_or_default(|p| p.statement.clone());
       let bind_forwarded = self
          .portals
          .get(portal_name)
@@ -1584,11 +1583,7 @@ impl Session {
    }
 
    fn find_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
-      let primary = parsed
-         .tables
-         .first()
-         .map(String::as_str)
-         .unwrap_or("default");
+      let primary = parsed.tables.first().map_or("default", String::as_str);
       if let Some(entry) = self
          .mgr
          .get_encoded(&self.config.key_prefix, primary, fingerprint)
@@ -1726,11 +1721,7 @@ impl Session {
    }
 
    fn fill_key(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<String> {
-      let table = parsed
-         .tables
-         .first()
-         .map(String::as_str)
-         .unwrap_or("default");
+      let table = parsed.tables.first().map_or("default", String::as_str);
       Some(
          self
             .mgr
@@ -1881,7 +1872,10 @@ impl Session {
    }
 
    fn strings_off(&self) -> bool {
-      self.upstream.as_ref().is_some_and(|u| u.strings_off())
+      self
+         .upstream
+         .as_ref()
+         .is_some_and(super::super::upstream::UpstreamConnection::strings_off)
    }
 
    fn read_legacy(&self, statement: &str) -> bool {

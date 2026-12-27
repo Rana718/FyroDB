@@ -91,7 +91,7 @@ proptest! {
                }
             }
             4 => {
-               let expected = model.get(&key).map(|l| l.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::vec::Vec::len);
                prop_assert_eq!(s.llen(&key).unwrap(), expected, "llen key");
             }
             5 => {
@@ -106,7 +106,7 @@ proptest! {
             6 => {
                let start = arg as i64;
                let stop = (arg as i64) / 2;
-               let expected = model.get(&key).map(|l| {
+               let expected = model.get(&key).map_or_default(|l| {
                   let len = l.len() as i64;
                   // Redis LRANGE: negative indices wrap; start >= len is
                   // empty; stop >= len clamps to the last element.
@@ -120,7 +120,7 @@ proptest! {
                   } else {
                      l[s_i as usize..=e_i as usize].to_vec()
                   }
-               }).unwrap_or_default();
+               });
                prop_assert_eq!(s.lrange(&key, start, stop).unwrap(), expected, "lrange key start stop");
             }
             7 => {
@@ -158,7 +158,7 @@ proptest! {
             }
             _ => {
                // llen again to sample read consistency after mutations.
-               let expected = model.get(&key).map(|l| l.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::vec::Vec::len);
                prop_assert_eq!(s.llen(&key).unwrap(), expected, "llen post key");
             }
          }
@@ -181,7 +181,7 @@ proptest! {
             0 => {
                let added = {
                   let map = model.entry(key.clone()).or_default();
-                  if map.insert(field.clone(), value.clone()).is_none() { 1 } else { 0 }
+                  usize::from(map.insert(field.clone(), value.clone()).is_none())
                };
                prop_assert_eq!(s.hset(&key, &[(&field, &value)]).unwrap(), added, "hset key");
             }
@@ -197,11 +197,11 @@ proptest! {
                prop_assert_eq!(s.hdel(&key, &[&field]).unwrap(), expected, "hdel key field");
             }
             3 => {
-               let expected = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::collections::HashMap::len);
                prop_assert_eq!(s.hlen(&key).unwrap(), expected, "hlen key");
             }
             4 => {
-               let expected = model.get(&key).map(|m| m.contains_key(&field)).unwrap_or(false);
+               let expected = model.get(&key).is_some_and(|m| m.contains_key(&field));
                prop_assert_eq!(s.hexists(&key, &field).unwrap(), expected, "hexists key");
             }
             5 => {
@@ -228,7 +228,7 @@ proptest! {
                }
             }
             _ => {
-               let expected = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::collections::HashMap::len);
                prop_assert_eq!(s.hlen(&key).unwrap(), expected, "hlen post key");
             }
          }
@@ -256,11 +256,11 @@ proptest! {
                prop_assert_eq!(s.srem(&key, &[&member]).unwrap(), removed as usize, "srem key");
             }
             2 => {
-               let expected = model.get(&key).map(|m| m.contains(&member)).unwrap_or(false);
+               let expected = model.get(&key).is_some_and(|m| m.contains(&member));
                prop_assert_eq!(s.sismember(&key, &member).unwrap(), expected, "sismember");
             }
             3 => {
-               let expected = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::collections::HashSet::len);
                prop_assert_eq!(s.scard(&key).unwrap(), expected, "scard key");
             }
             4 => {
@@ -268,13 +268,13 @@ proptest! {
                // not care which ones.
                let count = (arg.unsigned_abs() % 4) as usize;
                let popped = s.spop(&key, count).unwrap();
-               let model_len = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let model_len = model.get(&key).map_or(0, std::collections::HashSet::len);
                prop_assert_eq!(popped.len(), count.min(model_len), "spop count key count");
                for member in &popped {
-                  prop_assert!(model.get_mut(&key).map(|m| m.remove(member)).unwrap_or(false),
+                  prop_assert!(model.get_mut(&key).is_some_and(|m| m.remove(member)),
                      "spop returned a member not in the model: member");
                }
-               let after = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let after = model.get(&key).map_or(0, std::collections::HashSet::len);
                prop_assert_eq!(s.scard(&key).unwrap(), after, "scard after spop");
             }
             5 => {
@@ -308,7 +308,7 @@ proptest! {
                model.insert(dst, union);
             }
             _ => {
-               let expected = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::collections::HashSet::len);
                prop_assert_eq!(s.scard(&key).unwrap(), expected, "scard post key");
             }
          }
@@ -361,7 +361,7 @@ proptest! {
                prop_assert_eq!(s.zrank(&key, &member).unwrap(), rank, "zrank");
             }
             4 => {
-               let expected = model.get(&key).map(|m| m.len()).unwrap_or(0);
+               let expected = model.get(&key).map_or(0, std::collections::HashMap::len);
                prop_assert_eq!(s.zcard(&key).unwrap(), expected, "zcard key");
             }
             5 => {
@@ -420,13 +420,13 @@ proptest! {
       let expected_first = model.iter().position(|&b| b == 1);
       prop_assert_eq!(
          s.bitpos("bits", 1, 0, -1, true, false).unwrap(),
-         expected_first.map(|i| i as i64).unwrap_or(-1),
+         expected_first.map_or(-1, |i| i as i64),
          "bitpos 1"
       );
       let expected_zero = model.iter().position(|&b| b == 0);
       prop_assert_eq!(
          s.bitpos("bits", 0, 0, -1, true, false).unwrap(),
-         expected_zero.map(|i| i as i64).unwrap_or(-1),
+         expected_zero.map_or(-1, |i| i as i64),
          "bitpos 0"
       );
    }
@@ -497,7 +497,7 @@ proptest! {
             }
             _ => {
                let expected = model.remove(&key).map(|b| String::from_utf8_lossy(&b).to_string());
-               prop_assert_eq!(s.getdel(&key).map(|v| v.into_string()), expected, "getdel key");
+               prop_assert_eq!(s.getdel(&key).map(fyro_db::storage::value::SmallStr::into_string), expected, "getdel key");
             }
          }
       }
@@ -568,7 +568,7 @@ proptest! {
 
       // Adding the same elements to a second key and merging agrees.
       for i in 0..distinct {
-         let value = format!("user{}", i);
+         let value = format!("user{i}");
          let _ = s.pfadd("hll2", &[&value]);
       }
       let _ = s.pfmerge("merged", &["hll", "hll2"]);
@@ -594,10 +594,7 @@ fn strict_zrange_positive_out_of_range_is_empty() {
       let got = s.zrange("z", start, stop, false).unwrap();
       assert!(
          got.is_empty(),
-         "ZRANGE z {} {} returned {:?}; Redis returns an empty array",
-         start,
-         stop,
-         got
+         "ZRANGE z {start} {stop} returned {got:?}; Redis returns an empty array"
       );
    }
 }

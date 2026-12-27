@@ -293,20 +293,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
-            crate::utils::resp::write_array_header(out, 0);
-            return 0;
-         };
-         let n = e_idx - s + 1;
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         for entry in z.range_by_rank(s, e_idx + 1) {
-            entry.member.write_resp(out);
-            if withscores {
-               crate::utils::resp::write_float(out, entry.score);
-            }
-         }
-         n
+         let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
+         write_entries(out, end - s, withscores, z.range_by_rank(s, end))
       })
    }
 
@@ -319,20 +307,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
-            crate::utils::resp::write_array_header(out, 0);
-            return 0;
-         };
-         let n = e_idx - s + 1;
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         for entry in z.iter_rev().skip(s).take(n) {
-            entry.member.write_resp(out);
-            if withscores {
-               crate::utils::resp::write_float(out, entry.score);
-            }
-         }
-         n
+         let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
+         write_entries(out, end - s, withscores, z.iter_rev().skip(s).take(end - s))
       })
    }
 
@@ -384,24 +360,15 @@ impl Store {
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
          let (start, end) = z.score_ranks(min, max);
-         let total = end - start;
-         let n = if offset >= total {
-            0
-         } else {
-            let rem = total - offset;
-            if count == 0 { rem } else { rem.min(count) }
-         };
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         if n > 0 {
-            for entry in z.range_by_rank(start + offset, start + offset + n) {
-               entry.member.write_resp(out);
-               if withscores {
-                  crate::utils::resp::write_float(out, entry.score);
-               }
-            }
-         }
-         n
+         let offset = offset.min(end - start);
+         let rest = end - start - offset;
+         let n = if count == 0 { rest } else { rest.min(count) };
+         write_entries(
+            out,
+            n,
+            withscores,
+            z.range_by_rank(start + offset, start + offset + n),
+         )
       })?;
       Ok(())
    }
@@ -437,24 +404,15 @@ impl Store {
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
          let (start, end) = z.score_ranks(min, max);
-         let total = end - start;
-         let n = if offset >= total {
-            0
-         } else {
-            let rem = total - offset;
-            if count == 0 { rem } else { rem.min(count) }
-         };
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         if n > 0 {
-            for entry in z.range_by_rank(end - offset - n, end - offset).rev() {
-               entry.member.write_resp(out);
-               if withscores {
-                  crate::utils::resp::write_float(out, entry.score);
-               }
-            }
-         }
-         n
+         let offset = offset.min(end - start);
+         let rest = end - start - offset;
+         let n = if count == 0 { rest } else { rest.min(count) };
+         write_entries(
+            out,
+            n,
+            withscores,
+            z.range_by_rank(end - offset - n, end - offset).rev(),
+         )
       })?;
       Ok(())
    }
@@ -996,6 +954,24 @@ fn parse_lex_range<'a>(
 }
 
 #[inline]
+/// Writes `n` entries as one array and returns `n`.
+fn write_entries<'a>(
+   out: &mut Vec<u8>,
+   n: usize,
+   withscores: bool,
+   entries: impl Iterator<Item = &'a crate::storage::value::ZEntry>,
+) -> usize {
+   out.reserve(n * if withscores { 32 } else { 20 });
+   crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
+   for entry in entries {
+      entry.member.write_resp(out);
+      if withscores {
+         crate::utils::resp::write_float(out, entry.score);
+      }
+   }
+   n
+}
+
 fn zset_range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
    if len == 0 {
       return None;

@@ -120,7 +120,7 @@ impl EventLoop {
             }
             return Err(e);
          }
-         for ev in events.iter() {
+         for ev in &events {
             match ev.token() {
                LISTENER => self.accept(),
                WAKER => {}

@@ -153,7 +153,7 @@ proptest! {
    /// per-message frames; the batch cache returns identical bytes.
    #[test]
    fn encode_batch_is_concatenation(channel in "[a-z]{0,10}", messages in proptest::collection::vec(".*{0,50}", 0..=6)) {
-      let refs: Vec<&str> = messages.iter().map(|m| m.as_str()).collect();
+      let refs: Vec<&str> = messages.iter().map(std::string::String::as_str).collect();
       let batch = fyro_db::pubsub::frame::encode_batch(&channel, &refs).to_vec();
       let expected: Vec<u8> = refs.iter().map(|m| ref_message(&channel, m)).collect::<Vec<_>>().concat();
       prop_assert_eq!(batch.clone(), expected.clone());
@@ -236,7 +236,7 @@ proptest! {
                } else {
                   // Wildcard suffix keeps pattern strings disjoint from real
                   // channel names (needed to tell entry kinds apart).
-                  let pattern = format!("{}*", channel);
+                  let pattern = format!("{channel}*");
                   pubsub.psubscribe(&pattern, slot);
                   // Upstream v0.6.0 dedupes duplicate (pattern, slot)
                   // subscriptions; mirror that in the model.
@@ -356,7 +356,7 @@ proptest! {
          pubsub.subscribe(&channel, Arc::clone(&slot));
          slots.push(slot);
       }
-      let refs: Vec<&str> = messages.iter().map(|m| m.as_str()).collect();
+      let refs: Vec<&str> = messages.iter().map(std::string::String::as_str).collect();
       let delivered = pubsub.publish_batch(&channel, &refs);
       prop_assert_eq!(delivered, subscriber_count, "per-message delivery count");
 
@@ -393,7 +393,7 @@ proptest! {
       let (_poll1, exact_slot, notifier1) = make_slot(2, 1);
       pubsub.subscribe(&channel, Arc::clone(&exact_slot));
 
-      let refs: Vec<&str> = messages.iter().map(|m| m.as_str()).collect();
+      let refs: Vec<&str> = messages.iter().map(std::string::String::as_str).collect();
       let delivered = pubsub.publish_batch(&channel, &refs);
       let matches = ref_glob(&pattern, &channel);
       prop_assert_eq!(delivered, 1 + usize::from(matches), "max per-message deliveries");
@@ -439,7 +439,7 @@ proptest! {
       }
       prop_assert_eq!(slot.queue_len(), encoded.len());
 
-      let cap = encoded.iter().map(|f| f.len()).max().unwrap();
+      let cap = encoded.iter().map(std::vec::Vec::len).max().unwrap();
       let limit = cap.max(1).min(limit_factor * 10);
       let mut out = Vec::new();
       slot.drain_into_limit(&mut out, limit);
@@ -449,7 +449,7 @@ proptest! {
       let mut rest = Vec::new();
       slot.drain_into(&mut rest);
       prop_assert_eq!(slot.queue_len(), 0usize);
-      let expected_total: usize = encoded.iter().map(|f| f.len()).sum();
+      let expected_total: usize = encoded.iter().map(std::vec::Vec::len).sum();
       prop_assert_eq!(out.len() + rest.len(), expected_total);
       let mut all = out;
       all.extend_from_slice(&rest);

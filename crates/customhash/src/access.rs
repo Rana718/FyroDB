@@ -146,7 +146,7 @@ impl Access {
       }
       self.readers.count.fetch_add(1, Ordering::SeqCst);
       let backoff = crossbeam_utils::Backoff::new();
-      for stripe in self.writers.iter() {
+      for stripe in &self.writers {
          while stripe.active() {
             backoff.snooze();
          }

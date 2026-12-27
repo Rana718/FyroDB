@@ -79,7 +79,7 @@ fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl F
 
 impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn for_each(&self, mut f: impl FnMut(&str, &V)) {
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          walk_shard(shard, &mut f);
       }
    }
@@ -143,10 +143,10 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn retain(&self, mut f: impl FnMut(&str, &V) -> bool) {
       let _write_epoch = self.write_epoch();
       let mut removed = false;
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          let _guard = ebr::pin();
          let t = shard.table();
-         for slot in t.slots().iter() {
+         for slot in t.slots() {
             let p = slot.load(Ordering::Acquire);
             if p.is_null() {
                continue;
@@ -333,7 +333,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
       let mut live_count: usize = 0;
       let mut dead_count: usize = 0;
-      for slot in old_table.slots().iter() {
+      for slot in old_table.slots() {
          let p = slot.load(Ordering::Acquire);
          if p.is_null() {
             continue;
@@ -362,7 +362,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _write_epoch = self.write_epoch();
       let mut retired = Vec::new();
       let mut entries = 0usize;
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          let _lock = shard.grow_lock.lock();
          shard.insert_gate.fetch_or(GROWING, Ordering::AcqRel);
          while (shard.insert_gate.load(Ordering::Acquire) & !GROWING) != 0 {
@@ -400,7 +400,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             ebr::retire_with(move || reclaim_cleared(retired, entries));
          }
       }
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          shard.live.store(0, Ordering::Release);
       }
       self.approx.store(0, Ordering::Release);
@@ -653,7 +653,7 @@ mod tests {
       let mut passes = 0usize;
       loop {
          let (next, capacity, rebuilt) = map
-            .defragment_shard_range(0, cursor, 16, |value| value.shrink_to_fit())
+            .defragment_shard_range(0, cursor, 16, std::vec::Vec::shrink_to_fit)
             .unwrap();
          total_rebuilt += rebuilt;
          assert!(rebuilt <= 16, "budget exceeded: {rebuilt}");

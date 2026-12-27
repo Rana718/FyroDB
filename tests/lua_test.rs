@@ -353,8 +353,7 @@ fn test_lua_precompiled_bytecode_reuse_and_throughput() {
    // 5,000 in-memory Redis calls inside Lua scripts should execute under 250ms
    assert!(
       elapsed.as_millis() < 250,
-      "5,000 iterations took {:?}",
-      elapsed
+      "5,000 iterations took {elapsed:?}"
    );
 }
 

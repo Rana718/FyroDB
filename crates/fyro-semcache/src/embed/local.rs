@@ -224,7 +224,7 @@ impl HashEmbedder {
       }
 
       let mut sq = 0.0f32;
-      for x in v.iter_mut() {
+      for x in &mut v {
          if *x != 0.0 {
             let d = x.signum() * x.abs().ln_1p();
             *x = d;
@@ -234,7 +234,7 @@ impl HashEmbedder {
       let norm = sq.sqrt();
       if norm > 1e-12 {
          let inv = 1.0 / norm;
-         for x in v.iter_mut() {
+         for x in &mut v {
             *x *= inv;
          }
       }

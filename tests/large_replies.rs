@@ -1,8 +1,11 @@
+mod wire;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use wire::reserve_port;
 
 struct Server {
    child: Child,
@@ -16,28 +19,7 @@ impl Server {
    }
 
    fn start_with_workers(workers: usize) -> Self {
-      let reservation = socket2::Socket::new(
-         socket2::Domain::IPV4,
-         socket2::Type::STREAM,
-         Some(socket2::Protocol::TCP),
-      )
-      .unwrap();
-      reservation.set_reuse_address(true).unwrap();
-      reservation.set_reuse_port(true).unwrap();
-      reservation
-         .bind(
-            &"127.0.0.1:0"
-               .parse::<std::net::SocketAddr>()
-               .unwrap()
-               .into(),
-         )
-         .unwrap();
-      let port = reservation
-         .local_addr()
-         .unwrap()
-         .as_socket()
-         .unwrap()
-         .port();
+      let (reservation, port) = reserve_port();
       let directory =
          std::env::temp_dir().join(format!("fyro-large-{}-{port}", std::process::id()));
       std::fs::create_dir_all(&directory).unwrap();
@@ -341,7 +323,7 @@ fn heap_pipeline_handles_changing_sizes_missing_keys_and_other_types() {
       }
       assert_eq!(
          client.call(&[b"HSET", b"hash", b"field", b"value"]),
-         Reply::Integer(if round == 0 { 1 } else { 0 })
+         Reply::Integer(i64::from(round == 0))
       );
       wire.clear();
       let mut expected = Vec::new();

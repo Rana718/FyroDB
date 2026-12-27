@@ -24,9 +24,10 @@ fn incr_concurrent_lost_updates_repro() {
          h.join().unwrap();
       }
       let final_val = store.get("ctr").unwrap();
-      if final_val != "200" {
-         panic!("round {round}: lost updates! final={final_val}");
-      }
+      assert!(
+         final_val == "200",
+         "round {round}: lost updates! final={final_val}"
+      )
    }
 }
 

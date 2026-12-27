@@ -261,8 +261,7 @@ pub fn start_proxy_listener_mio_with_addr(
 
    let n_workers = if config.proxy_workers == 0 {
       std::thread::available_parallelism()
-         .map(|n| n.get())
-         .unwrap_or(4)
+         .map_or(4, std::num::NonZero::get)
          .min(16)
    } else {
       config.proxy_workers

@@ -286,7 +286,7 @@ impl HnswGraph {
          }
          self.read_links(g, node, 0, &mut links);
          frontier.clear();
-         for &nb in links.iter() {
+         for &nb in &links {
             if frontier.len() >= cap {
                break;
             }
@@ -301,7 +301,7 @@ impl HnswGraph {
                continue;
             }
             self.read_links(g, nb, 0, &mut hop);
-            for &nb2 in hop.iter() {
+            for &nb2 in &hop {
                if frontier.len() >= cap {
                   break;
                }
@@ -789,7 +789,7 @@ impl HnswGraph {
    /// Shared exact scan over all slots (`ids = None`) or an id subset,
    /// splitting across the pool if idle and the range is sufficiently large.
    fn exact(&self, g: &Inner, q: &[f32], k: usize, ids: Option<&[usize]>) -> Vec<(f32, usize)> {
-      let n = ids.map_or(g.len, |s| s.len());
+      let n = ids.map_or(g.len, <[usize]>::len);
       // A caller's k may be far larger than the set.
       let k = k.min(n);
       let norm = self.norm_of(q);
@@ -828,7 +828,10 @@ impl HnswGraph {
             let hi = ((t + 1) * per).min(n);
             *parts[t].lock() = self.scan(g, query, k, lo..hi, ids);
          });
-         parts.into_iter().flat_map(|p| p.into_inner()).collect()
+         parts
+            .into_iter()
+            .flat_map(parking_lot::lock_api::Mutex::into_inner)
+            .collect()
       };
       BRUTE_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
       out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -943,7 +946,10 @@ impl HnswGraph {
             let hi = ((t + 1) * per).min(n);
             *parts[t].lock() = self.prune(g, sq, k, lo..hi, ids);
          });
-         parts.into_iter().map(|p| p.into_inner()).collect()
+         parts
+            .into_iter()
+            .map(parking_lot::lock_api::Mutex::into_inner)
+            .collect()
       };
       let survivors = sketch::survivors(parts, k);
       let mut out = self.refine_all(g, query, &survivors, threads);
@@ -1014,7 +1020,10 @@ impl HnswGraph {
          let hi = ((t + 1) * per).min(ids.len());
          *parts[t].lock() = self.refine(g, query, &ids[lo..hi]);
       });
-      parts.into_iter().flat_map(|p| p.into_inner()).collect()
+      parts
+         .into_iter()
+         .flat_map(parking_lot::lock_api::Mutex::into_inner)
+         .collect()
    }
 
    isa_dispatch!(fn refine => refine_gen(g: &Inner, q: Query, ids: &[u32]) -> Vec<(f32, u32)>);

@@ -418,7 +418,8 @@ fn apply_message(manager: &Arc<DbCacheManager>, prefix: &str, line: &str) {
    };
    let metrics = manager.metrics();
    let redefined = message.get("schema");
-   if redefined.is_none() && message.get("flush").and_then(|value| value.as_bool()) == Some(true) {
+   if redefined.is_none() && message.get("flush").and_then(serde_json::Value::as_bool) == Some(true)
+   {
       metrics
          .bus_messages_received
          .fetch_add(1, Ordering::Relaxed);

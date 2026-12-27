@@ -14,24 +14,20 @@ fn config() -> ClusterConfig {
       topology: Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "node-a".into(),
-               address: "127.0.0.1:8000".into(),
-               cluster_address: "127.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-            },
-            NodeInfo {
-               id: "node-b".into(),
-               address: "127.0.0.1:8001".into(),
-               cluster_address: "127.0.0.1:18001".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "node-a",
+               "127.0.0.1:8000",
+               "127.0.0.1:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+            ),
+            NodeInfo::primary(
+               "node-b",
+               "127.0.0.1:8001",
+               "127.0.0.1:18001",
+               1,
+               vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
+            ),
          ],
       ),
       peer_queue_capacity: 16,
@@ -352,15 +348,13 @@ fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    remote_cfg.suspect_timeout = Duration::from_millis(500);
    remote_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "remote-peer".into(),
-         address: format!("127.0.0.2:{remote_client_port}"),
-         cluster_address: format!("127.0.0.2:{shared_bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "remote-peer",
+         format!("127.0.0.2:{remote_client_port}"),
+         format!("127.0.0.2:{shared_bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
+      )],
    );
    let mut remote_store = Store::with_config_workers(2, usize::MAX, 1);
    *remote_store.cluster = remote_cfg.clone();
@@ -384,15 +378,13 @@ fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    local_cfg.suspect_timeout = Duration::from_millis(500);
    local_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "local-node".into(),
-         address: format!("127.0.0.1:{local_client_port}"),
-         cluster_address: format!("127.0.0.1:{shared_bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "local-node",
+         format!("127.0.0.1:{local_client_port}"),
+         format!("127.0.0.1:{shared_bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+      )],
    );
    let mut local_store = Store::with_config_workers(2, usize::MAX, 1);
    *local_store.cluster = local_cfg.clone();
@@ -478,15 +470,13 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    local_cfg.listen_address = format!("0.0.0.0:{bus_port}");
    local_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "wild-node".into(),
-         address: format!("0.0.0.0:{client_port}"),
-         cluster_address: format!("0.0.0.0:{bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "wild-node",
+         format!("0.0.0.0:{client_port}"),
+         format!("0.0.0.0:{bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+      )],
    );
    let mut local_store = Store::with_config_workers(2, usize::MAX, 1);
    *local_store.cluster = local_cfg.clone();

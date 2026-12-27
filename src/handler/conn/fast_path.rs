@@ -1395,17 +1395,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             crate::utils::resp::write_boolean(&mut conn.parser.wbuf, conn.store.del_bytes(key));
             return;
          }
-         CmdId::Hget if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let key = part_key(raw[1]);
-            let field = part_key(raw[2]);
-            match conn.store.hget_to_buf(key, field, out) {
-               Ok(true) => {}
-               Ok(false) => crate::utils::resp::write_nil(out),
-               Err(_) => crate::utils::resp::write_wrong_type(out),
-            }
-            return;
-         }
+         _ if try_simple(conn, id, raw) => return,
          CmdId::Hset if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
             let key = part_key(raw[1]);
@@ -1415,16 +1405,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                conn.store.record_current_value(key);
             }
             return;
-         }
-         CmdId::Ping => {
-            if raw.len() == 1 {
-               conn.parser.wbuf.extend_from_slice(crate::utils::resp::PONG);
-               return;
-            } else if raw.len() == 2 {
-               let msg = unsafe { part_bytes(raw[1]) };
-               crate::utils::resp::write_bulk_bytes(&mut conn.parser.wbuf, msg);
-               return;
-            }
          }
          CmdId::Incr if raw.len() == 2 => {
             let out = &mut conn.parser.wbuf;
@@ -1437,67 +1417,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                   crate::utils::resp::write_integer(out, n)
                }
                Err(e) => crate::utils::resp::write_store_err(out, e),
-            }
-            return;
-         }
-         CmdId::Rpop if raw.len() == 2 => {
-            let out = &mut conn.parser.wbuf;
-            let key = part_key(raw[1]);
-            let popped = match conn
-               .store
-               .pop_one_to_scratch(key, true, &mut conn.pop_scratch)
-            {
-               Ok(popped) => popped,
-               Err(_) => {
-                  crate::utils::resp::write_wrong_type(out);
-                  return;
-               }
-            };
-            if popped {
-               crate::utils::resp::write_bulk_bytes(out, conn.pop_scratch.as_bytes());
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-            } else {
-               out.extend_from_slice(b"$-1\r\n");
-            }
-            return;
-         }
-         CmdId::Lpop if raw.len() == 2 => {
-            let out = &mut conn.parser.wbuf;
-            let key = part_key(raw[1]);
-            let popped = match conn
-               .store
-               .pop_one_to_scratch(key, false, &mut conn.pop_scratch)
-            {
-               Ok(popped) => popped,
-               Err(_) => {
-                  crate::utils::resp::write_wrong_type(out);
-                  return;
-               }
-            };
-            if popped {
-               crate::utils::resp::write_bulk_bytes(out, conn.pop_scratch.as_bytes());
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-            } else {
-               out.extend_from_slice(b"$-1\r\n");
-            }
-            return;
-         }
-         CmdId::Sadd if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let key = part_key(raw[1]);
-            let member = part_key(raw[2]);
-            match conn.store.sadd(key, &[member]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(out, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(out),
             }
             return;
          }
@@ -1540,21 +1459,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                }
                Ok(None) => crate::utils::resp::write_nil(out),
                Err(e) => crate::utils::resp::write_store_err(out, e),
-            }
-            return;
-         }
-         CmdId::Lpush if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let key = part_key(raw[1]);
-            let value = part_key(raw[2]);
-            match conn.store.lpush(key, &[value]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(out, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(out),
             }
             return;
          }
@@ -1839,17 +1743,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          return;
       }
-      CmdId::Hget if raw.len() == 3 => {
-         let out = &mut conn.parser.wbuf;
-         let key = part_key(raw[1]);
-         let field = part_key(raw[2]);
-         match conn.store.hget_to_buf(key, field, out) {
-            Ok(true) => {}
-            Ok(false) => crate::utils::resp::write_nil(out),
-            Err(_) => crate::utils::resp::write_wrong_type(out),
-         }
-         return;
-      }
+      _ if try_simple(conn, id, raw) => return,
       CmdId::Hset if raw.len() >= 4 && (raw.len() - 2).is_multiple_of(2) => {
          let key = part_key(raw[1]);
          if raw.len() == 4 {
@@ -1886,16 +1780,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          return;
       }
-      CmdId::Ping => {
-         if raw.len() == 1 {
-            conn.parser.wbuf.extend_from_slice(crate::utils::resp::PONG);
-            return;
-         } else if raw.len() == 2 {
-            let msg = unsafe { part_bytes(raw[1]) };
-            crate::utils::resp::write_bulk_bytes(&mut conn.parser.wbuf, msg);
-            return;
-         }
-      }
       CmdId::Incr if raw.len() == 2 => {
          let key = part_key(raw[1]);
          match conn.store.incr(key) {
@@ -1908,68 +1792,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             Err(e) => crate::utils::resp::write_store_err(&mut conn.parser.wbuf, e),
          }
          return;
-      }
-      CmdId::Rpop if raw.len() == 2 => {
-         let key = part_key(raw[1]);
-         let store = conn.store;
-         let popped = match store.pop_one_to_scratch(key, true, &mut conn.pop_scratch) {
-            Ok(popped) => popped,
-            Err(_) => {
-               crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
-               return;
-            }
-         };
-         if popped {
-            crate::utils::resp::write_bulk_bytes(
-               &mut conn.parser.wbuf,
-               conn.pop_scratch.as_bytes(),
-            );
-            if store.has_replication() {
-               store.record_current_value(key);
-            }
-         } else {
-            conn.parser.wbuf.extend_from_slice(b"$-1\r\n");
-         }
-         return;
-      }
-      CmdId::Lpop if raw.len() == 2 => {
-         let key = part_key(raw[1]);
-         let store = conn.store;
-         let popped = match store.pop_one_to_scratch(key, false, &mut conn.pop_scratch) {
-            Ok(popped) => popped,
-            Err(_) => {
-               crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
-               return;
-            }
-         };
-         if popped {
-            crate::utils::resp::write_bulk_bytes(
-               &mut conn.parser.wbuf,
-               conn.pop_scratch.as_bytes(),
-            );
-            if store.has_replication() {
-               store.record_current_value(key);
-            }
-         } else {
-            conn.parser.wbuf.extend_from_slice(b"$-1\r\n");
-         }
-         return;
-      }
-      CmdId::Sadd if raw.len() >= 3 => {
-         let key = part_key(raw[1]);
-         if raw.len() == 3 {
-            let member = part_key(raw[2]);
-            match conn.store.sadd(key, &[member]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(&mut conn.parser.wbuf, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf),
-            }
-            return;
-         }
       }
       CmdId::Expire if raw.len() == 3 => {
          let out = &mut conn.parser.wbuf;
@@ -1998,20 +1820,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          conn.parser.wbuf.extend_from_slice(reply);
          return;
       }
-      CmdId::Lpush if raw.len() == 3 => {
-         let key = part_key(raw[1]);
-         let value = part_key(raw[2]);
-         match conn.store.lpush(key, &[value]) {
-            Ok(n) => {
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-               crate::utils::resp::write_integer(&mut conn.parser.wbuf, n as i64)
-            }
-            Err(_) => crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf),
-         }
-         return;
-      }
       _ => {}
    }
    if cmd_len == 9
@@ -2030,6 +1838,72 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    }
 
    dispatch_text(conn, raw);
+}
+
+/// Runs the simple commands that need the same work with and without the checks of the full path.
+#[inline(always)]
+fn try_simple(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) -> bool {
+   let out = &mut conn.parser.wbuf;
+   match id {
+      CmdId::Hget if raw.len() == 3 => {
+         let key = part_key(raw[1]);
+         let field = part_key(raw[2]);
+         match conn.store.hget_to_buf(key, field, out) {
+            Ok(true) => {}
+            Ok(false) => crate::utils::resp::write_nil(out),
+            Err(_) => crate::utils::resp::write_wrong_type(out),
+         }
+      }
+      CmdId::Ping if raw.len() == 1 => out.extend_from_slice(crate::utils::resp::PONG),
+      CmdId::Ping if raw.len() == 2 => {
+         crate::utils::resp::write_bulk_bytes(out, unsafe { part_bytes(raw[1]) });
+      }
+      CmdId::Rpop | CmdId::Lpop if raw.len() == 2 => {
+         let key = part_key(raw[1]);
+         let right = id == CmdId::Rpop;
+         match conn
+            .store
+            .pop_one_to_scratch(key, right, &mut conn.pop_scratch)
+         {
+            Ok(true) => {
+               crate::utils::resp::write_bulk_bytes(out, conn.pop_scratch.as_bytes());
+               if conn.store.has_replication() {
+                  conn.store.record_current_value(key);
+               }
+            }
+            Ok(false) => out.extend_from_slice(b"$-1\r\n"),
+            Err(_) => crate::utils::resp::write_wrong_type(out),
+         }
+      }
+      CmdId::Sadd if raw.len() == 3 => {
+         let key = part_key(raw[1]);
+         let member = part_key(raw[2]);
+         match conn.store.sadd(key, &[member]) {
+            Ok(n) => {
+               if conn.store.has_replication() {
+                  conn.store.record_current_value(key);
+               }
+               crate::utils::resp::write_integer(out, n as i64)
+            }
+            Err(_) => crate::utils::resp::write_wrong_type(out),
+         }
+      }
+      CmdId::Lpush if raw.len() == 3 => {
+         let key = part_key(raw[1]);
+         let value = part_key(raw[2]);
+         match conn.store.lpush(key, &[value]) {
+            Ok(n) => {
+               if conn.store.has_replication() {
+                  conn.store.record_current_value(key);
+               }
+               crate::utils::resp::write_integer(out, n as i64)
+            }
+            Err(_) => crate::utils::resp::write_wrong_type(out),
+         }
+      }
+      _ => return false,
+   }
+   true
 }
 
 fn dispatch_text(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {

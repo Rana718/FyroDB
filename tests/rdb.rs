@@ -3,7 +3,7 @@ use common::*;
 use fyro_db::storage::rdb;
 
 fn tmp_path(name: &str) -> String {
-   format!("/tmp/fyrodb_test_{}.rdb", name)
+   format!("/tmp/fyrodb_test_{name}.rdb")
 }
 
 fn cleanup(path: &str) {

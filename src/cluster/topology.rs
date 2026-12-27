@@ -17,6 +17,26 @@ pub struct NodeInfo {
    pub slots: Vec<SlotRange>,
 }
 
+impl NodeInfo {
+   pub fn primary(
+      id: impl Into<String>,
+      address: impl Into<String>,
+      cluster_address: impl Into<String>,
+      epoch: u64,
+      slots: Vec<SlotRange>,
+   ) -> Self {
+      Self {
+         id: id.into(),
+         address: address.into(),
+         cluster_address: cluster_address.into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch,
+         slots,
+      }
+   }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Topology {
    pub epoch: u64,
@@ -216,14 +236,14 @@ mod tests {
 
    #[test]
    fn resolves_primary_owner_and_complete_coverage() {
-      let node = |id: &str, start, end| NodeInfo {
-         id: id.into(),
-         address: format!("{id}:8000"),
-         cluster_address: format!("{id}:18000"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![SlotRange::new(Slot(start), Slot(end)).unwrap()],
+      let node = |id: &str, start, end| {
+         NodeInfo::primary(
+            id,
+            format!("{id}:8000"),
+            format!("{id}:18000"),
+            1,
+            vec![SlotRange::new(Slot(start), Slot(end)).unwrap()],
+         )
       };
       let topology = Topology::new(1, vec![node("a", 0, 8191), node("b", 8192, 16383)]);
       assert_eq!(topology.owner(Slot(9000)).unwrap().id, "b");
@@ -295,15 +315,13 @@ mod routing_table_tests {
       Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "a".into(),
-               address: "a:8000".into(),
-               cluster_address: "a:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
-            },
+            NodeInfo::primary(
+               "a",
+               "a:8000",
+               "a:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
+            ),
             NodeInfo {
                id: "r".into(),
                address: "r:8000".into(),
@@ -313,15 +331,13 @@ mod routing_table_tests {
                epoch: 1,
                slots: vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
             },
-            NodeInfo {
-               id: "b".into(),
-               address: "b:8000".into(),
-               cluster_address: "b:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(5462), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "b",
+               "b:8000",
+               "b:18000",
+               1,
+               vec![SlotRange::new(Slot(5462), Slot(16383)).unwrap()],
+            ),
          ],
       )
    }

@@ -301,7 +301,7 @@ pub(super) fn is_write_run(raw: &[(*const u8, usize)]) -> bool {
    WriteOp::parse(cmd).is_some_and(|op| raw.len() == op.arity())
 }
 
-use crate::utils::resp::format_usize_digits;
+use crate::utils::resp::write_bulk_raw;
 
 #[inline(always)]
 fn try_fast_tail(
@@ -355,44 +355,12 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let mut cmds = 1usize;
 
    let mut prefix_buf = [0u8; 192];
-   let mut prefix_len = 0;
    let can_fast = key_bytes.len() + first_cmd.len() + 32 <= prefix_buf.len() && tail_len <= 3;
-   if can_fast {
-      let arity_bytes: &[u8] = match op.arity() {
-         2 => b"*2\r\n",
-         3 => b"*3\r\n",
-         4 => b"*4\r\n",
-         5 => b"*5\r\n",
-         _ => b"",
-      };
-      prefix_buf[..4].copy_from_slice(arity_bytes);
-      prefix_len = 4;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let mut num_buf = [0u8; 20];
-      let num_str = format_usize_digits(first_cmd.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + first_cmd.len()].copy_from_slice(first_cmd);
-      prefix_len += first_cmd.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let num_str = format_usize_digits(key_bytes.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + key_bytes.len()].copy_from_slice(key_bytes);
-      prefix_len += key_bytes.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-   }
+   let prefix_len = if can_fast {
+      write_prefix(&mut prefix_buf, op.arity(), first_cmd, key_bytes)
+   } else {
+      0
+   };
 
    let prefix = &prefix_buf[..prefix_len];
    while cmds < QUEUE_RUN_MAX {
@@ -446,6 +414,18 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
 
    let tail = &parts[..cmds * tail_len];
    execute_write_run(conn, key, op, cmds, tail);
+}
+
+/// The start of a command of `arity` parts, up to where the arguments after the key begin.
+fn write_prefix(out: &mut [u8; 192], arity: usize, cmd: &[u8], key: &[u8]) -> usize {
+   assert!(cmd.len() + key.len() + 32 <= out.len());
+   out[..4].copy_from_slice(&[b'*', b'0' + arity as u8, b'\r', b'\n']);
+   let start = out.as_mut_ptr();
+   // SAFETY: the headers and line ends take less than 32 bytes.
+   unsafe {
+      let end = 4 + write_bulk_raw(start.add(4), cmd);
+      end + write_bulk_raw(start.add(end), key)
+   }
 }
 
 /// Runs a batch command by command, for batches one storage call can't express.
@@ -743,38 +723,17 @@ pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let tail_len = if op.is_pop() { 0 } else { 1 };
 
    let mut prefix_buf = [0u8; 192];
-   let mut prefix_len = 0;
    let can_fast = key_bytes.len() + first_cmd.len() + 32 <= prefix_buf.len();
-   if can_fast {
-      let arity_bytes: &[u8] = if op.is_pop() { b"*2\r\n" } else { b"*3\r\n" };
-      prefix_buf[..4].copy_from_slice(arity_bytes);
-      prefix_len = 4;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let mut num_buf = [0u8; 20];
-      let num_str = format_usize_digits(first_cmd.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + first_cmd.len()].copy_from_slice(first_cmd);
-      prefix_len += first_cmd.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let num_str = format_usize_digits(key_bytes.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + key_bytes.len()].copy_from_slice(key_bytes);
-      prefix_len += key_bytes.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-   }
+   let prefix_len = if can_fast {
+      write_prefix(
+         &mut prefix_buf,
+         if op.is_pop() { 2 } else { 3 },
+         first_cmd,
+         key_bytes,
+      )
+   } else {
+      0
+   };
 
    let prefix = &prefix_buf[..prefix_len];
    while cmds < QUEUE_RUN_MAX {

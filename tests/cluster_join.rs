@@ -90,9 +90,7 @@ fn start_node_with_bind(
    bus_port: u16,
    node_id: Option<&str>,
 ) -> ClusterNode {
-   let id = node_id
-      .map(str::to_owned)
-      .unwrap_or_else(|| format!("127.0.0.1:{client_port}"));
+   let id = node_id.map_or_else(|| format!("127.0.0.1:{client_port}"), str::to_owned);
 
    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
    for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {

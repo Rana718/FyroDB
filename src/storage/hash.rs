@@ -192,7 +192,15 @@ impl Store {
    }
 
    /// Bulk elements stream into `out`; truncation keeps retries idempotent.
-   pub fn hgetall_to_buf(&self, key: &str, out: &mut Vec<u8>) -> Result<usize, &'static str> {
+   /// Writes `per_field` replies for each field through `write`; returns the number of fields.
+   #[inline(always)]
+   fn hash_to_buf(
+      &self,
+      key: &str,
+      out: &mut Vec<u8>,
+      per_field: usize,
+      write: impl Fn(&SmallStr, &SmallStr, &mut Vec<u8>),
+   ) -> Result<usize, &'static str> {
       let start_len = out.len();
       let result = self.data.read_consistent(key, |val| {
          out.truncate(start_len);
@@ -200,29 +208,28 @@ impl Store {
             crate::utils::resp::write_array_header(out, 0);
             return Ok(0);
          }
-         match val.value.as_hash() {
-            Some(h) => {
-               let now = crate::storage::value::approx_now_ms();
-               let n = h.len_at(now);
-               out.reserve(n * 32);
-               crate::utils::resp::write_array_header(out, n * 2);
-               for (k, v) in h.iter_at(now) {
-                  k.write_resp(out);
-                  v.write_resp(out);
-               }
-               Ok(n)
-            }
-            None => Err("WRONGTYPE"),
+         let h = val.value.as_hash().ok_or("WRONGTYPE")?;
+         let now = crate::storage::value::approx_now_ms();
+         let n = h.len_at(now);
+         out.reserve(n * (8 + 12 * per_field));
+         crate::utils::resp::write_array_header(out, n * per_field);
+         for (k, v) in h.iter_at(now) {
+            write(k, v, out);
          }
+         Ok(n)
       });
-      match result {
-         Some(r) => r,
-         None => {
-            out.truncate(start_len);
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(0)
-         }
-      }
+      result.unwrap_or_else(|| {
+         out.truncate(start_len);
+         crate::utils::resp::write_array_header(out, 0);
+         Ok(0)
+      })
+   }
+
+   pub fn hgetall_to_buf(&self, key: &str, out: &mut Vec<u8>) -> Result<usize, &'static str> {
+      self.hash_to_buf(key, out, 2, |k, v, out| {
+         k.write_resp(out);
+         v.write_resp(out);
+      })
    }
 
    pub fn hdel(&self, key: &str, fields: &[&str]) -> Result<usize, &'static str> {
@@ -283,35 +290,7 @@ impl Store {
    }
 
    pub fn hkeys_to_buf(&self, key: &str, out: &mut Vec<u8>) -> Result<usize, &'static str> {
-      let start_len = out.len();
-      let result = self.data.read_consistent(key, |val| {
-         out.truncate(start_len);
-         if val.is_expired() {
-            crate::utils::resp::write_array_header(out, 0);
-            return Ok(0);
-         }
-         match val.value.as_hash() {
-            Some(h) => {
-               let now = crate::storage::value::approx_now_ms();
-               let n = h.len_at(now);
-               out.reserve(n * 20);
-               crate::utils::resp::write_array_header(out, n);
-               for (k, _) in h.iter_at(now) {
-                  k.write_resp(out);
-               }
-               Ok(n)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-      match result {
-         Some(r) => r,
-         None => {
-            out.truncate(start_len);
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(0)
-         }
-      }
+      self.hash_to_buf(key, out, 1, |k, _, out| k.write_resp(out))
    }
 
    pub fn hvals(&self, key: &str) -> Result<Vec<String>, &'static str> {
@@ -331,32 +310,7 @@ impl Store {
    }
 
    pub fn hvals_to_buf(&self, key: &str, out: &mut Vec<u8>) -> Result<usize, &'static str> {
-      let start_len = out.len();
-      let result = self.data.read_consistent(key, |val| {
-         out.truncate(start_len);
-         if val.is_expired() {
-            crate::utils::resp::write_array_header(out, 0);
-            return Ok(0);
-         }
-         match val.value.as_hash() {
-            Some(h) => {
-               let now = crate::storage::value::approx_now_ms();
-               let n = h.len_at(now);
-               out.reserve(n * 20);
-               crate::utils::resp::write_array_header(out, n);
-               for (_, v) in h.iter_at(now) {
-                  v.write_resp(out);
-               }
-               Ok(n)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-      result.unwrap_or_else(|| {
-         out.truncate(start_len);
-         crate::utils::resp::write_array_header(out, 0);
-         Ok(0)
-      })
+      self.hash_to_buf(key, out, 1, |_, v, out| v.write_resp(out))
    }
 
    pub fn hincrby(&self, key: &str, field: &str, by: i64) -> Result<i64, &'static str> {

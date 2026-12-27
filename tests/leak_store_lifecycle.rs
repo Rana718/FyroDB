@@ -29,7 +29,7 @@ fn mixed_types_set_delete_cycles() {
          store.set(&format!("{k}:h"), StoreValue::hash(h));
 
          let l: std::collections::VecDeque<String> =
-            (0..8).map(|j| format!("item-{j}-{}", i)).collect();
+            (0..8).map(|j| format!("item-{j}-{i}")).collect();
          store.set(&format!("{k}:l"), StoreValue::list(l));
 
          store.set(&format!("{k}:z"), StoreValue::zset(Default::default()));

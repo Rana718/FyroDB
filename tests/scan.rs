@@ -13,7 +13,7 @@ fn scan_empty_store() {
 fn scan_returns_all_keys_cursor_zero_at_end() {
    let s = store();
    for i in 0..5 {
-      set_str(&s, &format!("k{}", i), "v");
+      set_str(&s, &format!("k{i}"), "v");
    }
    let (cursor, keys) = s.scan(0, None, 10);
    assert_eq!(cursor, 0);
@@ -24,7 +24,7 @@ fn scan_returns_all_keys_cursor_zero_at_end() {
 fn scan_paginates_with_count() {
    let s = store();
    for i in 0..10 {
-      set_str(&s, &format!("k{:02}", i), "v");
+      set_str(&s, &format!("k{i:02}"), "v");
    }
 
    let mut all = vec![];

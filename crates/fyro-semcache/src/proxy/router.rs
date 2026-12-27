@@ -87,8 +87,7 @@ fn admin_invalidate(req: &Request, cache: &SemanticCache) -> Response {
    let scope = body
       .get("scope")
       .and_then(Value::as_str)
-      .map(hash_str)
-      .unwrap_or(0);
+      .map_or(0, hash_str);
    match cache.invalidate_prompt(tenant, scope, prompt) {
       Ok(n) => Response::json(200, &json!({"invalidated": n, "blocked": true})),
       Err(e) => Response::error(500, &e),

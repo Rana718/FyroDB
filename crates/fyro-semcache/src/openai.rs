@@ -123,7 +123,7 @@ fn text_of(content: &Value) -> Option<String> {
          let mut out = String::new();
          for p in parts {
             match p.get("type").and_then(Value::as_str) {
-               Some("text") | Some("input_text") => {
+               Some("text" | "input_text") => {
                   if !out.is_empty() {
                      out.push('\n');
                   }

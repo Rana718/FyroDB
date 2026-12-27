@@ -1,83 +1,14 @@
 //! E2E: same-key write runs execute under one lock with byte-identical
 //! replies.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
-use std::time::Duration;
+mod wire;
 
-fn spawn_server() -> u16 {
-   let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-   let port = probe.local_addr().unwrap().port();
-   drop(probe);
-
-   let store = Arc::new(fyro_db::storage::store::Store::with_config(2, usize::MAX));
-   let pubsub = Arc::new(fyro_db::pubsub::PubSub::new());
-   for idx in 0..2 {
-      let store = Arc::clone(&store);
-      let pubsub = Arc::clone(&pubsub);
-      std::thread::Builder::new()
-         .name(format!("wr-test-worker-{idx}"))
-         .stack_size(512 * 1024)
-         .spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, idx))
-         .unwrap();
-   }
-   std::thread::sleep(Duration::from_millis(500));
-   port
-}
-
-fn conn(port: u16) -> (TcpStream, BufReader<TcpStream>) {
-   let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-   s.set_nodelay(true).unwrap();
-   s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-   let r = BufReader::new(s.try_clone().unwrap());
-   (s, r)
-}
-
-fn cmd(parts: &[&str]) -> Vec<u8> {
-   let mut out = format!("*{}\r\n", parts.len()).into_bytes();
-   for p in parts {
-      out.extend_from_slice(format!("${}\r\n{}\r\n", p.len(), p).as_bytes());
-   }
-   out
-}
-
-fn read_reply(r: &mut BufReader<TcpStream>) -> Vec<u8> {
-   let mut out = Vec::new();
-   let mut line = String::new();
-   r.read_line(&mut line).unwrap();
-   out.extend_from_slice(line.as_bytes());
-   if line.starts_with('$') && line.trim() != "$-1" {
-      let n: usize = line.strip_prefix('$').unwrap().trim().parse().unwrap();
-      let mut payload = vec![0u8; n + 2];
-      r.read_exact(&mut payload).unwrap();
-      out.extend_from_slice(&payload);
-   } else if line.starts_with('*') {
-      let n: usize = line.strip_prefix('*').unwrap().trim().parse().unwrap();
-      for _ in 0..n {
-         out.extend_from_slice(&read_reply(r));
-      }
-   }
-   out
-}
-
-fn read_ints(r: &mut BufReader<TcpStream>, n: usize) -> Vec<i64> {
-   (0..n)
-      .map(|_| {
-         let b = read_reply(r);
-         assert_eq!(b[0], b':', "expected integer, got {b:?}");
-         std::str::from_utf8(&b[1..])
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-      })
-      .collect()
-}
+use std::io::Write;
+use wire::{cmd, conn, read_ints, read_reply, spawn_server};
 
 #[test]
 fn set_run_last_value_wins_all_ok() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
@@ -106,7 +37,7 @@ fn set_run_last_value_wins_all_ok() {
 
 #[test]
 fn incr_run_replies_are_consecutive_values() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
@@ -127,7 +58,7 @@ fn incr_run_replies_are_consecutive_values() {
 
 #[test]
 fn hset_run_first_field_adds_rest_overwrite() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
@@ -154,7 +85,7 @@ fn hset_run_first_field_adds_rest_overwrite() {
 
 #[test]
 fn sadd_run_counts_new_members() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
@@ -175,7 +106,7 @@ fn sadd_run_counts_new_members() {
 
 #[test]
 fn zadd_run_counts_new_members_and_updates() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
@@ -194,7 +125,7 @@ fn zadd_run_counts_new_members_and_updates() {
 
 #[test]
 fn write_runs_break_on_key_and_op_changes() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    // SET k1, SET k2 (key change), INCR k1 (op change), trailing GET.
@@ -220,7 +151,7 @@ fn write_runs_break_on_key_and_op_changes() {
 
 #[test]
 fn incr_wrong_type_errors_per_command() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    s.write_all(&cmd(&["SET", "strk", "notanumber"])).unwrap();
@@ -242,7 +173,7 @@ fn incr_wrong_type_errors_per_command() {
 
 #[test]
 fn zadd_bad_score_fails_only_that_command() {
-   let port = spawn_server();
+   let port = spawn_server(usize::MAX);
    let (mut s, mut r) = conn(port);
 
    let mut wire = cmd(&["ZADD", "zk3", "1.0", "good"]);

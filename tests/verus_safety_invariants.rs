@@ -516,7 +516,7 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
 
    for i in 0..5_000 {
       let expected = format!("val_{i:06}");
-      let popped = q.pop_front_with(|val| val.to_string());
+      let popped = q.pop_front_with(std::string::ToString::to_string);
       assert_eq!(popped, Some(expected));
    }
    assert_eq!(q.len(), 5_000);

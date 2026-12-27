@@ -61,7 +61,9 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn guard() -> impl Drop {
    static ONCE: Once = Once::new();
-   let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+   let lock = ONE_AT_A_TIME
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    ONCE.call_once(|| {
       std::panic::set_hook(Box::new(|info| {
          eprintln!("{info}");

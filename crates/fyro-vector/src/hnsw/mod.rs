@@ -1471,7 +1471,7 @@ impl HnswGraph {
             *r = None;
          }
       }
-      if g.raw.iter().all(|r| r.is_none()) {
+      if g.raw.iter().all(std::option::Option::is_none) {
          g.raw = Vec::new();
       }
    }
@@ -1739,10 +1739,10 @@ impl HnswGraph {
       loop {
          let mut changed = false;
          self.read_links(g, cur, level, &mut links);
-         for &nb in links.iter() {
+         for &nb in &links {
             g.prefetch(nb);
          }
-         for &nb in links.iter() {
+         for &nb in &links {
             let d = self.dist(k, g, q, nb);
             if d < cur_d {
                cur_d = d;
@@ -1946,7 +1946,7 @@ impl HnswGraph {
                   continue;
                }
                self.read_links(g, e, level, &mut sc.links);
-               for &x in sc.links.iter() {
+               for &x in &sc.links {
                   if g.flag(x) & F_DELETED == 0 && !seen.contains(&x) {
                      seen.push(x);
                      cands.push((self.dist_ids(k, g, id, x), x));

@@ -243,7 +243,9 @@ fn hard_multidatatype_chaos() {
 ///    verify strict expiry semantics; dhat leak delta around the cycle.
 #[test]
 fn hard_ttl_expiry_storm() {
-   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _dhat_guard = DHAT_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    {
@@ -313,7 +315,9 @@ fn hard_ttl_expiry_storm() {
 /// 4. Pubsub churn + publish storm with CRC-stamped messages; leak delta.
 #[test]
 fn hard_pubsub_churn_leak() {
-   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _dhat_guard = DHAT_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    {
@@ -336,7 +340,7 @@ fn hard_pubsub_churn_leak() {
             // Keep the poll alive exactly as long as the notifier (LSan-clean).
             POOLS
                .lock()
-               .unwrap_or_else(|e| e.into_inner())
+               .unwrap_or_else(std::sync::PoisonError::into_inner)
                .push(Arc::clone(&poll));
             let mut i = 0usize;
             while !stop.load(Ordering::Relaxed) {
@@ -396,7 +400,9 @@ fn hard_pubsub_churn_leak() {
 ///    (EBR garbage, shard tables, entries, values all reclaimed).
 #[test]
 fn hard_store_lifecycle_leak() {
-   let _dhat_guard = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _dhat_guard = DHAT_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let _profiler = dhat::Profiler::builder().build();
    let before = HeapStats::get();
    for cycle in 0..3usize {

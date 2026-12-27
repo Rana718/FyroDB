@@ -1,38 +1,9 @@
 //! The journal reader never allocates for a record it will not accept.
 
-use fyro_db::cluster::ReplicationCoordinator;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod counting_alloc;
 
-struct Counted;
-thread_local! {
-   static ACTIVE: Cell<bool> = const { Cell::new(false) };
-   static BYTES: Cell<usize> = const { Cell::new(0) };
-}
-fn record(bytes: usize) {
-   if ACTIVE.try_with(Cell::get).unwrap_or(false) {
-      let _ = BYTES.try_with(|total| total.set(total.get().saturating_add(bytes)));
-   }
-}
-unsafe impl GlobalAlloc for Counted {
-   unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-      record(layout.size());
-      unsafe { System.alloc(layout) }
-   }
-   unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-      record(layout.size());
-      unsafe { System.alloc_zeroed(layout) }
-   }
-   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-      unsafe { System.dealloc(ptr, layout) }
-   }
-   unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
-      record(bytes);
-      unsafe { System.realloc(ptr, layout, bytes) }
-   }
-}
-#[global_allocator]
-static ALLOCATOR: Counted = Counted;
+use counting_alloc::measured;
+use fyro_db::cluster::ReplicationCoordinator;
 
 fn journal_with_tail(name: &str, tail: &[u8]) -> String {
    let path = std::env::temp_dir().join(format!("fyrodb-{name}-{}.journal", std::process::id()));
@@ -45,11 +16,7 @@ fn journal_with_tail(name: &str, tail: &[u8]) -> String {
 
 fn open_measured(path: &str) -> (std::io::Result<()>, usize) {
    let coordinator = ReplicationCoordinator::new(16);
-   BYTES.with(|b| b.set(0));
-   ACTIVE.with(|a| a.set(true));
-   let result = coordinator.open_journal(path, [9; 16]);
-   ACTIVE.with(|a| a.set(false));
-   (result, BYTES.with(Cell::get))
+   measured(|| coordinator.open_journal(path, [9; 16]))
 }
 
 #[test]

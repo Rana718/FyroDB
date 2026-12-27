@@ -155,15 +155,13 @@ impl ClusterConfig {
       } else {
          Topology::new(
             1,
-            vec![NodeInfo {
-               id: local_id.clone(),
-               address: format_host_port(&advertised, client_port),
-               cluster_address: format_host_port(&advertised, cluster_port),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: Vec::new(),
-            }],
+            vec![NodeInfo::primary(
+               local_id.clone(),
+               format_host_port(&advertised, client_port),
+               format_host_port(&advertised, cluster_port),
+               1,
+               vec![],
+            )],
          )
       };
       validate_primary_ranges(&topology)?;
@@ -1124,6 +1122,18 @@ where
 }
 
 #[cfg(test)]
+pub(crate) fn temp_conf(tag: &str) -> std::path::PathBuf {
+   std::env::temp_dir().join(format!(
+      "fyrodb-{tag}-{}-{}.conf",
+      std::process::id(),
+      std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos()
+   ))
+}
+
+#[cfg(test)]
 mod tests {
    use super::*;
 
@@ -1132,24 +1142,14 @@ mod tests {
       let topology = Topology::new(
          2,
          vec![
-            NodeInfo {
-               id: "joiner".into(),
-               address: "127.0.0.1:8000".into(),
-               cluster_address: "127.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            },
-            NodeInfo {
-               id: "127.0.0.1:8001".into(),
-               address: "127.0.0.1:8001".into(),
-               cluster_address: "127.0.0.1:18001".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 2,
-               slots: vec![],
-            },
+            NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]),
+            NodeInfo::primary(
+               "127.0.0.1:8001",
+               "127.0.0.1:8001",
+               "127.0.0.1:18001",
+               2,
+               vec![],
+            ),
          ],
       );
       let mut pending = std::collections::HashSet::new();
@@ -1169,24 +1169,20 @@ mod tests {
       let topology = Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "a".into(),
-               address: "a:8000".into(),
-               cluster_address: "a:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(9000)).unwrap()],
-            },
-            NodeInfo {
-               id: "b".into(),
-               address: "b:8000".into(),
-               cluster_address: "b:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(9000), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "a",
+               "a:8000",
+               "a:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(9000)).unwrap()],
+            ),
+            NodeInfo::primary(
+               "b",
+               "b:8000",
+               "b:18000",
+               1,
+               vec![SlotRange::new(Slot(9000), Slot(16383)).unwrap()],
+            ),
          ],
       );
       assert!(validate_primary_ranges(&topology).is_err());
@@ -1196,39 +1192,22 @@ mod tests {
    fn nodes_conf_durable_write_survives_interruption_at_each_step() {
       let topo_v1 = Topology::new(
          2,
-         vec![NodeInfo {
-            id: "node-a".into(),
-            address: "127.0.0.1:8000".into(),
-            cluster_address: "127.0.0.1:18000".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 2,
-            slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-         }],
+         vec![NodeInfo::primary(
+            "node-a",
+            "127.0.0.1:8000",
+            "127.0.0.1:18000",
+            2,
+            vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+         )],
       );
       let topo_v2 = Topology::new(
          3,
          vec![
             topo_v1.nodes[0].clone(),
-            NodeInfo {
-               id: "node-b".into(),
-               address: "127.0.0.1:8001".into(),
-               cluster_address: "127.0.0.1:18001".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 3,
-               slots: vec![],
-            },
+            NodeInfo::primary("node-b", "127.0.0.1:8001", "127.0.0.1:18001", 3, vec![]),
          ],
       );
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-test-durable-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = temp_conf("test-durable");
       let path_str = path.to_str().unwrap();
 
       let mut recorded_steps = Vec::new();
@@ -1297,24 +1276,14 @@ mod tests {
       let topology = Topology::new(
          4,
          vec![
-            NodeInfo {
-               id: "joiner".into(),
-               address: "127.0.0.1:8000".into(),
-               cluster_address: "127.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 4,
-               slots: vec![],
-            },
-            NodeInfo {
-               id: "127.0.0.1:8002".into(),
-               address: "127.0.0.1:8002".into(),
-               cluster_address: "127.0.0.1:18002".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 4,
-               slots: vec![],
-            },
+            NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 4, vec![]),
+            NodeInfo::primary(
+               "127.0.0.1:8002",
+               "127.0.0.1:8002",
+               "127.0.0.1:18002",
+               4,
+               vec![],
+            ),
          ],
       );
       let mut pending = std::collections::HashMap::new();
@@ -1334,35 +1303,22 @@ mod tests {
       let _ = std::fs::remove_file(&path);
    }
 
-   fn admission_test_path(tag: &str) -> std::path::PathBuf {
-      std::env::temp_dir().join(format!(
-         "fyrodb-{tag}-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ))
-   }
-
    fn single_node_topology(id: &str) -> Topology {
       Topology::new(
          1,
-         vec![NodeInfo {
-            id: id.into(),
-            address: "127.0.0.1:8000".into(),
-            cluster_address: "127.0.0.1:18000".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }],
+         vec![NodeInfo::primary(
+            id,
+            "127.0.0.1:8000",
+            "127.0.0.1:18000",
+            1,
+            vec![],
+         )],
       )
    }
 
    #[test]
    fn missing_admission_file_starts_with_an_empty_window() {
-      let path = admission_test_path("missing-window");
+      let path = temp_conf("missing-window");
       let _ = std::fs::remove_file(&path);
       let loaded = load_nodes_conf_state_checked(path.to_str().unwrap(), "joiner")
          .expect("a missing nodes.conf must be allowed");
@@ -1374,7 +1330,7 @@ mod tests {
 
    #[test]
    fn corrupt_admission_file_is_rejected_instead_of_reset() {
-      let path = admission_test_path("corrupt-window");
+      let path = temp_conf("corrupt-window");
       let path_str = path.to_str().unwrap();
       let _ = std::fs::remove_file(&path);
       save_nodes_conf(path_str, &single_node_topology("joiner"), "joiner").unwrap();
@@ -1397,7 +1353,7 @@ mod tests {
 
    #[test]
    fn generated_node_identity_is_persisted_and_reused_across_restarts() {
-      let path = admission_test_path("identity");
+      let path = temp_conf("identity");
       let config_path = path.to_str().unwrap();
       let first = resolve_local_id(None, config_path)
          .expect("first start without FYRODB_NODE_ID must generate an identity");
@@ -1441,7 +1397,7 @@ mod tests {
 
    #[test]
    fn markerless_legacy_file_loads_topology_and_window() {
-      let path = admission_test_path("legacy-window");
+      let path = temp_conf("legacy-window");
       let path_str = path.to_str().unwrap();
       let ages = [100u64, 80, 60, 40, 20];
       std::fs::write(&path, legacy_content(&ages)).unwrap();
@@ -1456,7 +1412,7 @@ mod tests {
 
    #[test]
    fn wrong_completeness_marker_is_rejected() {
-      let path = admission_test_path("wrong-marker");
+      let path = temp_conf("wrong-marker");
       let path_str = path.to_str().unwrap();
       let content = window_fixture(&[100, 80]);
       let marker_start = content.rfind(NODES_CONF_META_PREFIX).unwrap();
@@ -1476,7 +1432,7 @@ mod tests {
 
    #[test]
    fn next_save_after_a_legacy_file_writes_the_marker() {
-      let path = admission_test_path("legacy-then-save");
+      let path = temp_conf("legacy-then-save");
       let path_str = path.to_str().unwrap();
       std::fs::write(&path, legacy_content(&[100, 80])).unwrap();
       assert!(
@@ -1498,7 +1454,7 @@ mod tests {
 
    #[test]
    fn oversized_window_is_rejected_before_the_rest_of_the_file_is_read() {
-      let path = admission_test_path("oversized-early");
+      let path = temp_conf("oversized-early");
       let path_str = path.to_str().unwrap();
       let count = MAX_PERSISTED_WINDOW_EVENTS + 1;
       let mut content = Vec::with_capacity(count * 19 + 8);
@@ -1520,7 +1476,7 @@ mod tests {
 
    #[test]
    fn explicit_identity_matching_the_saved_identity_is_accepted() {
-      let path = admission_test_path("identity-match");
+      let path = temp_conf("identity-match");
       let config_path = path.to_str().unwrap();
       let saved = resolve_local_id(None, config_path).unwrap();
       let explicit = resolve_local_id(Some(saved.clone()), config_path)
@@ -1531,7 +1487,7 @@ mod tests {
 
    #[test]
    fn explicit_identity_conflicting_with_the_saved_identity_is_rejected() {
-      let path = admission_test_path("identity-conflict");
+      let path = temp_conf("identity-conflict");
       let config_path = path.to_str().unwrap();
       let _saved = resolve_local_id(None, config_path).unwrap();
       let error = resolve_local_id(Some("different-node".to_owned()), config_path)
@@ -1545,7 +1501,7 @@ mod tests {
 
    #[test]
    fn oversized_admission_window_is_rejected_on_load() {
-      let path = admission_test_path("oversized-window");
+      let path = temp_conf("oversized-window");
       let path_str = path.to_str().unwrap();
       let count = MAX_PERSISTED_WINDOW_EVENTS + 100;
       let ages: Vec<u64> = (0..count).map(|i| (count - i) as u64).collect();
@@ -1561,7 +1517,7 @@ mod tests {
 
    #[test]
    fn unordered_admission_window_ages_are_rejected() {
-      let path = admission_test_path("unordered-window");
+      let path = temp_conf("unordered-window");
       let path_str = path.to_str().unwrap();
       std::fs::write(&path, window_fixture(&[10, 20])).unwrap();
       let error = load_nodes_conf_state_checked(path_str, "joiner")
@@ -1575,7 +1531,7 @@ mod tests {
 
    #[test]
    fn truncated_current_file_is_rejected_at_every_offset() {
-      let path = admission_test_path("truncated-current");
+      let path = temp_conf("truncated-current");
       let path_str = path.to_str().unwrap();
       let content = window_fixture(&[100, 80, 60]);
       std::fs::write(&path, &content).unwrap();
@@ -1600,7 +1556,7 @@ mod tests {
 
    #[test]
    fn file_over_the_size_cap_is_rejected_before_it_is_read() {
-      let path = admission_test_path("size-cap");
+      let path = temp_conf("size-cap");
       let path_str = path.to_str().unwrap();
       // A sparse file of cap + 1 bytes: rejecting it must not depend on
       // reading or buffering its contents.
@@ -1619,7 +1575,7 @@ mod tests {
 
    #[test]
    fn marker_declaring_a_huge_window_count_is_rejected_before_parsing() {
-      let path = admission_test_path("huge-count");
+      let path = temp_conf("huge-count");
       let path_str = path.to_str().unwrap();
       let full = window_fixture(&[100]);
       let marker = full.rfind(NODES_CONF_META_PREFIX).unwrap();
@@ -1640,7 +1596,7 @@ mod tests {
 
    #[test]
    fn file_changed_after_it_was_read_is_not_applied() {
-      let path = admission_test_path("changed-after-read");
+      let path = temp_conf("changed-after-read");
       let path_str = path.to_str().unwrap();
       std::fs::write(&path, window_fixture(&[100, 80])).unwrap();
       let loaded = load_nodes_conf_state_checked_with(path_str, "joiner", || {
@@ -1659,7 +1615,7 @@ mod tests {
 
    #[test]
    fn sidecar_identity_that_disagrees_with_nodes_conf_is_rejected_at_start() {
-      let path = admission_test_path("sidecar-mismatch");
+      let path = temp_conf("sidecar-mismatch");
       let config_path = path.to_str().unwrap();
       save_nodes_conf(config_path, &single_node_topology("node-a"), "node-a").unwrap();
       std::fs::write(format!("{config_path}.id"), "node-b\n").unwrap();
@@ -1675,7 +1631,7 @@ mod tests {
 
    #[test]
    fn explicit_identity_that_disagrees_with_nodes_conf_is_rejected_without_a_sidecar() {
-      let path = admission_test_path("explicit-mismatch");
+      let path = temp_conf("explicit-mismatch");
       let config_path = path.to_str().unwrap();
       save_nodes_conf(config_path, &single_node_topology("node-a"), "node-a").unwrap();
       let error = resolve_local_id(Some("node-b".to_owned()), config_path)
@@ -1707,7 +1663,7 @@ mod tests {
 
    #[test]
    fn node_line_over_the_line_cap_is_rejected_before_it_is_written() {
-      let path = admission_test_path("line-cap-write");
+      let path = temp_conf("line-cap-write");
       let path_str = path.to_str().unwrap();
       let id = "x".repeat(MAX_NODES_CONF_LINE_BYTES);
       let error = save_nodes_conf(path_str, &single_node_topology(&id), &id)
@@ -1724,7 +1680,7 @@ mod tests {
 
    #[test]
    fn node_line_at_the_line_cap_round_trips() {
-      let path = admission_test_path("line-cap-exact");
+      let path = temp_conf("line-cap-exact");
       let path_str = path.to_str().unwrap();
       // Size the identity so its whole row, newline included, is exactly the cap.
       let base = saved_row_len("x") - 1;
@@ -1745,7 +1701,7 @@ mod tests {
 
    #[test]
    fn window_at_the_persisted_cap_is_written_and_loads() {
-      let path = admission_test_path("window-at-cap");
+      let path = temp_conf("window-at-cap");
       let path_str = path.to_str().unwrap();
       let content = window_fixture(&descending_ages(MAX_PERSISTED_WINDOW_EVENTS));
       save_nodes_conf_durable(path_str, &content).expect("a window at the cap must be written");
@@ -1761,7 +1717,7 @@ mod tests {
 
    #[test]
    fn window_over_the_persisted_cap_is_rejected_by_writer_and_reader() {
-      let path = admission_test_path("window-over-cap");
+      let path = temp_conf("window-over-cap");
       let path_str = path.to_str().unwrap();
       let content = window_fixture(&descending_ages(MAX_PERSISTED_WINDOW_EVENTS + 1));
       let error = save_nodes_conf_durable(path_str, &content)
@@ -1824,7 +1780,7 @@ mod tests {
 
    #[test]
    fn startup_applies_one_read_when_the_file_is_replaced_during_startup() {
-      let path = admission_test_path("startup-one-read");
+      let path = temp_conf("startup-one-read");
       let path_str = path.to_str().unwrap();
       let sidecar = format!("{path_str}.id");
       let original = startup_fixture(5, 8191, true, &[100, 80]);
@@ -1850,7 +1806,7 @@ mod tests {
 
    #[test]
    fn identity_sidecar_cap_is_enforced_by_writer_and_reader() {
-      let path = admission_test_path("identity-cap");
+      let path = temp_conf("identity-cap");
       let config_path = path.to_str().unwrap();
       let sidecar = format!("{config_path}.id");
       // A sidecar of exactly the cap, newline included, must round-trip.
@@ -1877,7 +1833,7 @@ mod tests {
       std::fs::write(&over_sidecar, format!("{over}\n")).unwrap();
       read_saved_identity(&over_sidecar).expect_err("a sidecar over the cap must not be read");
       // Startup with an over-cap explicit identity fails and persists nothing.
-      let fresh = admission_test_path("identity-cap-explicit");
+      let fresh = temp_conf("identity-cap-explicit");
       let fresh_str = fresh.to_str().unwrap();
       resolve_local_id(Some(over.clone()), fresh_str)
          .expect_err("an over-cap identity must stop startup");

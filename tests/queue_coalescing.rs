@@ -1,42 +1,11 @@
 //! E2E: same-key queue-command runs execute as one lock-acquiring batch,
 //! client-visible behavior byte-identical to single dispatch.
 
-use std::io::{BufRead, BufReader, Read, Write};
+mod wire;
+
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::time::Duration;
-
-struct Server {
-   port: u16,
-}
-
-fn spawn_server() -> Server {
-   let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-   let port = probe.local_addr().unwrap().port();
-   drop(probe);
-
-   let store = Arc::new(fyro_db::storage::store::Store::with_config(2, 64));
-   let pubsub = Arc::new(fyro_db::pubsub::PubSub::new());
-   for idx in 0..2 {
-      let store = Arc::clone(&store);
-      let pubsub = Arc::clone(&pubsub);
-      std::thread::Builder::new()
-         .name(format!("cq-test-worker-{idx}"))
-         .stack_size(512 * 1024)
-         .spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, idx))
-         .unwrap();
-   }
-   std::thread::sleep(Duration::from_millis(500));
-   Server { port }
-}
-
-fn conn(port: u16) -> (TcpStream, BufReader<TcpStream>) {
-   let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-   s.set_nodelay(true).unwrap();
-   s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-   let r = BufReader::new(s.try_clone().unwrap());
-   (s, r)
-}
+use wire::{conn, read_ints, read_reply, spawn_server};
 
 fn cmd_lp(key: &str, v: &str) -> Vec<u8> {
    format!(
@@ -64,41 +33,6 @@ fn cmd_get(key: &str) -> Vec<u8> {
    format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
 }
 
-/// Read one RESP reply, returning its full wire bytes (headers + payload).
-fn read_reply(r: &mut BufReader<TcpStream>) -> Vec<u8> {
-   let mut out = Vec::new();
-   let mut line = String::new();
-   r.read_line(&mut line).unwrap();
-   out.extend_from_slice(line.as_bytes());
-   if line.starts_with('$') && line.trim() != "$-1" {
-      let n: usize = line.strip_prefix('$').unwrap().trim().parse().unwrap();
-      let mut payload = vec![0u8; n + 2];
-      r.read_exact(&mut payload).unwrap();
-      out.extend_from_slice(&payload);
-   } else if line.starts_with('*') {
-      let n: usize = line.strip_prefix('*').unwrap().trim().parse().unwrap();
-      for _ in 0..n {
-         out.extend_from_slice(&read_reply(r));
-      }
-   }
-   out
-}
-
-/// Read `n` integer replies, returning them parsed.
-fn read_ints(r: &mut BufReader<TcpStream>, n: usize) -> Vec<i64> {
-   (0..n)
-      .map(|_| {
-         let b = read_reply(r);
-         assert_eq!(b[0], b':', "expected integer reply, got {b:?}");
-         std::str::from_utf8(&b[1..])
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-      })
-      .collect()
-}
-
 fn read_bulks(r: &mut BufReader<TcpStream>, n: usize) -> Vec<String> {
    (0..n)
       .map(|_| {
@@ -116,8 +50,8 @@ fn read_bulks(r: &mut BufReader<TcpStream>, n: usize) -> Vec<String> {
 
 #[test]
 fn coalesced_lpush_replies_are_cumulative_lengths() {
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    // 150 same-key single-value pushes in one pipeline burst: must execute
    // coalesced and reply 1..=150 in order.
@@ -140,8 +74,8 @@ fn coalesced_lpush_replies_are_cumulative_lengths() {
 
 #[test]
 fn coalesced_rpop_replies_are_values_then_nils() {
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
    for i in 1..=5 {
@@ -167,8 +101,8 @@ fn coalesced_rpop_replies_are_values_then_nils() {
 
 #[test]
 fn run_breaks_on_key_op_and_arity_change() {
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    // Key change ends the run; op change starts its own; arity mismatch
    // takes normal dispatch.
@@ -192,8 +126,8 @@ fn run_breaks_on_key_op_and_arity_change() {
 
 #[test]
 fn wrong_type_replies_per_command_not_nils() {
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    // Each reply must be WRONGTYPE, never nil.
    s.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nstrk\r\n$1\r\nx\r\n")
@@ -210,8 +144,8 @@ fn wrong_type_replies_per_command_not_nils() {
 
 #[test]
 fn runs_longer_than_512_execute_in_multiple_batches() {
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    // 1200 pushes: QUEUE_RUN_MAX is 512, so this is ≥3 runs — replies must
    // still be 1..=1200 with no gaps or repeats (batch-boundary bug guard).
@@ -236,8 +170,8 @@ fn runs_longer_than_512_execute_in_multiple_batches() {
 #[test]
 fn single_command_streams_are_unchanged() {
    // Non-queue traffic interleaved with queue runs must behave identically.
-   let server = spawn_server();
-   let (mut s, mut r) = conn(server.port);
+   let port = spawn_server(64);
+   let (mut s, mut r) = conn(port);
 
    let mut wire = Vec::new();
    wire.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$2\r\nsk\r\n$2\r\nhi\r\n");

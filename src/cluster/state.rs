@@ -1298,15 +1298,13 @@ mod tests {
       Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "p".into(),
-               address: "p:8000".into(),
-               cluster_address: "p:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "p",
+               "p:8000",
+               "p:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+            ),
             NodeInfo {
                id: "r".into(),
                address: "r:8000".into(),
@@ -1590,15 +1588,7 @@ mod tests {
 
    #[test]
    fn a_concurrent_merge_keeps_a_meet_and_a_delslots() {
-      let newcomer = NodeInfo {
-         id: "y".into(),
-         address: "y:8000".into(),
-         cluster_address: "y:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 0,
-         slots: Vec::new(),
-      };
+      let newcomer = NodeInfo::primary("y", "y:8000", "y:18000", 0, vec![]);
       let merged = race(
          |s| assert!(s.meet_node(newcomer.clone()).is_some()),
          |s| assert!(s.del_slots("p", &[Slot(5)]).is_some()),
@@ -1674,15 +1664,7 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "n".into(),
-               address: "n:8000".into(),
-               cluster_address: "n:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary("n", "n:8000", "n:18000", 1, vec![]))
             .is_some()
       );
       expect_bump("meet_node", &state);
@@ -1778,40 +1760,28 @@ mod tests {
 
    #[test]
    fn meet_handshake_replaces_provisional_id_and_preserves_seed_slots() {
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8002".into(),
-         cluster_address: "127.0.0.1:18002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8002", "127.0.0.1:18002", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![joiner]));
-      let provisional = NodeInfo {
-         id: "127.0.0.1:8001".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let provisional = NodeInfo::primary(
+         "127.0.0.1:8001",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(provisional).is_some());
       let expected_gen = state.pending_meet_generation("127.0.0.1:8001").unwrap();
 
       let seed_topo = Topology::new(
          4,
-         vec![NodeInfo {
-            id: "seed".into(),
-            address: "127.0.0.1:8001".into(),
-            cluster_address: "127.0.0.1:18001".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 4,
-            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-         }],
+         vec![NodeInfo::primary(
+            "seed",
+            "127.0.0.1:8001",
+            "127.0.0.1:18001",
+            4,
+            vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         )],
       );
       let outcome =
          state.apply_meet_handshake("joiner", "127.0.0.1:8001", expected_gen, "seed", seed_topo);
@@ -1832,26 +1802,16 @@ mod tests {
 
    #[test]
    fn meet_handshake_aborts_if_peer_was_forgotten_or_superseded() {
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8002".into(),
-         cluster_address: "127.0.0.1:18002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8002", "127.0.0.1:18002", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![joiner]));
-      let provisional = NodeInfo {
-         id: "127.0.0.1:8001".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let provisional = NodeInfo::primary(
+         "127.0.0.1:8001",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(provisional.clone()).is_some());
       let gen1 = state.pending_meet_generation("127.0.0.1:8001").unwrap();
       assert!(state.forget_node("127.0.0.1:8001").is_some());
@@ -1859,15 +1819,13 @@ mod tests {
 
       let seed_topo = Topology::new(
          4,
-         vec![NodeInfo {
-            id: "seed".into(),
-            address: "127.0.0.1:8001".into(),
-            cluster_address: "127.0.0.1:18001".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 4,
-            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-         }],
+         vec![NodeInfo::primary(
+            "seed",
+            "127.0.0.1:8001",
+            "127.0.0.1:18001",
+            4,
+            vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         )],
       );
 
       // Forgotten peer must not be resurrected by an in-flight handshake.
@@ -1899,30 +1857,20 @@ mod tests {
 
    #[test]
    fn repeated_meet_and_forget_does_not_grow_pending_meets() {
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![joiner]));
       for port in 9000u16..9050 {
          let id = format!("127.0.0.1:{port}");
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: id.clone(),
-                  address: id.clone(),
-                  cluster_address: format!("127.0.0.1:{}", port + 10000),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  id.clone(),
+                  id.clone(),
+                  format!("127.0.0.1:{}", port + 10000),
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          assert_eq!(state.pending_meet_count(), 1);
@@ -1935,50 +1883,31 @@ mod tests {
    fn handshake_paused_before_nodes_conf_write_does_not_resurrect_forgotten_peer() {
       use std::sync::mpsc;
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-paused-write-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("paused-write");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![joiner]));
-      let provisional = NodeInfo {
-         id: "127.0.0.1:8001".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let provisional = NodeInfo::primary(
+         "127.0.0.1:8001",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(provisional).is_some());
       let expected_gen = state.pending_meet_generation("127.0.0.1:8001").unwrap();
       let seed_topo = Topology::new(
          3,
-         vec![NodeInfo {
-            id: "seed-custom".into(),
-            address: "127.0.0.1:8001".into(),
-            cluster_address: "127.0.0.1:18001".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 3,
-            slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-         }],
+         vec![NodeInfo::primary(
+            "seed-custom",
+            "127.0.0.1:8001",
+            "127.0.0.1:18001",
+            3,
+            vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+         )],
       );
       assert_eq!(
          state.apply_meet_handshake(
@@ -2038,35 +1967,18 @@ mod tests {
    fn forget_between_seq_check_and_rename_does_not_publish_stale_snapshot() {
       use std::sync::mpsc;
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-before-rename-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("before-rename");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
-      let peer = NodeInfo {
-         id: "seed-custom".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
+      let peer = NodeInfo::primary(
+         "seed-custom",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         2,
+         vec![],
+      );
       let state = ClusterState::with_topology(
          2,
          Duration::from_secs(30),
@@ -2110,14 +2022,14 @@ mod tests {
    fn forget_tracked_persists_pin_expiry_that_lands_inside_locked_forget() {
       use std::sync::mpsc;
 
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            1,
+            vec![],
+         )
       };
       let local = node("local", 8000);
       let peer = node("peer", 8001);
@@ -2153,14 +2065,7 @@ mod tests {
       );
       assert_eq!(state.pinned_meet_count(), 0);
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-forget-pin-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("forget-pin");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
       state.persist_nodes_conf(&path_str, "local").unwrap();
@@ -2184,25 +2089,18 @@ mod tests {
 
    #[test]
    fn admission_window_survives_restart_with_empty_persisted_maps() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-restart-window-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("restart-window");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let peer = node("node-b", 8002);
@@ -2257,24 +2155,9 @@ mod tests {
 
    #[test]
    fn persisted_admission_window_round_trips_same_ages() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-roundtrip-window-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("roundtrip-window");
       let path_str = path.to_str().unwrap().to_owned();
-      let node = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let node = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![node]))
             .with_tombstone_limits(16, Duration::from_secs(3600));
@@ -2299,24 +2182,9 @@ mod tests {
 
    #[test]
    fn oversized_runtime_window_is_rejected_instead_of_written() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-oversized-persist-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("oversized-persist");
       let path_str = path.to_str().unwrap().to_owned();
-      let node = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let node = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![node]))
             .with_tombstone_limits(
@@ -2341,25 +2209,18 @@ mod tests {
 
    #[test]
    fn forgotten_node_tombstone_survives_restart_and_blocks_gossip() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-restart-tombstone-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("restart-tombstone");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let node_a = node("node-a", 8001);
@@ -2388,14 +2249,14 @@ mod tests {
 
    #[test]
    fn forgetting_past_cap_while_handshake_paused_does_not_evict_tombstone_or_resurrect() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let node_a = node("node-a", 8001);
@@ -2406,15 +2267,13 @@ mod tests {
          Topology::new(2, vec![joiner, node_a.clone()]),
       );
 
-      let prov_b = NodeInfo {
-         id: "127.0.0.1:8002".into(),
-         address: "127.0.0.1:8002".into(),
-         cluster_address: "127.0.0.1:18002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let prov_b = NodeInfo::primary(
+         "127.0.0.1:8002",
+         "127.0.0.1:8002",
+         "127.0.0.1:18002",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(prov_b).is_some());
       let gen_b = state.pending_meet_generation("127.0.0.1:8002").unwrap();
 
@@ -2424,15 +2283,13 @@ mod tests {
       let mut rejected = false;
       for i in 0..=super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES {
          let id = format!("churn-{i}");
-         match state.try_meet_node(NodeInfo {
-            id: id.clone(),
-            address: format!("127.0.0.2:{}", 10000 + (i % 50000)),
-            cluster_address: format!("127.0.0.2:{}", 20000 + (i % 40000)),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }) {
+         match state.try_meet_node(NodeInfo::primary(
+            id.clone(),
+            format!("127.0.0.2:{}", 10000 + (i % 50000)),
+            format!("127.0.0.2:{}", 20000 + (i % 40000)),
+            1,
+            vec![],
+         )) {
             Ok(Some(_)) => {}
             Err(_) => {
                rejected = true;
@@ -2475,14 +2332,14 @@ mod tests {
 
    #[test]
    fn forgotten_node_tombstone_blocks_reinstall_from_other_seed_and_gossip_until_remeet() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let node_a = node("node-a", 8001);
@@ -2493,15 +2350,13 @@ mod tests {
          Topology::new(2, vec![joiner.clone(), node_a.clone()]),
       );
 
-      let prov_b = NodeInfo {
-         id: "127.0.0.1:8002".into(),
-         address: "127.0.0.1:8002".into(),
-         cluster_address: "127.0.0.1:18002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let prov_b = NodeInfo::primary(
+         "127.0.0.1:8002",
+         "127.0.0.1:8002",
+         "127.0.0.1:18002",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(prov_b).is_some());
       let gen_b = state.pending_meet_generation("127.0.0.1:8002").unwrap();
 
@@ -2534,35 +2389,12 @@ mod tests {
 
    #[test]
    fn persist_with_extra_restarts_when_forget_runs_during_extra_write() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-persist-extra-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("persist-extra");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
-      let peer = NodeInfo {
-         id: "peer-a".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
+      let peer = NodeInfo::primary("peer-a", "127.0.0.1:8001", "127.0.0.1:18001", 2, vec![]);
       let state = ClusterState::with_topology(
          2,
          Duration::from_secs(30),
@@ -2592,41 +2424,24 @@ mod tests {
 
    #[test]
    fn ten_thousand_forgets_with_unreachable_pending_meet_stays_bounded() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-bounded-tombstones-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("bounded-tombstones");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
-      let joiner = NodeInfo {
-         id: "joiner".into(),
-         address: "127.0.0.1:8000".into(),
-         cluster_address: "127.0.0.1:18000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let joiner = NodeInfo::primary("joiner", "127.0.0.1:8000", "127.0.0.1:18000", 1, vec![]);
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![joiner]))
             .with_meet_timeout(Duration::from_millis(50));
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "198.51.100.77:23456".into(),
-               address: "198.51.100.77:23456".into(),
-               cluster_address: "198.51.100.77:33456".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "198.51.100.77:23456",
+               "198.51.100.77:23456",
+               "198.51.100.77:33456",
+               1,
+               vec![]
+            ))
             .is_some()
       );
 
@@ -2636,15 +2451,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(70));
          }
          let id = format!("198.51.100.{}:{}", (i % 254) + 1, 25_000 + (i / 254));
-         match state.try_meet_node(NodeInfo {
-            id: id.clone(),
-            address: id.clone(),
-            cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }) {
+         match state.try_meet_node(NodeInfo::primary(
+            id.clone(),
+            id.clone(),
+            format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
+            1,
+            vec![],
+         )) {
             Ok(Some(_)) => {
                if state.try_forget_node(&id).is_err() {
                   rejected_count += 1;
@@ -2686,14 +2499,14 @@ mod tests {
 
    #[test]
    fn expired_pending_meet_releases_pin_but_joins_live_seed_without_resurrecting_forgotten_node() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let node_a = node("node-a", 8001);
@@ -2705,15 +2518,13 @@ mod tests {
       )
       .with_meet_timeout(Duration::from_millis(50));
 
-      let prov_b = NodeInfo {
-         id: "127.0.0.1:8002".into(),
-         address: "127.0.0.1:8002".into(),
-         cluster_address: "127.0.0.1:18002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let prov_b = NodeInfo::primary(
+         "127.0.0.1:8002",
+         "127.0.0.1:8002",
+         "127.0.0.1:18002",
+         1,
+         vec![],
+      );
       assert!(state.meet_node(prov_b).is_some());
       let gen_b = state.pending_meet_generation("127.0.0.1:8002").unwrap();
       assert!(state.forget_node("node-a").is_some());
@@ -2737,14 +2548,14 @@ mod tests {
 
    #[test]
    fn expired_pending_seed_with_connected_peer_gossip_keeps_forgotten_node_excluded() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let joiner = node("joiner", 8000);
       let node_a = node("node-a", 8001);
@@ -2765,15 +2576,13 @@ mod tests {
       // Pending seed B starts before A is forgotten, pinning A's generation.
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:8002".into(),
-               address: "127.0.0.1:8002".into(),
-               cluster_address: "127.0.0.1:18002".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:8002",
+               "127.0.0.1:8002",
+               "127.0.0.1:18002",
+               1,
+               vec![]
+            ))
             .is_some()
       );
       assert!(state.forget_node("node-a").is_some());
@@ -2781,15 +2590,13 @@ mod tests {
       let mut capacity_rejected = false;
       for i in 0..super::super::DEFAULT_TOMBSTONE_MAX_ENTRIES * 2 {
          let id = format!("churn-{i}");
-         match state.try_meet_node(NodeInfo {
-            id: id.clone(),
-            address: format!("127.0.0.3:{}", 10000 + (i % 50000)),
-            cluster_address: format!("127.0.0.3:{}", 20000 + (i % 40000)),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }) {
+         match state.try_meet_node(NodeInfo::primary(
+            id.clone(),
+            format!("127.0.0.3:{}", 10000 + (i % 50000)),
+            format!("127.0.0.3:{}", 20000 + (i % 40000)),
+            1,
+            vec![],
+         )) {
             Ok(Some(_)) => {
                assert!(state.try_forget_node(&id).unwrap().is_some());
             }
@@ -2829,14 +2636,14 @@ mod tests {
 
    #[test]
    fn tombstone_window_limit_rejects_excess_and_never_exceeds_bound() {
-      let make_node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
+      let make_node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            1,
+            vec![],
+         )
       };
       let mut nodes = vec![make_node("joiner", 8000)];
       for i in 0..20usize {
@@ -2872,14 +2679,7 @@ mod tests {
 
    #[test]
    fn restart_reload_bounds_oversized_tombstones_and_preserves_expired_pin() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-oversized-reload-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("oversized-reload");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
@@ -2970,38 +2770,29 @@ mod tests {
    }
    #[test]
    fn duplicate_meet_leaves_elapsed_pin_for_the_persisted_expiry_path() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            1,
+            vec![],
+         )
       };
       let local = node("local", 8000);
-      let unreachable = NodeInfo {
-         id: "198.51.100.9:28000".into(),
-         address: "198.51.100.9:28000".into(),
-         cluster_address: "198.51.100.9:38000".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let unreachable = NodeInfo::primary(
+         "198.51.100.9:28000",
+         "198.51.100.9:28000",
+         "198.51.100.9:38000",
+         1,
+         vec![],
+      );
       let state =
          ClusterState::with_topology(2, Duration::from_secs(30), Topology::new(1, vec![local]))
             .with_meet_timeout(Duration::from_millis(40));
       assert!(state.try_meet_node(unreachable.clone()).unwrap().is_some());
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-duplicate-meet-pin-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("duplicate-meet-pin");
       let path_str = path.to_str().unwrap().to_owned();
       state.persist_nodes_conf(&path_str, "local").unwrap();
 
@@ -3040,14 +2831,14 @@ mod tests {
 
    #[test]
    fn alias_handshake_cannot_remove_tombstone_without_window_credit() {
-      let node = |id: &str, port: u16| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
+      let node = |id: &str, port: u16| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10000),
+            2,
+            vec![],
+         )
       };
       let local = node("joiner", 8000);
       let seed = node("custom-seed", 8001);
@@ -3065,15 +2856,13 @@ mod tests {
       let alias = seed.cluster_address.clone();
       assert!(
          state
-            .try_meet_node(NodeInfo {
-               id: alias.clone(),
-               address: alias.clone(),
-               cluster_address: alias.clone(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .try_meet_node(NodeInfo::primary(
+               alias.clone(),
+               alias.clone(),
+               alias.clone(),
+               1,
+               vec![]
+            ))
             .unwrap()
             .is_some()
       );

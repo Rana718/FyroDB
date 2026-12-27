@@ -150,6 +150,16 @@ pub(crate) fn alloc_entry<V>(key: CompactKey, state: u64, value: V) -> *mut Entr
    alloc_entry_with(key, state, || value)
 }
 
+/// Frees an entry that nobody else has seen, except for its value.
+unsafe fn take_value<V>(entry: *mut Entry<V>) -> V {
+   unsafe {
+      let value = (*(*entry).value.get()).assume_init_read();
+      state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
+      drop_raw_entry::<V>(entry.cast());
+      value
+   }
+}
+
 impl<V> Entry<V> {
    #[inline(always)]
    pub fn read(&self) -> Option<EntryReadGuard<'_, V>> {
@@ -528,42 +538,6 @@ impl<V> TaggedSlot<V> {
    }
 
    #[inline(always)]
-   pub(crate) unsafe fn probe_entry_matching_str(
-      slots: *const TaggedSlot<V>,
-      mask: usize,
-      hash: u64,
-      key: &str,
-   ) -> *mut Entry<V> {
-      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
-      let expected_hash = (hash as u32 as u64) << STATE_HASH_SHIFT;
-      let base_idx = (hash as usize) & mask;
-      for offset in 0..16 {
-         let slot = unsafe { &*slots.add((base_idx + offset) & mask) };
-         let word = slot.0.load(Ordering::Relaxed) as usize;
-         if word == 0 {
-            return ptr::null_mut();
-         }
-         if (word >> TAG_SHIFT) as u16 == expected_hi || (word & TAG_FLAG) == 0 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            let p = if (word & TAG_FLAG) != 0 {
-               (word & PTR_MASK) as *mut Entry<V>
-            } else {
-               word as *mut Entry<V>
-            };
-            let e = unsafe { &*p };
-            let state = e.state.load(Ordering::Relaxed);
-            if (state & (0xFFFF_FFFF_0000_0000 | STATE_OCCUPIED))
-               == (expected_hash | STATE_OCCUPIED)
-               && e.key.eq_str(key)
-            {
-               return p;
-            }
-         }
-      }
-      ptr::null_mut()
-   }
-
-   #[inline(always)]
    pub(crate) unsafe fn probe_entry_matching_bytes(
       slots: *const TaggedSlot<V>,
       mask: usize,
@@ -886,58 +860,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       let table = self.table();
       let slots = table.slots;
       let mask = table.mask;
-      Self::find_fast(slots, mask, key, hash)
+      Self::find_fast_bytes(slots, mask, key.as_bytes(), hash)
    }
 
    #[inline(always)]
-   unsafe fn check_slot_entry<'a>(
-      w: usize,
-      expected_hi: u16,
-      expected_match: u64,
-      key: &str,
-   ) -> Option<Option<&'a Entry<V>>> {
-      let p = if (w >> TAG_SHIFT) as u16 == expected_hi {
-         (w & PTR_MASK) as *mut Entry<V>
-      } else if w == 0 {
-         return Some(None);
-      } else if (w & TAG_FLAG) == 0 {
-         w as *mut Entry<V>
-      } else {
-         return None;
-      };
-      let e = unsafe { &*p };
-      let state = e.state.load(Ordering::Relaxed);
-      if (state & STATE_HASH_OCCUPIED_MASK) == expected_match && e.key.eq_str(key) {
-         Some(Some(e))
-      } else {
-         None
-      }
-   }
-
-   pub(crate) fn find_fast<'a>(
-      slots: *mut TaggedSlot<V>,
-      mask: usize,
-      key: &str,
-      hash: u64,
-   ) -> Option<&'a Entry<V>> {
-      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
-      let expected_match = hash_bits(hash) | STATE_OCCUPIED;
-      let base_idx = (hash as usize) & mask;
-      if base_idx + 16 > mask + 1 {
-         return Self::find_slow(key, mask, slots, base_idx, expected_hi, expected_match);
-      }
-      let base_ptr = unsafe { slots.add(base_idx) };
-
-      for j in 0..16 {
-         let w = unsafe { (*base_ptr.add(j)).0.load(Ordering::Acquire) } as usize;
-         if let Some(res) = unsafe { Self::check_slot_entry(w, expected_hi, expected_match, key) } {
-            return res;
-         }
-      }
-
-      Self::find_slow(key, mask, slots, base_idx + 16, expected_hi, expected_match)
-   }
-
    pub(crate) fn find_fast_bytes<'a>(
       slots: *mut TaggedSlot<V>,
       mask: usize,
@@ -1014,298 +940,24 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       }
    }
 
-   #[cold]
-   fn find_slow<'a>(
-      key: &str,
-      mask: usize,
-      slots: *mut TaggedSlot<V>,
-      start_idx: usize,
-      expected_hi: u16,
-      expected_match: u64,
-   ) -> Option<&'a Entry<V>> {
-      let cap = mask + 1;
-      let mut i = start_idx & mask;
-      let mut probes = 0;
-      while probes < cap {
-         let w = unsafe { (*slots.add(i)).0.load(Ordering::Acquire) } as usize;
-         if let Some(res) = unsafe { Self::check_slot_entry(w, expected_hi, expected_match, key) } {
-            return res;
-         }
-         i = (i + 1) & mask;
-         probes += 1;
-      }
-      None
-   }
-
-   #[inline(always)]
-   pub(crate) fn get_pinned_fast(
-      slots: *mut TaggedSlot<V>,
-      mask: usize,
-      key: &str,
-      hash: u64,
-   ) -> Option<V> {
-      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
-      let expected_match = hash_bits(hash) | STATE_OCCUPIED;
-      let base_idx = (hash as usize) & mask;
-      if base_idx + 16 > mask + 1 {
-         return Self::get_pinned_slow(key, mask, slots, base_idx, expected_hi, expected_match);
-      }
-      let base_ptr = unsafe { slots.add(base_idx) };
-
-      let w0 = unsafe { (*base_ptr).0.load(Ordering::Acquire) } as usize;
-      if (w0 >> TAG_SHIFT) as u16 == expected_hi {
-         let p = (w0 & PTR_MASK) as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      } else if w0 == 0 {
-         return None;
-      } else if (w0 & TAG_FLAG) == 0 {
-         let p = w0 as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      }
-
-      let w1 = unsafe { (*base_ptr.add(1)).0.load(Ordering::Acquire) } as usize;
-      if (w1 >> TAG_SHIFT) as u16 == expected_hi {
-         let p = (w1 & PTR_MASK) as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      } else if w1 == 0 {
-         return None;
-      } else if (w1 & TAG_FLAG) == 0 {
-         let p = w1 as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      }
-
-      let w2 = unsafe { (*base_ptr.add(2)).0.load(Ordering::Acquire) } as usize;
-      if (w2 >> TAG_SHIFT) as u16 == expected_hi {
-         let p = (w2 & PTR_MASK) as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      } else if w2 == 0 {
-         return None;
-      } else if (w2 & TAG_FLAG) == 0 {
-         let p = w2 as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      }
-
-      let w3 = unsafe { (*base_ptr.add(3)).0.load(Ordering::Acquire) } as usize;
-      if (w3 >> TAG_SHIFT) as u16 == expected_hi {
-         let p = (w3 & PTR_MASK) as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      } else if w3 == 0 {
-         return None;
-      } else if (w3 & TAG_FLAG) == 0 {
-         let p = w3 as *mut Entry<V>;
-         let e = unsafe { &*p };
-         if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-            && e.key.eq_str(key)
-         {
-            return e.read().map(|value| value.clone());
-         }
-      }
-
-      for j in 4..16 {
-         let w = unsafe { (*base_ptr.add(j)).0.load(Ordering::Acquire) } as usize;
-         if (w >> TAG_SHIFT) as u16 == expected_hi {
-            let p = (w & PTR_MASK) as *mut Entry<V>;
-            let e = unsafe { &*p };
-            if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-               && e.key.eq_str(key)
-            {
-               return e.read().map(|value| value.clone());
-            }
-         } else if w == 0 {
-            return None;
-         } else if (w & TAG_FLAG) == 0 {
-            let p = w as *mut Entry<V>;
-            let e = unsafe { &*p };
-            if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-               && e.key.eq_str(key)
-            {
-               return e.read().map(|value| value.clone());
-            }
-         }
-      }
-
-      Self::get_pinned_slow(key, mask, slots, base_idx + 16, expected_hi, expected_match)
-   }
-
-   #[cold]
-   fn get_pinned_slow(
-      key: &str,
-      mask: usize,
-      slots: *mut TaggedSlot<V>,
-      start_idx: usize,
-      expected_hi: u16,
-      expected_match: u64,
-   ) -> Option<V> {
-      let cap = mask + 1;
-      let mut i = start_idx & mask;
-      let mut probes = 0;
-      while probes < cap {
-         let w = unsafe { (*slots.add(i)).0.load(Ordering::Acquire) } as usize;
-         if (w >> TAG_SHIFT) as u16 == expected_hi {
-            let p = (w & PTR_MASK) as *mut Entry<V>;
-            let e = unsafe { &*p };
-            if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-               && e.key.eq_str(key)
-            {
-               return e.read().map(|value| value.clone());
-            }
-         } else if w == 0 {
-            return None;
-         } else if (w & TAG_FLAG) == 0 {
-            let p = w as *mut Entry<V>;
-            let e = unsafe { &*p };
-            if (e.state.load(Ordering::Relaxed) & STATE_HASH_OCCUPIED_MASK) == expected_match
-               && e.key.eq_str(key)
-            {
-               return e.read().map(|value| value.clone());
-            }
-         }
-         i = (i + 1) & mask;
-         probes += 1;
-      }
-      None
-   }
-
    #[inline(always)]
    pub(crate) fn insert_or_update_slot_fast(
       &self,
       hash: u64,
       key: &str,
       value: V,
-      _pin: &ebr::Guard,
+      pin: &ebr::Guard,
    ) -> InsertFastResult<V> {
-      if self.insert_gate.load(Ordering::Relaxed) & GROWING != 0 {
-         return InsertFastResult::Fallback(value);
+      let mut value = Some(value);
+      let make = || value.take().expect("made once");
+      match self.insert_or_update_slot_fast_bytes_with(hash, key.as_bytes(), make, pin) {
+         Ok(true) => InsertFastResult::Inserted,
+         Ok(false) => InsertFastResult::Updated,
+         Err(lost) => InsertFastResult::Fallback(lost.or(value).expect("not stored")),
       }
-      let table_ptr = self.table.load(Ordering::Acquire);
-      let table = unsafe { &*table_ptr };
-      let base = (hash as usize) & table.mask;
-      let expected_hi = (hash_tag(hash) | (1 << TAG_BITS)) as u16;
-      for offset in 0..16 {
-         let slot = unsafe { table.slot((base + offset) & table.mask) };
-         let word = slot.0.load(Ordering::Relaxed) as usize;
-         if word == 0 {
-            let insert_guard = self.enter_insert();
-            if self.table.load(Ordering::Acquire) != table_ptr
-               || self.len.load(Ordering::Relaxed) >= table.threshold
-            {
-               return InsertFastResult::Fallback(value);
-            }
-            let entry = alloc_entry(
-               CompactKey::from_str(key),
-               self.snap.fresh_state() | hash_bits(hash),
-               value,
-            );
-            if slot.claim(entry, hash) {
-               let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
-               drop(insert_guard);
-               if new_len >= table.threshold {
-                  self.grow();
-               }
-               return InsertFastResult::Inserted;
-            }
-            let value = unsafe { (*(*entry).value.get()).assume_init_read() };
-            unsafe {
-               state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
-               drop_raw_entry::<V>(entry.cast());
-            }
-            return InsertFastResult::Fallback(value);
-         }
-         if (word >> TAG_SHIFT) as u16 == expected_hi || (word & TAG_FLAG) == 0 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            let p = if (word & TAG_FLAG) != 0 {
-               (word & PTR_MASK) as *mut Entry<V>
-            } else {
-               word as *mut Entry<V>
-            };
-            let entry = unsafe { &*p };
-            let state = entry.state.load(Ordering::Relaxed);
-            if stored_hash(state) != hash as u32 as u64 || !entry.key.eq_str(key) {
-               continue;
-            }
-            let mut current_state = state;
-            let mut backoff = 1u32;
-            for _ in 0..256 {
-               while current_state & STATE_LOCK != 0 {
-                  for _ in 0..backoff {
-                     std::hint::spin_loop();
-                  }
-                  if backoff < 64 {
-                     backoff <<= 1;
-                  }
-                  current_state = entry.state.load(Ordering::Relaxed);
-               }
-               if current_state & STATE_OCCUPIED == 0 {
-                  break;
-               }
-               let locked = bump_seq(current_state) | STATE_LOCK;
-               match entry.state.compare_exchange_weak(
-                  current_state,
-                  locked,
-                  Ordering::Acquire,
-                  Ordering::Relaxed,
-               ) {
-                  Ok(_) => {
-                     // Optimistic readers must see the lock before any new byte.
-                     std::sync::atomic::fence(Ordering::Release);
-                     self.snap.before_write(entry);
-                     unsafe { (*entry.value.get()).assume_init_drop() };
-                     unsafe { (*entry.value.get()).write(value) };
-                     unlock_write(&entry.state, locked, true);
-                     return InsertFastResult::Updated;
-                  }
-                  Err(observed) => {
-                     current_state = observed;
-                     for _ in 0..backoff {
-                        std::hint::spin_loop();
-                     }
-                     if backoff < 64 {
-                        backoff <<= 1;
-                     }
-                  }
-               }
-            }
-            return InsertFastResult::Fallback(value);
-         }
-      }
-      InsertFastResult::Fallback(value)
    }
 
+   /// Whether the key is new, or if this way does not work, the value if one was made.
    #[inline(always)]
    pub(crate) fn insert_or_update_slot_fast_bytes_with<F: FnOnce() -> V>(
       &self,
@@ -1313,9 +965,9 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       key: &[u8],
       make_value: F,
       _pin: &ebr::Guard,
-   ) -> Option<bool> {
+   ) -> Result<bool, Option<V>> {
       if self.insert_gate.load(Ordering::Relaxed) & GROWING != 0 {
-         return None;
+         return Err(None);
       }
       let table_ptr = self.table.load(Ordering::Acquire);
       let table = unsafe { &*table_ptr };
@@ -1329,7 +981,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
             if self.table.load(Ordering::Acquire) != table_ptr
                || self.len.load(Ordering::Relaxed) >= table.threshold
             {
-               return None;
+               return Err(None);
             }
             let entry = alloc_entry_with(
                CompactKey::from_bytes(key),
@@ -1342,13 +994,9 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                if new_len >= table.threshold {
                   self.grow();
                }
-               return Some(true);
+               return Ok(true);
             }
-            unsafe {
-               state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
-               drop_raw_entry::<V>(entry.cast());
-            }
-            return None;
+            return Err(Some(unsafe { take_value(entry) }));
          }
          if (word >> TAG_SHIFT) as u16 == expected_hi || (word & TAG_FLAG) == 0 {
             std::sync::atomic::fence(Ordering::Acquire);
@@ -1391,7 +1039,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                      unsafe { (*entry.value.get()).assume_init_drop() };
                      unsafe { (*entry.value.get()).write(make_value()) };
                      unlock_write(&entry.state, locked, true);
-                     return Some(false);
+                     return Ok(false);
                   }
                   Err(observed) => {
                      current_state = observed;
@@ -1404,19 +1052,10 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
                   }
                }
             }
-            return None;
+            return Err(None);
          }
       }
-      None
-   }
-
-   /// Single-pass lookup-or-insert: returns existing entry or claims empty slot.
-   #[inline(always)]
-   pub(crate) fn probe_or_insert<F>(&self, hash: u64, key: &str, make_value: F) -> FastSet<V>
-   where
-      F: FnOnce() -> V,
-   {
-      self.probe_or_insert_bytes(hash, key.as_bytes(), make_value)
+      Err(None)
    }
 
    #[inline(always)]
@@ -1484,29 +1123,21 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       FastSet::Retry
    }
 
-   pub(crate) fn set_key<F>(&self, key: &str, hash: u64, value: V, key_owned: F) -> bool
-   where
-      F: FnOnce() -> CompactKey,
-   {
-      self.set_key_with_overwrite(key, hash, value, true, key_owned)
-   }
-
-   pub(crate) fn set_key_with_overwrite<F>(
+   /// Adds the key, or replaces its value if `overwrite`. Whether it is new. The key is
+   /// `key`, or if that is `None`, `owned`, which goes before `make_key` in any case.
+   pub(crate) fn set_key(
       &self,
-      key: &str,
+      key: Option<&[u8]>,
+      mut owned: Option<CompactKey>,
+      make_key: impl FnOnce() -> CompactKey,
       hash: u64,
       value: V,
       overwrite: bool,
-      key_owned: F,
-   ) -> bool
-   where
-      F: FnOnce() -> CompactKey,
-   {
+   ) -> bool {
       let expected_tag = TAG_FLAG | (hash_tag(hash) << TAG_SHIFT);
       let expected_hash = hash as u32 as u64;
       let mut value = Some(value);
-      let mut key_owned = Some(key_owned);
-      let mut compact_key: Option<CompactKey> = None;
+      let mut make_key = Some(make_key);
 
       loop {
          let insert_guard = self.enter_insert();
@@ -1524,13 +1155,11 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          loop {
             if probes >= t.capacity {
                if !entry.is_null() {
-                  let owned_key = unsafe { std::ptr::read(&(*entry).key) };
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
                   unsafe {
+                     owned = Some(std::ptr::read(&(*entry).key));
+                     value = Some((*(*entry).value.get()).assume_init_read());
                      rust_zmalloc::dealloc_raw(entry.cast(), std::alloc::Layout::new::<Entry<V>>());
                   }
-                  compact_key = Some(owned_key);
-                  value = Some(extracted_val);
                }
                drop(insert_guard);
                // Rebuild at current capacity to reclaim tombstones.
@@ -1544,339 +1173,53 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
 
             if word == 0 {
                if entry.is_null() {
-                  let owned_key = match compact_key.take() {
-                     Some(k) => k,
-                     None => (key_owned.take().expect("key_owned called once"))(),
+                  let key = owned
+                     .take()
+                     .unwrap_or_else(|| make_key.take().expect("key made once")());
+                  let val = value.take().expect("value taken once");
+                  entry = alloc_entry(key, self.snap.fresh_state() | hash_bits(hash), val);
+               }
+
+               if slot.claim(entry, hash) {
+                  let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
+                  drop(insert_guard);
+                  if new_len >= t.threshold {
+                     self.grow();
+                  }
+                  return true;
+               }
+               continue;
+            }
+
+            if (word & RESERVED_MASK) == expected_tag || word & TAG_FLAG == 0 {
+               let e = unsafe { &*TaggedSlot::<V>::decode(word) };
+               let is_match = stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash
+                  && match (key, &owned) {
+                     (Some(key), _) => e.key.eq_bytes(key),
+                     (None, Some(owned)) => e.key.eq_str(owned.as_str()),
+                     (None, None) => e.key.eq_str(unsafe { (*entry).key.as_str() }),
                   };
-                  let val = value.take().expect("value taken once");
-                  entry = alloc_entry(owned_key, self.snap.fresh_state() | hash_bits(hash), val);
-               }
-
-               if slot.claim(entry, hash) {
-                  let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
-                  drop(insert_guard);
-                  if new_len >= t.threshold {
-                     self.grow();
+               if is_match {
+                  let val = if entry.is_null() {
+                     value.take().expect("value taken once")
+                  } else {
+                     unsafe { take_value(entry) }
+                  };
+                  state_lock(&e.state);
+                  let was_occupied = state_occupied(&e.state, Ordering::Relaxed);
+                  if !overwrite && was_occupied {
+                     state_unlock(&e.state);
+                     return false;
                   }
-                  return true;
-               }
-               continue;
-            }
-
-            let is_match = if (word & RESERVED_MASK) == expected_tag {
-               let p = (word & PTR_MASK) as *mut Entry<V>;
-               let e = unsafe { &*p };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash && e.key.eq_str(key)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else if word & TAG_FLAG == 0 {
-               let p = word as *mut Entry<V>;
-               let e = unsafe { &*p };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash && e.key.eq_str(key)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else {
-               None
-            };
-
-            if let Some(e) = is_match {
-               let val = if !entry.is_null() {
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
-                  unsafe {
-                     state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
-                     drop_raw_entry::<V>(entry.cast());
+                  self.snap.before_write(e);
+                  write_begin(&e.state);
+                  if was_occupied {
+                     unsafe { (*e.value.get()).assume_init_drop() };
                   }
-                  extracted_val
-               } else {
-                  value.take().expect("value taken once")
-               };
-               state_lock(&e.state);
-               let was_occupied = state_occupied(&e.state, Ordering::Relaxed);
-               if !overwrite && was_occupied {
-                  state_unlock(&e.state);
-                  drop(insert_guard);
-                  return false;
+                  unsafe { (*e.value.get()).write(val) };
+                  write_end(&e.state, true);
+                  return !was_occupied;
                }
-               self.snap.before_write(e);
-               write_begin(&e.state);
-               if was_occupied {
-                  unsafe { (*e.value.get()).assume_init_drop() };
-               }
-               unsafe { (*e.value.get()).write(val) };
-               write_end(&e.state, true);
-               drop(insert_guard);
-
-               if !was_occupied {
-                  return true;
-               }
-               return false;
-            }
-
-            i = (i + 1) & t.mask;
-         }
-      }
-   }
-
-   pub(crate) fn set_key_with_overwrite_bytes(
-      &self,
-      key: &[u8],
-      hash: u64,
-      value: V,
-      overwrite: bool,
-   ) -> bool {
-      let expected_tag = TAG_FLAG | (hash_tag(hash) << TAG_SHIFT);
-      let expected_hash = hash as u32 as u64;
-      let mut value = Some(value);
-
-      loop {
-         let insert_guard = self.enter_insert();
-         let t = self.table();
-         if self.len.load(Ordering::Relaxed) >= t.threshold {
-            drop(insert_guard);
-            self.grow();
-            continue;
-         }
-
-         let mut i = (hash as usize) & t.mask;
-         let mut entry: *mut Entry<V> = ptr::null_mut();
-         let mut probes = 0usize;
-
-         loop {
-            if probes >= t.capacity {
-               if !entry.is_null() {
-                  let owned_key = unsafe { std::ptr::read(&(*entry).key) };
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
-                  unsafe {
-                     rust_zmalloc::dealloc_raw(entry.cast(), std::alloc::Layout::new::<Entry<V>>());
-                  }
-                  value = Some(extracted_val);
-                  let _ = owned_key;
-               }
-               drop(insert_guard);
-               self.rehash(t);
-               break;
-            }
-            probes += 1;
-
-            let slot = unsafe { t.slot(i) };
-            let word = slot.0.load(Ordering::Acquire) as usize;
-
-            if word == 0 {
-               if entry.is_null() {
-                  let val = value.take().expect("value taken once");
-                  entry = alloc_entry(
-                     CompactKey::from_bytes(key),
-                     self.snap.fresh_state() | hash_bits(hash),
-                     val,
-                  );
-               }
-
-               if slot.claim(entry, hash) {
-                  let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
-                  drop(insert_guard);
-                  if new_len >= t.threshold {
-                     self.grow();
-                  }
-                  return true;
-               }
-               continue;
-            }
-
-            let is_match = if (word & RESERVED_MASK) == expected_tag {
-               let p = (word & PTR_MASK) as *mut Entry<V>;
-               let e = unsafe { &*p };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash
-                  && e.key.eq_bytes(key)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else if word & TAG_FLAG == 0 {
-               let p = word as *mut Entry<V>;
-               let e = unsafe { &*p };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash
-                  && e.key.eq_bytes(key)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else {
-               None
-            };
-
-            if let Some(e) = is_match {
-               let val = if !entry.is_null() {
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
-                  unsafe {
-                     state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
-                     drop_raw_entry::<V>(entry.cast());
-                  }
-                  extracted_val
-               } else {
-                  value.take().expect("value taken once")
-               };
-               state_lock(&e.state);
-               let was_occupied = state_occupied(&e.state, Ordering::Relaxed);
-               if !overwrite && was_occupied {
-                  state_unlock(&e.state);
-                  drop(insert_guard);
-                  return false;
-               }
-               self.snap.before_write(e);
-               write_begin(&e.state);
-               if was_occupied {
-                  unsafe { (*e.value.get()).assume_init_drop() };
-               }
-               unsafe { (*e.value.get()).write(val) };
-               write_end(&e.state, true);
-               drop(insert_guard);
-
-               if !was_occupied {
-                  return true;
-               }
-               return false;
-            }
-
-            i = (i + 1) & t.mask;
-         }
-      }
-   }
-
-   pub(crate) fn set_compact_key(
-      &self,
-      key: CompactKey,
-      hash: u64,
-      value: V,
-      overwrite: bool,
-   ) -> bool {
-      let expected_tag = TAG_FLAG | (hash_tag(hash) << TAG_SHIFT);
-      let expected_hash = hash as u32 as u64;
-      let mut value = Some(value);
-      let mut key = Some(key);
-
-      loop {
-         let insert_guard = self.enter_insert();
-         let t = self.table();
-         if self.len.load(Ordering::Relaxed) >= t.threshold {
-            drop(insert_guard);
-            self.grow();
-            continue;
-         }
-
-         let mut i = (hash as usize) & t.mask;
-         let mut entry: *mut Entry<V> = ptr::null_mut();
-         let mut probes = 0usize;
-
-         loop {
-            if probes >= t.capacity {
-               if !entry.is_null() {
-                  let owned_key = unsafe { std::ptr::read(&(*entry).key) };
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
-                  unsafe {
-                     rust_zmalloc::dealloc_raw(entry.cast(), std::alloc::Layout::new::<Entry<V>>());
-                  }
-                  key = Some(owned_key);
-                  value = Some(extracted_val);
-               }
-               drop(insert_guard);
-               // Rebuild at current capacity to reclaim tombstones.
-               self.rehash(t);
-               break;
-            }
-            probes += 1;
-
-            let slot = unsafe { t.slot(i) };
-            let word = slot.0.load(Ordering::Acquire) as usize;
-
-            if word == 0 {
-               if entry.is_null() {
-                  let owned_key = key.take().expect("key taken once");
-                  let val = value.take().expect("value taken once");
-                  entry = alloc_entry(owned_key, self.snap.fresh_state() | hash_bits(hash), val);
-               }
-
-               if slot.claim(entry, hash) {
-                  let new_len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
-                  drop(insert_guard);
-                  if new_len >= t.threshold {
-                     self.grow();
-                  }
-                  return true;
-               }
-               continue;
-            }
-
-            let is_match = if (word & RESERVED_MASK) == expected_tag {
-               let p = (word & PTR_MASK) as *mut Entry<V>;
-               let e = unsafe { &*p };
-               let key_str = match &key {
-                  Some(k) => k.as_str(),
-                  None => unsafe { (*entry).key.as_str() },
-               };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash
-                  && e.key.eq_str(key_str)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else if word & TAG_FLAG == 0 {
-               let p = word as *mut Entry<V>;
-               let e = unsafe { &*p };
-               let key_str = match &key {
-                  Some(k) => k.as_str(),
-                  None => unsafe { (*entry).key.as_str() },
-               };
-               if stored_hash(e.state.load(Ordering::Relaxed)) == expected_hash
-                  && e.key.eq_str(key_str)
-               {
-                  Some(e)
-               } else {
-                  None
-               }
-            } else {
-               None
-            };
-
-            if let Some(e) = is_match {
-               let val = if !entry.is_null() {
-                  let extracted_val = unsafe { (*(*entry).value.get()).assume_init_read() };
-                  unsafe {
-                     state_set_occupied(&(*entry).state, false, Ordering::Relaxed);
-                     drop_raw_entry::<V>(entry.cast());
-                  }
-                  extracted_val
-               } else {
-                  value.take().expect("value taken once")
-               };
-               state_lock(&e.state);
-               let was_occupied = state_occupied(&e.state, Ordering::Relaxed);
-               if !overwrite && was_occupied {
-                  state_unlock(&e.state);
-                  drop(insert_guard);
-                  return false;
-               }
-               self.snap.before_write(e);
-               write_begin(&e.state);
-               if was_occupied {
-                  unsafe { (*e.value.get()).assume_init_drop() };
-               }
-               unsafe { (*e.value.get()).write(val) };
-               write_end(&e.state, true);
-               drop(insert_guard);
-
-               if !was_occupied {
-                  return true;
-               }
-               return false;
             }
 
             i = (i + 1) & t.mask;
@@ -1891,7 +1234,7 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
 
    pub(crate) fn insert_hashed_key(&self, key: CompactKey, value: V, hash: u64) -> bool {
       let _guard = ebr::pin();
-      self.set_compact_key(key, hash, value, true)
+      self.set_key(None, Some(key), || unreachable!(), hash, value, true)
    }
 
    /// Adds an absent key with its entry lock held, so readers wait for the caller to publish it. Never waits,
@@ -2117,7 +1460,7 @@ impl<V> Drop for Shard<V> {
       let t_ptr = self.table.load(Ordering::Relaxed);
       if !t_ptr.is_null() {
          let t = unsafe { &*t_ptr };
-         for slot in t.slots().iter() {
+         for slot in t.slots() {
             let p = slot.load(Ordering::Relaxed);
             if !p.is_null() {
                unsafe { drop_raw_entry::<V>(p.cast()) };
@@ -2145,7 +1488,14 @@ mod tests {
       for i in 0..1_000u32 {
          let key = format!("k{i}");
          let hash = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-         assert!(shard.set_key(&key, hash, i, || CompactKey::from_str(&key)));
+         assert!(shard.set_key(
+            Some(key.as_bytes()),
+            None,
+            || CompactKey::from_str(&key),
+            hash,
+            i,
+            true
+         ));
       }
       assert_eq!(shard.live.load(std::sync::atomic::Ordering::Relaxed), 0);
       assert_eq!(shard.table().occupied(), 1_000);
@@ -2188,13 +1538,13 @@ mod tests {
       let shard = Shard::<u32>::new(64, 0, std::sync::Arc::new(crate::snap::SnapCtl::new()));
       let hash = 0x1234_5678_9abc_def0;
       assert!(matches!(
-         shard.probe_or_insert(hash, "hot", || 1),
+         shard.probe_or_insert_bytes(hash, b"hot", || 1),
          FastSet::Inserted
       ));
       assert_eq!(shard.insert_gate.load(Ordering::Relaxed), 0);
       for value in 2..64 {
          assert!(matches!(
-            shard.probe_or_insert(hash, "hot", || value),
+            shard.probe_or_insert_bytes(hash, b"hot", || value),
             FastSet::Existing(_)
          ));
          assert_eq!(shard.insert_gate.load(Ordering::Relaxed), 0);

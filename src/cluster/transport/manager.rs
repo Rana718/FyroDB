@@ -2211,6 +2211,39 @@ fn connect_and_handshake(
 mod tests {
    use super::*;
 
+   /// A peer `seed-b` that answers one connection with its hello and `topology` after `delay`.
+   fn serve_seed_b(
+      listener: std::net::TcpListener,
+      topology: Topology,
+      delay: Duration,
+   ) -> thread::JoinHandle<()> {
+      thread::spawn(move || {
+         let (stream, _) = listener.accept().unwrap();
+         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
+         let hello = conn.receive().unwrap();
+         assert_eq!(hello.message_type, MessageType::Hello);
+         thread::sleep(delay);
+         let topology = super::super::encode_topology(&topology).unwrap();
+         for (message_type, payload) in [
+            (MessageType::Hello, b"seed-b".to_vec()),
+            (MessageType::Topology, topology),
+         ] {
+            let sent = conn.send(&Frame {
+               message_type,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload,
+            });
+            // A late answer may find the connection closed.
+            assert!(sent.is_ok() || !delay.is_zero(), "{sent:?}");
+         }
+         while conn.receive().is_ok() {}
+      })
+   }
+
    #[test]
    fn a_large_record_after_small_ones_starts_its_own_frame() {
       use crate::cluster::{MutationRecord, ReplicationCoordinator, Slot};
@@ -2331,17 +2364,17 @@ mod tests {
       assert!(short_ack_backoff(15, 14).is_some());
       assert!(short_ack_backoff(15, 3).is_some());
    }
-   use crate::cluster::{NodeRole, Slot, SlotRange, Topology};
+   use crate::cluster::{Slot, SlotRange, Topology};
 
    fn config() -> ClusterConfig {
-      let node = |id: &str, port| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10_000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![SlotRange::new(Slot(0), Slot(1)).unwrap()],
+      let node = |id: &str, port| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10_000),
+            1,
+            vec![SlotRange::new(Slot(0), Slot(1)).unwrap()],
+         )
       };
       ClusterConfig {
          enabled: true,
@@ -2568,15 +2601,7 @@ mod tests {
       let manager = start_peer_manager(&cfg, state.clone());
       assert_eq!(manager.peer_count(), 0);
 
-      let peer_b = NodeInfo {
-         id: "b".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let peer_b = NodeInfo::primary("b", "127.0.0.1:8001", "127.0.0.1:18001", 1, vec![]);
       assert!(state.meet_node(peer_b).is_some());
       manager.sync_peers();
       assert_eq!(manager.peer_count(), 1);
@@ -2635,15 +2660,13 @@ mod tests {
             .unwrap();
          let seed_topo = Topology::new(
             3,
-            vec![NodeInfo {
-               id: "seed-custom".into(),
-               address: format!("127.0.0.1:{}", seed_bus_addr.port().saturating_sub(10000)),
-               cluster_address: seed_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 3,
-               slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-            }],
+            vec![NodeInfo::primary(
+               "seed-custom",
+               format!("127.0.0.1:{}", seed_bus_addr.port().saturating_sub(10000)),
+               seed_bus_addr.to_string(),
+               3,
+               vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+            )],
          );
          let payload = super::super::encode_topology(&seed_topo).unwrap();
          let _ = peer.send(&Frame {
@@ -2667,15 +2690,13 @@ mod tests {
       let provisional_id = "127.0.0.1:9001";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: provisional_id.into(),
-               address: provisional_id.into(),
-               cluster_address: seed_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               provisional_id,
+               provisional_id,
+               seed_bus_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2715,15 +2736,13 @@ mod tests {
          let id = format!("127.0.0.1:{}", 19000 + i);
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: id.clone(),
-                  address: id.clone(),
-                  cluster_address: format!("127.0.0.1:{dead_port}"),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  id.clone(),
+                  id.clone(),
+                  format!("127.0.0.1:{dead_port}"),
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          manager.sync_peers();
@@ -2765,15 +2784,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "alias-self:8000".into(),
-               address: "alias-self:8000".into(),
-               cluster_address: self_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "alias-self:8000",
+               "alias-self:8000",
+               self_bus_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2801,15 +2818,13 @@ mod tests {
       let (hello_seen_tx, hello_seen_rx) = mpsc::channel();
       let (release_tx, release_rx) = mpsc::channel();
 
-      let node_a = NodeInfo {
-         id: "node-a".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(4095)).unwrap()],
-      };
+      let node_a = NodeInfo::primary(
+         "node-a",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         2,
+         vec![SlotRange::new(Slot(0), Slot(4095)).unwrap()],
+      );
       let node_a_for_server = node_a.clone();
 
       let server = thread::spawn(move || {
@@ -2833,15 +2848,13 @@ mod tests {
          let seed_b_topo = Topology::new(
             4,
             vec![
-               NodeInfo {
-                  id: "seed-b".into(),
-                  address: format!("127.0.0.1:{}", seed_b_bus.port().saturating_sub(10000)),
-                  cluster_address: seed_b_bus.to_string(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 4,
-                  slots: vec![SlotRange::new(Slot(4096), Slot(8191)).unwrap()],
-               },
+               NodeInfo::primary(
+                  "seed-b",
+                  format!("127.0.0.1:{}", seed_b_bus.port().saturating_sub(10000)),
+                  seed_b_bus.to_string(),
+                  4,
+                  vec![SlotRange::new(Slot(4096), Slot(8191)).unwrap()],
+               ),
                node_a_for_server,
             ],
          );
@@ -2867,15 +2880,13 @@ mod tests {
       let prov_b = "127.0.0.1:9002";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: prov_b.into(),
-               address: prov_b.into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               prov_b,
+               prov_b,
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2930,14 +2941,7 @@ mod tests {
          }
       });
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-manager-expire-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("manager-expire");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
@@ -2953,15 +2957,13 @@ mod tests {
       let dead_id = format!("127.0.0.1:{}", dead_addr.port());
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: dead_id.clone(),
-               address: dead_addr.to_string(),
-               cluster_address: dead_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               dead_id.clone(),
+               dead_addr.to_string(),
+               dead_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2969,15 +2971,13 @@ mod tests {
       for i in 0..10_000usize {
          let id = format!("198.51.100.{}:{}", (i % 254) + 1, 25_000 + (i / 254));
          if state
-            .try_meet_node(NodeInfo {
-               id: id.clone(),
-               address: id.clone(),
-               cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .try_meet_node(NodeInfo::primary(
+               id.clone(),
+               id.clone(),
+               format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
+               1,
+               vec![],
+            ))
             .is_ok_and(|opt| opt.is_some())
          {
             let _ = state.try_forget_node(&id);
@@ -3027,60 +3027,18 @@ mod tests {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let seed_b_bus = listener.local_addr().unwrap();
 
-      let node_a = NodeInfo {
-         id: "node-a".into(),
-         address: "127.0.0.1:9001".into(),
-         cluster_address: "127.0.0.1:19001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
-      };
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let node_a = NodeInfo::primary("node-a", "127.0.0.1:9001", "127.0.0.1:19001", 2, vec![]);
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b, node_a.clone()]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         thread::sleep(Duration::from_millis(220));
-         let _ = conn.send(&Frame {
-            message_type: MessageType::Hello,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: b"seed-b".to_vec(),
-         });
-         let _ = conn.send(&Frame {
-            message_type: MessageType::Topology,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-         });
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::from_millis(220));
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-late-handshake-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("late-handshake");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
@@ -3095,15 +3053,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -3136,27 +3092,12 @@ mod tests {
 
    #[test]
    fn late_handshake_vs_expiry_and_forget_race_leaves_no_persisted_handshake_in_nodes_conf() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-race-nodes-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("race-nodes");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
       let local = config().topology.nodes[0].clone();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: "127.0.0.1:19002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary("seed-b", "127.0.0.1:9002", "127.0.0.1:19002", 3, vec![]);
 
       // Case 1: expire_pending_meets races with apply_meet_handshake right at deadline.
       for iter in 0..8 {
@@ -3168,15 +3109,13 @@ mod tests {
          .with_meet_timeout(Duration::from_millis(20));
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: "127.0.0.1:9002".into(),
-                  address: "127.0.0.1:9002".into(),
-                  cluster_address: "127.0.0.1:19002".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  "127.0.0.1:9002",
+                  "127.0.0.1:9002",
+                  "127.0.0.1:19002",
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
@@ -3234,15 +3173,13 @@ mod tests {
          );
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: "127.0.0.1:9002".into(),
-                  address: "127.0.0.1:9002".into(),
-                  cluster_address: "127.0.0.1:19002".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  "127.0.0.1:9002",
+                  "127.0.0.1:9002",
+                  "127.0.0.1:19002",
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
@@ -3299,15 +3236,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -3319,45 +3254,15 @@ mod tests {
       assert_eq!(manager.pending_meet_count(), 1);
 
       let listener = std::net::TcpListener::bind(seed_b_bus).unwrap();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         conn
-            .send(&Frame {
-               message_type: MessageType::Hello,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: b"seed-b".to_vec(),
-            })
-            .unwrap();
-         conn
-            .send(&Frame {
-               message_type: MessageType::Topology,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-            })
-            .unwrap();
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::ZERO);
 
       let deadline = Instant::now() + Duration::from_secs(10);
       while Instant::now() < deadline
@@ -3411,15 +3316,13 @@ mod tests {
       let prov_id = "127.0.0.1:9099";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: prov_id.into(),
-               address: prov_id.into(),
-               cluster_address: blackhole_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               prov_id,
+               prov_id,
+               blackhole_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -3455,15 +3358,13 @@ mod tests {
             }
          }
       });
-      let dummy_node = NodeInfo {
-         id: "trickle".into(),
-         address: trickle_addr.to_string(),
-         cluster_address: trickle_addr.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let dummy_node = NodeInfo::primary(
+         "trickle",
+         trickle_addr.to_string(),
+         trickle_addr.to_string(),
+         1,
+         vec![],
+      );
       let never = AtomicBool::new(false);
       let t0 = Instant::now();
       let res = super::connect_and_handshake(
@@ -3533,45 +3434,15 @@ mod tests {
    fn live_seed_pending_meet_completes_before_deadline() {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let seed_b_bus = listener.local_addr().unwrap();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         conn
-            .send(&Frame {
-               message_type: MessageType::Hello,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: b"seed-b".to_vec(),
-            })
-            .unwrap();
-         conn
-            .send(&Frame {
-               message_type: MessageType::Topology,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-            })
-            .unwrap();
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::ZERO);
 
       let mut cfg = config();
       cfg.topology = Topology::new(1, vec![cfg.topology.nodes[0].clone()]);
@@ -3583,15 +3454,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();

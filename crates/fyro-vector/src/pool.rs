@@ -236,9 +236,10 @@ impl Pool {
             std::thread::yield_now();
          }
       }
-      if shared.panicked.load(Ordering::Relaxed) {
-         panic!("vector pool task panicked");
-      }
+      assert!(
+         !shared.panicked.load(Ordering::Relaxed),
+         "vector pool task panicked"
+      )
    }
 }
 

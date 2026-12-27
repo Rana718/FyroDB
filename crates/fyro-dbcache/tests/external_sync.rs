@@ -981,7 +981,9 @@ fn postgres() -> Option<(String, std::sync::MutexGuard<'static, ()>)> {
       eprintln!("skipped: set FYRODB_TEST_PG_URL to run against a real PostgreSQL");
       return None;
    };
-   let alone = POSTGRES.lock().unwrap_or_else(|failed| failed.into_inner());
+   let alone = POSTGRES
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    Some((url, alone))
 }
 

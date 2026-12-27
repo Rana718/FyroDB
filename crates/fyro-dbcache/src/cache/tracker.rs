@@ -138,8 +138,7 @@ impl TableTracker {
       self
          .tables
          .remove(table)
-         .map(|keys| keys.into_iter().collect())
-         .unwrap_or_default()
+         .map_or_default(|keys| keys.into_iter().collect())
    }
 
    /// One pass over the tracked tables. A write through the proxy names one or

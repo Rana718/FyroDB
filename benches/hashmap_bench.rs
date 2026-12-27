@@ -36,7 +36,7 @@ fn mem_kb<F: FnMut() -> usize>(label: &str, mut f: F) {
    let size = f();
    let after = allocated_kb();
    let used = after.saturating_sub(before);
-   println!("  {:<36} ~{used} KB heap  ({size} entries)", label);
+   println!("  {label:<36} ~{used} KB heap  ({size} entries)");
 }
 
 fn allocated_kb() -> usize {

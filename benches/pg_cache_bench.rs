@@ -58,7 +58,7 @@ fn fmt_rate(rate: f64) -> String {
    } else if rate >= 1e3 {
       format!("{:.1}k ops/sec", rate / 1e3)
    } else {
-      format!("{:.0} ops/sec", rate)
+      format!("{rate:.0} ops/sec")
    }
 }
 

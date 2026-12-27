@@ -1,38 +1,10 @@
-use fyro_db::handler::Conn;
-use fyro_db::handler::net::Stream;
-use fyro_db::pubsub::{Completion, PubSub, WorkerNotifier};
+mod wire;
+
+use fyro_db::pubsub::Completion;
 use fyro_db::storage::store::Store;
 use std::io::Read;
 use std::sync::Arc;
-
-// Helper function to format commands
-fn command(parts: &[&[u8]]) -> Vec<u8> {
-   let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
-   for part in parts {
-      wire.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
-      wire.extend_from_slice(part);
-      wire.extend_from_slice(b"\r\n");
-   }
-   wire
-}
-
-// Helper to set up a connection and a peer
-fn with_socket_pair<R>(
-   store: Arc<Store>,
-   run: impl FnOnce(&mut Conn<'_>, &mut std::net::TcpStream) -> R,
-) -> R {
-   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-   let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-   let (mut peer, _) = listener.accept().unwrap();
-   client.set_nonblocking(true).unwrap();
-   let stream = Stream::Tcp(mio::net::TcpStream::from_std(client));
-   let poll = mio::Poll::new().unwrap();
-   let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
-   let notifier = WorkerNotifier::new(waker, 0);
-   let pubsub = PubSub::new();
-   let mut conn = Conn::new(stream, &store, &pubsub, 1, &notifier, None, 0);
-   run(&mut conn, &mut peer)
-}
+use wire::{command, with_socket_pair};
 
 #[test]
 fn blpop_eval_pipelined_gets_reply() {

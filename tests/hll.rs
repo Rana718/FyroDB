@@ -38,8 +38,8 @@ fn pfcount_basic() {
 #[test]
 fn pfcount_large_cardinality() {
    let s = store();
-   let elements: Vec<String> = (0..1000).map(|i| format!("elem{}", i)).collect();
-   let refs: Vec<&str> = elements.iter().map(|s| s.as_str()).collect();
+   let elements: Vec<String> = (0..1000).map(|i| format!("elem{i}")).collect();
+   let refs: Vec<&str> = elements.iter().map(std::string::String::as_str).collect();
    s.pfadd("k", &refs).unwrap();
    let count = s.pfcount(&["k"]).unwrap();
    assert!((900..=1100).contains(&count));

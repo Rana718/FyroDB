@@ -512,7 +512,9 @@ impl DbCacheManager {
       jitter_pct: u64,
       versions: &[u64],
    ) -> bool {
-      let primary_table = tables.first().map(|s| s.as_str()).unwrap_or("default");
+      let primary_table = tables
+         .first()
+         .map_or("default", std::string::String::as_str);
       let key = make_cache_key(prefix, primary_table, fingerprint);
       let ttl_ms = util::jittered_ttl(ttl_ms, jitter_pct, fingerprint);
       if !versions.is_empty() {

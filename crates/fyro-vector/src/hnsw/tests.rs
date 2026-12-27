@@ -659,7 +659,7 @@ fn range_returns_everything_within_radius() {
       .iter()
       .map(|v| distance(DistanceMetric::L2, q, v))
       .collect();
-   all.sort_by(|a, b| a.total_cmp(b));
+   all.sort_by(f32::total_cmp);
    let radius = all[300];
    let exact = all.iter().filter(|&&d| d <= radius).count();
    let got = g.range(q, radius, 64, None, true);
