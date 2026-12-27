@@ -26,7 +26,8 @@ pub use replication::{
    encode_snapshot, mutation_wire_len,
 };
 pub(crate) use replication::{
-   Change, Replayed, SaveNeed, is_journal, is_oversized, older_journal, replay_journal,
+   Change, Replayed, SaveNeed, finish_rotation, is_journal, is_oversized, older_journal,
+   replay_journal,
 };
 pub(crate) use routing::is_single_key;
 pub use routing::{

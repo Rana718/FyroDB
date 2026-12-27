@@ -233,10 +233,12 @@ impl Conn<'_> {
          const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
          const H_GET_UPPER: u64 = u64::from_ne_bytes(*b"$3\r\nGET\r");
          const H_GET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nget\r");
+         const H_DEL_UPPER: u64 = u64::from_ne_bytes(*b"$3\r\nDEL\r");
+         const H_DEL_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\ndel\r");
          let tag = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const u32) };
          if tag == T2 {
             let w8 = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4) as *const u64) };
-            if w8 == H_GET_UPPER || w8 == H_GET_LOWER {
+            if matches!(w8, H_GET_UPPER | H_GET_LOWER | H_DEL_UPPER | H_DEL_LOWER) {
                if let Some(pf) = self.prefetch.as_mut() {
                   pf.hint_n = 0;
                   pf.hint_idx = 0;

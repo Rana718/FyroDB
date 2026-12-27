@@ -39,7 +39,7 @@ fn set(store: &Arc<Store>, key: &str) {
 
 /// Shards whose first table has `first` slots; `None` is the server's default.
 fn store(shards: usize, first: Option<usize>) -> Arc<Store> {
-   Arc::new(Store::with_shard_capacity(shards, usize::MAX, 4, first))
+   Arc::new(Store::with_shard_capacity(shards, usize::MAX, 4, first, 0))
 }
 
 /// Missed stable keys of one SCAN, with `between` run after every page.

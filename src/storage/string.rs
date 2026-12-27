@@ -9,6 +9,41 @@ const MAX_STRING_BYTES: usize = 512 * 1024 * 1024;
 /// Longer `MSET`s run under the exclusive guard.
 const MSET_MAX_PAIRS: usize = 64;
 
+/// The condition of `SET`; `IFEQ` and `IFNE` compare the bytes of the current value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetCond<'a> {
+   Always,
+   Nx,
+   Xx,
+   IfEq(&'a [u8]),
+   IfNe(&'a [u8]),
+}
+
+impl SetCond<'_> {
+   /// Whether a live key may be overwritten.
+   fn admits(&self, current: &StoreValue) -> Result<bool, &'static str> {
+      match self {
+         Self::Always | Self::Xx => Ok(true),
+         Self::Nx => Ok(false),
+         Self::IfEq(expect) => current
+            .value
+            .as_string()
+            .map(|s| s.as_bytes() == *expect)
+            .ok_or("WRONGTYPE"),
+         Self::IfNe(expect) => current
+            .value
+            .as_string()
+            .map(|s| s.as_bytes() != *expect)
+            .ok_or("WRONGTYPE"),
+      }
+   }
+
+   /// A missing or expired key passes `IFNE`, but not `IFEQ`.
+   fn admits_missing(&self) -> bool {
+      matches!(self, Self::Always | Self::Nx | Self::IfNe(_))
+   }
+}
+
 fn lcs_last_row<'a>(
    a: impl Iterator<Item = &'a u8>,
    b: impl ExactSizeIterator<Item = &'a u8> + Clone,
@@ -1112,50 +1147,63 @@ impl Store {
          .unwrap_or(Ok(None))
    }
 
-   /// Conditional `SET`: stores `value` when `may_set(key exists)` agrees. Returns
-   /// whether it was stored and, with `get`, the previous string.
+   /// `SET` when `cond` agrees: whether it was stored and, with `get`, the previous
+   /// string. With `keep_ttl` a key that exists keeps its deadline.
    pub fn set_if(
       &self,
       key: impl AsRef<[u8]>,
       value: &[u8],
       expires_ms: u64,
+      keep_ttl: bool,
       get: bool,
-      may_set: impl Fn(bool) -> bool,
+      cond: SetCond<'_>,
    ) -> Result<(bool, Option<SmallStr>), &'static str> {
       let key = key.as_ref();
-      let fresh = || StoreValue {
+      let fresh = |expires_ms| StoreValue {
          value: FyroDB::String(SmallStr::from_slice(value)),
          expires_ms,
       };
       loop {
-         let mut had_ttl = false;
-         let result = self.data.update_with_hinted_bytes(key, None, |current| {
+         // Stays `None` for a key that is not in the map at all.
+         let mut seen = None;
+         let admits = |current: &StoreValue| {
             let exists = !current.is_expired();
-            let old = if exists && get {
-               Some(current.value.as_string().cloned().ok_or("WRONGTYPE")?)
+            let admitted = if exists {
+               cond.admits(current)
             } else {
-               None
+               Ok(cond.admits_missing())
             };
-            if !may_set(exists) {
-               return Ok::<(bool, Option<SmallStr>), &'static str>((false, old));
-            }
-            had_ttl = current.expires_ms != 0;
-            *current = fresh();
-            Ok((true, old))
+            let old = match current.value.as_string() {
+               _ if !(exists && get) => Ok(None),
+               Some(old) => Ok(Some(old.clone())),
+               None => Err("WRONGTYPE"),
+            };
+            let outcome = old.and_then(|old| Ok((admitted?, old)));
+            let stored = matches!(outcome, Ok((true, _)));
+            seen = Some(outcome);
+            stored
+         };
+         let ttls = self.data.update_if_bytes(key, admits, |current| {
+            let kept = keep_ttl && !current.is_expired();
+            let deadline = if kept { current.expires_ms } else { expires_ms };
+            let before = std::mem::replace(current, fresh(deadline)).expires_ms;
+            (before != 0, deadline != 0)
          });
-         if let Some(outcome) = result {
-            let (stored, old) = outcome?;
-            match (stored && had_ttl, stored && expires_ms != 0) {
-               (false, true) => self.add_ttl(),
-               (true, false) => self.sub_ttl(),
-               _ => {}
-            }
-            return Ok((stored, old));
+         match ttls {
+            Some((false, true)) => self.add_ttl(),
+            Some((true, false)) => self.sub_ttl(),
+            _ => {}
          }
-         if !may_set(false) {
+         if let Some(outcome) = seen {
+            return outcome;
+         }
+         if !cond.admits_missing() {
             return Ok((false, None));
          }
-         if self.data.insert_if_absent_bytes_hinted(key, None, fresh()) {
+         if self
+            .data
+            .insert_if_absent_bytes_hinted(key, None, fresh(expires_ms))
+         {
             if expires_ms != 0 {
                self.add_ttl();
             }
@@ -1164,8 +1212,34 @@ impl Store {
       }
    }
 
+   /// Deletes the key if it holds exactly the string `expect`.
+   pub fn delifeq(&self, key: &[u8], expect: &[u8]) -> Result<bool, &'static str> {
+      let mut wrong_type = false;
+      let mut had_ttl = false;
+      let removed = self.data.remove_if_bytes(key, |val| {
+         if val.is_expired() || val.value.is_drained_collection() {
+            return false;
+         }
+         let current = val.value.as_string();
+         wrong_type = current.is_none();
+         had_ttl = val.expires_ms != 0;
+         current.is_some_and(|s| s.as_bytes() == expect)
+      });
+      if removed {
+         if had_ttl {
+            self.sub_ttl();
+         }
+         self.record_removal(key);
+      }
+      if wrong_type {
+         Err("WRONGTYPE")
+      } else {
+         Ok(removed)
+      }
+   }
+
    pub fn setnx(&self, key: &str, value: impl AsRef<[u8]>) -> bool {
-      let outcome = self.set_if(key, value.as_ref(), 0, false, |exists| !exists);
+      let outcome = self.set_if(key, value.as_ref(), 0, false, false, SetCond::Nx);
       outcome.is_ok_and(|(stored, _)| stored)
    }
 

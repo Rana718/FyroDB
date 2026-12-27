@@ -58,7 +58,7 @@ TIME        # [seconds, microseconds] since epoch
 
 ## SELECT / AUTH / QUIT / RESET
 
-Only database `0` is supported (`SELECT 1` returns an error). `HELLO 3` replies with a RESP3 map; all other replies remain RESP2.
+Only database `0` is supported (`SELECT 1` returns an error). `HELLO 3` switches the connection to RESP3; `HELLO 2` and `RESET` switch it back.
 
 ```bash
 SELECT 0
@@ -66,7 +66,7 @@ AUTH password
 QUIT
 RESET
 HELLO 2
-HELLO 3     # returns a RESP3 map; other replies stay RESP2
+HELLO 3     # RESP3 replies from here on
 ```
 
 ## CLIENT (stubs)
@@ -83,7 +83,7 @@ CLIENT INFO
 
 ## COMMAND
 
-`COMMAND COUNT` returns the number of registered command names (`310`).
+`COMMAND COUNT` returns the number of registered command names (`316`).
 
 ```bash
 COMMAND

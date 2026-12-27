@@ -1492,7 +1492,7 @@ mod tests {
    }
 
    fn new_store() -> Store {
-      Store::with_shard_capacity(4, usize::MAX, 1, None)
+      Store::with_shard_capacity(4, usize::MAX, 1, None, 0)
    }
 
    /// As the server starts, without the process-wide `AOF`.

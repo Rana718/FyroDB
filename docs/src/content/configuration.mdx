@@ -16,6 +16,9 @@ FyroDB is configured with environment variables, and a few common settings also 
 | `FYRODB_SHARDS`       | `0` (auto)      | Hash map shards — `0` = `max(512, workers × 32)`, rounded up to a power of 2 |
 | `FYRODB_SHARD_CAPACITY` | `0` (8192)    | Slots in each shard's first table, rounded up to a power of 2 (8 to 16M). A full small first table grows straight to at least 8192. With `FYRODB_MAX_KEYS`, it can only make the first table smaller |
 | `FYRODB_MAX_KEYS`     | `0` (unlimited) | Key ceiling; `0` = no limit. Reads and freeing commands always work.        |
+| `FYRODB_MAXMEMORY`    | `0` (unlimited) | Memory ceiling in bytes or with a unit: `100mb` and `1gb` are powers of 1024, `100m` and `1g` of 1000 |
+| `FYRODB_MAXMEMORY_POLICY` | `noeviction` | What happens at the ceiling: `noeviction`, `volatile-lru`, `allkeys-lru` or `volatile-ttl` |
+| `FYRODB_MAXMEMORY_SAMPLES` | `5`        | Keys compared for each eviction, 1 to 64. More is closer to exact LRU and slower |
 | `FYRODB_MAX_CLIENTS`  | `10000`         | Max concurrent KV connections (raises soft open-file limit to `FYRODB_MAX_CLIENTS + 1024` if hard limit allows) |
 | `FYRODB_CLIENT_OUTPUT_LIMIT_MB` | a quarter of the memory, at least `32` | Disconnect a client that has more than this many MiB of replies it has not read. The default uses the container's memory limit or the machine's memory, whichever is less; `0` is no limit. A single reply counts too: a command whose reply does not fit is run, but the client is dropped instead of answered. Set it above your largest reply and your largest pipeline's replies; subscribers have their own 32 MiB limit |
 | `FYRODB_AUTH`         | (none)          | Password for AUTH command — unset = no auth; set but empty stops the server, unless a password flag replaces it |
@@ -67,7 +70,8 @@ docker run -p 8000:8000 \
 - **`FYRODB_WORKERS`** — defaults to allowed CPU cores. Reduce to leave cores for other processes.
 - **`FYRODB_SHARDS`** — defaults to `max(512, workers × 32)` rounded up to a power of 2 (for example, 2 workers on a 12-core host uses 512 shards).
 - **`FYRODB_SHARD_CAPACITY`** — use `1024` when storing few keys (below ~350k on a 512-shard server) or running many small instances. On 512 shards with 10-byte keys and 32-byte values (in-process), RSS per key dropped from 3615 B to 647 B at 10k keys and from 446 B to 143 B at 100k keys (about 30 MB saved per server), while at 1M keys both are ~101–102 B. Filling past ~350k keys is slower with `1024` (at 1M keys, inserts are `-8%` with 1 thread and `-14%` to `-23%` with 6 threads), so keep the default `8192` for large keyspaces.
-- **`FYRODB_MAX_KEYS`** — set to control memory use. When the limit is reached, writes that grow the keyspace return `-OOM`; reads, DEL, and expiry always work.
+- **`FYRODB_MAXMEMORY`** — set when memory is limited, as in a container. Over the limit, a write first evicts keys as the policy says: the least recently used with an expiry (`volatile-lru`) or of all keys (`allkeys-lru`), or those that expire first (`volatile-ttl`). With `noeviction`, or when nothing may be evicted, writes that need memory return `-OOM`; reads, `DEL` and `EXPIRE` always work. Growing hash tables can pass the limit by a few percent for a moment. Leave room above it for that, buffers and fragmentation: in a 200 MB container, `100mb` used up to 127 MiB in our tests. `CONFIG SET` changes all three settings at run time.
+- **`FYRODB_MAX_KEYS`** — a ceiling on the number of keys, without eviction. When the limit is reached, writes that grow the keyspace return `-OOM`; reads, DEL, and expiry always work.
 - **`FYRODB_AUTH`** — set to require `AUTH password` from every client. Before that, a client is answered only for `AUTH`, `HELLO`, `PING` and `QUIT`; every other command gets `-NOAUTH`. `--requirepass` / `--auth` / `-a` override it. To run without a password, leave the variable unset and pass no flag: when the password in effect is empty, the server refuses to start, so a template that filled in nothing does not leave it open. So `FYRODB_AUTH=` with `--requirepass secret` starts with `secret`, and `--requirepass ""` is refused whatever the variable holds. In Compose, `FYRODB_AUTH: ${PASSWORD:-}` sets it to empty; `- FYRODB_AUTH` under `environment` passes it only when the host has it.
 - **`FYRODB_SOCKET_BUFFER_BYTES`** — the 8 MiB default favours deep pipelines. With many mostly-idle connections, set `0` so the kernel autotunes each socket's buffers and bounds kernel memory per connection.
 - **`FYRODB_BUSY_POLL_US`** — set to 50–200 on latency-sensitive workloads. Keeps the event loop spinning for a window instead of sleeping in epoll, trading CPU for lower tail latency.
@@ -81,6 +85,7 @@ Supported command-line flags are:
 - `--workers`, `-w`
 - `--port`, `-p`
 - `--requirepass`, `--auth`, `-a`
+- `--maxmemory`, `--maxmemory-policy`, `--maxmemory-samples`
 - `--db-upstream`, `--db-port`, `--db-trust`, `--db-ttl`, `--db-cache-ttl`, `--cache-only`
 
 `--db-port` enables the proxy and sets only its port; the address stays the configured one. Of `FYRODB_PROXY_BIND` and its legacy name `FYRODB_DB_BIND`, the first that is set decides, and `0.0.0.0` applies only when both are unset. Earlier versions read only `FYRODB_DB_BIND` under this flag, so a loopback value in it no longer keeps the proxy on loopback when `FYRODB_PROXY_BIND` is set too: remove whichever of the two is stale.

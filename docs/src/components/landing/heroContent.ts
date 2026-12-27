@@ -4,7 +4,7 @@
 /** prompt: typed at the redis-cli prompt, shell: typed at `$`, out: the server's reply. */
 export type TerminalLine = { kind: "shell" | "prompt" | "out"; text: string };
 
-// getting-started.mdx, cli-usage.mdx and commands-server.mdx (COMMAND COUNT returns 310).
+// getting-started.mdx, cli-usage.mdx and commands-server.mdx (COMMAND COUNT returns 316).
 export const redisSession: TerminalLine[] = [
   { kind: "shell", text: "redis-cli -p 8000" },
   { kind: "prompt", text: "PING" },
@@ -21,7 +21,7 @@ export const redisSession: TerminalLine[] = [
   { kind: "prompt", text: "TTL session:abc" },
   { kind: "out", text: "(integer) 3600" },
   { kind: "prompt", text: "COMMAND COUNT" },
-  { kind: "out", text: "(integer) 310" },
+  { kind: "out", text: "(integer) 316" },
 ];
 
 export const REDIS_PROMPT = "127.0.0.1:8000> ";
@@ -35,13 +35,13 @@ export const facts: {
 }[] = [
   {
     term: "Protocol",
-    value: "RESP2 on :8000",
-    detail: "HELLO 3 replies with a RESP3 map",
+    value: "RESP2 / RESP3 on :8000",
+    detail: "HELLO 3 switches a connection to RESP3",
     href: "/docs/compatibility",
   },
   {
     term: "Commands",
-    value: "310",
+    value: "316",
     detail: "names reported by COMMAND COUNT",
     href: "/docs/commands-server",
   },

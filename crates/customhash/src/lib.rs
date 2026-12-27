@@ -40,7 +40,7 @@ impl Flag {
    }
 }
 
-pub use ebr::{Guard, force_collect, force_collect_quiescent, pin, retire_raw};
+pub use ebr::{Guard, force_collect, force_collect_quiescent, pin, retire_raw, retired_bytes};
 
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -352,6 +352,13 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Self::build(n, first, first_growth, expected_keys)
    }
 
+   /// Full first tables become four times larger instead of the usual size at once.
+   pub fn grow_gradually(&mut self) {
+      for shard in &mut self.shards {
+         shard.first_growth = 0;
+      }
+   }
+
    fn build(n: usize, per_shard: usize, first_growth: usize, max_keys: usize) -> Self {
       let hasher = RandomState::default();
       let snap = std::sync::Arc::new(snap::SnapCtl::new());
@@ -604,13 +611,27 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hash: Option<u64>,
       f: impl FnMut(&mut V) -> R,
    ) -> Option<R> {
-      self.update_entry(key, hash, f, || self.touched_bytes(key))
+      self.update_entry(key, hash, |_| true, f, || self.touched_bytes(key))
    }
 
+   /// Runs `f` only if `admits` agrees, under the same lock. A refused update
+   /// changes nothing and no observer hears of it.
+   #[inline]
+   pub fn update_if_bytes<R>(
+      &self,
+      key: &[u8],
+      admits: impl FnOnce(&V) -> bool,
+      f: impl FnMut(&mut V) -> R,
+   ) -> Option<R> {
+      self.update_entry(key, None, admits, f, || self.touched_bytes(key))
+   }
+
+   #[inline(always)]
    fn update_entry<R>(
       &self,
       key: &[u8],
       hash: Option<u64>,
+      admits: impl FnOnce(&V) -> bool,
       mut f: impl FnMut(&mut V) -> R,
       touch: impl FnOnce(),
    ) -> Option<R> {
@@ -618,6 +639,10 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let (h, idx) = self.locate_hinted(key, hash);
       let _guard = ebr::pin();
       let entry = self.find_occupied_locked(key, h, idx)?;
+      if !admits(unsafe { (*entry.value.get()).assume_init_ref() }) {
+         state_unlock(&entry.state);
+         return None;
+      }
       self.snap_before_write(entry);
       write_begin(&entry.state);
       let result = f(unsafe { (*entry.value.get()).assume_init_mut() });
@@ -666,10 +691,37 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       f: impl FnOnce(&V) -> Option<R>,
       touch: impl FnOnce(),
    ) -> Option<R> {
+      let (hash, idx) = self.locate_bytes(key);
+      self.take_located(key, hash, idx, f, touch, &ebr::pin())
+   }
+
+   /// `remove_if_bytes` of a key whose hash is known, for a batch under one pin.
+   #[inline]
+   pub fn remove_hashed_if(
+      &self,
+      key: &[u8],
+      hash: u64,
+      predicate: impl FnOnce(&V) -> bool,
+      pin: &Guard,
+   ) -> bool {
+      let take = |value: &V| predicate(value).then_some(());
+      let touch = || self.touched_bytes(key);
+      let taken = self.take_located(key, hash, self.shard_of(hash), take, touch, pin);
+      taken.is_some()
+   }
+
+   #[inline(always)]
+   fn take_located<R>(
+      &self,
+      key: &[u8],
+      hash: u64,
+      idx: usize,
+      f: impl FnOnce(&V) -> Option<R>,
+      touch: impl FnOnce(),
+      _pin: &Guard,
+   ) -> Option<R> {
       let _write_epoch = self.write_epoch();
-      let (h, idx) = self.locate_bytes(key);
-      let _guard = ebr::pin();
-      let entry = self.find_occupied_locked(key, h, idx)?;
+      let entry = self.find_occupied_locked(key, hash, idx)?;
       let Some(result) = f(unsafe { (*entry.value.get()).assume_init_ref() }) else {
          state_unlock(&entry.state);
          return None;
@@ -1382,7 +1434,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       hash: Option<u64>,
       f: impl FnMut(&mut V) -> R,
    ) -> Option<R> {
-      self.update_entry(key.as_bytes(), hash, f, || self.touched(key))
+      self.update_entry(key.as_bytes(), hash, |_| true, f, || self.touched(key))
    }
 
    #[inline]

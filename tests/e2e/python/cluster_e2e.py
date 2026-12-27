@@ -1114,6 +1114,7 @@ def check_replica_reads(binary, root):
         assert a.call("SET", "k", member) == "OK" and a.call("RPUSH", "l", member, "t") == 2
         assert a.call("ZADD", "z", "1", member) == 1 and a.call("HSET", "h", member, member) == 1
         moved = f"MOVED {r.call('CLUSTER', 'KEYSLOT', 'k')} 127.0.0.1:{ports[0]}"
+        wait_for(lambda: "installing" not in str(r.call("GET", "k")), "the replica has no snapshot")
         expect_error(r.call("GET", "k"), moved)
         assert r.call("READONLY") == "OK"
         wait_for(lambda: r.call("HGET", "h", member) == member, "the replica does not answer reads")

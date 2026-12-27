@@ -197,9 +197,10 @@ impl<'a> Conn<'a> {
             if uid != self.uid || !matches!(self.park, Some(Parked::Job)) {
                return true;
             }
+            self.resume_replies();
             self.parser.wbuf.extend_from_slice(&bytes);
             self.park = None;
-            self.run_buffered::<false>()
+            self.finish_replies()
          }
          Completion::Retry { uid, .. } => {
             if uid != self.uid {
@@ -212,6 +213,7 @@ impl<'a> Conn<'a> {
                return true;
             };
             let store = self.store;
+            self.resume_replies();
             let served = {
                let _guard = store.command_guard(self.worker);
                let _multi_key = store.multi_key_guard(self.worker);
@@ -226,10 +228,11 @@ impl<'a> Conn<'a> {
             };
             self.park = Some(Parked::Blocking(blocked));
             if !served {
+               self.reply_from = usize::MAX;
                return true;
             }
             self.unblock();
-            self.run_buffered::<false>()
+            self.finish_replies()
          }
       }
    }
@@ -246,10 +249,25 @@ impl<'a> Conn<'a> {
       if !expired {
          return true;
       }
+      self.resume_replies();
       if let Some(Parked::Blocking(b)) = &self.park {
          b.op.timeout_reply(&mut self.parser.wbuf);
       }
       self.unblock();
+      self.finish_replies()
+   }
+
+   /// The reply of a parked command comes next.
+   fn resume_replies(&mut self) {
+      if self.resp3 {
+         self.reply_from = self.parser.wbuf.len();
+      }
+   }
+
+   fn finish_replies(&mut self) -> bool {
+      if self.resp3 {
+         self.settle_resp3();
+      }
       self.run_buffered::<false>()
    }
 

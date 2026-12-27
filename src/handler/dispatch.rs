@@ -43,6 +43,7 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
 
    if cmd_eq(cmd, b"RESET") {
       (conn.asking, conn.readonly) = (false, false);
+      conn.set_resp3(false);
    }
    let switch = [&b"ASKING"[..], b"READONLY", b"READWRITE"]
       .into_iter()
@@ -66,7 +67,35 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
    }
 
    match &conn.mode {
-      ConnMode::Normal | ConnMode::Transaction(_) => {
+      ConnMode::Subscribed { .. } if !conn.resp3 || ends_subscription(cmd) => {
+         if cmd_eq(cmd, b"SUBSCRIBE") {
+            handle_subscribe(conn, parts);
+         } else if cmd_eq(cmd, b"UNSUBSCRIBE") {
+            handle_unsubscribe(conn, parts);
+         } else if cmd_eq(cmd, b"PSUBSCRIBE") {
+            handle_psubscribe(conn, parts);
+         } else if cmd_eq(cmd, b"PUNSUBSCRIBE") {
+            handle_punsubscribe(conn, parts);
+         } else if cmd_eq(cmd, b"PING") {
+            let out = &mut conn.parser.wbuf;
+            let msg = parts.get(1).copied().unwrap_or("");
+            if msg.is_empty() {
+               out.extend_from_slice(b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+            } else {
+               out.extend_from_slice(b"*2\r\n$4\r\npong\r\n");
+               resp::write_bulk(out, msg);
+            }
+         } else if cmd_eq(cmd, b"RESET") || cmd_eq(cmd, b"QUIT") {
+            super::subscription::do_full_unsubscribe(conn);
+            resp::write_simple(&mut conn.parser.wbuf, "OK");
+         } else {
+            conn
+               .parser
+               .wbuf
+               .extend_from_slice(b"-ERR Command not allowed in subscribed state\r\n");
+         }
+      }
+      _ => {
          match cmd.first().map(|b| b.to_ascii_uppercase()) {
             Some(b'S') => {
                if cmd_eq(cmd, b"SET") {
@@ -280,36 +309,14 @@ pub fn dispatch(conn: &mut Conn<'_>, parts: &[&str]) {
             capture_if_success(conn, parts, response_start);
          }
       }
-
-      ConnMode::Subscribed { .. } => {
-         if cmd_eq(cmd, b"SUBSCRIBE") {
-            handle_subscribe(conn, parts);
-         } else if cmd_eq(cmd, b"UNSUBSCRIBE") {
-            handle_unsubscribe(conn, parts);
-         } else if cmd_eq(cmd, b"PSUBSCRIBE") {
-            handle_psubscribe(conn, parts);
-         } else if cmd_eq(cmd, b"PUNSUBSCRIBE") {
-            handle_punsubscribe(conn, parts);
-         } else if cmd_eq(cmd, b"PING") {
-            let out = &mut conn.parser.wbuf;
-            let msg = parts.get(1).copied().unwrap_or("");
-            if msg.is_empty() {
-               out.extend_from_slice(b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
-            } else {
-               out.extend_from_slice(b"*2\r\n$4\r\npong\r\n");
-               resp::write_bulk(out, msg);
-            }
-         } else if cmd_eq(cmd, b"RESET") || cmd_eq(cmd, b"QUIT") {
-            super::subscription::do_full_unsubscribe(conn);
-            resp::write_simple(&mut conn.parser.wbuf, "OK");
-         } else {
-            conn
-               .parser
-               .wbuf
-               .extend_from_slice(b"-ERR Command not allowed in subscribed state\r\n");
-         }
-      }
    }
+}
+
+/// The commands that a RESP3 subscriber needs its subscriptions for.
+pub(crate) fn ends_subscription(cmd: &[u8]) -> bool {
+   ["UNSUBSCRIBE", "PUNSUBSCRIBE", "RESET", "QUIT"]
+      .iter()
+      .any(|name| cmd.eq_ignore_ascii_case(name.as_bytes()))
 }
 
 #[inline]

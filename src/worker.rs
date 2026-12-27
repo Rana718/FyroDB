@@ -13,6 +13,7 @@ use crate::handler::net::{Listener, Stream};
 use crate::pubsub::{PubSub, WorkerNotifier};
 use crate::storage::store::Store;
 use crate::storage::value::tick_clock;
+use crate::utils::resp3::append_messages;
 
 const LISTENER_TOKEN: Token = Token(0);
 const WAKER_TOKEN: Token = Token(usize::MAX);
@@ -611,7 +612,7 @@ fn deliver_fanout(
             {
                conn.parser.wbuf.reserve(total);
                for entry in scratch.iter() {
-                  conn.parser.wbuf.extend_from_slice(&entry.frame);
+                  append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                }
             } else {
                let mut queued = slot.has_pending();
@@ -620,7 +621,7 @@ fn deliver_fanout(
                      && conn.parser.wbuf.len().saturating_add(entry.frame.len())
                         <= crate::handler::conn::SUB_WRITE_BATCH_BYTES
                   {
-                     conn.parser.wbuf.extend_from_slice(&entry.frame);
+                     append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                   } else {
                      slot.push_local(Arc::clone(&entry.frame));
                      queued = true;
@@ -666,7 +667,7 @@ fn deliver_fanout(
                   && conn.parser.wbuf.len().saturating_add(entry.frame.len())
                      <= crate::handler::conn::SUB_WRITE_BATCH_BYTES
                {
-                  conn.parser.wbuf.extend_from_slice(&entry.frame);
+                  append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                } else {
                   slot.push_local(Arc::clone(&entry.frame));
                }

@@ -2,8 +2,9 @@ use fyro_db::{
    pubsub::PubSub,
    storage::{
       rdb,
-      store::{self, Store},
+      store::{self, Policy, Store},
    },
+   utils::util::parse_memory_size,
    worker::{initiate_shutdown, run_worker, set_max_clients},
 };
 use rust_zmalloc::Zmalloc;
@@ -98,6 +99,7 @@ fn main() {
       config.max_keys,
       config.workers,
       config.shard_capacity,
+      config.maxmemory.0,
    ));
    let pubsub = PubSub::new();
 
@@ -112,6 +114,8 @@ fn main() {
    store.search_state().rebuild_missing(&store);
    store.load_replication_metadata(&config.rdb_path);
    store.load_cluster_metadata(&config.rdb_path);
+   let (maxmemory, policy, samples) = config.maxmemory;
+   store.set_maxmemory(maxmemory, policy, samples);
 
    let peer_manager = if store.cluster.enabled {
       let cluster_state = store.cluster_state();
@@ -180,6 +184,9 @@ fn main() {
       config.rdb_path,
       config.rdb_interval.as_secs()
    );
+   if maxmemory != 0 {
+      println!("  maxmemory={maxmemory} policy={}", policy.name());
+   }
    if config.auth.is_some() {
       println!("  auth=enabled");
    }
@@ -340,6 +347,8 @@ struct Config {
    shards: usize,
    shard_capacity: Option<usize>,
    max_keys: usize,
+   /// Bytes (0 for no limit), policy and samples.
+   maxmemory: (usize, Policy, usize),
    max_clients: usize,
    output_limit: usize,
    rdb_path: String,
@@ -466,6 +475,7 @@ impl Config {
          shards,
          shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
+         maxmemory: maxmemory_settings(&args),
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
          output_limit: env::var("FYRODB_CLIENT_OUTPUT_LIMIT_MB")
             .ok()
@@ -478,6 +488,47 @@ impl Config {
          dbcache,
       }
    }
+}
+
+/// The value of `flag`, or else of the environment variable `name`. A limit that is
+/// missing its value or that `parse` refuses must not be ignored.
+fn setting<T>(
+   args: &[String],
+   flag: &str,
+   name: &str,
+   parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+   let given = match args.iter().rposition(|arg| arg == flag) {
+      Some(at) => args.get(at + 1).cloned().unwrap_or_default(),
+      None => env::var_os(name)?.to_string_lossy().into_owned(),
+   };
+   let parsed = parse(&given);
+   if parsed.is_none() {
+      eprintln!("fyrodb: {given:?} is not a valid value for {flag} or {name}");
+      std::process::exit(1);
+   }
+   parsed
+}
+
+fn maxmemory_settings(args: &[String]) -> (usize, Policy, usize) {
+   let samples = |s: &str| s.parse().ok().filter(|n| (1..=64).contains(n));
+   (
+      setting(args, "--maxmemory", "FYRODB_MAXMEMORY", parse_memory_size).unwrap_or(0),
+      setting(
+         args,
+         "--maxmemory-policy",
+         "FYRODB_MAXMEMORY_POLICY",
+         Policy::parse,
+      )
+      .unwrap_or(Policy::NoEviction),
+      setting(
+         args,
+         "--maxmemory-samples",
+         "FYRODB_MAXMEMORY_SAMPLES",
+         samples,
+      )
+      .unwrap_or(5),
+   )
 }
 
 /// A quarter of the memory this server may use, so that one client that does
@@ -648,6 +699,7 @@ fn expiry_loop(store: &Arc<Store>) {
       tick += 1;
       rust_zmalloc::maybe_reserve_arenas();
       store.background_maintenance(tick);
+      store.eviction_tick();
       if tick.is_multiple_of(10) {
          customhash::force_collect();
          rust_zmalloc::purge();

@@ -19,6 +19,7 @@ const ANY_BYTES: &[&str] = &[
    "CF.MEXISTS",
    "CMS.INCRBY",
    "CMS.QUERY",
+   "DELIFEQ",
    "ECHO",
    "GEOADD",
    "GEODIST",

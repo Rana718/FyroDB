@@ -102,13 +102,44 @@ impl<'a> Conn<'a> {
    /// Parse and execute commands in read buffer, pausing if parked and
    /// preserving unparsed bytes. Returns false on protocol error.
    pub fn process_buffered(&mut self) -> bool {
-      self.process_buffered_inner::<false, false>()
+      let open = self.process_buffered_inner::<false, false>();
+      self.reply_from = usize::MAX;
+      open
+   }
+
+   pub(crate) fn set_resp3(&mut self, on: bool) {
+      self.resp3 = on;
+      self.reply_from = usize::MAX;
+   }
+
+   /// Turns the replies of the last command into RESP3.
+   #[cold]
+   pub(super) fn settle_resp3(&mut self) {
+      if self.reply_from < self.parser.wbuf.len() {
+         crate::utils::resp3::convert(&mut self.parser.wbuf, self.reply_from, self.reply_shape);
+      }
+      self.reply_from = self.parser.wbuf.len();
+   }
+
+   #[cold]
+   pub(super) fn expect_reply_to(&mut self, raw: &[(*const u8, usize)]) {
+      let args: smallvec::SmallVec<[&[u8]; 16]> = raw
+         .iter()
+         .map(|&part| unsafe { part_bytes(part) })
+         .collect();
+      self.reply_shape = crate::utils::resp3::shape_of(&args);
    }
 
    /// `process_buffered` for a live socket: after a bad frame, replies to the commands before it go out before the close.
    /// Sets `read_again` when it stopped early to let other connections go on.
    pub(super) fn run_buffered<const STREAM_IO: bool>(&mut self) -> bool {
-      if self.process_buffered_inner::<STREAM_IO, true>() {
+      let open = if self.resp3 {
+         self.process_buffered_inner::<false, true>()
+      } else {
+         self.process_buffered_inner::<STREAM_IO, true>()
+      };
+      self.reply_from = usize::MAX;
+      if open {
          return true;
       }
       if !self.over_limit {
@@ -131,6 +162,9 @@ impl<'a> Conn<'a> {
       let mut read_only = true;
       let mut dispatches = 0u32;
       loop {
+         if self.resp3 {
+            self.settle_resp3();
+         }
          // Re-take the shared guard every few dispatches so exclusive EVAL/EXEC/WATCH waits stay bounded.
          dispatches += 1;
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
@@ -178,10 +212,13 @@ impl<'a> Conn<'a> {
                   unsafe { part_bytes(raw[0]) }
                };
                let id = cmd_id(cmd);
+               if self.resp3 {
+                  self.expect_reply_to(raw);
+               }
                read_only &= matches!(id, CmdId::Get | CmdId::JsonGet | CmdId::Hget | CmdId::Ping);
                if self.authenticated
                   && (id == CmdId::Other || id == CmdId::Quit || self.mode.in_transaction())
-                  && !matches!(self.mode, ConnMode::Subscribed { .. })
+                  && (self.resp3 || !matches!(self.mode, ConnMode::Subscribed { .. }))
                   && !raw.is_empty()
                {
                   if cmd.eq_ignore_ascii_case(b"RESET") || cmd.eq_ignore_ascii_case(b"QUIT") {
@@ -218,10 +255,23 @@ impl<'a> Conn<'a> {
                } else if multi_key.is_none() {
                   multi_key = Some(store.multi_key_guard(self.worker));
                }
+               // It frees memory, so that only a full disk can refuse it.
+               if id == CmdId::Del
+                  && raw.len() == 2
+                  && self.authenticated
+                  && !matches!(self.mode, ConnMode::Subscribed { .. })
+                  && !self.store.cluster.enabled
+                  && !crate::storage::persistence::aof::is_full()
+                  && !is_null_store()
+               {
+                  dispatch_del_run::<false>(self, raw[1], &pin);
+                  prefetched = self.parser.pos;
+                  continue;
+               }
                if self.authenticated
                   && !matches!(self.mode, ConnMode::Subscribed { .. })
                   && !self.store.cluster.enabled
-                  && !self.store.at_key_capacity()
+                  && (id == CmdId::Get || !self.store.at_key_capacity())
                {
                   if id == CmdId::Get && raw.len() == 2 {
                      dispatch_get_run::<STREAM_IO, false>(self, raw[1], read_only, &pin);
@@ -238,6 +288,11 @@ impl<'a> Conn<'a> {
                      }
                      dispatch_set_run::<false>(self, raw[1], raw[2], &pin);
                      prefetched = self.parser.pos;
+                     continue;
+                  }
+                  // The runs below neither note the use of keys nor have one RESP3 shape.
+                  if self.store.tracks_use() || self.resp3 {
+                     dispatch_raw_id(self, raw, id);
                      continue;
                   }
                   if id == CmdId::JsonSet && dispatch_json_set_run(self, raw, &pin) {
@@ -296,6 +351,11 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
+                  if id == CmdId::Del && raw.len() == 2 {
+                     dispatch_cluster_del(self, raw, &pin);
+                     prefetched = self.parser.pos;
+                     continue;
+                  }
                }
                dispatch_raw_id(self, raw, id);
             }
@@ -333,6 +393,23 @@ impl<'a> Conn<'a> {
    }
 
    pub fn do_write(&mut self) -> bool {
+      if self.reply_from == usize::MAX {
+         return self.write_replies();
+      }
+      self.settle_resp3();
+      let open = self.write_replies();
+      self.reply_from = self.parser.wbuf.len();
+      open
+   }
+
+   /// Takes published messages from the queue of a subscriber.
+   fn take_messages(&mut self) {
+      if let ConnMode::Subscribed { slot, .. } = &self.mode {
+         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES, self.resp3);
+      }
+   }
+
+   fn write_replies(&mut self) -> bool {
       self.over_limit |= ReplyCap::overflowed();
       if self.over_limit {
          return false;
@@ -342,10 +419,8 @@ impl<'a> Conn<'a> {
       {
          return false;
       }
-      if let ConnMode::Subscribed { ref slot, .. } = self.mode
-         && self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES
-      {
-         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+      if self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES {
+         self.take_messages();
       }
 
       if self.write_offset >= self.parser.wbuf.len() {
@@ -369,7 +444,7 @@ impl<'a> Conn<'a> {
                   if let ConnMode::Subscribed { ref slot, .. } = self.mode
                      && slot.has_pending()
                   {
-                     slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+                     self.take_messages();
                      continue;
                   }
                   let retained = match self.mode {
@@ -412,10 +487,8 @@ impl<'a> Conn<'a> {
          return None;
       }
       use std::os::fd::AsRawFd;
-      if let ConnMode::Subscribed { ref slot, .. } = self.mode
-         && self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES
-      {
-         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+      if self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES {
+         self.take_messages();
       }
       let pending = &self.parser.wbuf[self.write_offset..];
       if pending.is_empty() {

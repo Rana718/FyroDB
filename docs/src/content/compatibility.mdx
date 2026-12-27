@@ -4,7 +4,7 @@ description: Differences from Redis/Valkey, silent behavior differences, stubs, 
 order: 21
 ---
 
-FyroDB speaks the Redis RESP2 protocol (`HELLO 3` replies with a RESP3 map; all other replies remain RESP2) for the documented command set. This page lists known differences and gaps.
+FyroDB speaks the Redis RESP2 and RESP3 protocols for the documented command set. A connection uses RESP2 until it sends `HELLO 3`; then nulls, maps, sets, doubles, booleans and pub/sub messages have their RESP3 types. This page lists known differences and gaps.
 
 ## Silent differences
 
@@ -15,11 +15,10 @@ FyroDB speaks the Redis RESP2 protocol (`HELLO 3` replies with a RESP3 map; all 
 
 The following commands return `OK` or fixed values without full Redis functionality:
 
-- `CONFIG SET` returns `OK` and changes nothing; `CONFIG GET` returns empty.
+- `CONFIG SET` and `CONFIG GET` work for `maxmemory`, `maxmemory-policy` and `maxmemory-samples`. For any other parameter `CONFIG SET` returns `OK` and changes nothing, and `CONFIG GET` returns empty.
 - `ACL SETUSER` returns `OK`; only one full-access user exists (`FYRODB_AUTH` is the only access control).
 - `CLIENT TRACKING` returns `OK` without sending invalidations; `CLIENT SETNAME` returns `OK` while `CLIENT GETNAME` returns `nil`; `CLIENT ID` always returns `1`.
 - `SLOWLOG GET` returns empty.
-- No `maxmemory` eviction policy exists; `FYRODB_MAX_KEYS` is the capacity limit.
 
 ## Missing commands
 
@@ -34,6 +33,8 @@ The following commands return an unknown command error:
 
 ## Operational limits
 
+- **`maxmemory-policy`**: `noeviction`, `volatile-lru`, `allkeys-lru` and `volatile-ttl`. The LFU and random policies do not exist, and `OBJECT IDLETIME` always returns `0`.
+- **RESP3**: `INFO` is a plain string, transactions are refused on a connection with subscriptions, and `JSON.TYPE` and similar replies keep their RESP2 nesting.
 - **RSS growth under mixed big values**: With many mixed large values under the default allocator setting, RSS can grow for the first 15–20 minutes even when live data does not. Setting `FYRODB_MALLOC_ARENA_RESERVE_MB=64` made RSS plateau in tests.
 - **No TLS**: Client connections and the cluster bus are unencrypted.
 - **Replica reads**: A replica answers reads after `READONLY`; without it `GET` returns `MOVED`.

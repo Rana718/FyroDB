@@ -451,6 +451,10 @@ pub(super) fn dispatch_get_run<const STREAM_IO: bool, const CLUSTER: bool>(
    read_only: bool,
    pin: &customhash::Guard,
 ) {
+   // A batch notes its other keys.
+   if conn.store.tracks_use() {
+      conn.store.note_use(unsafe { part_bytes(first_key) });
+   }
    if conn.parser.filled - conn.parser.pos < 20 && !is_null_store() {
       dispatch_get_one::<true>(conn, first_key, pin);
       return;
@@ -600,6 +604,9 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
    conn
       .store
       .prefetch_slots(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+   if store.tracks_use() {
+      store.note_use_of(&hashes[..count]);
+   }
    conn
       .store
       .probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
@@ -762,6 +769,10 @@ pub(super) fn dispatch_set_run<const CLUSTER: bool>(
    first_val: (*const u8, usize),
    pin: &customhash::Guard,
 ) {
+   // A batch notes its other keys.
+   if conn.store.tracks_use() {
+      conn.store.note_use(unsafe { part_bytes(first_key) });
+   }
    if conn.parser.filled - conn.parser.pos < 24 && !is_null_store() {
       dispatch_set_one(conn, first_key, first_val, pin);
       return;
@@ -852,6 +863,9 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
       }
    }
    store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+   if store.tracks_use() {
+      store.note_use_of(&hashes[..count]);
+   }
    store.probe_and_prefetch_entries_write(
       &tables[..count],
       &hashes[..count],
@@ -986,6 +1000,70 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
    unsafe {
       out.set_len(old_len + count * 5);
       std::ptr::copy_nonoverlapping(OK_BLOCK.as_ptr(), out.as_mut_ptr().add(old_len), count * 5);
+   }
+}
+
+/// Runs the `DEL key` commands that arrived together: each key is hashed once, and
+/// fetched from memory while the ones before it are removed.
+pub(super) fn dispatch_del_run<const CLUSTER: bool>(
+   conn: &mut Conn<'_>,
+   first_key: (*const u8, usize),
+   pin: &customhash::Guard,
+) {
+   const BATCH: usize = 64;
+   const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
+   let store = conn.store;
+   let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
+   // Where the command after each key starts.
+   let mut ends = [0usize; BATCH];
+   keys[0] = unsafe { part_bytes(first_key) };
+   ends[0] = conn.parser.pos;
+   let mut count = 1;
+   while count < BATCH {
+      let start = conn.parser.pos;
+      let avail = conn.parser.filled - start;
+      if avail < 20 {
+         break;
+      }
+      let buf = unsafe { conn.parser.rbuf.as_ptr().add(start) };
+      if unsafe { std::ptr::read_unaligned(buf.cast::<u32>()) } != T2 {
+         break;
+      }
+      let Some(key) = conn.parser.try_fast_key_at(buf, avail, b"$3\r\ndel\r") else {
+         break;
+      };
+      let key = unsafe { part_bytes(key) };
+      if CLUSTER && !conn.serves(key) {
+         conn.parser.pos = start;
+         break;
+      }
+      keys[count] = key;
+      ends[count] = conn.parser.pos;
+      count += 1;
+   }
+   if count == 1 {
+      let deleted = store.del_bytes(keys[0]);
+      return crate::utils::resp::write_boolean(&mut conn.parser.wbuf, deleted);
+   }
+
+   let mut hashes = [0u64; BATCH];
+   let mut tables = [std::ptr::null(); BATCH];
+   let mut entries = [std::ptr::null(); BATCH];
+   store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+   store.probe_and_prefetch_entries_write(
+      &tables[..count],
+      &hashes[..count],
+      &mut entries[..count],
+   );
+   conn.parser.wbuf.reserve(count * 4);
+   for i in 0..count {
+      let (deleted, collection) = store.del_hashed(keys[i], hashes[i], pin);
+      crate::utils::resp::write_boolean(&mut conn.parser.wbuf, deleted);
+      // The caller looks at its time limits between large values.
+      if collection {
+         conn.parser.pos = ends[i];
+         return;
+      }
    }
 }
 
@@ -1309,6 +1387,29 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    dispatch_raw_id(conn, raw, cmd_id(unsafe { part_bytes(raw[0]) }));
 }
 
+/// For the LRU policies of `maxmemory`. Looking at a key's state is no use of it.
+#[cold]
+fn note_key_use(store: &Store, cmd: &[u8], raw: &[(*const u8, usize)]) {
+   const LOOKS: [&[u8]; 6] = [
+      b"OBJECT",
+      b"TTL",
+      b"PTTL",
+      b"TYPE",
+      b"EXPIRETIME",
+      b"PEXPIRETIME",
+   ];
+   if LOOKS.iter().any(|name| cmd.eq_ignore_ascii_case(name)) {
+      return;
+   }
+   let args: smallvec::SmallVec<[&[u8]; 16]> = raw[1..]
+      .iter()
+      .map(|&part| unsafe { part_bytes(part) })
+      .collect();
+   for index in crate::cluster::key_indices(cmd, &args) {
+      store.note_use(args[index]);
+   }
+}
+
 /// `id` is `cmd_id` of `raw[0]`.
 #[inline]
 pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], id: CmdId) {
@@ -1336,7 +1437,14 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       return;
    }
 
-   if matches!(conn.mode, ConnMode::Subscribed { .. }) {
+   if conn.store.tracks_use() {
+      note_key_use(conn.store, cmd, raw);
+   }
+
+   // RESP3 tells messages from replies, so its subscribers may send any command.
+   if matches!(conn.mode, ConnMode::Subscribed { .. })
+      && (!conn.resp3 || crate::handler::dispatch::ends_subscription(cmd))
+   {
       if id == CmdId::Ping {
          if raw.len() > 2 {
             crate::utils::resp::write_wrong_args(&mut conn.parser.wbuf, "ping");
@@ -1956,6 +2064,9 @@ pub(super) fn try_mset_shared(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -
    if !store.try_mset(conn.worker, &pairs) {
       return false;
    }
+   if store.tracks_use() {
+      pairs.iter().for_each(|(key, _)| store.note_use(key));
+   }
    for (key, _) in &pairs {
       store.record_current_value_bytes(key);
    }
@@ -2225,6 +2336,25 @@ pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
    }
 }
 
+/// `dispatch_del_run` up to the first key that needs a redirect.
+pub(super) fn dispatch_cluster_del(
+   conn: &mut Conn<'_>,
+   first: &[(*const u8, usize)],
+   pin: &customhash::Guard,
+) {
+   let store = conn.store;
+   // Held from routing to the last delete: a slot handoff waits for it.
+   let _ticket = store.begin_write(conn.worker);
+   if !cluster_admits(conn, CmdId::Del, b"DEL", first, true) {
+      return;
+   }
+   if let Some(refusal) = store.refusal(b"DEL", false) {
+      conn.parser.wbuf.extend_from_slice(refusal);
+      return;
+   }
+   dispatch_del_run::<true>(conn, first[1], pin);
+}
+
 /// Route one command against this connection's cached topology snapshot.
 #[inline(always)]
 pub(super) fn route_cached(
@@ -2314,12 +2444,21 @@ pub(super) fn handle_auth(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
 
 #[inline(never)]
 pub(super) fn handle_hello(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut proto = 2u32;
+   let mut resp3 = conn.resp3;
    let mut auth_pass = None;
-   if raw.len() >= 2
-      && let Some(p) = part_str(&mut conn.parser.wbuf, raw[1])
-   {
-      proto = p.parse().unwrap_or(2);
+   if raw.len() >= 2 {
+      resp3 = match std::str::from_utf8(unsafe { part_bytes(raw[1]) }).map(str::parse) {
+         Ok(Ok(2)) => false,
+         Ok(Ok(3)) => true,
+         Ok(Ok(0..)) => {
+            let error = b"-NOPROTO unsupported protocol version\r\n";
+            return conn.parser.wbuf.extend_from_slice(error);
+         }
+         _ => {
+            let error = "Protocol version is not an integer or out of range";
+            return crate::utils::resp::write_err(&mut conn.parser.wbuf, error);
+         }
+      };
    }
    let mut i = 2;
    while i < raw.len() {
@@ -2358,7 +2497,8 @@ pub(super) fn handle_hello(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    } else {
       "master"
    };
-   if proto == 3 {
+   conn.set_resp3(resp3);
+   if resp3 {
       crate::utils::resp3::write_hello_resp3(&mut conn.parser.wbuf, mode, role);
    } else {
       let out = &mut conn.parser.wbuf;

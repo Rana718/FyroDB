@@ -442,7 +442,7 @@ proptest! {
       let cap = encoded.iter().map(std::vec::Vec::len).max().unwrap();
       let limit = cap.max(1).min(limit_factor * 10);
       let mut out = Vec::new();
-      slot.drain_into_limit(&mut out, limit);
+      slot.drain_into_limit(&mut out, limit, false);
       prop_assert!(out.len() <= limit + cap, "drained {} with limit {}", out.len(), limit);
       prop_assert!(out.len() >= limit.min(cap), "must drain up to the limit");
 

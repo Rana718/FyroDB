@@ -354,3 +354,23 @@ fn an_explicit_wildcard_or_a_replaced_address_still_binds() {
    assert_eq!(get_without_auth(command, port), "$-1\r\n");
    let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_memory_limit_without_a_valid_value_is_refused() {
+   let dir = work_dir("maxmemory");
+   for (args, name) in [
+      (&["--maxmemory"][..], "--maxmemory"),
+      (&["--maxmemory", "lots"], "--maxmemory"),
+      (&["--maxmemory-policy", "random"], "--maxmemory-policy"),
+      (&["--maxmemory-samples", "0"], "--maxmemory-samples"),
+   ] {
+      let port = free_port();
+      let mut command = server(&dir, port);
+      command.args(args);
+      assert!(refused(command, port).contains(name), "{args:?}");
+   }
+   let port = free_port();
+   let mut command = server(&dir, port);
+   command.env("FYRODB_MAXMEMORY", "");
+   assert!(refused(command, port).contains("FYRODB_MAXMEMORY"));
+}

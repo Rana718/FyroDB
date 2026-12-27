@@ -206,6 +206,7 @@ impl Store {
       let Some(path) = self.rdb_path() else {
          return;
       };
+      crate::cluster::finish_rotation(format!("{path}.repllog").as_ref());
       // The append-only file has every change, and brought the data up to date.
       let (noted, system_stopped) = self.last_run().unwrap_or_default();
       if crate::storage::persistence::aof::enabled() {

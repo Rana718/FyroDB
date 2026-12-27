@@ -1,7 +1,7 @@
 //! Single registry for extension commands driving dispatch, cluster routing,
 //! replica write protection, replication capture, and exclusive guards.
 
-use super::{ai, batch, counter, hash, hash_ttl, probabilistic as prob, vset, xnack, zset};
+use super::{ai, batch, counter, hash, hash_ttl, probabilistic as prob, string, vset, xnack, zset};
 use crate::storage::store::Store;
 use foldhash::HashMap;
 use std::sync::OnceLock;
@@ -80,6 +80,7 @@ static TABLE: &[Spec] = &[
    spec("HGETDEL", hash_ttl::hgetdel, First, W),
    spec("HGETEX", hash_ttl::hgetex, First, W),
    spec("HSETEX", hash_ttl::hsetex, First, W),
+   spec("DELIFEQ", string::delifeq, First, W),
    spec("XNACK", xnack::xnack, First, W),
    spec("INCREX", counter::increx, First, W),
    spec("LMOVEM", batch::lmovem, FirstTwo, Wa),

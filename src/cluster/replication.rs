@@ -543,8 +543,7 @@ impl ReplicationJournal {
       if self.written < JOURNAL_SEGMENT_BYTES || self.must_keep_older() {
          return;
       }
-      let next = std::fs::rename(&self.path, older_journal(&self.path))
-         .and_then(|()| Self::open(&self.path, self.identity));
+      let next = self.replace_file();
       match next {
          Ok(mut next) => {
             std::mem::swap(&mut self.file, &mut next.file);
@@ -562,6 +561,24 @@ impl ReplicationJournal {
             self.written = 0;
          }
       }
+   }
+
+   /// The new file is there before the full one moves away, which takes a while where
+   /// that frees the one before; see `finish_rotation`.
+   fn replace_file(&self) -> std::io::Result<Self> {
+      let prepared = next_journal(&self.path);
+      let _ = std::fs::remove_file(&prepared);
+      let next = Self::open(&prepared, self.identity)?;
+      let older = older_journal(&self.path);
+      let replaced = std::fs::rename(&self.path, &older).and_then(|()| {
+         std::fs::rename(&prepared, &self.path).inspect_err(|_| {
+            let _ = std::fs::rename(&older, &self.path);
+         })
+      });
+      if replaced.is_err() {
+         let _ = std::fs::remove_file(&prepared);
+      }
+      replaced.map(|()| next)
    }
 
    /// Whether the older file has changes that are nowhere else on disk.
@@ -1148,6 +1165,24 @@ pub(crate) fn older_journal(path: &std::path::Path) -> std::path::PathBuf {
    name.into()
 }
 
+/// The file that is about to become the current one.
+fn next_journal(path: &std::path::Path) -> std::path::PathBuf {
+   let mut name = path.as_os_str().to_owned();
+   name.push(".next");
+   name.into()
+}
+
+/// Ends a rotation of the journal at `path` that a crash cut short. Only then is there
+/// a next file without a current one: a current one that got lost stays missing.
+pub(crate) fn finish_rotation(path: &std::path::Path) {
+   let next = next_journal(path);
+   let _ = if path.exists() {
+      std::fs::remove_file(next)
+   } else {
+      std::fs::rename(next, path)
+   };
+}
+
 /// Whether a journal is one of the same node and epoch. Bytes 4 to 8 tell
 /// apart journals the node started from nothing.
 fn same_journal_owner(a: &[u8; 16], b: &[u8; 16]) -> bool {
@@ -1623,6 +1658,45 @@ mod tests {
       assert_eq!(replay(0), (Replayed::Part, "rf".into()));
       std::fs::remove_file(&path).unwrap();
       assert_eq!(replay(0).0, Replayed::Part, "the journal is gone");
+   }
+
+   #[test]
+   fn a_crash_while_the_journal_rotates_loses_nothing() {
+      let path = test_journal("rotation");
+      let (older, next) = (older_journal(&path), next_journal(&path));
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path.to_str().unwrap(), [2; 16]).unwrap();
+      let mut last = 0;
+      while !older.exists() {
+         last = log.append(record()).unwrap();
+         log.write_journal_buffer();
+      }
+      drop(log);
+      assert!(!next.exists());
+      let replay = || {
+         let mut changes = 0;
+         let result = replay_journal(&path, [2; 16], 0, |_| {
+            changes += 1;
+            true
+         });
+         (result, changes)
+      };
+      let all = (Replayed::All(last), last);
+      finish_rotation(&path);
+      assert_eq!(replay(), all);
+      // The full file has moved away, and the new one did not take its place yet.
+      std::fs::rename(&path, &next).unwrap();
+      finish_rotation(&path);
+      assert_eq!(replay(), all);
+      // The full file did not move yet.
+      std::fs::copy(&path, &next).unwrap();
+      finish_rotation(&path);
+      assert!(!next.exists());
+      assert_eq!(replay(), all);
+      std::fs::remove_file(&path).unwrap();
+      finish_rotation(&path);
+      assert_eq!(replay().0, Replayed::Part, "a lost file is not a rotation");
+      let _ = std::fs::remove_file(&older);
    }
 
    #[test]

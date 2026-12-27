@@ -277,6 +277,12 @@ pub fn used_memory() -> usize {
    total.max(0) as usize
 }
 
+/// What this thread has allocated and not freed. Only differences mean something.
+#[inline]
+pub fn thread_allocated() -> i64 {
+   TRACK.try_with(|t| t.get().total).unwrap_or(0)
+}
+
 /// Reads /proc/self/statm; maintenance/INFO cadences only.
 pub fn resident_memory() -> usize {
    rss_bytes_inner()

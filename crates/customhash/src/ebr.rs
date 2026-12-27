@@ -3,6 +3,12 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static RETIRED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes of replaced tables and removed entries that a reader may still be using.
+pub fn retired_bytes() -> usize {
+   RETIRED_BYTES.load(Ordering::Relaxed)
+}
 thread_local! {
    static DIRTY: Cell<bool> = const { Cell::new(false) };
 }

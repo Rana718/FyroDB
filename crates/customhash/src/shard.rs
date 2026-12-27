@@ -1444,8 +1444,11 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          }
       }
       self.table.store(new_ptr, Ordering::Release);
+      let bytes = retired.len() * size_of::<Entry<V>>() + old_cap * size_of::<usize>();
+      ebr::RETIRED_BYTES.fetch_add(bytes, Ordering::Relaxed);
       unsafe {
          ebr::retire_with(move || {
+            ebr::RETIRED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             for entry in retired {
                drop_raw_entry::<V>(entry.cast());
             }

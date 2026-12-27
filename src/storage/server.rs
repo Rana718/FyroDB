@@ -186,11 +186,15 @@ impl Store {
              used_memory_rss_peak_human:{peak_human}\r\n\
              used_memory_cgroup:{cgroup}\r\n\
              used_memory_cgroup_human:{cgroup_human}\r\n\
+             maxmemory:{maxmemory}\r\n\
+             maxmemory_human:{maxmemory_human}\r\n\
+             maxmemory_policy:{maxmemory_policy}\r\n\
              mem_fragmentation_ratio:{frag_ratio:.2}\r\n\
              mem_allocator:mimalloc\r\n\
              \r\n\
              # Stats\r\n\
              total_keys:{total_keys}\r\n\
+             evicted_keys:{evicted}\r\n\
              {cluster_info}",
          os = std::env::consts::OS,
          arch = std::env::consts::ARCH,
@@ -200,6 +204,10 @@ impl Store {
          allocated_human = format_bytes(allocated),
          peak_allocated_human = format_bytes(peak_allocated),
          cgroup_human = format_bytes(cgroup),
+         maxmemory = self.maxmemory(),
+         maxmemory_human = format_bytes(self.maxmemory()),
+         maxmemory_policy = self.maxmemory_policy().name(),
+         evicted = self.evicted_keys(),
          cluster_info = cluster_info,
          persistence_info = persistence_info,
          blocked = self.blocking.blocked_clients(),

@@ -269,7 +269,18 @@ impl RespParser {
 
    #[inline(always)]
    pub(crate) fn try_fast_get_key_at(&mut self, buf: *const u8, avail: usize) -> Option<RawSlice> {
-      let (key, total) = one_key(buf, avail, b"$3\r\nget\r")?.ok()?;
+      self.try_fast_key_at(buf, avail, b"$3\r\nget\r")
+   }
+
+   /// The key of a whole two-part command `name` at `buf`, which is then consumed.
+   #[inline(always)]
+   pub(crate) fn try_fast_key_at(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+      name: &[u8; 8],
+   ) -> Option<RawSlice> {
+      let (key, total) = one_key(buf, avail, name)?.ok()?;
       self.pos += total;
       Some(key)
    }

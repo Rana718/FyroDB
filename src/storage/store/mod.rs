@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod cluster;
 mod dbcache;
+mod eviction;
 mod fence;
 pub mod isolation;
 mod memory;
@@ -16,6 +17,7 @@ mod ttl;
 mod watch;
 
 use cluster::ClusterMetrics;
+pub use eviction::Policy;
 use fence::WriteFence;
 pub use fence::{WriteFenceGuard, WriteTicket};
 pub use isolation::CommandGuard;
@@ -85,6 +87,7 @@ pub struct Store {
    peer_manager: OnceLock<Arc<crate::cluster::PeerManager>>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
    pub(crate) store_id: u64,
+   eviction: eviction::Eviction,
    pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
    script_clock: AtomicU64,
    /// Test hook run by SCRIPT LOAD between its read miss and its write-lock acquisition.
@@ -118,15 +121,17 @@ impl Store {
    /// `workers` sizes the per-worker write-fence counters, so it must be at
    /// least the number of workers that will call `begin_write`.
    pub fn with_config_workers(shards: usize, max_keys: usize, workers: usize) -> Self {
-      Self::with_shard_capacity(shards, max_keys, workers, None)
+      Self::with_shard_capacity(shards, max_keys, workers, None, 0)
    }
 
-   /// `shard_capacity`: slots of a shard's first table, `None` for the default.
+   /// `shard_capacity`: slots of a shard's first table, `None` for the default, or with
+   /// `maxmemory` (bytes, 0 for none) as many as take 1/64 of it in all shards together.
    pub fn with_shard_capacity(
       shards: usize,
       max_keys: usize,
       workers: usize,
       shard_capacity: Option<usize>,
+      maxmemory: usize,
    ) -> Self {
       rust_zmalloc::configure_allocator();
       let (cluster, persisted) = crate::cluster::ClusterConfig::from_env_with_state()
@@ -163,7 +168,9 @@ impl Store {
          );
          cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
       }
-      let shard_capacity = shard_capacity.or_else(|| {
+      let fitting = maxmemory / 64 / size_of::<usize>() / shards.max(1);
+      let small = maxmemory != 0 && shard_capacity.is_none() && fitting < 8192;
+      let shard_capacity = small.then_some(fitting).or(shard_capacity).or_else(|| {
          if !cluster.enabled || max_keys != usize::MAX {
             return None;
          }
@@ -175,7 +182,10 @@ impl Store {
             .count();
          (primaries > 1).then(|| 8192_usize.div_ceil(primaries).max(1024))
       });
-      let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
+      let mut data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
+      if small {
+         data.grow_gradually();
+      }
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.
       let watches = Arc::new(watch::WatchRegistry::new(data.observing_handle()));
@@ -214,6 +224,7 @@ impl Store {
          peer_manager: OnceLock::new(),
          dbcache_manager: OnceLock::new(),
          store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+         eviction: Default::default(),
          script_cache: Default::default(),
          script_clock: AtomicU64::new(0),
          #[cfg(test)]
@@ -493,18 +504,21 @@ impl Store {
          .probe_and_prefetch_entries_write(tables, hashes, entries);
    }
 
-   /// Whether some writes are refused: the keys are at their limit, or the
-   /// append-only file cannot take more.
+   /// Whether some writes are refused: too many keys, too much memory even after
+   /// evicting, or an append-only file that cannot take more.
    #[inline(always)]
    pub fn at_key_capacity(&self) -> bool {
-      self.data.is_full() || crate::storage::persistence::aof::is_full()
+      self.data.is_full()
+         || crate::storage::persistence::aof::is_full()
+         || (self.limits_memory() && !self.has_room())
    }
 
    /// The answer to `cmd` when it cannot run now. A transaction was checked as
-   /// a whole when it `began`, for a full disk.
+   /// a whole when it `began`, for a full disk and for memory.
    #[inline(always)]
    pub(crate) fn refusal(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
-      if !self.at_key_capacity() {
+      let aof_full = crate::storage::persistence::aof::is_full();
+      if !self.data.is_full() && !aof_full && !self.limits_memory() {
          return None;
       }
       self.refusal_of(cmd, began)
@@ -516,7 +530,9 @@ impl Store {
       if !began && aof::is_full() && crate::cluster::is_write_command(cmd) {
          return Some(aof::full_reply());
       }
-      (self.data.is_full() && capacity::is_denyoom_command(cmd)).then_some(capacity::OOM_REPLY)
+      let no_room = || self.limits_memory() && !self.has_room() && !began;
+      (capacity::is_denyoom_command(cmd) && (self.data.is_full() || no_room()))
+         .then_some(capacity::OOM_REPLY)
    }
 
    pub fn map_shard_slot_count(&self, shard: usize) -> usize {

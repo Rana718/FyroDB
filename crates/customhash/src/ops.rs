@@ -300,6 +300,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn compact_shard(&self, shard_idx: usize) {
+      self.compact_shard_with(shard_idx, usize::MAX);
+   }
+
+   /// `compact_shard`, which `least_dead` removed entries are reason enough for.
+   pub fn compact_shard_with(&self, shard_idx: usize, least_dead: usize) {
       let Some(shard) = self.shards.get(shard_idx) else {
          return;
       };
@@ -311,7 +316,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if live_hint == 0 && dead_hint == 0 {
          return;
       }
-      if capacity_for(live_hint) >= capacity_hint && dead_hint < (capacity_hint / 4).max(16) {
+      if capacity_for(live_hint) >= capacity_hint
+         && dead_hint < (capacity_hint / 4).max(16).min(least_dead)
+      {
          return;
       }
 
@@ -346,7 +353,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
 
       let target = capacity_for(live_count);
-      if target >= old_table.capacity() && dead_count < (old_table.capacity() / 4).max(16) {
+      if target >= old_table.capacity()
+         && dead_count < (old_table.capacity() / 4).max(16).min(least_dead)
+      {
          shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
          return;
       }
@@ -579,6 +588,69 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          }
       }
       (end, line.len())
+   }
+
+   /// Shows `f` the slot, hash and value of the entries in up to `max_slots` slots from
+   /// `start` on, until it returns `false`. Returns the next slot, `None` past the last.
+   pub fn visit_slots(
+      &self,
+      shard: usize,
+      start: usize,
+      max_slots: usize,
+      mut f: impl FnMut(usize, u32, &V) -> bool,
+   ) -> Option<usize> {
+      let _guard = ebr::pin();
+      let slots = self.shards[shard].table().slots();
+      let end = start.saturating_add(max_slots).min(slots.len());
+      for slot in start..end {
+         let p = slots[slot].load(Ordering::Acquire);
+         if p.is_null() {
+            continue;
+         }
+         let entry = unsafe { &*p };
+         let hash = stored_hash(entry.state.load(Ordering::Relaxed)) as u32;
+         if entry.read().is_some_and(|value| !f(slot, hash, &value)) {
+            return Some(slot + 1).filter(|&next| next < slots.len());
+         }
+      }
+      Some(end).filter(|&next| next < slots.len())
+   }
+
+   /// Removes the entry in `slot` if `f` agrees, then calls `removed` with its key.
+   pub fn take_slot_if<R>(
+      &self,
+      shard: usize,
+      slot: usize,
+      f: impl FnOnce(u32, &V) -> Option<R>,
+      removed: impl FnOnce(&str),
+   ) -> Option<R> {
+      let _guard = ebr::pin();
+      let p = (self.shards[shard].table().slots().get(slot)?).load(Ordering::Acquire);
+      if p.is_null() {
+         return None;
+      }
+      let entry = unsafe { &*p };
+      let write_epoch = self.write_epoch();
+      state_lock(&entry.state);
+      let taken = if state_occupied(&entry.state, Ordering::Relaxed) {
+         let hash = stored_hash(entry.state.load(Ordering::Relaxed)) as u32;
+         f(hash, unsafe { (*entry.value.get()).assume_init_ref() })
+      } else {
+         None
+      };
+      if taken.is_none() {
+         state_unlock(&entry.state);
+         return None;
+      }
+      self.snap_before_write(entry);
+      write_begin(&entry.state);
+      unsafe { (*entry.value.get()).assume_init_drop() };
+      write_end(&entry.state, false);
+      self.bump(shard, false);
+      drop(write_epoch);
+      self.touched(entry.key.as_str());
+      removed(entry.key.as_str());
+      taken
    }
 
    pub fn peek_slot_with<R>(

@@ -448,17 +448,17 @@ impl SubSlot {
 
    #[inline]
    pub fn drain_into(&self, out: &mut Vec<u8>) {
-      self.drain_into_limit(out, usize::MAX);
+      self.drain_into_limit(out, usize::MAX, false);
    }
 
-   pub fn drain_into_limit(&self, out: &mut Vec<u8>, max_bytes: usize) {
+   pub fn drain_into_limit(&self, out: &mut Vec<u8>, max_bytes: usize, resp3: bool) {
       signal::disarm(&self.notify_pending);
       while let Some(msg) = self.queue.pop() {
          let charge = msg
             .len()
             .saturating_add(std::mem::size_of::<Arc<[u8]>>() + std::mem::size_of::<usize>());
          self.queued_bytes.fetch_sub(charge, Ordering::Release);
-         out.extend_from_slice(&msg);
+         crate::utils::resp3::append_messages(out, &msg, resp3);
          if out.len() >= max_bytes {
             break;
          }
@@ -519,7 +519,7 @@ mod tests {
       let mut out = Vec::new();
       while slot.has_pending() {
          out.clear();
-         slot.drain_into_limit(&mut out, payload.len());
+         slot.drain_into_limit(&mut out, payload.len(), false);
          assert_eq!(out, payload.as_ref());
       }
       assert_eq!(slot.backlog_state(), (0, true));

@@ -47,7 +47,7 @@ export function Hero() {
             <span className="nobreak">in-memory</span> database written in Rust.
           </h1>
           <p className="hero-lede">
-            It speaks RESP2 on port 8000, so <code>redis-cli</code> and standard
+            It speaks RESP2 and RESP3 on port 8000, so <code>redis-cli</code> and standard
             Redis clients work with the documented commands. The same binary can
             also sit in front of PostgreSQL and cache <code>SELECT</code>{" "}
             results until the tables behind them change.

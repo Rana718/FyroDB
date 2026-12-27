@@ -1,7 +1,8 @@
 use crate::parse_int;
 use crate::storage::rdb;
-use crate::storage::store::Store;
+use crate::storage::store::{Policy, Store};
 use crate::utils::resp;
+use crate::utils::util::{glob_match, parse_memory_size};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -940,18 +941,69 @@ pub fn client_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-pub fn config_cmd(parts: &[&str], out: &mut Vec<u8>) {
-   match parts {
-      [_, sub, ..] if sub.eq_ignore_ascii_case("GET") => {
-         resp::write_array_header(out, 0);
+/// `CONFIG GET|SET` of the `maxmemory` settings. `GET` finds no other parameter, and
+/// `SET` answers `OK` to one without doing anything.
+pub fn config_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, sub, args @ ..] = parts else {
+      return resp::write_wrong_args(out, "config");
+   };
+   if sub.eq_ignore_ascii_case("GET") {
+      if args.is_empty() {
+         return resp::write_wrong_args(out, "config|get");
       }
-      [_, sub, ..] if sub.eq_ignore_ascii_case("SET") => {
-         resp::write_ok(out);
+      let mut found = vec![
+         ("maxmemory", store.maxmemory().to_string()),
+         ("maxmemory-policy", store.maxmemory_policy().name().into()),
+         ("maxmemory-samples", store.maxmemory_samples().to_string()),
+      ];
+      found.retain(|(name, _)| {
+         let matches = |pattern: &&str| glob_match(&pattern.to_ascii_lowercase(), name);
+         args.iter().any(matches)
+      });
+      resp::write_array_header(out, found.len() * 2);
+      for (name, value) in found {
+         resp::write_bulk(out, name);
+         resp::write_bulk(out, &value);
       }
-      [_, sub] if sub.eq_ignore_ascii_case("RESETSTAT") => {
-         resp::write_ok(out);
+   } else if sub.eq_ignore_ascii_case("SET") {
+      let (pairs, []) = args.as_chunks::<2>() else {
+         return resp::write_wrong_args(out, "config|set");
+      };
+      if pairs.is_empty() {
+         return resp::write_wrong_args(out, "config|set");
       }
-      _ => resp::write_ok(out),
+      let mut limit = store.maxmemory();
+      let mut policy = store.maxmemory_policy();
+      let mut samples = store.maxmemory_samples();
+      let mut changed = false;
+      // Nothing changes unless every value is valid.
+      for [name, value] in pairs {
+         let name = name.to_ascii_lowercase();
+         let problem = match name.as_str() {
+            "maxmemory" => parse_memory_size(value)
+               .map(|bytes| limit = bytes)
+               .ok_or("argument must be a memory value"),
+            "maxmemory-policy" => Policy::parse(value).map(|known| policy = known).ok_or(
+               "argument must be one of: noeviction, volatile-lru, allkeys-lru, volatile-ttl",
+            ),
+            "maxmemory-samples" => (value.parse().ok().filter(|n| (1..=64).contains(n)))
+               .map(|n| samples = n)
+               .ok_or("argument must be between 1 and 64"),
+            _ => continue,
+         };
+         if let Err(problem) = problem {
+            let error =
+               format!("CONFIG SET failed (possibly related to argument '{name}') - {problem}");
+            return resp::write_err(out, &error);
+         }
+         changed = true;
+      }
+      if changed {
+         store.set_maxmemory(limit, policy, samples);
+      }
+      resp::write_ok(out);
+   } else {
+      resp::write_ok(out);
    }
 }
 

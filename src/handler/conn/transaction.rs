@@ -171,6 +171,9 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       return reject(conn, "unknown command");
    }
    let kind = ComdType::from_bytes(cmd);
+   if matches!(conn.mode, ConnMode::Subscribed { .. }) {
+      return reject(conn, "no transactions in subscribed state");
+   }
    let out = &mut conn.parser.wbuf;
    match kind {
       ComdType::MULTI => {
@@ -281,12 +284,21 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             }
          }
          crate::utils::resp::write_array_header(&mut conn.parser.wbuf, queue.command_ends.len());
+         if conn.resp3 {
+            conn.reply_from = conn.parser.wbuf.len();
+         }
          let mut commands = queue.commands();
          while commands.next_into(&mut raw) {
+            if conn.resp3 {
+               conn.expect_reply_to(&raw);
+            }
             if unsafe { part_bytes(raw[0]) }.eq_ignore_ascii_case(b"UNWATCH") {
                crate::utils::resp::write_ok(&mut conn.parser.wbuf);
             } else {
                dispatch_raw(conn, &raw);
+            }
+            if conn.resp3 {
+               conn.settle_resp3();
             }
          }
          if let ConnMode::Transaction(tx) = &mut conn.mode {

@@ -4,6 +4,55 @@ use crate::utils::util::glob_match;
 use customhash::Peeked;
 use std::time::Duration;
 
+/// The `NX | XX | GT | LT` options of the `EXPIRE` family.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ExpireCond {
+   pub nx: bool,
+   pub xx: bool,
+   pub gt: bool,
+   pub lt: bool,
+}
+
+impl ExpireCond {
+   pub fn is_none(&self) -> bool {
+      !(self.nx || self.xx || self.gt || self.lt)
+   }
+
+   /// `current` is the key's deadline in ms, 0 for none, which counts as an
+   /// infinite TTL for `GT` (never greater) and `LT` (always less).
+   pub fn allows(&self, current: u64, new: u64) -> bool {
+      (!self.nx || current == 0)
+         && (!self.xx || current != 0)
+         && (!self.gt || (current != 0 && new > current))
+         && (!self.lt || current == 0 || new < current)
+   }
+
+   /// Parses the options after `key value`. The errors are Valkey's text.
+   pub fn parse(opts: &[&str]) -> Result<Self, String> {
+      let mut c = Self::default();
+      for opt in opts {
+         if opt.eq_ignore_ascii_case("NX") {
+            c.nx = true;
+         } else if opt.eq_ignore_ascii_case("XX") {
+            c.xx = true;
+         } else if opt.eq_ignore_ascii_case("GT") {
+            c.gt = true;
+         } else if opt.eq_ignore_ascii_case("LT") {
+            c.lt = true;
+         } else {
+            return Err(format!("Unsupported option {opt}"));
+         }
+      }
+      if c.nx && (c.xx || c.gt || c.lt) {
+         return Err("NX and XX, GT or LT options at the same time are not compatible".into());
+      }
+      if c.gt && c.lt {
+         return Err("GT and LT options at the same time are not compatible".into());
+      }
+      Ok(c)
+   }
+}
+
 impl Store {
    pub fn del(&self, key: &str) -> bool {
       self.del_bytes(key.as_bytes())
@@ -12,26 +61,47 @@ impl Store {
    /// Bytes-key twin of `del` (audit S-2). Non-UTF-8 keys skip the
    /// PG-proxy invalidation (that cache's key domain is UTF-8).
    pub fn del_bytes(&self, key: &[u8]) -> bool {
-      let mut live = false;
-      let removed = self.data.remove_if_bytes(key, |v| {
+      let hash = self.data.locate_bytes(key).0;
+      self.del_hashed(key, hash, &customhash::pin()).0
+   }
+
+   /// `del_bytes` of a key whose hash is known: whether it was there, and whether its
+   /// value was a collection, which can take long to free.
+   #[inline]
+   pub(crate) fn del_hashed(&self, key: &[u8], hash: u64, pin: &customhash::Guard) -> (bool, bool) {
+      let (mut live, mut collection) = (false, false);
+      let take = |v: &StoreValue| {
          live = !v.is_expired_precise() && !v.value.is_drained_collection();
+         collection = v.value.as_string().is_none();
          true
-      });
-      if removed {
-         // Logs the post-removal state (a delete unless a concurrent writer
-         // re-created the key, in which case that value is what survives).
-         self.record_current_value_bytes(key);
-         {
-            let key_str = crate::storage::key_str(key);
-            if !self.hash_field_index().is_empty() {
-               self.hash_field_index().track(key_str, None);
-            }
-            if let Some(mgr) = self.dbcache_manager() {
-               mgr.invalidate_key(key_str);
-            }
-         }
+      };
+      if self.data.remove_hashed_if(key, hash, take, pin) {
+         self.record_removal(key);
       }
-      removed && live
+      (live, collection)
+   }
+
+   #[inline]
+   pub(crate) fn record_removal(&self, key: &[u8]) {
+      if self.has_replication()
+         || !self.hash_field_index().is_empty()
+         || self.dbcache_manager().is_some()
+      {
+         self.log_removal(key);
+      }
+   }
+
+   /// Logs the state after a removal: a delete, unless another writer made the key again.
+   #[inline(never)]
+   fn log_removal(&self, key: &[u8]) {
+      self.record_current_value_bytes(key);
+      let key = crate::storage::key_str(key);
+      if !self.hash_field_index().is_empty() {
+         self.hash_field_index().track(key, None);
+      }
+      if let Some(mgr) = self.dbcache_manager() {
+         mgr.invalidate_key(key);
+      }
    }
 
    /// Runs `f` on the value of `key`, and deletes the key if that emptied it.
@@ -146,6 +216,34 @@ impl Store {
 
    pub fn expire_ms(&self, key: &str, abs_ms: u64) -> bool {
       self.expire_ms_bytes(key.as_bytes(), abs_ms)
+   }
+
+   /// `EXPIRE` with a condition on the current deadline, checked under the lock that
+   /// applies the new one. A deadline in the past deletes the key.
+   pub fn expire_ms_bytes_if(&self, key: &[u8], abs_ms: u64, cond: ExpireCond) -> bool {
+      let now = now_ms();
+      let admits = |val: &StoreValue| {
+         !val.is_expired_at(now)
+            && !val.value.is_drained_collection()
+            && cond.allows(val.expires_ms, abs_ms)
+      };
+      if abs_ms <= now {
+         let removed = self.data.remove_if_bytes(key, admits);
+         if removed {
+            self.record_removal(key);
+         }
+         return removed;
+      }
+      let was_persistent = self.data.update_if_bytes(key, admits, |val| {
+         std::mem::replace(&mut val.expires_ms, abs_ms) == 0
+      });
+      if was_persistent == Some(true) {
+         self.add_ttl();
+      }
+      if was_persistent.is_some() {
+         self.record_current_value_bytes(key);
+      }
+      was_persistent.is_some()
    }
 
    /// Bytes-key twin of `expire_ms` (audit S-2).

@@ -11,11 +11,15 @@ use fyro_db::pubsub::{PubSub, WorkerNotifier};
 use fyro_db::storage::store::Store;
 
 pub fn spawn_server(max_keys: usize) -> u16 {
+   spawn_server_with(2, max_keys)
+}
+
+pub fn spawn_server_with(shards: usize, max_keys: usize) -> u16 {
    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
    let port = probe.local_addr().unwrap().port();
    drop(probe);
 
-   let store = Arc::new(Store::with_config(2, max_keys));
+   let store = Arc::new(Store::with_config(shards, max_keys));
    let pubsub = Arc::new(PubSub::new());
    for idx in 0..2 {
       let store = Arc::clone(&store);
@@ -26,6 +30,13 @@ pub fn spawn_server(max_keys: usize) -> u16 {
          .spawn(move || fyro_db::worker::run_worker(&store, &pubsub, port, "127.0.0.1", None, idx))
          .unwrap();
    }
+   // As the expiry thread of a real server does; nothing without `maxmemory`.
+   std::thread::spawn(move || {
+      loop {
+         store.eviction_tick();
+         std::thread::sleep(Duration::from_millis(100));
+      }
+   });
    std::thread::sleep(Duration::from_millis(500));
    port
 }
@@ -63,7 +74,7 @@ pub fn read_reply(r: &mut BufReader<TcpStream>) -> Vec<u8> {
       let mut payload = vec![0u8; n + 2];
       r.read_exact(&mut payload).unwrap();
       out.extend_from_slice(&payload);
-   } else if line.starts_with('*') {
+   } else if line.starts_with('*') && line.trim() != "*-1" {
       let n: usize = line.strip_prefix('*').unwrap().trim().parse().unwrap();
       for _ in 0..n {
          out.extend_from_slice(&read_reply(r));

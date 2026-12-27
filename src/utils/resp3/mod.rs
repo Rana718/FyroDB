@@ -1,3 +1,6 @@
+mod shape;
+pub use shape::{Shape, append_messages, convert, shape_of};
+
 pub const RESP3_NULL: &[u8] = b"_\r\n";
 pub const RESP3_TRUE: &[u8] = b"#t\r\n";
 pub const RESP3_FALSE: &[u8] = b"#f\r\n";

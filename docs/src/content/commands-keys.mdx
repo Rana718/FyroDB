@@ -12,13 +12,19 @@ UNLINK key [key ...]
 EXISTS key [key ...]
 ```
 
-## EXPIRE / PEXPIRE / EXPIREAT
+## EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT
 
 ```bash
-EXPIRE key 60
+EXPIRE key 60 [NX | XX | GT | LT]
 PEXPIRE key 5000
 EXPIREAT key 1700000000
+PEXPIREAT key 1700000000000
 ```
+
+- `NX`: only if the key has no deadline. `XX`: only if it has one.
+- `GT` / `LT`: only if the new deadline is later / earlier. A key without a deadline counts as one that expires after every other, so `GT` never applies to it.
+
+`XX` may be combined with `GT` or `LT`; other combinations are an error. A condition that does not hold returns `0` and changes nothing, even if the new deadline is in the past.
 
 ## EXPIRETIME / PEXPIRETIME
 
@@ -94,7 +100,6 @@ OBJECT FREQ key
 
 ## Compatibility notes
 
-- **Unsupported `EXPIRE` options**: `NX`, `XX`, `GT`, `LT` are not supported (wrong number of arguments).
 - **Unsupported `SCAN` / `KEYS` features**: `SCAN ... TYPE` returns a syntax error.
 - **Single database**: Only database `0` exists (`SELECT 1` returns an error).
 - **Missing commands**: `DUMP`, `RESTORE`, `MOVE`, `SWAPDB`, `SORT_RO`.

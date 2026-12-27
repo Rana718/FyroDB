@@ -133,6 +133,12 @@ pub struct Conn<'a> {
    /// `READONLY`: a replica may answer reads for its primary.
    pub readonly: bool,
    pub writable_registered: bool,
+   /// The client sent `HELLO 3`.
+   pub resp3: bool,
+   /// Where replies begin that are still RESP2, and what they become. `usize::MAX`
+   /// outside of command processing and for RESP2 clients.
+   reply_from: usize,
+   reply_shape: crate::utils::resp3::Shape,
    /// The client will send nothing more; its replies may still be due.
    pub peer_closed: bool,
    /// The last read stopped at its budget, so the socket may hold more.
@@ -186,6 +192,9 @@ impl<'a> Conn<'a> {
          asking: false,
          readonly: false,
          writable_registered: false,
+         resp3: false,
+         reply_from: usize::MAX,
+         reply_shape: crate::utils::resp3::Shape::Plain,
          peer_closed: false,
          read_again: false,
          output_limit: OUTPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
