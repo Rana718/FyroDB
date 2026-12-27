@@ -303,8 +303,8 @@ are upgraded only a primary that crashed is replaced.
 A replica continues from the primary's log if the log still holds everything
 after the replica's offset. It gets a full snapshot, while the primary keeps
 accepting writes, when it is new, when it restarted without a saved RDB file,
-when it fell too far behind, after `FLUSHALL`, and when the primary lost its
-replication journal. A restarted replica continues from the offset its last RDB
+when it fell too far behind, after `FLUSHALL`, when it keeps rejecting a record,
+and when the primary lost its replication journal. A restarted replica continues from the offset its last RDB
 save covers.
 
 ## Failover
@@ -333,7 +333,9 @@ lost node returns.
   the same connection. It returns how many replicas have every write made on this
   node so far. Only a write that all replicas have is sure to survive a failover.
 - **Nodes that are gone for good still count** toward the majority. Remove them
-  with `CLUSTER FORGET`. Two nodes alone cannot fail over; use at least three.
+  with `CLUSTER FORGET`. Two nodes alone cannot
+  fail over, except when the primary is back and tells its replica that it lost
+  writes; use at least three.
 - **Replication is asynchronous**: writes a primary accepted but did not send
   before it was lost are not on the promoted replica. Before a returning primary
   takes over the new primary's data, it saves its own to

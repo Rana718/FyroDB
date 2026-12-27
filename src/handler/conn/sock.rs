@@ -105,9 +105,8 @@ impl<'a> Conn<'a> {
       self.process_buffered_inner::<false, false>()
    }
 
-   /// `process_buffered` for a live socket: after a bad frame, the commands
-   /// before it have run, so their replies go out before the close. Sets
-   /// `read_again` when it stopped early to let other connections go on.
+   /// `process_buffered` for a live socket: after a bad frame, replies to the commands before it go out before the close.
+   /// Sets `read_again` when it stopped early to let other connections go on.
    pub(super) fn run_buffered<const STREAM_IO: bool>(&mut self) -> bool {
       if self.process_buffered_inner::<STREAM_IO, true>() {
          return true;

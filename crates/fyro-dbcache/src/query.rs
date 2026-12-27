@@ -577,10 +577,8 @@ fn is_only_discard_all(sql: &str) -> bool {
    }) && words.len() == 0
 }
 
-// Whether running `sql` may leave a relation behind in the session. A
-// temporary one needs no `TEMP` in the statement (`search_path` can put
-// `pg_temp` first), so whatever creates, selects into or runs code counts:
-// taking too many costs only that session its caching.
+// Whether running `sql` may leave a relation behind in the session. A temporary one needs no `TEMP`, so whatever
+// creates, selects into or runs code counts; taking too many costs only that session its caching.
 fn may_create_relations(sql: &str) -> bool {
    let lower = sql.to_ascii_lowercase();
    let words = ["create", "into", "do", "call", "import"];
@@ -616,9 +614,8 @@ fn may_create_relations(sql: &str) -> bool {
                None => word.value.to_ascii_lowercase(),
                Some(_) => "\"".to_string(),
             };
-            // Where only a name can stand, after `AS` as a label or after
-            // `name.` as a column, `into` and `create` are just that name. `as`
-            // itself can be that column or label, ahead of a real keyword.
+            // After `AS` as a label or after `name.` as a column, `into` and `create` are just that name. `as` itself can be
+            // that column or label, ahead of a real keyword.
             let named = match last.as_str() {
                "as" => before != "." && before != "as",
                "." => before.starts_with(|c: char| c.is_alphabetic() || "_\")".contains(c)),
@@ -629,10 +626,8 @@ fn may_create_relations(sql: &str) -> bool {
                _ => word,
             };
             let verb = verb.get_or_insert_with(|| word.clone()).as_str();
-            // `insert` and `merge` can also name a column, so their `INTO` is
-            // excused only where they can be what the statement does: opening a
-            // parenthesis, or ahead of any `SELECT` after a `WITH` list,
-            // `EXPLAIN` or `PREPARE .. AS`.
+            // `insert` and `merge` can also name a column, so their `INTO` is excused only where they can be the statement:
+            // opening a parenthesis, or ahead of any `SELECT` after a `WITH` list, `EXPLAIN` or `PREPARE .. AS`.
             let writes = matches!(last.as_str(), "insert" | "merge")
                && (before == "("
                   || !selected
@@ -772,8 +767,7 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
    };
 
    let tables = extract_tables_fallback(&lower, kind);
-   // This scanner sees at most one name after each `FROM` and `JOIN`, so a
-   // result could depend on tables it never lists. It is only used to
+   // This scanner sees at most one name after each `FROM` and `JOIN`, so it may miss tables. It is only used to
    // invalidate; nothing it reads is cached.
    let is_cacheable = false;
    let writes = matches!(

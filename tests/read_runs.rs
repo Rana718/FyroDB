@@ -817,7 +817,6 @@ fn binary_keys_round_trip_through_the_string_core() {
    assert!(store.get_to_buf_auto_bytes(counter_key, None, std::ptr::null(), &mut out));
    assert_eq!(&out, b"$1\r\n1\r\n");
 
-   // EXPIRE on the binary key
    let exp = fyro_db::storage::value::expiry_from_secs(60).unwrap();
    assert!(store.expire_ms_bytes(binary_key, exp));
    // ttl accounting verified via the store unit tests; here we

@@ -1,6 +1,5 @@
-//! A frontend that starts while the poll is finding a role swapped must not be
-//! handed an idle upstream session that belongs to the role now named otherwise.
-//! Needs a real PostgreSQL (`FYRODB_TEST_PG_URL`) and skips without one.
+//! A frontend that starts while a role is found swapped must not get an idle session of the role now named
+//! otherwise. Needs a real PostgreSQL (`FYRODB_TEST_PG_URL`) and skips without one.
 
 use crate::cache::DbCacheManager;
 use crate::config::{AuthUsers, DbCacheConfig, UpstreamTarget};

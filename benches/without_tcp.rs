@@ -1437,7 +1437,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       elapsed: start.elapsed(),
    });
 
-   // Filter Tag+Num
    let filter_queries = 1_000usize;
    let start = Instant::now();
    let parts_tag_num = [
@@ -1481,7 +1480,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       elapsed: start.elapsed(),
    });
 
-   // Text + Tag
    let start = Instant::now();
    let parts_text_tag = [
       "FT.SEARCH",

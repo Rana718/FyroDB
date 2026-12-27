@@ -43,10 +43,15 @@ impl Store {
    pub fn has_unsettled_records(&self) -> bool {
       self.has_replication()
          && (crate::storage::persistence::aof::has_uncommitted()
-            || DEFERRED.with_borrow(|keys| !keys.is_empty()))
+            || DEFERRED.with_borrow(|keys| !keys.is_empty())
+            || self
+               .replication
+               .get()
+               .is_some_and(|log| log.has_journal_buffer()))
    }
 
-   /// Logs and commits everything this thread still owes the AOF and replicas.
+   /// Logs and commits everything this thread still owes the AOF, the replicas
+   /// and the replication journal. No reply to a write may leave before.
    #[inline]
    pub fn settle_records(&self) {
       if self.has_replication() {
@@ -56,6 +61,12 @@ impl Store {
             }
          });
          crate::storage::persistence::aof::commit_before_reply();
+         if let Some(log) = self.replication.get()
+            && !log.write_journal_buffer()
+         {
+            crate::storage::persistence::aof::withhold_replies();
+            crate::storage::persistence::aof::set_journal_full(true);
+         }
       }
    }
 
@@ -233,15 +244,6 @@ impl Store {
          .is_none_or(|node| node.role == crate::cluster::NodeRole::Primary);
       let own = primary || (self.replica_identity().is_none() && self.dbsize() != 0);
       self.own_data.store(own, Ordering::Release);
-   }
-
-   /// Writes the replication journal's buffered entries; called by workers
-   /// once per event-loop pass, just before the AOF flush.
-   #[inline]
-   pub fn write_replication_journal(&self) {
-      if let Some(log) = self.replication.get() {
-         log.write_journal_buffer();
-      }
    }
 
    /// Installs a topology learned from a peer (newer, or merged with a
@@ -640,5 +642,39 @@ impl Store {
          self.replica_installs.fetch_add(1, Ordering::AcqRel);
       }
       self.replica_installing.store(installing, Ordering::Release);
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_reply_waits_until_the_journal_file_has_the_write() {
+      let rdb = std::env::temp_dir().join(format!("fyrodb-settle-{}.rdb", std::process::id()));
+      let rdb = rdb.to_str().unwrap();
+      let journal = format!("{rdb}.repllog");
+      let store = Store::with_config_workers(1, 16, 2);
+      store
+         .cluster_meta_path
+         .store(Some(Arc::new(format!("{rdb}.cluster"))));
+      store.replication_log();
+      store.settle_records();
+      let before = std::fs::metadata(&journal).unwrap().len();
+      assert!(!store.has_unsettled_records());
+
+      store.record_current_value_bytes(b"key");
+      assert!(
+         store.has_unsettled_records(),
+         "the reply must not leave yet"
+      );
+      store.settle_records();
+      assert!(!store.has_unsettled_records());
+      let after = std::fs::metadata(&journal).unwrap().len();
+      store.remove_replication_journal();
+      assert!(
+         after > before,
+         "the reply may leave, the write is not on file"
+      );
    }
 }

@@ -20,7 +20,7 @@ FyroDB is configured with environment variables, and a few common settings also 
 | `FYRODB_CLIENT_OUTPUT_LIMIT_MB` | a quarter of the memory, at least `32` | Disconnect a client that has more than this many MiB of replies it has not read. The default uses the container's memory limit or the machine's memory, whichever is less; `0` is no limit. A single reply counts too: a command whose reply does not fit is run, but the client is dropped instead of answered. Set it above your largest reply and your largest pipeline's replies; subscribers have their own 32 MiB limit |
 | `FYRODB_AUTH`         | (none)          | Password for AUTH command — unset = no auth; set but empty stops the server, unless a password flag replaces it |
 | `FYRODB_RDB_PATH`     | `fyrodb.rdb`    | RDB snapshot file path                                                      |
-| `FYRODB_RDB_INTERVAL` | `300`           | Auto-save interval in seconds; `0` disables automatic snapshots              |
+| `FYRODB_RDB_INTERVAL` | `300`           | Auto-save interval in seconds; `0` disables periodic snapshots (those by size remain, see [Persistence](/docs/persistence)) |
 | `FYRODB_AOF`          | `false`         | Enable Append-Only File durability (`1`/`yes`/`true`)                       |
 | `FYRODB_AOF_DIR`      | `aof` (next to RDB) | Directory for AOF segment files                                         |
 | `FYRODB_AOF_FSYNC`    | `everysec`      | AOF fsync mode: `always`, `everysec`, or `no`                               |

@@ -9,6 +9,12 @@ const PARALLEL_SCAN_MIN: usize = 4096;
 /// Queries one batched exact pass serves at most.
 const FLAT_BATCH_MAX: usize = 32;
 
+/// Graphs with fewer slots are scanned instead of traversed.
+const EXACT_MAX: usize = 500;
+
+/// A range that matches more than one in this many nodes is scanned.
+const RANGE_SCAN_SHARE: usize = 12;
+
 pub(crate) struct FlatReq {
    q: Vec<f32>,
    k: usize,
@@ -29,6 +35,43 @@ impl Default for FlatBatch {
       Self {
          queue: crossbeam_queue::SegQueue::new(),
          scanning: AtomicBool::new(false),
+      }
+   }
+}
+
+/// What a range walk has found so far.
+struct RangeHits<'a> {
+   radius: f32,
+   ef: usize,
+   out: &'a mut Vec<(f32, u32)>,
+   /// The nearest nodes outside the radius, a max-heap.
+   beyond: BinaryHeap<(Dist, u32)>,
+   /// Nodes farther than this are not worth a visit. Only ever shrinks, and
+   /// never below `radius`.
+   limit: f32,
+}
+
+impl RangeHits<'_> {
+   #[inline(always)]
+   fn add(&mut self, d: f32, id: u32) {
+      if d <= self.radius {
+         self.out.push((d, id));
+      } else {
+         self.beyond.push((Dist(d), id));
+      }
+      // The first hits use up the beam, so a small range costs what a KNN of
+      // `ef` does; a large one needs a beam in proportion.
+      let (ef, hits) = (self.ef, self.out.len());
+      let width = if hits < ef {
+         (ef - hits).max(ef / 2)
+      } else {
+         (hits * 2).min(ef * 8)
+      };
+      while self.beyond.len() > width {
+         self.beyond.pop();
+      }
+      if self.beyond.len() == width {
+         self.limit = self.beyond.peek().map_or(self.limit, |w| w.0.0);
       }
    }
 }
@@ -293,6 +336,8 @@ impl HnswGraph {
       sc.acorn_frontier = frontier;
    }
 
+   /// Every live node within `radius` that a traversal reaches, unordered. Quantized
+   /// graphs also return nodes near the radius: the caller re-scores and filters.
    pub fn range(
       &self,
       q: &[f32],
@@ -301,30 +346,157 @@ impl HnswGraph {
       set: Option<&IdSet>,
       linked: bool,
    ) -> Vec<(f32, usize)> {
-      let live = self.len();
-      let exact_only = !linked || set.is_some_and(|s| s.len() <= 4096);
-      let within = |v: Vec<(f32, usize)>| -> Vec<(f32, usize)> {
-         v.into_iter().filter(|r| r.0 <= radius).collect()
+      if linked
+         && set.is_none_or(|s| s.len() > 4096)
+         && let Some(hits) = self.range_walk(q, radius, ef, set)
+      {
+         return hits;
+      }
+      let all = match set {
+         Some(s) => self.brute_search_ids(q, s.len(), &s.ids()),
+         None => self.brute_search(q, self.len()),
       };
-      if exact_only {
-         let all = match set {
-            Some(s) => self.brute_search_ids(q, s.len(), &s.ids()),
-            None => self.brute_search(q, live),
-         };
-         return within(all);
+      if !self.is_quantized() {
+         return all.into_iter().filter(|r| r.0 <= radius).collect();
       }
-      let mut k = 64usize.max(ef);
-      loop {
-         let r = match set {
-            Some(s) => self.search_in_set(q, k, k, s, false),
-            None => self.search(q, k, k),
-         };
-         let saturated = r.len() == k && r.last().is_some_and(|x| x.0 <= radius);
-         if !saturated || k >= live {
-            return within(r);
+      let bound = self.internal_radius(radius);
+      self
+         .lower_bounds(q, &all)
+         .into_iter()
+         .zip(all)
+         .filter(|(lower, _)| lower.0 <= bound)
+         .map(|(_, hit)| hit)
+         .collect()
+   }
+
+   /// `radius` as a ranking distance (see `dist`), rounded up: callers still
+   /// compare the reported distance.
+   fn internal_radius(&self, radius: f32) -> f32 {
+      match self.metric {
+         DistanceMetric::L2 => radius * radius * (1.0 + 1e-6),
+         _ => radius,
+      }
+   }
+
+   /// `range` by graph traversal; None when an exact scan is the better plan.
+   fn range_walk(
+      &self,
+      q: &[f32],
+      radius: f32,
+      ef: usize,
+      set: Option<&IdSet>,
+   ) -> Option<Vec<(f32, usize)>> {
+      let norm = self.norm_of(q);
+      let g = self.inner.read();
+      if g.len < EXACT_MAX || norm == 0.0 || g.dims != q.len() {
+         return None;
+      }
+      let enc = self.encode_query(q);
+      let query = Query {
+         v: q,
+         norm,
+         enc: &enc,
+      };
+      let collect = set.map_or(Collect::Query, Collect::Set);
+      // Members of a set are thinly spread, and one-bit estimates rank poorly:
+      // both need a wider beam to find the same share of the hits.
+      let for_set = if set.is_some() { 8 } else { 1 };
+      let for_quant = if self.quant == Quant::RaBitQ { 4 } else { 1 };
+      let ef = ef * for_set * for_quant;
+      let mut out = Vec::new();
+      let spec = (query, self.internal_radius(radius), ef, collect);
+      if !with_scratch(|sc| self.range_layer(&g, sc, spec, &mut out)) {
+         return None;
+      }
+      let quantized = self.is_quantized();
+      Some(
+         out.into_iter()
+            .map(|(d, id)| (self.report(d), id as usize))
+            .filter(|r| quantized || r.0 <= radius)
+            .collect(),
+      )
+   }
+
+   isa_dispatch!(fn range_layer => range_layer_gen(g: &Inner, sc: &mut Scratch, spec: (Query, f32, usize, Collect), out: &mut Vec<(f32, u32)>) -> bool);
+
+   /// Level-0 walk over every node within `radius` plus a beam of the nearest beyond it,
+   /// which leads around gaps in the links. False when a scan is cheaper.
+   #[inline(always)]
+   fn range_layer_gen<K: Kernel>(
+      &self,
+      kern: K,
+      g: &Inner,
+      sc: &mut Scratch,
+      spec: (Query, f32, usize, Collect),
+      out: &mut Vec<(f32, u32)>,
+   ) -> bool {
+      let (q, radius, ef, collect) = spec;
+      let Some((eps, n_eps)) = self.entry_points(kern, g, sc, q) else {
+         return false;
+      };
+      let max_hits = self.len() / RANGE_SCAN_SHARE;
+      let epoch = sc.begin(g.len);
+      let mut cand = std::mem::take(&mut sc.cand);
+      let mut beyond = std::mem::take(&mut sc.res);
+      let mut links = std::mem::take(&mut sc.links);
+      cand.clear();
+      beyond.clear();
+      let mut hits = RangeHits {
+         radius,
+         ef,
+         out,
+         beyond,
+         limit: f32::INFINITY,
+      };
+      for &(d, ep) in &eps[..n_eps] {
+         if !sc.visit(ep, epoch) {
+            cand.push(Reverse((Dist(d), ep)));
+            if collect.accepts(g, ep) {
+               hits.add(d, ep);
+            }
          }
-         k = (k * 4).min(live);
       }
+      while let Some(Reverse((Dist(d), cur))) = cand.pop() {
+         if d > hits.limit || hits.out.len() > max_hits {
+            break;
+         }
+         if let Some(Reverse((_, next))) = cand.peek() {
+            g.prefetch_links(*next);
+         }
+         self.read_links(g, cur, 0, &mut links);
+         let mut np = 0;
+         for i in 0..links.len() {
+            let nb = links[i];
+            if !sc.visit(nb, epoch) {
+               g.prefetch(nb);
+               g.prefetch_links(nb);
+               links[np] = nb;
+               np += 1;
+            }
+         }
+         for &nb in &links[..np] {
+            let nd = self.dist(kern, g, q, nb);
+            if nd < hits.limit {
+               cand.push(Reverse((Dist(nd), nb)));
+               if collect.accepts(g, nb) {
+                  hits.add(nd, nb);
+               }
+            }
+         }
+      }
+      let RangeHits {
+         mut beyond, out, ..
+      } = hits;
+      let done = out.len() <= max_hits;
+      if self.is_quantized() {
+         out.extend(beyond.drain().map(|(Dist(d), id)| (d, id)));
+      }
+      trim_heap(&mut cand);
+      trim_heap(&mut beyond);
+      sc.cand = cand;
+      sc.res = beyond;
+      sc.links = links;
+      done
    }
 
    fn search_with(&self, q: &[f32], k: usize, ef: usize, collect: Collect) -> Vec<(f32, usize)> {
@@ -365,7 +537,7 @@ impl HnswGraph {
    ) {
       let (q, k, ef, collect) = spec;
       out.clear();
-      if g.len < 500 || k >= self.len() {
+      if g.len < EXACT_MAX || k >= self.len() {
          let mut heap: BinaryHeap<(Dist, u32)> = BinaryHeap::with_capacity(k.min(g.len));
          for id in 0..g.len as u32 {
             if g.flag(id) & F_DELETED != 0 || !collect.accepts(g, id) {
@@ -383,34 +555,48 @@ impl HnswGraph {
          out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
          return;
       }
+      let Some((eps, n_eps)) = self.entry_points(kern, g, sc, q) else {
+         return;
+      };
+      self.search_layer(kern, g, sc, (q, &eps[..n_eps]), (ef, 0, collect), out);
+      out.truncate(k);
+   }
+
+   /// Level-0 starting nodes for a query: the greedy descent's result plus, in
+   /// larger graphs, two nodes at fixed ids.
+   #[inline(always)]
+   fn entry_points<K: Kernel>(
+      &self,
+      kern: K,
+      g: &Inner,
+      sc: &mut Scratch,
+      q: Query,
+   ) -> Option<([(f32, u32); 3], usize)> {
       let e = self.entry.load(Ordering::Acquire);
       if e == NO_ENTRY {
-         return;
+         return None;
       }
       let (mut cur, top) = unpack(e);
       if cur as usize >= g.len {
-         return;
+         return None;
       }
       let mut cur_d = self.dist(kern, g, q, cur);
       for level in (1..=top).rev() {
          (cur, cur_d) = self.greedy(kern, g, sc, (q, cur, cur_d), level);
       }
-      let mut eps_buf: [(f32, u32); 4] = [(0.0, 0); 4];
-      let mut eps_len = 1;
-      eps_buf[0] = (cur_d, cur);
+      let mut eps = [(cur_d, cur); 3];
+      let mut n = 1;
       if g.len >= 2000 {
          let stride = g.len / 3;
          for s in 1..3usize {
             let hint = (stride * s) as u32;
             if hint != cur && (g.flag(hint) & F_DELETED == 0) {
-               let d = self.dist(kern, g, q, hint);
-               eps_buf[eps_len] = (d, hint);
-               eps_len += 1;
+               eps[n] = (self.dist(kern, g, q, hint), hint);
+               n += 1;
             }
          }
       }
-      self.search_layer(kern, g, sc, (q, &eps_buf[..eps_len]), (ef, 0, collect), out);
-      out.truncate(k);
+      Some((eps, n))
    }
 
    // Concurrent calls batch: one memory sweep serves up to FLAT_BATCH_MAX queries.

@@ -191,7 +191,6 @@ fn test_unix_listener_multi_worker() {
    let mut reader1 = BufReader::new(client1.try_clone().unwrap());
    let mut reader2 = BufReader::new(client2.try_clone().unwrap());
 
-   // Client 1 SET
    client1
       .write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nuser\r\n$4\r\nrana\r\n")
       .unwrap();
@@ -199,7 +198,6 @@ fn test_unix_listener_multi_worker() {
    reader1.read_line(&mut reply1).unwrap();
    assert_eq!(reply1, "+OK\r\n");
 
-   // Client 2 GET
    client2
       .write_all(b"*2\r\n$3\r\nGET\r\n$4\r\nuser\r\n")
       .unwrap();

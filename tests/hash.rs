@@ -260,8 +260,6 @@ fn hincrbyfloat_rejects_nan_and_infinity() {
    );
 }
 
-// WRONGTYPE on all ops
-
 #[test]
 fn all_hash_ops_wrongtype_on_string_key() {
    let s = store();

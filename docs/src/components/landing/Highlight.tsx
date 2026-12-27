@@ -1,10 +1,6 @@
 import type { ReactNode } from "react";
 
-/**
- * Tiny syntax colouring for the two code samples on the landing page. It only knows what those
- * samples use (SQL statements with comments, and one shell command), so it stays a few lines long
- * and adds no dependency to the landing bundle.
- */
+/** Colours the landing page's two code samples (SQL with comments, one shell command) without a dependency. */
 
 const SQL_KEYWORDS = new Set([
   "SELECT",

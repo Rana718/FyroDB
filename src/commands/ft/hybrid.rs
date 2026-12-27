@@ -286,23 +286,19 @@ fn vector(
       return Some(hits);
    };
    let graph = &entry.graph;
-   let hits = if !entry.is_linked() {
-      graph.brute_search(qv, window)
-   } else {
-      let depth = graph.rerank_depth(window, ef.max(window));
-      let cands = graph.search(qv, depth, ef.max(depth));
-      if graph.is_quantized() {
-         let fetch = |id: usize| {
-            entry.key_for_id(id).and_then(|k| {
-               crate::search::graph::with_doc_vector(store, def, field, attrs, &k, |v| {
-                  fyro_vector::distance::distance(attrs.metric, qv, v)
-               })
+   let depth = graph.rerank_depth(window, ef.max(window));
+   let cands = entry.nearest(qv, depth, ef);
+   let hits = if graph.is_quantized() {
+      let fetch = |id: usize| {
+         entry.key_for_id(id).and_then(|k| {
+            crate::search::graph::with_doc_vector(store, def, field, attrs, &k, |v| {
+               fyro_vector::distance::distance(attrs.metric, qv, v)
             })
-         };
-         graph.rerank_bounded(qv, cands, window, &fetch)
-      } else {
-         cands.into_iter().take(window).collect()
-      }
+         })
+      };
+      graph.rerank_bounded(qv, cands, window, &fetch)
+   } else {
+      cands.into_iter().take(window).collect()
    };
    Some(
       hits

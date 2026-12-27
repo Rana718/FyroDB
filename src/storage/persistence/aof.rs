@@ -6,7 +6,7 @@ use crate::storage::value::StoreValue;
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -58,10 +58,76 @@ pub struct Aof {
    /// The epoch of this start. Files of earlier ones are in memory as far as
    /// they could be read, and so in every snapshot.
    first_epoch: u64,
-   /// Files that are written no more, and what `Writer::below` was for each.
-   closed: Mutex<Vec<(PathBuf, u64)>>,
+   closed: Mutex<Vec<Closed>>,
+   sizes: Mutex<Sizes>,
    /// The last compaction failed, so the log did not start over.
    stuck: AtomicBool,
+}
+
+/// A file that is written no more.
+#[derive(Clone)]
+struct Closed {
+   path: PathBuf,
+   /// What `Writer::below` was.
+   below: u64,
+   /// Where its last whole record ends.
+   written: u64,
+}
+
+const LIST: &str = "aof-sizes";
+/// Seconds between syncs of a listed segment with the policy `no`.
+const LAZY_SYNC_SECS: u64 = 30;
+
+/// How much of each segment is on disk, kept in the file `LIST` so that a loss is
+/// noticed. Names only synced bytes: a crash must never leave less than it says.
+#[derive(Default)]
+struct Sizes {
+   /// `aof-base` when the list was written. With a later one on disk, a compaction
+   /// went further (maybe by a version without a list), and the list says nothing.
+   base: u64,
+   files: BTreeMap<String, u64>,
+   /// Segments up to this epoch are compacted and must not be listed again.
+   dropped: u64,
+   changed: bool,
+   /// The directory must be synced before the file may say this.
+   entries_changed: bool,
+   reported: bool,
+}
+
+impl Sizes {
+   fn set(&mut self, name: String, length: u64) {
+      let before = self.files.insert(name, length);
+      self.entries_changed |= before.is_none();
+      self.changed |= before != Some(length);
+   }
+
+   fn encode(&self) -> String {
+      let mut text = format!("{}\n", self.base);
+      for (name, length) in &self.files {
+         text += &format!("{name} {length}\n");
+      }
+      let checksum = crc32fast::hash(text.as_bytes());
+      text + &format!("{checksum:08x}\n")
+   }
+
+   fn decode(bytes: &[u8]) -> Option<Self> {
+      let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+      let (text, checksum) = text.split_at(text.rfind('\n')? + 1);
+      if checksum != format!("{:08x}", crc32fast::hash(text.as_bytes())) {
+         return None;
+      }
+      let mut lines = text.lines();
+      let base = lines.next()?.parse().ok()?;
+      let file = |line: &str| {
+         let (name, length) = line.split_once(' ')?;
+         Some((name.to_string(), length.parse().ok()?))
+      };
+      Some(Self {
+         base,
+         files: lines.map(file).collect::<Option<_>>()?,
+         ..Self::default()
+      })
+   }
 }
 
 /// The disk is full: records wait in memory and no new writes are accepted.
@@ -71,8 +137,26 @@ static REPLACEABLE: AtomicBool = AtomicBool::new(false);
 /// Records that may wait for room, per thread that writes.
 const MOST_WAITING: usize = 64 * 1024 * 1024;
 
-pub const FULL_REPLY: &[u8] =
-   b"-MISCONF The disk of the append-only file is full, so writes are disabled until it has room\r\n";
+/// The answer to a write while `is_full`.
+pub fn full_reply() -> &'static [u8] {
+   if enabled() {
+      b"-MISCONF The disk of the append-only file is full, so writes are disabled until it has room\r\n"
+   } else {
+      b"-MISCONF The replication journal cannot be saved, so writes are disabled until it can: see the server's log\r\n"
+   }
+}
+
+/// For a server without an append-only file, whose journal plays its part.
+pub(crate) fn set_journal_full(full: bool) {
+   if !enabled() && is_full() != full {
+      FULL.store(full, Ordering::SeqCst);
+   }
+}
+
+/// What this thread did since `replies_dropped` must not be confirmed.
+pub(crate) fn withhold_replies() {
+   WITHHOLD.set(true);
+}
 
 #[inline(always)]
 pub fn is_full() -> bool {
@@ -224,6 +308,21 @@ impl Record {
    }
 }
 
+fn name_of(path: &Path) -> String {
+   path
+      .file_name()
+      .unwrap_or_default()
+      .to_string_lossy()
+      .into_owned()
+}
+
+/// A test looks at the directory here, as a crash would leave it.
+#[cfg(not(test))]
+#[inline(always)]
+fn crash_point() {}
+#[cfg(test)]
+use tests::crash_point;
+
 /// Outcome of reading one record.
 enum Next {
    Record(Record),
@@ -312,12 +411,14 @@ struct Cursor {
    reader: BufReader<File>,
    pos: u64,
    len: u64,
+   /// Whole records were on disk up to here.
+   listed: u64,
    checksums: bool,
    head: Option<Record>,
 }
 
 impl Cursor {
-   fn open(path: &Path) -> io::Result<Self> {
+   fn open(path: &Path, listed: u64) -> io::Result<Self> {
       let mut file = File::open(path)?;
       let len = file.metadata()?.len();
       let mut checksums = matches!(read_record(&mut file, len, true)?, Next::Record(_));
@@ -333,13 +434,14 @@ impl Cursor {
          reader: BufReader::with_capacity(1 << 16, file),
          pos: 0,
          len,
+         listed,
          checksums,
          head: None,
       })
    }
 
-   /// Loads the next record. A write cut short ends the file; damage with
-   /// whole records behind it is an error, or skipped when salvaging.
+   /// Loads the next record. A write cut short ends the file; damage in what was on
+   /// disk, or before whole records, is an error, or skipped when salvaging.
    fn advance(&mut self, salvage: bool) -> io::Result<()> {
       loop {
          match read_record(&mut self.reader, self.len - self.pos, self.checksums)? {
@@ -356,24 +458,33 @@ impl Cursor {
          self.reader.read_to_end(&mut rest)?;
          let (path, pos) = (self.path.display(), self.pos);
          let Some(skip) = find_record(&rest) else {
+            if pos < self.listed && !salvage {
+               return Err(damage(format!(
+                  "{path} is damaged at offset {pos}, and {} bytes of it were on disk",
+                  self.listed
+               )));
+            }
             eprintln!(
                "[aof] {path}: dropped {} bytes of an unfinished record at offset {pos}",
                rest.len()
             );
-            self.pos = self.len;
+            self.len = self.pos;
             return Ok(());
          };
          if !salvage {
-            return Err(io::Error::new(
-               io::ErrorKind::InvalidData,
-               format!("{path} is damaged at offset {pos}, with whole records after it"),
-            ));
+            return Err(damage(format!(
+               "{path} is damaged at offset {pos}, with whole records after it"
+            )));
          }
          eprintln!("[aof] {path}: skipped {skip} damaged bytes at offset {pos}");
          self.pos += skip as u64;
          self.reader.seek(SeekFrom::Start(self.pos))?;
       }
    }
+}
+
+fn damage(what: String) -> io::Error {
+   io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
 fn open_all(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
@@ -391,14 +502,18 @@ fn open_all(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
    Ok(out)
 }
 
+/// Reads the records of all files in order. Returns the last number, and where
+/// the last whole record of each file ends.
 fn merged(
    paths: &[PathBuf],
+   listed: &BTreeMap<String, u64>,
    salvage: bool,
    mut f: impl FnMut(Record) -> io::Result<()>,
-) -> io::Result<u64> {
+) -> io::Result<(u64, Vec<u64>)> {
    let mut cursors = Vec::new();
    for p in paths {
-      let mut cursor = Cursor::open(p)?;
+      let listed = listed.get(&name_of(p)).copied().unwrap_or(0);
+      let mut cursor = Cursor::open(p, listed)?;
       cursor.advance(salvage)?;
       cursors.push(cursor);
    }
@@ -418,7 +533,7 @@ fn merged(
          heap.push(Reverse((r.seq, i)));
       }
    }
-   Ok(max_seq)
+   Ok((max_seq, cursors.iter().map(|c| c.len).collect()))
 }
 
 /// The first sequence number that no snapshot holds. A checksum follows it,
@@ -437,10 +552,7 @@ fn read_base(dir: &Path, salvage: bool) -> io::Result<u64> {
       return Ok(if base == u64::MAX { 0 } else { base });
    }
    if !salvage {
-      return Err(io::Error::new(
-         io::ErrorKind::InvalidData,
-         format!("{} is damaged", path.display()),
-      ));
+      return Err(damage(format!("{} is damaged", path.display())));
    }
    eprintln!(
       "[aof] {} is damaged: every record is replayed",
@@ -450,24 +562,100 @@ fn read_base(dir: &Path, salvage: bool) -> io::Result<u64> {
 }
 
 fn write_base(dir: &Path, base: u64) -> io::Result<()> {
-   let tmp = dir.join("aof-base.tmp");
-   let mut f = File::create(&tmp)?;
    let base = base.to_le_bytes();
-   f.write_all(&base)?;
-   f.write_all(&crc32fast::hash(&base).to_le_bytes())?;
-   f.sync_data()?;
-   fs::rename(tmp, dir.join("aof-base"))
+   let checksum = crc32fast::hash(&base).to_le_bytes();
+   replace_file(dir, "aof-base", &[base.as_slice(), &checksum].concat())
+}
+
+/// Replaces a small file, so that a crash leaves the old or the new one.
+fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+   let tmp = dir.join(format!("{name}.tmp"));
+   let write = || {
+      let mut f = File::create(&tmp)?;
+      crash_point();
+      f.write_all(bytes)?;
+      f.sync_data()?;
+      crash_point();
+      fs::rename(&tmp, dir.join(name))?;
+      crash_point();
+      Ok(())
+   };
+   // On a full disk, what was written would keep it full.
+   write().inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+   File::open(dir)?.sync_all()
+}
+
+/// Compares the segments with the list, which older versions lack. A damaged list is
+/// not taken for a missing one: what empties segments may well empty it too.
+fn read_sizes(dir: &Path, base: u64, salvage: bool) -> io::Result<Sizes> {
+   let none = Sizes {
+      base,
+      ..Sizes::default()
+   };
+   let path = dir.join(LIST);
+   let bytes = match fs::read(&path) {
+      Ok(bytes) => bytes,
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(none),
+      Err(e) => return Err(e),
+   };
+   let noticed = |what: String| {
+      if !salvage {
+         return Err(damage(what));
+      }
+      eprintln!("[aof] {what}");
+      Ok(())
+   };
+   let Some(mut sizes) = Sizes::decode(&bytes) else {
+      noticed(format!("{} is damaged", path.display()))?;
+      return Ok(none);
+   };
+   if base < sizes.base {
+      noticed(format!(
+         "{} is missing or older than the segments",
+         dir.join("aof-base").display()
+      ))?;
+      sizes.base = base;
+   }
+   if base > sizes.base {
+      return Ok(none);
+   }
+   for (name, &length) in &sizes.files {
+      let path = dir.join(name);
+      let found = match fs::metadata(&path) {
+         Ok(meta) if meta.len() >= length => continue,
+         Ok(meta) => format!("has only {} bytes", meta.len()),
+         Err(e) if e.kind() == io::ErrorKind::NotFound => "is missing".to_string(),
+         Err(e) => return Err(e),
+      };
+      let path = path.display();
+      noticed(format!(
+         "{path} {found}, and {length} bytes of it were on disk"
+      ))?;
+   }
+   Ok(sizes)
 }
 
 pub fn replay(store: &Store, dir: &Path) -> io::Result<(u64, usize)> {
-   replay_files(store, dir, false)
+   let replayed = replay_files(store, dir, false)?;
+   Ok((replayed.max_seq, replayed.applied))
 }
 
-fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, usize)> {
+struct Replayed {
+   max_seq: u64,
+   applied: usize,
+   sizes: Sizes,
+   files: Vec<Closed>,
+}
+
+fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<Replayed> {
    let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
    let base = read_base(dir, salvage)?;
+   let mut sizes = read_sizes(dir, base, salvage)?;
    let mut applied = 0usize;
-   let max_seq = merged(&files, salvage, |rec| {
+   let (max_seq, ends) = merged(&files, &sizes.files, salvage, |rec| {
       if rec.seq < base {
          return Ok(());
       }
@@ -496,36 +684,44 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<(u64, us
       applied += 1;
       Ok(())
    })?;
-   Ok((max_seq, applied))
+   let closed = |(path, written)| Closed {
+      path,
+      below: 0,
+      written,
+   };
+   let files: Vec<Closed> = files.into_iter().zip(ends).map(closed).collect();
+   // Only what was salvaged can be less than what is listed.
+   sizes.files.retain(|name, _| dir.join(name).exists());
+   for file in &files {
+      if let Some(length) = sizes.files.get_mut(&name_of(&file.path)) {
+         *length = file.written.min(*length);
+      }
+   }
+   Ok(Replayed {
+      max_seq,
+      applied,
+      sizes,
+      files,
+   })
 }
 
 /// Replays `dir` and starts recording into it. `salvage` skips damage instead
 /// of failing, after a copy of every file was kept.
 pub fn open(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Result<usize> {
-   fs::create_dir_all(dir)?;
-   let (max_seq, applied) = replay_files(store, dir, salvage)?;
-   let max_seq = max_seq.max(read_base(dir, salvage)?);
-   let epoch = open_all(dir)?
-      .last()
-      .map_or(0, |(g, _)| *g)
-      .saturating_add(1);
-   let mut aof = Aof::new(dir.to_path_buf(), fsync, max_seq + 1, epoch);
-   *aof.logged.get_mut() = dir_bytes(dir);
+   let (aof, applied) = Aof::started(store, dir, fsync, salvage)?;
    if AOF.set(aof).is_err() {
       return Err(io::Error::other("AOF already open"));
    }
-   if fsync != Fsync::Always {
-      std::thread::Builder::new()
-         .name("fyrodb-aof".into())
-         .spawn(|| {
-            loop {
-               std::thread::sleep(Duration::from_secs(1));
-               if let Some(a) = get() {
-                  a.write_waiting();
-               }
+   std::thread::Builder::new()
+      .name("fyrodb-aof".into())
+      .spawn(|| {
+         for second in 1..=u64::MAX {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some(a) = get() {
+               a.write_waiting(second);
             }
-         })?;
-   }
+         }
+      })?;
    Ok(applied)
 }
 
@@ -549,8 +745,30 @@ impl Aof {
          logged: AtomicU64::new(0),
          first_epoch: epoch,
          closed: Mutex::new(Vec::new()),
+         sizes: Mutex::default(),
          stuck: AtomicBool::new(false),
       }
+   }
+
+   fn started(store: &Store, dir: &Path, fsync: Fsync, salvage: bool) -> io::Result<(Self, usize)> {
+      fs::create_dir_all(dir)?;
+      let replayed = replay_files(store, dir, salvage)?;
+      let max_seq = replayed.max_seq.max(replayed.sizes.base);
+      let epoch = open_all(dir)?
+         .last()
+         .map_or(0, |(g, _)| *g)
+         .saturating_add(1);
+      let mut aof = Aof::new(dir.to_path_buf(), fsync, max_seq + 1, epoch);
+      *aof.logged.get_mut() = dir_bytes(dir);
+      // Those that are not listed yet are synced and listed in the background.
+      *aof.closed.get_mut() = replayed.files;
+      *aof.sizes.get_mut() = replayed.sizes;
+      if salvage {
+         // What is lost must not stop the next start, nor may a new segment get
+         // the name of a listed one that is gone.
+         aof.replace_list(&mut aof.sizes.lock())?;
+      }
+      Ok((aof, replayed.applied))
    }
 
    fn local(&self) -> Arc<Mutex<Writer>> {
@@ -599,14 +817,9 @@ impl Aof {
    }
 
    /// Writes what waits for room, and accepts writes again once all of it fits.
-   fn write_waiting(&self) {
+   fn write_waiting(&self, second: u64) {
       let refused = self.refused.load(Ordering::Acquire);
-      if self.fsync == Fsync::EverySec {
-         self.sync_all();
-      } else if is_full() {
-         let writers: Vec<_> = self.writers.lock().clone();
-         writers.iter().for_each(|w| self.write_out(&mut w.lock()));
-      }
+      self.sync_all(self.fsync != Fsync::No || second.is_multiple_of(LAZY_SYNC_SECS));
       if is_full() && self.refused.load(Ordering::Acquire) == refused {
          FULL.store(false, Ordering::SeqCst);
          if self.refused.load(Ordering::SeqCst) == refused {
@@ -633,7 +846,11 @@ impl Aof {
          let file = OpenOptions::new().write(true).create_new(true).open(path)?;
          if w.file.is_some() {
             let before = self.dir.join(file_name(w.epoch, w.id));
-            self.closed.lock().push((before, w.below));
+            self.closed.lock().push(Closed {
+               path: before,
+               below: w.below,
+               written: w.written,
+            });
          }
          w.written = 0;
          w.file = Some(file);
@@ -660,15 +877,17 @@ impl Aof {
       if self.fsync == Fsync::Always {
          f.sync_data()?;
          if new_segment {
-            File::open(&self.dir)?.sync_all()?;
+            sync_dir(&self.dir)?;
          }
       }
       Ok(())
    }
 
-   fn sync_file(&self, file: &File) {
-      if let Err(error) = file.sync_data() {
-         self.stop_on_error("sync", error);
+   /// Whether the file is on disk now. Without the policy `no`, it has to be.
+   fn sync_file(&self, file: &File) -> bool {
+      match file.sync_data() {
+         Err(error) if self.fsync != Fsync::No => self.stop_on_error("sync", error),
+         result => result.is_ok(),
       }
    }
 
@@ -710,7 +929,6 @@ impl Aof {
       self.record_encoded_bytes(key.as_bytes(), encoded)
    }
 
-   /// Bytes-key variant of `record_encoded`.
    pub fn record_encoded_bytes(&self, key: &[u8], encoded: Option<&[u8]>) {
       self.with_local(|w| {
          let seq = self.seq.fetch_add(1, Ordering::AcqRel);
@@ -791,22 +1009,95 @@ impl Aof {
       });
    }
 
-   pub fn sync_all(&self) {
+   /// Syncs what is not on disk yet, or else only the segments that are not
+   /// listed, and lists how much of each is there.
+   fn sync_all(&self, everything: bool) {
+      let listed = self.sizes.lock().files.clone();
+      let mut synced = Vec::new();
       let writers: Vec<_> = self.writers.lock().clone();
       for w in writers {
          let mut w = w.lock();
-         self.write_out(&mut w);
-         let file = w.file.as_ref().map(File::try_clone);
-         match file {
-            Some(Ok(file)) => {
+         if self.fsync == Fsync::EverySec || is_full() {
+            self.write_out(&mut w);
+         }
+         let Some(file) = &w.file else {
+            continue;
+         };
+         let (name, written) = (file_name(w.epoch, w.id), w.written);
+         let known = listed.get(&name);
+         if known == Some(&written) || (known.is_some() && !everything) {
+            continue;
+         }
+         let on_disk = match file.try_clone() {
+            // `try_write_out` did it.
+            _ if self.fsync == Fsync::Always => true,
+            Ok(file) => {
                // The fsync must not make the writer's thread wait.
                drop(w);
-               self.sync_file(&file);
+               self.sync_file(&file)
             }
-            Some(Err(_)) => self.sync_file(w.file.as_ref().expect("file")),
-            None => {}
+            Err(_) => self.sync_file(file),
+         };
+         if on_disk {
+            synced.push((name, written));
          }
       }
+      // After the writers, which may have closed a file meanwhile.
+      let closed = self.closed.lock().clone();
+      for Closed { path, written, .. } in closed {
+         let name = name_of(&path);
+         if listed.get(&name) != Some(&written)
+            && File::open(&path).is_ok_and(|file| self.sync_file(&file))
+         {
+            synced.push((name, written));
+         }
+      }
+      self.list(synced);
+   }
+
+   /// Lists lengths that are on disk.
+   fn list(&self, synced: Vec<(String, u64)>) {
+      let mut sizes = self.sizes.lock();
+      for (name, length) in synced {
+         if parse_name(&name).is_some_and(|(epoch, _)| epoch > sizes.dropped) {
+            sizes.set(name, length);
+         }
+      }
+      if sizes.changed {
+         // The old list still holds, and the next second tries again.
+         let _ = self.write_list(&mut sizes);
+      }
+   }
+
+   fn write_list(&self, sizes: &mut Sizes) -> io::Result<()> {
+      let write = |sizes: &mut Sizes| {
+         if sizes.entries_changed {
+            sync_dir(&self.dir)?;
+            sizes.entries_changed = false;
+         }
+         replace_file(&self.dir, LIST, sizes.encode().as_bytes())
+      };
+      let result = write(sizes);
+      sizes.changed = result.is_err();
+      if let Err(e) = &result
+         && !sizes.reported
+      {
+         eprintln!("[aof] cannot list the segments, so losing one may go unnoticed: {e}");
+      }
+      sizes.reported = result.is_err();
+      result
+   }
+
+   /// Makes sure that the list on disk names nothing but `sizes`. Without room
+   /// for that there is none until the next second that has it.
+   fn replace_list(&self, sizes: &mut Sizes) -> io::Result<()> {
+      if self.write_list(sizes).is_err() {
+         match fs::remove_file(self.dir.join(LIST)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => crash_point(),
+         }
+      }
+      sync_dir(&self.dir)
    }
 
    pub fn rotate(&self) -> (u64, u64) {
@@ -823,7 +1114,6 @@ impl Aof {
       let result = self.compact(epoch, keep_from);
       if result.is_err() {
          // On a full disk, what was written would keep it full.
-         let _ = fs::remove_file(self.dir.join("aof-base.tmp"));
          let _ = fs::remove_file(self.carry_path().with_extension("tmp"));
       }
       self.stuck.store(result.is_err(), Ordering::Relaxed);
@@ -840,7 +1130,13 @@ impl Aof {
    }
 
    fn compact(&self, epoch: u64, keep_from: u64) -> io::Result<()> {
-      write_base(&self.dir, keep_from)?;
+      {
+         let mut sizes = self.sizes.lock();
+         write_base(&self.dir, keep_from)?;
+         sizes.base = keep_from;
+         sizes.changed = true;
+         sizes.entries_changed = true;
+      }
       let writers: Vec<_> = self.writers.lock().clone();
       let mut known = Vec::new();
       for w in &writers {
@@ -850,7 +1146,7 @@ impl Aof {
             known.push((self.dir.join(file_name(w.epoch, w.id)), w.below));
          }
       }
-      known.extend(self.closed.lock().iter().cloned());
+      known.extend(self.closed.lock().iter().map(|f| (f.path.clone(), f.below)));
       let mut old = open_all(&self.dir)?;
       old.retain(|(g, _)| *g <= epoch);
       if old.is_empty() {
@@ -871,10 +1167,12 @@ impl Aof {
       let path = self.carry_path();
       let tmp = path.with_extension("tmp");
       let mut carry = None;
-      merged(&needed, false, |rec| {
+      let listed = self.sizes.lock().files.clone();
+      merged(&needed, &listed, false, |rec| {
          if rec.seq >= keep_from {
             if carry.is_none() {
                carry = Some(BufWriter::with_capacity(FLUSH_BYTES, File::create(&tmp)?));
+               crash_point();
             }
             let out = carry.as_mut().expect("carry writer");
             out.write_all(&frame_length(rec.body.len())?)?;
@@ -883,17 +1181,33 @@ impl Aof {
          }
          Ok(())
       })?;
+      let mut carried = None;
       if let Some(mut carry) = carry {
          carry.flush()?;
          carry.get_ref().sync_data()?;
-         fs::rename(tmp, path)?;
-         File::open(&self.dir)?.sync_all()?;
+         crash_point();
+         fs::rename(tmp, &path)?;
+         crash_point();
+         carried = Some((name_of(&path), fs::metadata(&path)?.len()));
+      }
+      {
+         // From here the snapshot and the carry file replace the old ones. They
+         // leave the list first, or a crash would make them look lost.
+         let mut sizes = self.sizes.lock();
+         sizes.dropped = epoch;
+         sizes
+            .files
+            .retain(|name, _| parse_name(name).is_some_and(|(g, _)| g > epoch));
+         if let Some((name, length)) = carried {
+            sizes.set(name, length);
+         }
+         self.replace_list(&mut sizes)?;
       }
       for (_, path) in &old {
          fs::remove_file(path)?;
+         crash_point();
       }
-      let mut closed = self.closed.lock();
-      closed.retain(|(file, _)| file.exists());
+      self.closed.lock().retain(|file| file.path.exists());
       Ok(())
    }
 }
@@ -907,6 +1221,18 @@ pub fn flush_local() {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   thread_local! {
+       static AT_CRASH_POINT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+   }
+
+   pub(super) fn crash_point() {
+      AT_CRASH_POINT.with_borrow_mut(|look| {
+         if let Some(look) = look {
+            look();
+         }
+      });
+   }
 
    fn next(input: &mut io::Cursor<Vec<u8>>) -> Option<Record> {
       let left = input.get_ref().len() as u64 - input.position();
@@ -947,9 +1273,7 @@ mod tests {
 
    #[test]
    fn a_compaction_keeps_what_the_snapshot_does_not_cover() {
-      let dir = std::env::temp_dir().join(format!("fyro-aof-keep-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&dir);
-      fs::create_dir_all(&dir).unwrap();
+      let dir = test_dir("keep");
       let aof = aof_in(dir.clone());
       commit_with_replies();
       for key in ["a", "b", "c"] {
@@ -1013,9 +1337,7 @@ mod tests {
 
    #[test]
    fn merge_orders_by_sequence_across_files() {
-      let dir = std::env::temp_dir().join(format!("fyro-aof-merge-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&dir);
-      fs::create_dir_all(&dir).unwrap();
+      let dir = test_dir("merge");
       let mut a = Vec::new();
       encode(&mut a, 1, "x", Some(b"1"));
       encode(&mut a, 4, "x", Some(b"4"));
@@ -1030,7 +1352,7 @@ mod tests {
          .map(|(_, p)| p)
          .collect();
       let mut seen = Vec::new();
-      let max = merged(&files, false, |r| {
+      let (max, _) = merged(&files, &BTreeMap::new(), false, |r| {
          seen.push(r.seq);
          Ok(())
       })
@@ -1043,7 +1365,7 @@ mod tests {
    fn sequences(dir: &Path, salvage: bool) -> io::Result<Vec<u64>> {
       let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
       let mut seen = Vec::new();
-      merged(&files, salvage, |r| {
+      merged(&files, &BTreeMap::new(), salvage, |r| {
          seen.push(r.seq);
          Ok(())
       })?;
@@ -1052,9 +1374,7 @@ mod tests {
 
    #[test]
    fn every_cut_and_every_flipped_bit_is_noticed() {
-      let dir = std::env::temp_dir().join(format!("fyro-aof-damage-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&dir);
-      fs::create_dir_all(&dir).unwrap();
+      let dir = test_dir("damage");
       let path = dir.join(file_name(1, 0));
       let (mut file, mut ends) = (Vec::new(), vec![0]);
       for seq in 1..=8u64 {
@@ -1104,9 +1424,7 @@ mod tests {
 
    #[test]
    fn a_damaged_base_is_noticed_and_one_without_a_checksum_is_read() {
-      let dir = std::env::temp_dir().join(format!("fyro-aof-base-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&dir);
-      fs::create_dir_all(&dir).unwrap();
+      let dir = test_dir("base");
       assert_eq!(read_base(&dir, false).unwrap(), 0);
       write_base(&dir, 77).unwrap();
       assert_eq!(read_base(&dir, false).unwrap(), 77);
@@ -1130,9 +1448,7 @@ mod tests {
 
    #[test]
    fn replay_keeps_acknowledged_records_when_a_failed_write_leaves_a_torn_tail() {
-      let dir = std::env::temp_dir().join(format!("fyro-aof-retry-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&dir);
-      fs::create_dir_all(&dir).unwrap();
+      let dir = test_dir("retry");
       let aof = Aof::new(dir.clone(), Fsync::No, 1, 1);
       commit_with_replies();
       aof.record_encoded("a", Some(b"1"));
@@ -1153,6 +1469,322 @@ mod tests {
          assert!(aof.try_write_out(&mut w).is_err());
       }
       assert_eq!(sequences(&dir, false).unwrap(), [1]);
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   fn test_dir(name: &str) -> PathBuf {
+      let dir = std::env::temp_dir().join(format!("fyro-aof-{name}-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).unwrap();
+      dir
+   }
+
+   fn put(aof: &Aof, store: &Store, key: &str, value: &str) {
+      store.set_string(key, value, 0);
+      aof.record_encoded(
+         key,
+         Some(&crate::storage::rdb::encode_string_value(
+            value.as_bytes(),
+            0,
+         )),
+      );
+      aof.flush_local();
+   }
+
+   fn new_store() -> Store {
+      Store::with_shard_capacity(4, usize::MAX, 1, None)
+   }
+
+   /// As the server starts, without the process-wide `AOF`.
+   fn start(dir: &Path, salvage: bool) -> io::Result<(Aof, Store)> {
+      let store = new_store();
+      let aof = start_after(dir, salvage, &store)?;
+      Ok((aof, store))
+   }
+
+   fn start_after(dir: &Path, salvage: bool, snapshot: &Store) -> io::Result<Aof> {
+      let (aof, _) = Aof::started(snapshot, dir, Fsync::No, salvage)?;
+      LOCAL.set(None);
+      Ok(aof)
+   }
+
+   #[test]
+   fn a_list_reads_back_and_every_cut_or_flipped_bit_is_noticed() {
+      let mut sizes = Sizes {
+         base: 77,
+         ..Sizes::default()
+      };
+      sizes.set(file_name(3, 0), 1234);
+      sizes.set("aof-00000003-carry.log".into(), 5);
+      let whole = sizes.encode().into_bytes();
+      let read = Sizes::decode(&whole).unwrap();
+      assert_eq!((read.base, read.files), (77, sizes.files));
+      for bit in 0..whole.len() * 8 {
+         let mut damaged = whole.clone();
+         damaged[bit / 8] ^= 1 << (bit % 8);
+         assert!(Sizes::decode(&damaged).is_none(), "bit {bit}");
+      }
+      for len in 0..whole.len() {
+         assert!(Sizes::decode(&whole[..len]).is_none(), "{len} bytes");
+      }
+   }
+
+   #[test]
+   fn a_segment_that_lost_what_was_on_disk_is_noticed() {
+      let dir = test_dir("lost");
+      let (aof, store) = start(&dir, false).unwrap();
+      commit_with_replies();
+      put(&aof, &store, "a", "1");
+      put(&aof, &store, "b", "2");
+      aof.sync_all(true);
+      let path = dir.join(file_name(1, 0));
+      let on_disk = fs::metadata(&path).unwrap().len();
+      put(&aof, &store, "c", "3");
+      let whole = fs::read(&path).unwrap();
+      let list = fs::read(dir.join(LIST)).unwrap();
+      let refused = |what: &str| {
+         let error = start(&dir, false).err().expect(what);
+         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+      };
+
+      for cut in 0..=whole.len() {
+         fs::write(&path, &whole[..cut]).unwrap();
+         if (cut as u64) < on_disk {
+            refused("a cut");
+         } else {
+            // What came after the last sync may be cut short by a crash.
+            let (_, store) = start(&dir, false).unwrap();
+            assert_eq!(store.get("b").unwrap(), "2");
+            assert_eq!(store.get("c").is_some(), cut == whole.len());
+         }
+         // The length survived, but not the bytes.
+         let mut zeroed = whole[..cut].to_vec();
+         zeroed.resize(whole.len(), 0);
+         fs::write(&path, zeroed).unwrap();
+         assert_eq!(start(&dir, false).is_err(), (cut as u64) < on_disk);
+      }
+      fs::remove_file(&path).unwrap();
+      refused("a missing segment");
+      fs::write(&path, &whole).unwrap();
+      for damaged in [&list[..0], &list[..list.len() - 1]] {
+         fs::write(dir.join(LIST), damaged).unwrap();
+         refused("a damaged list");
+      }
+
+      // As in a directory of an older version.
+      fs::remove_file(dir.join(LIST)).unwrap();
+      let (aof, _) = start(&dir, false).unwrap();
+      aof.sync_all(false);
+      assert_eq!(
+         fs::read_to_string(dir.join(LIST)).unwrap(),
+         {
+            let mut all = Sizes::default();
+            all.set(file_name(1, 0), whole.len() as u64);
+            all.encode()
+         },
+         "segments that were there are listed as well"
+      );
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn a_recovered_directory_starts_normally_afterwards() {
+      let dir = test_dir("recovered");
+      let path = dir.join(file_name(1, 0));
+      for damage in 0..5 {
+         let _ = fs::remove_dir_all(&dir);
+         let (aof, store) = start(&dir, false).unwrap();
+         commit_with_replies();
+         put(&aof, &store, "a", "1");
+         put(&aof, &store, "b", "2");
+         aof.sync_all(true);
+         let mut bytes = fs::read(&path).unwrap();
+         let half = bytes.len() / 2;
+         match damage {
+            0 => fs::remove_file(&path).unwrap(),
+            1 => fs::write(&path, b"").unwrap(),
+            2 => fs::write(&path, &bytes[..half]).unwrap(),
+            3 => {
+               bytes[half..].fill(0);
+               fs::write(&path, &bytes).unwrap();
+            }
+            _ => fs::write(dir.join(LIST), b"").unwrap(),
+         }
+         assert!(start(&dir, false).is_err());
+         let (aof, store) = start(&dir, true).unwrap();
+         assert_eq!(store.get("a").is_some(), damage > 1);
+         assert_eq!(store.get("b").is_some(), damage > 3);
+         // Killed before anything was synced; the name may be the lost one's.
+         put(&aof, &store, "c", "3");
+         let (_, store) = start(&dir, false).unwrap();
+         assert_eq!(store.get("c").unwrap(), "3");
+      }
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   fn copy_dir(from: &Path, to: &Path) {
+      let _ = fs::remove_dir_all(to);
+      fs::create_dir_all(to).unwrap();
+      for file in fs::read_dir(from).unwrap().map(Result::unwrap) {
+         if file.file_type().unwrap().is_file() {
+            fs::copy(file.path(), to.join(file.file_name())).unwrap();
+         }
+      }
+   }
+
+   /// A directory with files of two starts, listed, of which the last record
+   /// was numbered after the snapshot began. Returns what to compact.
+   fn before_compaction(dir: &Path) -> (Aof, Store, u64, u64) {
+      let (aof, store) = start(dir, false).unwrap();
+      commit_with_replies();
+      put(&aof, &store, "old", "1");
+      put(&aof, &store, "twice", "1");
+      aof.sync_all(true);
+      let aof = start_after(dir, false, &store).unwrap();
+      put(&aof, &store, "twice", "2");
+      aof.sync_all(true);
+      let keep_from = aof.seq.load(Ordering::Acquire);
+      put(&aof, &store, "late", "1");
+      let epoch = aof.epoch.fetch_add(1, Ordering::AcqRel);
+      put(&aof, &store, "next", "1");
+      aof.sync_all(true);
+      (aof, store, epoch, keep_from)
+   }
+
+   fn assert_whole(dir: &Path, step: &str) {
+      // The snapshot was complete before the compaction began.
+      let snapshot = new_store();
+      snapshot.set_string("old", "1", 0);
+      snapshot.set_string("twice", "2", 0);
+      let aof = start_after(dir, false, &snapshot).unwrap_or_else(|e| panic!("{step}: {e}"));
+      for (key, expected) in [("old", "1"), ("twice", "2"), ("late", "1"), ("next", "1")] {
+         assert_eq!(
+            snapshot.get(key).as_deref(),
+            Some(expected),
+            "{step}: {key}"
+         );
+      }
+      // And it goes on from there, through one more crash and compaction.
+      put(&aof, &snapshot, "after", "1");
+      drop(start_after(dir, false, &snapshot).unwrap_or_else(|e| panic!("{step}, again: {e}")));
+      aof.sync_all(true);
+      let (epoch, keep_from) = aof.rotate();
+      aof.compact_before(epoch, keep_from).unwrap();
+      let left = start_after(dir, false, &snapshot).unwrap_or_else(|e| panic!("{step}, end: {e}"));
+      assert!(left.closed.lock().is_empty(), "{step}");
+   }
+
+   /// Compacts, and keeps a numbered copy of the directory after every step.
+   fn compact_step_by_step(aof: &Aof, epoch: u64, keep_from: u64, copies: &Path) -> usize {
+      let steps = std::rc::Rc::new(Cell::new(0));
+      AT_CRASH_POINT.set(Some(Box::new({
+         let (dir, copies, steps) = (aof.dir.clone(), copies.to_owned(), steps.clone());
+         move || {
+            copy_dir(&dir, &copies.join(steps.get().to_string()));
+            steps.set(steps.get() + 1);
+         }
+      })));
+      aof.compact_before(epoch, keep_from).unwrap();
+      AT_CRASH_POINT.set(None);
+      copy_dir(&aof.dir, &copies.join(steps.get().to_string()));
+      steps.get()
+   }
+
+   #[test]
+   fn a_crash_in_a_compaction_that_does_not_move_the_base_loses_nothing() {
+      let (dir, copies) = (test_dir("same-base"), test_dir("copies-same-base"));
+      let (aof, store) = start(&dir, false).unwrap();
+      commit_with_replies();
+      put(&aof, &store, "k", "1");
+      // Numbered before a snapshot, and written after it.
+      let seq = aof.reserve_seq();
+      let (epoch, keep_from) = aof.rotate();
+      aof.compact_before(epoch, keep_from).unwrap();
+      aof.record_reserved_bytes(seq, b"k", None);
+      aof.flush_local();
+      aof.sync_all(true);
+      let (epoch, same) = aof.rotate();
+      assert_eq!(keep_from, same);
+      let steps = compact_step_by_step(&aof, epoch, same, &copies);
+      assert_eq!(steps, 7);
+      for step in 0..=steps {
+         let started = start(&copies.join(step.to_string()), false);
+         assert!(started.is_ok(), "step {step}: {}", started.err().unwrap());
+      }
+      let _ = fs::remove_dir_all(&dir);
+      let _ = fs::remove_dir_all(&copies);
+   }
+
+   #[test]
+   fn a_crash_after_any_step_of_a_compaction_loses_nothing() {
+      for full in [false, true] {
+         let dir = test_dir(if full { "steps-full" } else { "steps" });
+         let copies = test_dir(if full { "copies-full" } else { "copies" });
+         let (aof, _, epoch, keep_from) = before_compaction(&dir);
+         if full {
+            // The list cannot be written: as on a full disk, but only for it.
+            fs::create_dir_all(dir.join("aof-sizes.tmp")).unwrap();
+         }
+         let steps = compact_step_by_step(&aof, epoch, keep_from, &copies);
+         // Base 3, carry 3, list 3 or its removal, and two files deleted.
+         assert_eq!(steps, if full { 9 } else { 11 });
+         assert_eq!(dir.join(LIST).exists(), !full);
+         for step in 0..=steps {
+            let copy = copies.join(step.to_string());
+            assert_whole(&copy, &format!("step {step}, full {full}"));
+         }
+         if full {
+            fs::remove_dir(dir.join("aof-sizes.tmp")).unwrap();
+            aof.sync_all(false);
+            assert!(dir.join(LIST).exists(), "listed again once there is room");
+         }
+         assert_whole(&dir, "done");
+         let _ = fs::remove_dir_all(&dir);
+         let _ = fs::remove_dir_all(&copies);
+      }
+   }
+
+   #[test]
+   fn a_compaction_by_a_version_without_a_list_is_no_damage() {
+      let dir = test_dir("older");
+      let (aof, store, _, _) = before_compaction(&dir);
+      // Version 0.7.0: a base without a checksum, and the files go.
+      let base = aof.seq.load(Ordering::Acquire);
+      fs::write(dir.join("aof-base"), base.to_le_bytes()).unwrap();
+      for (_, path) in open_all(&dir).unwrap() {
+         fs::remove_file(path).unwrap();
+      }
+      let aof = start_after(&dir, false, &store).unwrap();
+      // The names start over, with less in them than the old list says.
+      put(&aof, &store, "k", "v");
+      drop(start_after(&dir, false, &store).unwrap());
+      aof.sync_all(false);
+      let path = dir.join(file_name(1, 0));
+      assert!(
+         fs::read_to_string(dir.join(LIST))
+            .unwrap()
+            .contains("aof-00000001-0000.log")
+      );
+      fs::write(path, b"").unwrap();
+      assert!(start_after(&dir, false, &store).is_err());
+
+      // A base that is older than the list says is one that was lost.
+      let (epoch, keep_from) = aof.rotate();
+      aof.compact_before(epoch, keep_from).unwrap();
+      drop(start_after(&dir, false, &store).unwrap());
+      fs::remove_file(dir.join("aof-base")).unwrap();
+      assert!(start_after(&dir, false, &store).is_err());
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn a_sync_that_ends_after_a_compaction_does_not_list_deleted_files() {
+      let dir = test_dir("late-sync");
+      let (aof, _, epoch, keep_from) = before_compaction(&dir);
+      let synced = aof.sizes.lock().files.clone().into_iter().collect();
+      aof.compact_before(epoch, keep_from).unwrap();
+      aof.list(synced);
+      start(&dir, false).unwrap();
       let _ = fs::remove_dir_all(&dir);
    }
 }

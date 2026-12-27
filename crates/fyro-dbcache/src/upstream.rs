@@ -31,9 +31,8 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// The SQLSTATE to pass on for a session that could not be opened: the origin's
-/// own if it answered, so a client can tell a missing database from a network
-/// failure.
+/// The SQLSTATE for a session that could not be opened: the origin's own if it answered, so a client can tell a
+/// missing database from a network failure.
 pub(crate) fn failure_code(error: &io::Error) -> &str {
    error
       .get_ref()
@@ -567,7 +566,6 @@ impl UpstreamConnection {
       self.writer.flush()
    }
 
-   // Forwards raw query text upstream and relays the response to sink.
    pub fn forward_raw<W: Write>(&mut self, sql: &str, sink: &mut W) -> io::Result<RelayOutcome> {
       self.forward_query(sql, sink, false)
    }

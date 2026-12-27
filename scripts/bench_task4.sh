@@ -1,21 +1,6 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# task-4: FyroDB 4-core / 8-worker server  +  2-core / 4-worker bench runner
-#
-# Server  → pinned to cores 0-3  (8 worker threads via FYRODB_WORKERS=8)
-# Bench   → pinned to cores 4-5  (4 goroutines via GOMAXPROCS=4)
-#
-# Usage:
-#   scripts/bench_task4.sh [extra bench flags]
-#   task task-4                              # same, no extra flags
-#   task task-4 -- -m key                   # KV-only mode
-#
-# Env overrides:
-#   FYRODB_BIN      – path to fyro_db binary  (default: target/release/fyro_db)
-#   FYRODB_PORT     – TCP port                 (default: auto-selected free port)
-#   SERVER_CORES    – taskset cpu-list for server  (default: 0-3)
-#   BENCH_CORES     – taskset cpu-list for bench   (default: 4-5)
-# ==============================================================================
+# Server with 8 workers on SERVER_CORES (0-3), bench with 4 on BENCH_CORES (4-5): scripts/bench_task4.sh [bench flags]
+# Env: FYRODB_BIN, FYRODB_PORT (default: a free port), SERVER_CORES, BENCH_CORES.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,7 +10,6 @@ BENCH_CORES="${BENCH_CORES:-4-5}"
 WORK="$(mktemp -d)"
 PID=""
 
-# ── helpers ──────────────────────────────────────────────────────────────────
 die()     { echo "❌ $*" >&2; exit 1; }
 section() { echo; echo "── $* ──────────────────────────────────────────────"; }
 
@@ -40,20 +24,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ── binary check ─────────────────────────────────────────────────────────────
 [[ -x "$BIN" ]] || die "Binary not found: $BIN  (run: cargo build --release)"
 
-# ── pick a free port ─────────────────────────────────────────────────────────
 PORT="${FYRODB_PORT:-$(python3 -c \
     'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}"
 
-# ── check taskset availability ───────────────────────────────────────────────
 USE_TASKSET=0
 if command -v taskset &>/dev/null; then
     USE_TASKSET=1
 fi
 
-# ── launch server (8 workers, 4-core pin) ─────────────────────────────────────
 section "Starting FyroDB — 8 workers (server pinned to cores ${SERVER_CORES})"
 echo "    Binary : $BIN"
 echo "    Port   : $PORT"
@@ -79,7 +59,6 @@ else
 fi
 PID=$!
 
-# ── wait for server ready ─────────────────────────────────────────────────────
 section "Waiting for server on port $PORT"
 READY=0
 for _ in $(seq 1 120); do
@@ -97,7 +76,6 @@ done
 [[ "$READY" == 1 ]] || { cat "$WORK/server.log" >&2; die "Server did not become ready in time"; }
 echo "    ✅ Server ready (PID $PID)"
 
-# ── run benchmark (4 goroutines, 2-core pin) ──────────────────────────────────
 section "Running full benchmark — GOMAXPROCS=4 (bench pinned to cores ${BENCH_CORES})"
 echo "    Bench goroutines : 4 (GOMAXPROCS=4)"
 

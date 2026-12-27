@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`PFCOUNT`** sums a dense HyperLogLog with vector instructions.
 
 ### Fixed
+- **HNSW**: documents indexed in parallel could end up with no link leading to them, so KNN and `VECTOR_RANGE` never returned them (about 0.4% of a 3,000-document index). Indexes that were saved with such documents are repaired when they are loaded.
+- **`VECTOR_RANGE`**: walks the graph once with the radius as its bound, which finds more of the matches and is faster when there are many. On quantized fields, matches whose estimated distance was just outside the radius are no longer dropped.
+- **Queries while a vector index is built** compare all vectors instead of walking the unfinished graph, which missed documents in indexes of more than 20,000. Documents written during the build are found as well.
+- **Vector index rebuilds**: a write acknowledged while an index was being rebuilt could be missing from the new index.
+- **Emptied AOF segments**: a segment that was emptied, deleted, cut or zeroed is noticed at startup, which then stops unless `FYRODB_RECOVER=1` is set. Its writes used to be missing without a word.
+- **Crashed primaries without an AOF** get all writes since the last snapshot back from the replication journal, or let a replica that has them take over. They save by size as well, even with `FYRODB_RDB_INTERVAL=0`.
+- **Cluster primaries without an AOF** confirm a write only once the replication journal file has it. A crash right after the reply could lose it.
+- **Power failures without an AOF**: the replication journal is synced once a second, and a primary that may have lost its last writes to a power failure lets a replica take over. The journal was not synced at all.
+- **Clusters of one primary and one replica**: a primary that lost writes votes for its replica, which can then take over with them.
+- **Cluster primaries without an AOF** refuse writes (`MISCONF`) while the replication journal cannot be written, or while saves fail and no replica has what the journal would have to drop. They used to go on, and a crash lost those writes.
+- **Replicas** follow again about a second after a restart, whatever `FYRODB_CLUSTER_SUSPECT_MS` is, and get a snapshot if they keep rejecting a record.
 - **Exclusive score bounds returned the excluded score**: `(5` in `ZCOUNT`, `ZRANGEBYSCORE` and `ZREVRANGEBYSCORE` was read as `5` for any score of about 2 or more, timestamps included. A bound that is not a number is now an error (may break existing setups); it was taken as infinity.
 - **Lex ranges**: `[+` and `(+` as the maximum, `-` as the maximum and `+` as the minimum gave wrong members. A bound without `[`, `(`, `-` or `+` is now an error, as in Redis (may break existing setups).
 - **`LIMIT` of `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE` and `ZRANGEBYLEX`**: a count of `-1` was refused and a count of `0` returned everything.

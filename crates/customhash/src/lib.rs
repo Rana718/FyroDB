@@ -848,7 +848,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Some(f(&read))
    }
 
-   /// Bytes-key in-place update (update_with_hinted twin).
    pub fn update_with_hinted_bytes<R>(
       &self,
       key: &[u8],
@@ -880,13 +879,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Some(result)
    }
 
-   /// Bytes-key remove (remove_no_clone twin).
    #[inline]
    pub fn remove_no_clone_bytes(&self, key: &[u8]) -> bool {
       self.remove_if_bytes(key, |_| true)
    }
 
-   /// Bytes-key conditional remove.
    #[inline]
    pub fn remove_if_bytes(&self, key: &[u8], predicate: impl FnOnce(&V) -> bool) -> bool {
       let _write_epoch = self.write_epoch();
@@ -1156,7 +1153,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       self.insert_str_hashed(key, value, h, idx)
    }
 
-   /// `insert_str` for a key of any bytes.
    pub fn insert_bytes(&self, key: &[u8], value: V) -> bool {
       if let Ok(key) = std::str::from_utf8(key) {
          return self.insert_str(key, value);
@@ -1372,7 +1368,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
    }
 
-   /// Bytes-key fused probe-or-insert (probe_or_insert_fast twin).
    #[inline(always)]
    pub fn probe_or_insert_fast_bytes<F>(&self, hash: u64, key: &[u8], make_value: F) -> FastSet<V>
    where
@@ -1452,7 +1447,6 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
    }
 
-   /// Bytes-key insert-if-absent (insert_if_absent_str_hinted twin).
    #[inline]
    pub fn insert_if_absent_bytes_hinted(&self, key: &[u8], hash: Option<u64>, value: V) -> bool {
       let _write_epoch = self.write_epoch();

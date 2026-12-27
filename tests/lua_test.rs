@@ -49,7 +49,6 @@ fn test_lua_keys_and_argv() {
 fn test_lua_redis_call_set_get_incr() {
    let store = Arc::new(Store::new());
 
-   // SET and GET via redis.call
    let script = r#"
       redis.call('SET', KEYS[1], ARGV[1])
       return redis.call('GET', KEYS[1])
@@ -170,7 +169,6 @@ fn test_lua_redis_pcall() {
 fn test_lua_status_and_error_replies() {
    let store = Arc::new(Store::new());
 
-   // status_reply
    assert_eq!(
       run_cmd(&store, &["EVAL", "return redis.status_reply('PONG')", "0"]),
       "+PONG\r\n"
@@ -204,7 +202,6 @@ fn test_lua_sha1hex() {
 fn test_lua_cjson() {
    let store = Arc::new(Store::new());
 
-   // cjson.decode and encode
    let script = r#"
       local doc = cjson.decode('{"name":"rana","score":100}')
       return {doc.name, doc.score}
@@ -372,13 +369,11 @@ fn test_lua_uppercase_sha1_and_normalization() {
       .trim_end_matches("\r\n");
    let sha_upper = sha.to_ascii_uppercase();
 
-   // SCRIPT EXISTS with uppercase SHA
    assert_eq!(
       run_cmd(&store, &["SCRIPT", "EXISTS", &sha_upper]),
       "*1\r\n:1\r\n"
    );
 
-   // EVALSHA with uppercase SHA
    assert_eq!(run_cmd(&store, &["EVALSHA", &sha_upper, "0"]), ":999\r\n");
 }
 

@@ -38,7 +38,6 @@ fn with_socket_pair<R>(
 fn blpop_eval_pipelined_gets_reply() {
    let store = Arc::new(Store::with_config(2, usize::MAX));
    with_socket_pair(store, |conn, peer| {
-      // Pipeline BLPOP and EVAL
       let mut wire = command(&[b"BLPOP", b"blocking-key", b"0"]);
       wire.extend_from_slice(&command(&[b"EVAL", b"return 123", b"0"]));
 

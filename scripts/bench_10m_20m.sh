@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# FyroDB 10M+ QPS High-Performance Benchmark Runner
-# ==============================================================================
+# FyroDB 10M+ QPS benchmark runner
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"

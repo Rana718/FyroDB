@@ -673,6 +673,69 @@ fn range_returns_everything_within_radius() {
    assert_eq!(flat.len(), exact, "exact range must be complete");
 }
 
+/// Stops an insert halfway through linking: a reachable node must already lead somewhere
+/// on the levels below, or an insert that descends through it is lost.
+#[test]
+fn a_node_being_linked_is_never_a_dead_end() {
+   let g = HnswGraph::new(DistanceMetric::L2, 1, 16, 200);
+   for id in 0..6 {
+      g.prepare_slot(id, &[id as f32], Some(usize::from(id < 3)), false);
+      g.link_one(id);
+   }
+   let new = 6u32;
+   g.prepare_slot(new as usize, &[-1.0], Some(1), false);
+   let inner = g.inner.read();
+   let lists = |id: u32, level: usize| {
+      let mut links = Vec::new();
+      g.read_links(&inner, id, level, &mut links);
+      links
+   };
+   // The insert links to nodes 0, 1 and 2 in this order on level 1.
+   let held = inner.locks[2].lock();
+   std::thread::scope(|s| {
+      s.spawn(|| with_scratch(|sc| g.link_batch(&inner, sc, &[new as usize])));
+      while !(0..6).any(|id| (0..=inner.level(id)).any(|l| lists(id, l).contains(&new))) {
+         std::thread::yield_now();
+      }
+      let ready = !lists(new, 0).is_empty();
+      drop(held);
+      assert!(ready, "reachable before its level-0 links exist");
+   });
+   assert!((0..3).all(|id| lists(id, 1).contains(&new)));
+}
+
+/// Estimated distances put some hits just outside the radius; the caller can
+/// only keep them if they are returned for re-scoring.
+#[test]
+fn quantized_range_returns_hits_whose_estimate_is_off() {
+   let data = clustered(6_000, 64, 16, 47);
+   for set in [None, Some(IdSet::from_ids(&(0..3_000).collect::<Vec<_>>()))] {
+      let g = HnswGraph::with_quant(DistanceMetric::L2, 64, 16, 200, Quant::Int8);
+      for (id, vector) in data.iter().enumerate() {
+         g.prepare(id, vector);
+      }
+      g.build_links(&(0..data.len()).collect::<Vec<_>>(), 1, &mut |_| {});
+      let (mut hits, mut found) = (0, 0);
+      for q in data.iter().step_by(60) {
+         let member = |i: usize| set.as_ref().is_none_or(|s| s.contains(i));
+         let mut all: Vec<f32> = (0..data.len())
+            .filter(|&i| member(i))
+            .map(|i| distance(DistanceMetric::L2, q, &data[i]))
+            .collect();
+         all.sort_by(f32::total_cmp);
+         let radius = all[19];
+         hits += all.iter().filter(|&&d| d <= radius).count();
+         let got = g.range(q, radius, 64, set.as_ref(), true);
+         assert!(got.iter().all(|r| member(r.1)));
+         found += got
+            .iter()
+            .filter(|r| distance(DistanceMetric::L2, q, &data[r.1]) <= radius)
+            .count();
+      }
+      assert!(found * 1000 >= hits * 999, "found {found} of {hits}");
+   }
+}
+
 #[test]
 fn reordered_graph_preserves_vectors_links_and_exact_results_through_the_id_map() {
    let mut data = clustered(10_100, 32, 32, 51);
@@ -935,6 +998,51 @@ fn bounded_rerank_equals_full_rerank_with_fewer_scores() {
                scored.get()
             );
          }
+      }
+   }
+}
+
+#[test]
+fn restored_nodes_that_nothing_links_to_are_linked_again() {
+   let data = uniform(3000, 16, 7);
+   let vector = |id: u32| data[id as usize].as_slice();
+   for quant in [Quant::None, Quant::Int8, Quant::RaBitQ] {
+      let new = || HnswGraph::with_quant(DistanceMetric::L2, 16, 16, 100, quant);
+      let built = new();
+      let ids = 0..3000u32;
+      for id in ids.clone() {
+         built.insert(id as usize, vector(id));
+      }
+      let dump = built.dump();
+      let is_lost = |id: u32| id % 100 == 7 && Some(id) != dump.entry;
+      let restored = new();
+      restored.set_centroids(dump.centroids.clone());
+      for node in &dump.nodes {
+         let mut links = node.links.clone();
+         for list in &mut links {
+            list.retain(|&id| !is_lost(id));
+         }
+         restored.restore_node(
+            node.id as usize,
+            vector(node.id),
+            node.level as usize,
+            &links,
+         );
+      }
+      restored.restore_entry(dump.entry.map(|id| id as usize));
+      let lost = ids.clone().filter(|&id| is_lost(id)).count();
+      assert!(restored.relink_unreachable(|id| Some(vector(id).to_vec())) >= lost);
+      assert_eq!(
+         restored.relink_unreachable(|id| Some(vector(id).to_vec())),
+         0
+      );
+      assert_eq!(restored.linked_len(), 3000);
+      for id in ids.filter(|&id| is_lost(id)) {
+         let found = restored.search(vector(id), 10, 200);
+         assert!(
+            found.iter().any(|hit| hit.1 == id as usize),
+            "{quant:?} {id}"
+         );
       }
    }
 }

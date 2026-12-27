@@ -514,7 +514,7 @@ impl Store {
    fn refusal_of(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
       use crate::storage::{capacity, persistence::aof};
       if !began && aof::is_full() && crate::cluster::is_write_command(cmd) {
-         return Some(aof::FULL_REPLY);
+         return Some(aof::full_reply());
       }
       (self.data.is_full() && capacity::is_denyoom_command(cmd)).then_some(capacity::OOM_REPLY)
    }

@@ -1,29 +1,10 @@
-// Verified models for the probabilistic structures (src/storage/sketch/):
-//   1. Bloom filter: no false negatives — an inserted item is reported
-//      present after any later sequence of inserts and layer growth
-//   2. Cuckoo kick-out: the undo trail restores every displaced
-//      fingerprint when insertion fails, so a full filter loses nothing
-//   3. Count-Min Sketch: estimates never undercount
-//
-// Faithfulness:
-//   - Bloom: for a fixed item x with k probe bits in its layer, `set` counts
-//     how many of them are 1. Inserts only OR bits in, so `set` never
-//     decreases; contains(x) is `set == k` for some layer, and scaling only
-//     appends layers (existing layers are never cleared or rebuilt).
-//   - Cuckoo: each kick is one swap between a bucket slot and the carried
-//     fingerprint; `insert_into` records (bucket, slot, old) and replays the
-//     trail in reverse on failure. Two kicks are modelled; each step is an
-//     involution, so longer trails reduce to this by induction on length.
-//   - CMS: for one item and one row, the counter accumulates the item's own
-//     increments plus colliding items' increments; the estimate is the min
-//     over rows of such counters.
+// Verified models of src/storage/sketch/: Bloom (`set` counts one item's 1 bits, which only grow), cuckoo rollback (two
+// kicks; longer trails follow by induction, as each is an involution) and Count-Min (one item, the min over rows).
 
 use vstd::prelude::*;
 verus! {
 
-// ------------------------------------------------------------------
 // 1. Bloom: no false negatives
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -75,9 +56,7 @@ pub proof fn no_false_negatives(p: Probe, newly_set: nat)
 {
 }
 
-// ------------------------------------------------------------------
 // 2. Cuckoo kick-out rollback
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Kicks {
@@ -116,19 +95,14 @@ pub proof fn kick_is_involution(s: Kicks)
 {
 }
 
-/// Replaying the trail in reverse restores the filter exactly: the
-/// fingerprint that started the insertion is carried again and every
-/// bucket slot holds its original fingerprint — nothing is lost when the
-/// filter reports "full".
+/// Replaying the trail in reverse restores the filter exactly, so nothing is lost when it reports "full".
 pub proof fn rollback_restores_state(s: Kicks)
     ensures
         kick_a(kick_b(kick_b(kick_a(s)))) == s,
 {
 }
 
-// ------------------------------------------------------------------
 // 3. Count-Min Sketch: never undercounts
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Row {

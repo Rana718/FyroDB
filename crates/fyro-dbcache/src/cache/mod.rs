@@ -340,12 +340,8 @@ impl DbCacheManager {
       }
    }
 
-   /// What a result of `parsed` would be registered under: the tables it reads,
-   /// expanded through views, and their versions. `None` if it must not be
-   /// cached, or the session's identity is from an earlier `context_epoch`. All
-   /// of it is read in one step: the catalog cannot be retired or replaced and
-   /// the epoch cannot move meanwhile, and doing so afterwards moves the
-   /// versions.
+   /// The tables a result of `parsed` reads, expanded through views, and their versions. `None` if it must not be
+   /// cached. All of it is read in one step, so the catalog and the epoch cannot move meanwhile.
    pub fn plan_fill(
       &self,
       parsed: &ParsedQuery,
@@ -677,9 +673,8 @@ impl DbCacheManager {
       count
    }
 
-   /// Drops every tracked result, rejects every fill in flight and makes every
-   /// session and pooled connection prove who it is again: for changes that are
-   /// not about one table, roles and settings among them.
+   /// Drops every tracked result, rejects every fill in flight and has every session and pooled connection
+   /// identified again: for changes that are not about one table, such as roles and settings.
    pub fn invalidate_all(&self) -> usize {
       let entries = {
          let mut tracker = self.tracker.write();
@@ -874,13 +869,8 @@ impl DbCacheManager {
       self.sync.snapshot.lock().is_some()
    }
 
-   /// Compares a complete set of table counters with the previous poll and
-   /// invalidates the tables that changed, appeared or disappeared. The first
-   /// call only records the baseline.
-   ///
-   /// A row with an empty name identifies the statistics themselves. When it
-   /// changes they were reset or lost, equal counts prove nothing, and every
-   /// result is dropped.
+   /// Invalidates the tables whose counters changed, appeared or disappeared since the last poll; the first call is
+   /// the baseline. An empty name stands for the statistics: if it changed they were reset, and every result goes.
    pub fn apply_external_counters(&self, rows: Vec<(String, TableCounters)>) -> Vec<String> {
       self.apply_external_poll(rows).0
    }

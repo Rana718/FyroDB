@@ -351,9 +351,7 @@ impl Session {
                         database.clone()
                      };
                      let startup_frame = if effective_db != *database {
-                        // PostgreSQL takes the last `database` it reads, so
-                        // every one the client sent goes: the pool is keyed on
-                        // the name put in here.
+                        // PostgreSQL takes the last `database` it reads, so every one the client sent goes: the pool is keyed on this one.
                         let mut updated = params.clone();
                         updated.retain(|(key, _)| key != "database");
                         updated.push(("database".to_string(), effective_db.clone()));
@@ -364,9 +362,8 @@ impl Session {
                      let pool_key = PoolKey::from_startup(params, user, &effective_db);
                      let pool_eligible = crate::pool::startup_allows_pooling(params);
                      let password = self.config.password_for(user, &parsed_target);
-                     // PostgreSQL takes no empty password, so one in the list
-                     // (`alice:${UNSET}`) is nothing a client may prove. Trust
-                     // auth, which asks for none, still lets the name in.
+                     // PostgreSQL takes no empty password, so one in the list (`alice:${UNSET}`) is nothing a client may prove.
+                     // Trust auth, which asks for none, still lets the name in.
                      if password.as_deref() == Some("") && !self.config.trust_auth {
                         self.refuse_user(user)?;
                         return Ok(false);
@@ -390,10 +387,8 @@ impl Session {
                         }
                      }
 
-                     // Read before connecting, so a change during it is
-                     // noticed. It labels a session opened here, and is never
-                     // what a pooled one is judged by: that is the epoch as it
-                     // stands when it is taken, and again as it is handed over.
+                     // Read before connecting, so a change during it is noticed. It labels a session opened here; a pooled one is
+                     // judged by the epoch when it is taken, and again as it is handed over.
                      let epoch = self.mgr.context_epoch();
                      #[cfg(test)]
                      super::startup_race_tests::after_epoch_sample();
@@ -403,11 +398,8 @@ impl Session {
                            .checkout(&pool_key, !self.client_authenticated, || {
                               self.mgr.context_epoch()
                            })
-                           // A last look before the frontend is told it has a
-                           // session: the poll may have moved the epoch while
-                           // the connection was being reset. A session opened
-                           // before it is closed, and a new one opened below
-                           // under the login that was asked for.
+                           // The poll may have moved the epoch while the connection was being reset. A session from before that is closed,
+                           // and a new one opened below under the login that was asked for.
                            .filter(|upstream| upstream.context_epoch() == self.mgr.context_epoch())
                      } else {
                         None
@@ -1584,9 +1576,8 @@ impl Session {
       }
    }
 
-   /// A cached result for this session. Its identity is checked again with the
-   /// result in hand: since the fingerprint was made, who it is may have
-   /// changed, and a session that is still who it was may have filled this.
+   /// A cached result for this session. Its identity is checked again with the result in hand, as it may have
+   /// changed since the fingerprint was made, and a session that still has the old one may have filled this.
    fn lookup_encoded(&self, parsed: &ParsedQuery, fingerprint: u64) -> Option<Arc<EncodedResult>> {
       let entry = self.find_encoded(parsed, fingerprint)?;
       self.context_current().then_some(entry)
@@ -1796,9 +1787,8 @@ impl Session {
       if self.connected_as == 0 {
          self.connected_as = probe;
       }
-      // `RESET`, `DISCARD ALL` and `SET .. TO DEFAULT` go back to what the
-      // session connected as, which no later probe shows. A session that reads
-      // as it did then is keyed like a new one; any other keeps both apart.
+      // `RESET`, `DISCARD ALL` and `SET .. TO DEFAULT` go back to what the session connected as, which no later probe
+      // shows. A session that reads as it did then is keyed like a new one; any other keeps both apart.
       let identity = if probe == self.connected_as {
          probe
       } else {
@@ -1875,9 +1865,8 @@ impl Session {
       }
    }
 
-   /// Statements ahead of the one that failed may have committed. Probes the
-   /// session again, and shares with none that has not sent the same batch,
-   /// since a probe does not show all it may have set.
+   /// Statements ahead of the one that failed may have committed. Probes the session again, and shares only with
+   /// those that sent the same batch, since a probe does not show all it may have set.
    fn distrust_context(&mut self, batch: u64) {
       self.context_state = ContextState::NeedsProbe;
       self.set_history = mix64(self.set_history ^ batch);
@@ -1902,10 +1891,8 @@ impl Session {
          .is_some_and(|statement| statement.lexed == Lexed::Legacy)
    }
 
-   /// PostgreSQL has ended a cycle, so its word for the setting is in. `legacy`
-   /// says a statement of it was already known to be read the legacy way. A
-   /// setting reported off only now may have applied to what the cycle sent: a
-   /// reload is taken up between reading a message and running it.
+   /// PostgreSQL has ended a cycle, so its word for the setting is in; `legacy` says a statement was already read the
+   /// legacy way. A setting reported off only now may have applied to what the cycle sent.
    fn settle_strings(&mut self, mut legacy: bool) {
       if std::mem::take(&mut self.cycle_backslash) {
          let off = self.strings_off();
@@ -1924,10 +1911,8 @@ impl Session {
       }
    }
 
-   /// With `standard_conforming_strings` off the origin reads statements in a
-   /// way the parser here does not, so what one does, temporary tables
-   /// included, can go unseen. Its word for the setting comes only at the end
-   /// of a cycle, and not at all if it was changed back within one.
+   /// With `standard_conforming_strings` off the origin reads statements differently from the parser here, so their
+   /// effects can go unseen. Its word for the setting comes only at the end of a cycle, if at all.
    fn note_strings(&mut self, sql: &str) {
       if self.strings_off() || self.cycle_dirty && sql.contains('\\') {
          self.has_temporary = true;

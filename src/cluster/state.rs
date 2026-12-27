@@ -683,9 +683,8 @@ impl ClusterState {
       self.promote_replica_if(failed_id, epoch, |_| true)
    }
 
-   /// Promote the best replica for a quorum-confirmed failed primary, out of
-   /// those `eligible`. The greatest node epoch wins; ties are deterministic.
-   /// The failed node and its other replicas follow the promoted one.
+   /// Promotes the best replica of a quorum-confirmed failed primary out of those `eligible`: the greatest node epoch,
+   /// ties by id. The failed node and its other replicas follow it.
    pub fn promote_replica_if(
       &self,
       failed_id: &str,
@@ -695,9 +694,8 @@ impl ClusterState {
       self.promote(failed_id, epoch, eligible, None)
    }
 
-   /// `promote_replica_if`, but only when `local_id` is the one to promote. It
-   /// alone knows whether the primary is still in touch with it, and two nodes
-   /// cannot pick different replicas.
+   /// `promote_replica_if`, but only when `local_id` is the one to promote: it alone knows whether the primary is still
+   /// in touch with it, and two nodes cannot pick different replicas.
    pub(crate) fn take_over(
       &self,
       local_id: &str,

@@ -101,16 +101,27 @@ pub struct LogPosition {
    pub offset: u64,
 }
 
+impl LogPosition {
+   pub fn snapshot_len(&self) -> u64 {
+      u64::from_le_bytes(self.rdb[..8].try_into().unwrap())
+   }
+}
+
 pub fn save_log_positions(path: &str, positions: &[LogPosition]) -> io::Result<()> {
-   let tmp = format!("{path}.tmp");
    let mut out = Vec::new();
    for position in positions {
       out.extend_from_slice(&position.rdb);
       out.extend_from_slice(&position.identity);
       out.extend_from_slice(&position.offset.to_le_bytes());
    }
+   write_synced(path, &with_checksum(out))
+}
+
+/// Replaces the file at `path`, for good once this returns.
+pub(crate) fn write_synced(path: &str, bytes: &[u8]) -> io::Result<()> {
+   let tmp = format!("{path}.tmp");
    let mut file = File::create(&tmp)?;
-   file.write_all(&with_checksum(out))?;
+   file.write_all(bytes)?;
    fsync_file(&file)?;
    fs::rename(tmp, path)?;
    sync_parent_dir(path)
@@ -135,20 +146,11 @@ pub fn load_log_positions(path: &str) -> Vec<LogPosition> {
 }
 
 pub fn save_replication_metadata(path: &str, epoch: u64, offset: u64) -> io::Result<()> {
-   let tmp = format!("{path}.tmp");
-   {
-      let mut file = File::create(&tmp)?;
-      let mut out = REPL_MAGIC.to_vec();
-      out.push(REPL_VERSION);
-      out.extend_from_slice(&epoch.to_le_bytes());
-      out.extend_from_slice(&offset.to_le_bytes());
-      file.write_all(&with_checksum(out))?;
-      file.flush()?;
-      fsync_file(&file)?;
-   }
-   fs::rename(tmp, path)?;
-   sync_parent_dir(path)?;
-   Ok(())
+   let mut out = REPL_MAGIC.to_vec();
+   out.push(REPL_VERSION);
+   out.extend_from_slice(&epoch.to_le_bytes());
+   out.extend_from_slice(&offset.to_le_bytes());
+   write_synced(path, &with_checksum(out))
 }
 
 fn sync_parent_dir(path: &str) -> io::Result<()> {

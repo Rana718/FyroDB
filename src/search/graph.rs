@@ -7,11 +7,9 @@ use crate::storage::store::Store;
 use fyro_vector::hnsw::{GraphDump, HnswGraph};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type GraphSnapshot = Vec<(String, String, Vec<(usize, Arc<str>)>, Option<GraphDump>)>;
-
-// publish a partial graph every N linked nodes so queries don't wait for full build
-const PARTIAL_PUBLISH_STEP: usize = 20_000;
 
 #[derive(Default)]
 struct KeyMap {
@@ -43,10 +41,10 @@ impl KeyMap {
    }
 }
 
-static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
 fn next_epoch() -> u64 {
-   EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+   EPOCHS.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct GraphEntry {
@@ -55,10 +53,13 @@ pub struct GraphEntry {
    apply: Mutex<()>,
    /// Changes whenever the key map does: caches derived from it (the
    /// filter index's doc→vector-id table) compare against this.
-   epoch: std::sync::atomic::AtomicU64,
+   epoch: AtomicU64,
    /// HNSW edges are built (search via traversal); false for FLAT, whose
    /// contiguous vectors are queried by exact scan.
    linked: bool,
+   /// A build is still linking: the vectors are all there, but a traversal
+   /// would miss some.
+   linking: AtomicBool,
 }
 
 impl GraphEntry {
@@ -69,17 +70,16 @@ impl GraphEntry {
          apply: Mutex::new(()),
          epoch: next_epoch().into(),
          linked,
+         linking: false.into(),
       }
    }
 
    pub fn epoch(&self) -> u64 {
-      self.epoch.load(std::sync::atomic::Ordering::Acquire)
+      self.epoch.load(Ordering::Acquire)
    }
 
    fn bump(&self) {
-      self
-         .epoch
-         .store(next_epoch(), std::sync::atomic::Ordering::Release);
+      self.epoch.store(next_epoch(), Ordering::Release);
    }
 
    /// Vector ids for a sequence of keys under one lock (`u32::MAX` = the
@@ -110,8 +110,18 @@ impl GraphEntry {
       self.len() == 0
    }
 
+   /// Whether to search by traversal, and not by exact scan.
    pub fn is_linked(&self) -> bool {
-      self.linked
+      self.linked && !self.linking.load(Ordering::Acquire)
+   }
+
+   /// The nearest candidates: by traversal, or by exact scan until it is linked.
+   pub fn nearest(&self, q: &[f32], depth: usize, ef: usize) -> Vec<(f32, usize)> {
+      if self.is_linked() {
+         self.graph.search(q, depth, ef.max(depth))
+      } else {
+         self.graph.brute_search(q, depth)
+      }
    }
 
    /// (id, key) of every indexed document, for persistence.
@@ -185,7 +195,7 @@ fn prepare_vectors(graph: &HnswGraph, vectors: &mut Vec<(usize, Vec<f32>)>) {
 }
 
 /// Full build: scan keyspace preparing vectors, then parallel link on the pool,
-/// publishing the entry periodically for partial search.
+/// publishing the entry in between, for exact scans meanwhile.
 fn build_graph_entry(
    ss: &SearchState,
    store: &Store,
@@ -197,9 +207,11 @@ fn build_graph_entry(
    let linked = attrs.algorithm == "HNSW";
    let graph = new_graph(attrs);
    let entry = Arc::new(GraphEntry::new(Arc::clone(&graph), linked));
-   // Reset BEFORE scanning: a write landing mid-scan is marked again and
-   // applied by the first query after publish, so nothing is lost.
-   if let Some(d) = ss.vector_dirty(&def.name, field) {
+   // Before scanning: a write landing mid-scan is marked again and applied after publish.
+   // A build outlived by its index must not reset its successor's marks.
+   if let Some(d) = ss.vector_dirty(&def.name, field)
+      && std::ptr::eq(&*d.def, def)
+   {
       d.vectors[field].reset();
    }
    let indexable = |k: &str, val: &crate::storage::value::StoreValue| -> Option<Vec<f32>> {
@@ -259,13 +271,10 @@ fn build_graph_entry(
       return entry;
    }
    let ids: Vec<usize> = (0..graph.node_count()).collect();
-   let mut last = 0usize;
-   graph.build_links(&ids, fyro_vector::pool::global().threads(), &mut |done| {
-      if done < ids.len() && done - last >= PARTIAL_PUBLISH_STEP {
-         last = done;
-         publish(&entry);
-      }
-   });
+   entry.linking.store(true, Ordering::Release);
+   publish(&entry);
+   graph.build_links(&ids, fyro_vector::pool::global().threads(), &mut |_| {});
+   entry.linking.store(false, Ordering::Release);
    if ids.len() < REORDER_MIN {
       rust_zmalloc::purge();
       return entry;
@@ -313,38 +322,60 @@ impl SearchState {
    ) -> Option<Arc<GraphEntry>> {
       let attrs = def.field(field).and_then(|f| f.vector.as_ref())?.clone();
       let key = (def.name.clone(), field.to_string());
-      let existing = self.graphs.read().get(&key).cloned();
-      if self.building.lock().contains_key(&key) {
-         return existing;
-      }
-      let Some(entry) = existing else {
-         self.spawn_build(store, def, field, &attrs);
-         return None;
-      };
       let dirty = self.vector_dirty(&def.name, field)?;
       let dirty_set: &DirtySet = &dirty.vectors[field];
-      // Fast path: no pending writes — skip the apply lock entirely.
-      if dirty_set.is_clean() && !entry.apply.is_locked() {
-         return Some(entry);
-      }
-      let _apply = entry.apply.lock();
-      // Re-check under lock (another query may have drained it).
-      if dirty_set.is_clean() {
-         drop(_apply);
-         return Some(entry);
-      }
-      match dirty_set.drain() {
-         Drained::Rebuild => {
-            drop(_apply);
+      loop {
+         // Read before the entry: whoever emptied the set either applied the
+         // keys to this entry or has registered a build by now.
+         let clean = dirty_set.is_clean();
+         let (existing, building) = {
+            let graphs = self.graphs.read();
+            let building = self.building.lock().contains_key(&key);
+            (graphs.get(&key).cloned(), building)
+         };
+         if building {
+            // Writes since the build began are in neither graph.
+            return existing.filter(|_| clean);
+         }
+         let Some(entry) = existing else {
             self.spawn_build(store, def, field, &attrs);
-            None
+            return None;
+         };
+         // Fast path: no pending writes — skip the apply lock entirely.
+         if clean && !entry.apply.is_locked() {
+            return Some(entry);
          }
-         Drained::Keys(keys) => {
-            apply_keys(store, def, field, &attrs, &entry, keys);
-            drop(_apply);
-            Some(entry)
+         let _apply = entry.apply.lock();
+         match self.drain_for(&key, &entry, dirty_set) {
+            None => continue,
+            Some(Drained::Rebuild) => {
+               drop(_apply);
+               self.spawn_build(store, def, field, &attrs);
+               return None;
+            }
+            Some(Drained::Keys(keys)) => {
+               if !keys.is_empty() {
+                  apply_keys(store, def, field, &attrs, &entry, keys);
+               }
+               drop(_apply);
+               return Some(entry);
+            }
          }
       }
+   }
+
+   /// Takes the pending writes to apply them to `entry`. None when a build has replaced
+   /// it or is about to: keys drained into the old graph would be missing in the new one.
+   fn drain_for(
+      &self,
+      key: &(String, String),
+      entry: &Arc<GraphEntry>,
+      dirty: &DirtySet,
+   ) -> Option<Drained> {
+      let graphs = self.graphs.read();
+      let building = self.building.lock();
+      let current = graphs.get(key).is_some_and(|e| Arc::ptr_eq(e, entry));
+      (current && !building.contains_key(key)).then(|| dirty.drain())
    }
 
    /// Kick one background full build per (index, field) if none is
@@ -358,32 +389,41 @@ impl SearchState {
    ) {
       let key = (def.name.clone(), field.to_string());
       {
+         let mut graphs = self.graphs.write();
          let mut building = self.building.lock();
          if building.contains_key(&key) {
             return;
          }
-         building.insert(key.clone(), ());
+         building.insert(key.clone(), Arc::clone(def));
+         // A stale graph must not answer while its rebuild runs; queries use
+         // the exact scan until the builder has all vectors.
+         graphs.remove(&key);
       }
-      // A stale graph must not answer while its rebuild runs; queries use
-      // the exact scan until the builder's first partial publish.
-      self.graphs.write().remove(&key);
       let store = Arc::clone(store);
       let def = Arc::clone(def);
       let field_o = field.to_string();
       let attrs = attrs.clone();
       fyro_vector::pool::global().spawn_low(move || {
          let ss = store.search_state();
-         let current = |ss: &SearchState| ss.def_arc(&key.0).is_some_and(|d| Arc::ptr_eq(&d, &def));
-         let publish = |e: &Arc<GraphEntry>| {
-            if current(ss) {
-               ss.graphs.write().insert(key.clone(), Arc::clone(e));
-            }
-         };
-         let entry = build_graph_entry(ss, &store, &def, &field_o, &attrs, &publish);
          // Publish only if the index still exists with the same definition
          // to avoid resurrecting a stale graph after DROPINDEX / re-CREATE.
-         publish(&entry);
-         ss.building.lock().remove(&key);
+         let publish = |e: &Arc<GraphEntry>, last: bool| {
+            let current = ss.def_arc(&key.0).is_some_and(|d| Arc::ptr_eq(&d, &def));
+            let mut graphs = ss.graphs.write();
+            let mut building = ss.building.lock();
+            if !building.get(&key).is_some_and(|d| Arc::ptr_eq(d, &def)) {
+               return;
+            }
+            if current {
+               graphs.insert(key.clone(), Arc::clone(e));
+            }
+            if last {
+               building.remove(&key);
+            }
+         };
+         let partial = |e: &Arc<GraphEntry>| publish(e, false);
+         let entry = build_graph_entry(ss, &store, &def, &field_o, &attrs, &partial);
+         publish(&entry, true);
       });
    }
 
@@ -467,6 +507,17 @@ impl SearchState {
       }
       if linked {
          graph.restore_entry(entry_id.map(|i| i as usize));
+         let keys = std::cell::OnceCell::<FxHashMap<u32, &str>>::new();
+         let vector = |id| {
+            let keys = keys.get_or_init(|| nodes.iter().map(|n| (n.1, n.0.as_str())).collect());
+            doc_vector(store, &def, field, &attrs, keys.get(&id)?)
+         };
+         let relinked = graph.relink_unreachable(vector);
+         if relinked != 0 {
+            eprintln!(
+               "[search] {index}.{field}: {relinked} documents could not be found, and can be now"
+            );
+         }
       }
       if let Some(d) = self.vector_dirty(index, field) {
          d.vectors[field].reset();
@@ -499,8 +550,11 @@ impl SearchState {
    }
 
    pub(super) fn drop_graphs(&self, index: &str) {
-      self.graphs.write().retain(|(name, _), _| name != index);
-      self.building.lock().retain(|(name, _), _| name != index);
+      {
+         let mut graphs = self.graphs.write();
+         graphs.retain(|(name, _), _| name != index);
+         self.building.lock().retain(|(name, _), _| name != index);
+      }
       self.filters.lock().remove(index);
    }
 
@@ -582,10 +636,7 @@ impl SearchState {
    /// Periodic background task draining dirty keys for all vector indexes
    /// every 50ms, offloading write applications from the query path.
    pub fn start_background_apply(&self, store: &Arc<Store>) {
-      if self
-         .bg_apply_running
-         .swap(true, std::sync::atomic::Ordering::AcqRel)
-      {
+      if self.bg_apply_running.swap(true, Ordering::AcqRel) {
          return;
       }
       let store = Arc::clone(store);
@@ -609,13 +660,6 @@ impl SearchState {
          .map(|(k, v)| (k.clone(), Arc::clone(v)))
          .collect();
       for ((index, field), entry) in entries {
-         if self
-            .building
-            .lock()
-            .contains_key(&(index.clone(), field.clone()))
-         {
-            continue;
-         }
          let Some(dirty) = self.vector_dirty(&index, &field) else {
             continue;
          };
@@ -626,21 +670,19 @@ impl SearchState {
          let Some(_apply) = entry.apply.try_lock() else {
             continue;
          };
-         if dirty_set.is_clean() {
-            continue;
-         }
          let Some(def) = self.def_arc(&index) else {
             continue;
          };
          let Some(attrs) = def.field(&field).and_then(|f| f.vector.clone()) else {
             continue;
          };
-         match dirty_set.drain() {
-            Drained::Rebuild => {
+         match self.drain_for(&(index, field.clone()), &entry, dirty_set) {
+            None => {}
+            Some(Drained::Rebuild) => {
                drop(_apply);
                self.spawn_build(store, &def, &field, &attrs);
             }
-            Drained::Keys(keys) => {
+            Some(Drained::Keys(keys)) => {
                apply_keys(store, &def, &field, &attrs, &entry, keys);
             }
          }
@@ -717,31 +759,38 @@ mod tests {
    use std::sync::mpsc;
    use std::time::Duration;
 
-   fn fixture(algorithm: &'static str) -> (Arc<Store>, Arc<IndexDef>, Arc<GraphEntry>) {
-      let store = Arc::new(Store::new());
+   fn create_ready(store: &Store, fields: Vec<crate::search::FieldDef>) {
       store
          .search
          .create(IndexDef {
             name: "ready".into(),
             prefixes: vec![],
             storage: StorageKind::Hash,
-            fields: parse_field_defs(&[
-               "vec",
-               "VECTOR",
-               algorithm,
-               "6",
-               "TYPE",
-               "FLOAT32",
-               "DIM",
-               "2",
-               "DISTANCE_METRIC",
-               "L2",
-            ])
-            .unwrap(),
+            fields,
             created_at_ms: 0,
             num_docs: 0.into(),
          })
          .unwrap();
+   }
+
+   fn fixture(algorithm: &'static str) -> (Arc<Store>, Arc<IndexDef>, Arc<GraphEntry>) {
+      let store = Arc::new(Store::new());
+      create_ready(
+         &store,
+         parse_field_defs(&[
+            "vec",
+            "VECTOR",
+            algorithm,
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+         ])
+         .unwrap(),
+      );
       let def = store.search.def_arc("ready").unwrap();
       let attrs = def.field("vec").unwrap().vector.as_ref().unwrap();
       let entry = Arc::new(GraphEntry::new(new_graph(attrs), algorithm == "HNSW"));
@@ -819,6 +868,43 @@ mod tests {
       drop(apply);
       assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
       worker.join().unwrap();
+   }
+
+   #[test]
+   fn a_write_is_not_applied_to_a_graph_that_was_replaced_meanwhile() {
+      let (store, def, old) = fixture("HNSW");
+      let attrs = def.field("vec").unwrap().vector.as_ref().unwrap();
+      let blob = [1.0f32, 2.0].map(f32::to_le_bytes).concat();
+      store.hset_bytes("doc", &[("vec", &blob)]).unwrap();
+      let apply = old.apply.lock();
+      let query = {
+         let (store, def) = (Arc::clone(&store), Arc::clone(&def));
+         std::thread::spawn(move || store.search.vector_index_entry(&store, &def, "vec"))
+      };
+      std::thread::sleep(Duration::from_millis(50));
+      // A build finishes while the query waits to apply the write.
+      let new = Arc::new(GraphEntry::new(new_graph(attrs), true));
+      store
+         .search
+         .graphs
+         .write()
+         .insert(("ready".into(), "vec".into()), Arc::clone(&new));
+      drop(apply);
+      let found = query.join().unwrap().unwrap();
+      assert!(Arc::ptr_eq(&found, &new));
+      assert!(new.id_for_key("doc").is_some());
+   }
+
+   #[test]
+   fn a_build_of_a_dropped_index_leaves_its_successor_alone() {
+      let (store, old, _) = fixture("HNSW");
+      store.search.drop_index("ready").unwrap();
+      create_ready(&store, old.fields.clone());
+      let dirty = store.search.vector_dirty("ready", "vec").unwrap();
+      dirty.vectors["vec"].mark("doc");
+      let attrs = old.field("vec").unwrap().vector.as_ref().unwrap();
+      build_graph_entry(&store.search, &store, &old, "vec", attrs, &|_| {});
+      assert!(!dirty.vectors["vec"].is_clean());
    }
 
    #[test]

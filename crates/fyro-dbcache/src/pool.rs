@@ -25,9 +25,8 @@ impl PoolKey {
          joined.push_str(value);
          joined.push('\u{1f}');
       }
-      // The name a session was opened with is its reset default, which `SET`
-      // cannot replace: `RESET` and `DISCARD ALL` would hand a later client the
-      // name of the first. So each name, and none, has sessions of its own.
+      // The name a session was opened with is its reset default, which `SET` cannot replace: `RESET` would hand a later
+      // client the name of the first. So each name, and none, has sessions of its own.
       if let Some(name) = application_name(params) {
          joined.push_str("application_name=");
          joined.push_str(name);
@@ -94,15 +93,8 @@ impl UpstreamPool {
       }
    }
 
-   // Takes a matching idle connection (LIFO order to keep hot connections active),
-   // pinging it before handing it out if idle for too long. One opened in an
-   // earlier context epoch is closed instead: its role may have been renamed
-   // away from the key, and new defaults only reach new sessions.
-   //
-   // The epoch is asked for as late as there is to ask, after the connection has
-   // been reset and pinged, since the poll that finds a role renamed advances it
-   // at any time: one read earlier would let a connection through that the
-   // detection has since condemned.
+   // Takes a matching idle connection, newest first, pinged if idle for long. One from an earlier context epoch is
+   // closed. The epoch is read last, as the poll that finds a role renamed can advance it at any time.
    pub fn checkout(
       &self,
       key: &PoolKey,

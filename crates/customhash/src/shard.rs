@@ -938,7 +938,6 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       Self::find_slow(key, mask, slots, base_idx + 16, expected_hi, expected_match)
    }
 
-   /// Bytes-key variant of `find_fast`.
    pub(crate) fn find_fast_bytes<'a>(
       slots: *mut TaggedSlot<V>,
       mask: usize,
@@ -1307,7 +1306,6 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       InsertFastResult::Fallback(value)
    }
 
-   /// Bytes-key variant of `insert_or_update_slot_fast`, building `V` lazily.
    #[inline(always)]
    pub(crate) fn insert_or_update_slot_fast_bytes_with<F: FnOnce() -> V>(
       &self,
@@ -1421,7 +1419,6 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       self.probe_or_insert_bytes(hash, key.as_bytes(), make_value)
    }
 
-   /// Bytes-key variant of `probe_or_insert`.
    #[inline(always)]
    pub(crate) fn probe_or_insert_bytes<F>(&self, hash: u64, key: &[u8], make_value: F) -> FastSet<V>
    where
@@ -1626,7 +1623,6 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       }
    }
 
-   /// Bytes-key variant of `set_key_with_overwrite`.
    pub(crate) fn set_key_with_overwrite_bytes(
       &self,
       key: &[u8],
@@ -1898,10 +1894,8 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
       self.set_compact_key(key, hash, value, true)
    }
 
-   /// Adds an absent key with its entry lock held, so readers wait for the
-   /// caller to publish it. Never waits, never replaces a live value and never
-   /// grows the table: `None` changed nothing. The flag asks for `grow` once
-   /// every lock is released.
+   /// Adds an absent key with its entry lock held, so readers wait for the caller to publish it. Never waits,
+   /// replaces a live value or grows: `None` changed nothing. The flag asks for `grow` once every lock is released.
    pub(crate) fn insert_locked(
       &self,
       hash: u64,
@@ -1986,20 +1980,16 @@ impl<V: Clone + Send + Sync + 'static> Shard<V> {
          let old_cap = old_table.capacity();
          let mut live = self.live.load(Ordering::Relaxed);
          if live < old_table.threshold {
-            // `live` lags inserts that claimed a slot but have not counted
-            // themselves yet; their thread may be waiting on this lock. Trusting
-            // it here rebuilt a full table at the same size over and over (one
-            // shard did 61,155 rebuilds and the heap reached 4 GiB). The gate is
-            // drained, so the occupied count is exact.
+            // `live` lags inserts whose thread may be waiting on this lock, and trusting it rebuilt a full table at the
+            // same size forever. The gate is drained, so the occupied count is exact.
             live = live.max(old_table.occupied());
          }
          let mut new_cap = (old_cap * 2).max(capacity_for(live));
          if live < old_table.threshold {
             new_cap = old_cap;
          } else if old_cap <= INITIAL_SHARD_CAPACITY * 4 {
-            // Early growth skips a step, up to and including 32,768 slots. Doubling
-            // at 32,768 (2026-12-06, 10 M-key insert) was 31% slower and peaked
-            // 134 MiB higher from the extra rebuild and the retired table it keeps.
+            // Early growth skips a step, up to and including 32,768 slots: doubling there was 31% slower and peaked
+            // 134 MiB higher in a 10 M-key insert, for the extra rebuild and the retired table it keeps.
             new_cap = old_cap * 4;
          }
          if new_cap > old_cap && old_cap == self.initial_capacity {
@@ -2146,9 +2136,7 @@ unsafe impl<V: Send> Send for Shard<V> {}
 #[cfg(test)]
 mod tests {
 
-   /// Inserts that have not reached the map's `live` counter must not stop a
-   /// full table from growing. At shard level nothing bumps `live`, so a grow
-   /// that trusted it rebuilt the full table at the same size forever.
+   /// Nothing bumps `live` at shard level, so a grow that trusted it rebuilt the full table at the same size forever.
    #[test]
    fn a_full_table_grows_even_when_live_lags() {
       use super::{CompactKey, Shard};

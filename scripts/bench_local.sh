@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Start a throwaway FyroDB, run the Go bench against it, stop the server.
-#   scripts/bench_local.sh [bench args...]        e.g. -m lat -rate 500000
-# Env: FYRODB_BIN (default target/release/fyro_db), FYRODB_PORT (default: a free port), FYRODB_WORKERS, BENCH_BIN.
+# Runs the Go bench against a throwaway FyroDB: scripts/bench_local.sh [bench args...]
+# Env: FYRODB_BIN, FYRODB_PORT (default: a free port), FYRODB_WORKERS, BENCH_BIN.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bin="${FYRODB_BIN:-${CARGO_TARGET_DIR:-$root/target}/release/fyro_db}"

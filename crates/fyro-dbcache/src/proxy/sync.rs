@@ -1,6 +1,5 @@
-//! Detects writes that bypass the proxy by polling PostgreSQL's per-table
-//! counters. The queries run on a thread of their own; client threads share only
-//! the tracker lock with it, for as long as one invalidation takes.
+//! Detects writes that bypass the proxy by polling PostgreSQL's per-table counters on a thread of its own, which
+//! shares only the tracker lock with client threads.
 
 use crate::bus::InvalidationBus;
 use crate::cache::{DbCacheManager, TableCounters};
@@ -13,24 +12,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// One row per relation name. A parent also sums the partitions and child
-/// tables a query on it would read. Names are left as they are: the proxy folds
-/// ASCII only, and `lower()` would fold more.
-///
-/// Each row holds the write counters and a hash of the catalog rows' `xmin`:
-/// the table's, its schema's, its columns' and, for a view, its definition's.
-/// Whatever can change a result or a view's dependencies rewrites one of them
-/// (`TRUNCATE`, rewrites, renames, owners, grants, row security, options), and
-/// `xmin` never returns to an earlier value, so a change that is undone between
-/// two polls is still seen. Plain `VACUUM` and `ANALYZE` update in place and
-/// move nothing; the rarer maintenance that does not costs a catalog reload.
-///
-/// The last row, with an empty name, stands for what is not about one table and
-/// drops everything when it moves: the statistics starting over (a reset, a
-/// crash recovery, another server answering), a configuration reload, the
-/// database's own row, and any change to roles, memberships, per-role or
-/// per-database settings, row security policies or inheritance, counted by their
-/// catalogs' write counters. None of these can repeat an earlier value.
+/// A row per relation: write counters (with partitions and children) and a hash of catalog `xmin`s, which never repeat,
+/// so undone changes show too. The row without a name covers what drops everything: statistics, config, roles, policies.
 const SYNC_SQL: &str = "WITH RECURSIVE rel(leaf, node) AS (\
    SELECT c.oid, c.oid FROM pg_catalog.pg_class c \
    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -154,18 +137,13 @@ fn backoff(interval: Duration, failures: u32) -> Duration {
 
 fn apply(mgr: &DbCacheManager, bus: Option<&InvalidationBus>, rows: Vec<(String, TableCounters)>) {
    if !mgr.external_baseline_ready() {
-      // Whatever was cached or is being filled may predate a write or a drop
-      // that this first snapshot already reflects, so all of it goes once.
-      // So may the loaded view definitions; they are retired first, or a fill
-      // could still register against them.
+      // What was cached or is being filled may predate what this first snapshot reflects, so all of it goes. The view
+      // definitions are retired first, or a fill could still register against them.
       mgr.apply_external_counters(rows);
       mgr.mark_catalog_stale();
       mgr.invalidate_all();
-      // A peer that relies on this poller has the same stale view definitions
-      // and results, and nothing here can say which of them: this snapshot is
-      // the first look, so a redefinition or a revoked privilege from before
-      // it is not a change that a later poll would report. Once per baseline,
-      // as `external_baseline_ready` holds for every poll after it.
+      // A peer that relies on this poller has the same stale definitions and results, and no later poll would report
+      // them. Once per baseline, as `external_baseline_ready` holds for every poll after it.
       if let Some(bus) = bus {
          bus.flush();
       }

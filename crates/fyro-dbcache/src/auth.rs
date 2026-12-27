@@ -25,10 +25,8 @@ impl From<io::Error> for ClientAuthError {
    }
 }
 
-/// The exchange a user with a stored password would see, against one nobody
-/// knows, so that a refused name reads like a wrong password. A URL user without
-/// a password is authenticated by PostgreSQL, whose exchange may differ, and
-/// with trust auth a configured name gets in while others are refused.
+/// The exchange of a user with a stored password, against one nobody knows, so that a refused name reads like
+/// a wrong password. Without a password, PostgreSQL authenticates, and its exchange may differ.
 pub(crate) fn reject_client<R: Read, W: Write>(
    reader: &mut FrameReader<R>,
    writer: &mut W,

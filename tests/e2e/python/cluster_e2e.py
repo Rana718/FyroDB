@@ -13,9 +13,14 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 from aof_e2e import small_disk
 from client import Client
+
+PAIR = [("a", "master -", "0-16383"), ("r", "slave a", "")]
+THREE = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
+QUICK = dict(FYRODB_CLUSTER_SUSPECT_MS="1500", FYRODB_CLUSTER_HEARTBEAT_MS="300")
 
 
 @contextmanager
@@ -234,8 +239,7 @@ def check_restarts_keep_replicas_complete(binary, root):
         client.send_pipeline(("SET", f"old:{i}", "v") for i in range(200))
         assert all(client.read() == "OK" for _ in range(200))
         assert client.call("SAVE") == "OK"
-    pair = [("a", "master -", "0-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "nodes", pair, files=files) as ((a, replica), _, stop):
+    with cluster(binary, root / "nodes", PAIR, files=files) as ((a, replica), _, stop):
         assert a.call("DBSIZE") == 200
         assert a.call("SET", "new", "v") == "OK"
         wait_caught_up(a, replica)
@@ -340,9 +344,7 @@ def check_failover_and_back(binary, root):
     # the second loses everything written since the first.
     root.mkdir()
     files = {name: str(root / f"{name}.rdb") for name in "abr"}
-    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "nodes", members, files=files,
-                 FYRODB_CLUSTER_SUSPECT_MS="1500", FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, stop):
+    with cluster(binary, root / "nodes", THREE, files=files, **QUICK) as ((a, b, r), _, stop):
         slot = b.call("CLUSTER", "KEYSLOT", "x{bar}")
         assert a.call("SET", "x{bar}", "1") == "OK" and a.call("SET", "gone{bar}", "1") == "OK"
         wait_caught_up(a, r)
@@ -384,9 +386,7 @@ def check_failover_and_back(binary, root):
 def check_silent_primary_is_replaced(binary, root):
     # A frozen or unplugged machine closes no connection. Its replica has to take
     # over all the same, and once awake it must not accept a single write.
-    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root, members, FYRODB_CLUSTER_SUSPECT_MS="1500",
-                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, _stop):
+    with cluster(binary, root, THREE, **QUICK) as ((a, b, r), _, _stop):
         slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
         assert a.call("SET", "k{bar}", "before") == "OK"
         wait_caught_up(a, r)
@@ -409,9 +409,7 @@ def check_silent_primary_is_replaced(binary, root):
 
 def check_cut_off_primary_stops(binary, root):
     # Most of the others and the replica gone: they may have replaced this node.
-    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root, members, FYRODB_CLUSTER_SUSPECT_MS="1500",
-                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, _stop):
+    with cluster(binary, root, THREE, **QUICK) as ((a, b, r), _, _stop):
         assert a.call("SET", "k{bar}", "v") == "OK"
         others = cluster.procs[1:]
         # A node counts once failure reports from before it was seen have expired.
@@ -439,10 +437,8 @@ def check_cut_off_primary_stops(binary, root):
 def check_split_has_one_primary(binary, root):
     # The nodes cannot reach `a`, and its clients still can. Before another node
     # accepts a write to its slots, `a` must have confirmed its last.
-    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
     network = Network()
-    with cluster(binary, root, members, network=network, FYRODB_CLUSTER_SUSPECT_MS="1500",
-                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), ports, _stop):
+    with cluster(binary, root, THREE, network=network, **QUICK) as ((a, b, r), ports, _stop):
         slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
         assert a.call("SET", "before{bar}", "v") == "OK"
         wait_caught_up(a, r)
@@ -491,8 +487,7 @@ def check_split_has_one_primary(binary, root):
 
 
 def check_wait(binary, root):
-    members = [("a", "master -", "0-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "wait", members) as ((a, r), _, _stop):
+    with cluster(binary, root / "wait", PAIR) as ((a, r), _, _stop):
         for turn in range(50):
             assert a.call("SET", "w", str(turn)) == "OK" and a.call("WAIT", 1, 5000) == 1
             assert info_number(r, "cluster_replica_applied_offset") >= turn + 1
@@ -514,7 +509,7 @@ def check_wait(binary, root):
         assert a.read() == 1
     print("ok   WAIT tells how many replicas have the writes, and gives up in time")
 
-    with cluster(binary, root / "least", members, FYRODB_CLUSTER_MIN_REPLICAS="1",
+    with cluster(binary, root / "least", PAIR, FYRODB_CLUSTER_MIN_REPLICAS="1",
                  FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS="1000") as ((a, r), _, _stop):
         wait_for(lambda: a.call("SET", "w", "v") == "OK", "writes are refused with a replica in sync")
         until = time.monotonic() + 3
@@ -536,23 +531,40 @@ def check_wait(binary, root):
     print("ok   a primary that needs a replica refuses writes soon after it is lost")
 
 
+def check_restarted_replica_follows_soon(binary, root):
+    # What the primary sent as the connection broke is not waited for, however
+    # long it would take to suspect a node.
+    files = {name: str(root / f"{name}.rdb") for name in "ar"}
+    root.mkdir()
+    with cluster(binary, root / "nodes", PAIR, files=files,
+                 FYRODB_CLUSTER_SUSPECT_MS="40000") as ((a, _r), _, stop):
+        assert a.call("SET", "k", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
+        for turn in range(3):
+            if turn == 0:
+                stop[1]()
+                time.sleep(1.5)
+            with cluster.restart(1):
+                assert a.call("SET", "k", str(turn)) == "OK"
+                assert a.call("WAIT", 1, 8000) == 1, "the restarted replica is not fed"
+    print("ok   a restarted replica is fed again at once")
+
+
 def check_wait_never_overstates(binary, root):
     root.mkdir()
-    members = [("a", "master -", "0-16383"), ("r", "slave a", "")]
     # Data from a snapshot is in no log, and this replica cannot connect at all.
     files = {name: str(root / f"{name}.rdb") for name in "ar"}
-    with cluster(binary, root / "filled", members, files=files) as ((a, _r), _, _stop):
+    with cluster(binary, root / "filled", PAIR, files=files) as ((a, _r), _, _stop):
         assert a.call("SET", "old", "v") == "OK" and a.call("SAVE") == "OK"
     for left in root.glob("a.rdb.*"):
         left.unlink()
     Path(files["r"]).unlink(missing_ok=True)
-    with cluster(binary, root / "apart", members, files=files,
+    with cluster(binary, root / "apart", PAIR, files=files,
                  member_env={"r": {"FYRODB_CLUSTER_AUTH": "another"}}) as ((a, r), _, _stop):
         assert a.call("DBSIZE") == 1 and r.call("DBSIZE") == 0
         assert a.call("WAIT", 1, 100) == 0, "a replica without data was counted"
 
     # A replica that comes back empty has nothing until it is fed again.
-    with cluster(binary, root / "emptied", members) as ((a, r), _, stop):
+    with cluster(binary, root / "emptied", PAIR) as ((a, r), _, stop):
         value = "x" * 100_000
         for turn in range(200):
             assert a.call("SET", f"k{turn}", value) == "OK"
@@ -569,9 +581,7 @@ def check_wait_never_overstates(binary, root):
             assert counted, "it was not fed again"
 
     # The node that a client waits on is replaced meanwhile.
-    three = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "replaced", three, FYRODB_CLUSTER_SUSPECT_MS="1500",
-                 FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, _stop):
+    with cluster(binary, root / "replaced", THREE, **QUICK) as ((a, b, r), _, _stop):
         slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
         assert a.call("SET", "k{bar}", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
         time.sleep(1)
@@ -588,7 +598,7 @@ def check_wait_never_overstates(binary, root):
     print("ok   WAIT counts no replica that lacks the data, and ends when the node is replaced")
 
     # A replica that keeps up counts, even if new writes come in all the time.
-    with cluster(binary, root / "busy", members, FYRODB_CLUSTER_MIN_REPLICAS="1",
+    with cluster(binary, root / "busy", PAIR, FYRODB_CLUSTER_MIN_REPLICAS="1",
                  FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS="3000") as ((a, _r), ports, _stop):
         wait_for(lambda: a.call("SET", "w", "v") == "OK", "writes are refused with a replica in sync")
         until, refused = time.monotonic() + 5, []
@@ -647,8 +657,7 @@ def check_full_disk(binary, root):
     full = dict(binaries={"a": command}, member_env={"a": env})
 
     # Two nodes cannot replace one another, so the primary goes on with reads.
-    pair = [("a", "master -", "0-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "pair", pair, **full) as ((a, _r), ports, _stop):
+    with cluster(binary, root / "pair", PAIR, **full) as ((a, _r), ports, _stop):
         assert a.call("SET", "k", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
         time.sleep(2)
         ballast = fill_disk(cluster.procs[0], disk)
@@ -659,9 +668,7 @@ def check_full_disk(binary, root):
             wait_for(lambda: client.call("SET", "k", "w") == "OK", "writes did not come back")
 
     # With a majority left, the replica takes over instead.
-    three = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "three", three, FYRODB_CLUSTER_SUSPECT_MS="1500",
-                 FYRODB_CLUSTER_HEARTBEAT_MS="300", **full) as ((a, b, r), ports, _stop):
+    with cluster(binary, root / "three", THREE, **QUICK, **full) as ((a, b, r), ports, _stop):
         slot = a.call("CLUSTER", "KEYSLOT", "k{bar}")
         assert a.call("SET", "k{bar}", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
         time.sleep(2)
@@ -693,13 +700,12 @@ def check_full_disk(binary, root):
 
 
 def check_killed_primary_keeps_its_writes(binary, root):
-    # Without an append-only file, writes since the last save are in the journal
-    # alone. A primary that is back before it is replaced must have them again,
-    # and never differ from a replica that kept them.
+    # Without an append-only file, writes since the last save are in the journal alone. A primary
+    # back before it is replaced must have them again, and never differ from its replica.
     root.mkdir()
-    members = [("a", "master -", "0-16383"), ("r", "slave a", "")]
     harms = {
         "whole": lambda journal: None,
+        "flushed": lambda journal: None,
         "damaged": lambda journal: flip_bit(journal, len(journal.read_bytes()) * 3 // 4),
         "cut short": lambda journal: journal.write_bytes(journal.read_bytes()[:-30]),
         "gone": lambda journal: journal.unlink(),
@@ -709,7 +715,8 @@ def check_killed_primary_keeps_its_writes(binary, root):
             work = root / f"{number}{saved}"
             work.mkdir()
             files = {name: str(work / f"{name}.rdb") for name in "ar"}
-            with cluster(binary, work / "nodes", members, files=files) as ((a, r), _, stop):
+            loses = state not in ("whole", "flushed")
+            with cluster(binary, work / "nodes", PAIR, files=files, **(QUICK if loses else {})) as ((a, r), _, stop):
                 for turn in range(50):
                     assert a.call("SET", f"k{turn}", "old") == "OK"
                 if saved:
@@ -718,22 +725,201 @@ def check_killed_primary_keeps_its_writes(binary, root):
                     assert a.call("SET", f"late{turn}", "v") == "OK"
                 assert a.call("SET", "k0", "new") == "OK" and a.call("DEL", "k1") == 1
                 assert a.call("SET", "ttl", "v", "PX", 600_000) == "OK"
+                if state == "flushed":
+                    assert a.call("FLUSHALL") == "OK" and a.call("SET", "k0", "new") == "OK"
                 assert a.call("WAIT", 1, 5000) == 1
-                cluster.procs[0].may_exit = True
-                cluster.procs[0].kill()
-                cluster.procs[0].wait()
+                if loses:
+                    # Until it is noted how far the journal went.
+                    time.sleep(1.3)
+                cluster.kill(0)
                 harm(Path(files["a"] + ".repllog"))
                 with cluster.restart(0) as a:
-                    wait_for(lambda: a.call("SET", "after", "v") == "OK", "no writes after the restart")
-                    wait_for(lambda: a.call("WAIT", 1, 1000) == 1, "the replica did not follow again")
+                    if loses:
+                        # It has to leave the writes to the node that has them.
+                        a, r = r, a
+                    wait_for(lambda: a.call("SET", "after", "v") == "OK", f"{state}: no writes after the restart", 15)
+                    wait_for(lambda: a.call("WAIT", 1, 1000) == 1, "the other did not follow", 15)
                     r.call("READONLY")
                     keys = sorted(a.call("KEYS", "*"))
                     assert keys == sorted(r.call("KEYS", "*")), f"{state}: they hold different keys"
                     assert all(a.call("GET", key) == r.call("GET", key) for key in keys), f"{state}: values differ"
-                    if state == "whole":
+                    if state == "flushed":
+                        assert keys == [b"after", b"k0"], (keys, saved)
+                    else:
                         assert len(keys) == 101 and a.call("GET", "k0") == b"new", (len(keys), saved)
                         assert a.call("GET", "k1") is None and 0 < a.call("PTTL", "ttl") <= 600_000
-    print("ok   a killed primary has its writes back from the journal, or its replica copies it anew")
+    print("ok   a killed primary has its writes back from the journal, or its replica takes over with them")
+
+
+def check_primary_without_its_writes_is_replaced(binary, root):
+    # It cannot get back what its damaged journal had, but a replica has it all.
+    root.mkdir()
+    files = {name: str(root / f"{name}.rdb") for name in "abr"}
+    with cluster(binary, root / "nodes", THREE, files=files, **QUICK) as ((a, b, r), _, _stop):
+        for turn in range(50):
+            assert a.call("SET", f"k{turn}{{bar}}", "v") == "OK"
+        assert a.call("WAIT", 1, 5000) == 1
+        time.sleep(1)
+        cluster.kill(0)
+        journal = Path(files["a"] + ".repllog")
+        flip_bit(journal, len(journal.read_bytes()) // 2)
+        slot = b.call("CLUSTER", "KEYSLOT", "{bar}")
+        with cluster.restart(0) as a:
+            wait_for(lambda: owner(a, slot) == owner(b, slot) == owner(r, slot) == b"r", "it was not replaced", 15)
+            assert r.call("DBSIZE") == 50, "writes are lost"
+            wait_for(lambda: r.call("SET", "after{bar}", "v") == "OK", "no writes after the takeover")
+            wait_for(lambda: a.call("DBSIZE") == 51, "it does not follow the new primary", 15)
+    print("ok   a primary that lost writes lets a replica that has them take over")
+
+
+def check_pair_gets_its_writes_back(binary, root):
+    # The other node alone is no majority, so the one that lost writes votes too.
+    # After a power failure the file can end early without a sign of it.
+    root.mkdir()
+
+    def lose_power(journal):
+        run = Path(str(journal) + ".run")
+        noted = run.read_bytes()
+        assert noted[8:] == Path("/proc/sys/kernel/random/boot_id").read_bytes()
+        run.write_bytes(bytes(8) + b"another run")
+        cut_off(journal)
+
+    def cut_off(journal):
+        data, end = journal.read_bytes(), 21
+        ends = []
+        while end < len(data):
+            end += 8 + int.from_bytes(data[end:end + 4], "little")
+            ends.append(end)
+        journal.write_bytes(data[:ends[-10]])
+
+    harms = {"damaged": lambda journal: flip_bit(journal, len(journal.read_bytes()) // 2), "power": lose_power,
+             "cut": cut_off}
+    for state, harm in harms.items():
+        work = root / state
+        work.mkdir()
+        files = {name: str(work / f"{name}.rdb") for name in "ar"}
+        with cluster(binary, work / "nodes", PAIR, files=files, **QUICK) as ((a, r), _, _stop):
+            for turn in range(50):
+                assert a.call("SET", f"k{turn}", "v") == "OK"
+            assert a.call("WAIT", 1, 5000) == 1
+            time.sleep(1.3)
+            cluster.kill(0)
+            harm(Path(files["a"] + ".repllog"))
+            with cluster.restart(0) as a:
+                wait_for(lambda: r.call("SET", "after", "v") == "OK", f"{state}: no takeover", 15)
+                assert r.call("DBSIZE") == 51, f"{state}: writes are lost"
+                wait_for(lambda: a.call("DBSIZE") == 51, f"{state}: it does not follow", 15)
+                reply = a.call("SET", "k0", "w")
+                assert str(reply).startswith(("MOVED", "READONLY")), repr(reply)
+    print("ok   one of two nodes that lost writes lets the other take over")
+
+
+def check_writes_that_cannot_be_kept_are_refused(binary, root):
+    root.mkdir()
+
+    # The journal's disk is full.
+    command, disk = small_disk(binary, root, 8)
+    if command is None:
+        print("skip a journal on a full disk: needs a user namespace to mount a small one")
+    else:
+        env = {"a": {"FYRODB_RDB_PATH": str(disk / "a.rdb")}}
+        with cluster(binary, root / "full", PAIR, binaries={"a": command}, member_env=env) as ((a, r), ports, _stop):
+            assert a.call("SET", "k", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
+            ballast = fill_disk(cluster.procs[0], disk)
+            assert write_until_refused(a, ports[0], "fill")
+            with Client(port=ports[0], binary=True, timeout=10) as client:
+                assert client.call("GET", "k") == b"v"
+                ballast.unlink()
+                wait_for(lambda: client.call("SET", "k", "w") == "OK", "writes did not come back")
+                assert client.call("WAIT", 1, 5000) == 1
+                r.call("READONLY")
+                assert r.call("GET", "k") == b"w" and r.call("GET", "fill") == client.call("GET", "fill")
+            journal = Path(f"/proc/{cluster.procs[0].pid}/root{disk}") / "a.rdb.repllog"
+            data, at = journal.read_bytes(), 21
+            while at < len(data):
+                size = int.from_bytes(data[at:at + 4], "little")
+                record = data[at + 8:at + 8 + size]
+                assert zlib.crc32(record) == int.from_bytes(data[at + 4:at + 8], "little"), "a torn record"
+                at += 8 + size
+
+    # Saves fail for good, and no replica has what the journal cannot drop.
+    files = {name: str(root / f"{name}.rdb") for name in "ar"}
+    with cluster(binary, root / "unsaved", PAIR, files=files) as ((a, _r), _, stop):
+        assert a.call("SET", "k", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
+        blocker = Path(files["a"] + ".tmp")
+        blocker.mkdir()
+        stop[1]()
+        value, written = "x" * 1_000_000, 0
+
+        def write():
+            nonlocal written
+            reply = a.call("SET", f"big{written}", value)
+            written += reply == "OK"
+            return reply
+
+        reply = "OK"
+        while reply == "OK" and written < 3000:
+            reply = write()
+            time.sleep(0.002)
+        assert str(reply).startswith("MISCONF"), "the journal grows without end"
+        assert a.call("GET", "k") == b"v"
+        cluster.kill(0)
+        with cluster.restart(0) as a:
+            assert a.call("DBSIZE") == written + 1, (a.call("DBSIZE"), written)
+            blocker.rmdir()
+            wait_for(lambda: write() == "OK", "writes did not come back", 45)
+    shutil.rmtree(root)  # hundreds of megabytes
+    print("ok   a primary refuses writes that a crash would lose")
+
+
+def check_journal_is_saved_before_it_is_dropped(binary, root):
+    # Without an append-only file or periodic saves, and with more written than
+    # a journal keeps.
+    root.mkdir()
+    files = {name: str(root / f"{name}.rdb") for name in "ar"}
+    with cluster(binary, root / "nodes", PAIR, files=files) as ((a, _r), _, _stop):
+        value = "x" * 100_000
+        for turn in range(5):
+            assert a.call("SET", f"turn{turn}", "v") == "OK"
+            for start in range(0, 1000, 20):
+                a.send_pipeline([("SET", f"k{start + i}", f"{turn}{value}") for i in range(20)])
+                assert all(a.read() == "OK" for _ in range(20))
+            # Time for a save, except at the end.
+            time.sleep(2 if turn < 4 else 0)
+        kept = sum(file.stat().st_size for file in root.glob("a.rdb.repllog*"))
+        assert kept < 400 << 20, f"nothing of the journal is dropped: {kept}"
+        assert Path(files["a"]).is_file(), "nothing was saved"
+        cluster.kill(0)
+        with cluster.restart(0) as a:
+            assert a.call("DBSIZE") == 1005, a.call("DBSIZE")
+            assert all(a.call("GET", f"k{i}")[:2] == b"4x" for i in range(1000)), "older values came back"
+    shutil.rmtree(root)  # hundreds of megabytes
+    print("ok   a killed primary has every write back, however many there were")
+
+
+def check_rejected_record_is_not_sent_forever(binary, root):
+    root.mkdir()
+    files = {name: str(root / f"{name}.rdb") for name in "ar"}
+    aof = {"a": {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(root / "aof")}}
+    with cluster(binary, root / "nodes", PAIR, files=files, member_env=aof) as ((a, _r), _, stop):
+        assert a.call("SET", "k0", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
+        stop[1]()
+        for turn in range(1, 10):
+            assert a.call("SET", f"k{turn}", "v") == "OK"
+        stop[0]()
+        # A record for the wrong slot, which a replica does not take.
+        journal = Path(files["a"] + ".repllog")
+        data, at = bytearray(journal.read_bytes()), 21
+        for _ in range(5):
+            at += 8 + int.from_bytes(data[at:at + 4], "little")
+        end = at + 8 + int.from_bytes(data[at:at + 4], "little")
+        data[at + 17] ^= 1
+        data[at + 4:at + 8] = zlib.crc32(data[at + 8:end]).to_bytes(4, "little")
+        journal.write_bytes(data)
+        with cluster.restart(0) as a, cluster.restart(1) as r:
+            wait_for(lambda: r.call("DBSIZE") == 10, "the replica is stuck", 15)
+            assert a.call("SET", "after", "v") == "OK" and a.call("WAIT", 1, 5000) == 1
+    print("ok   a replica that rejects a record gets a snapshot instead")
 
 
 def flip_bit(path, at):
@@ -745,9 +931,7 @@ def flip_bit(path, at):
 def check_unsynced_replica_is_not_promoted(binary, root):
     root.mkdir()
     files = {name: str(root / f"{name}.rdb") for name in "abr"}
-    members = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383"), ("r", "slave a", "")]
-    with cluster(binary, root / "nodes", members, files=files,
-                 FYRODB_CLUSTER_SUSPECT_MS="1500", FYRODB_CLUSTER_HEARTBEAT_MS="300") as ((a, b, r), _, stop):
+    with cluster(binary, root / "nodes", THREE, files=files, **QUICK) as ((a, b, r), _, stop):
         slot = b.call("CLUSTER", "KEYSLOT", "x{bar}")
         assert a.call("SET", "x{bar}", "1") == "OK"
         wait_caught_up(a, r)
@@ -925,8 +1109,7 @@ def check_commands_follow_their_slot(binary, root):
 
 
 def check_replica_reads(binary, root):
-    pair = [("a", "master -", "0-16383"), ("r", "slave a", "")]
-    with cluster(binary, root, pair) as ((a, r), ports, _):
+    with cluster(binary, root, PAIR) as ((a, r), ports, _):
         member = b"\xff\x00\x80"
         assert a.call("SET", "k", member) == "OK" and a.call("RPUSH", "l", member, "t") == 2
         assert a.call("ZADD", "z", "1", member) == 1 and a.call("HSET", "h", member, member) == 1
@@ -1055,9 +1238,8 @@ class Network:
 
 @contextmanager
 def cluster(binary, root, members, binaries=None, files=None, member_env=None, network=None, **settings):
-    # `binaries` optionally maps a node name to a different server binary,
-    # for mixed-version (rolling upgrade) checks. `network` puts a `Network`
-    # between the nodes.
+    # `binaries` maps a node name to another server binary, for rolling upgrades.
+    # `network` puts a `Network` between the nodes.
     root.mkdir()
     with ExitStack() as stack:
         count = len(members)
@@ -1109,6 +1291,12 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, n
                     Client(port=ports[index], binary=True, timeout=10) as client:
                 yield client
 
+        def kill(index):
+            procs[index].may_exit = True
+            procs[index].kill()
+            procs[index].wait()
+
+        cluster.kill = kill
         cluster.restart = restart
         cluster.procs = procs
         yield clients, ports[:count], stop
@@ -1125,8 +1313,7 @@ def main(binary):
             check_reads_during_handoff(a, b, ports)
             check_migration(a, b, ports)
 
-        pair = [("a", "master -", "0-16383"), ("r", "slave a", "")]
-        with cluster(binary, root / "replication", pair) as ((a, replica), _, _stops):
+        with cluster(binary, root / "replication", PAIR) as ((a, replica), _, _stops):
             values = check_replication(a, replica)
 
         with socket.socket() as reservation:
@@ -1141,7 +1328,7 @@ def main(binary):
             assert all(client.call("GET", key) == value for key, value in values.items())
         print("ok   replica rejects writes and restores every acknowledged binary row and deletion")
 
-        with cluster(binary, root / "unusual", pair) as ((a, replica), _, _stops):
+        with cluster(binary, root / "unusual", PAIR) as ((a, replica), _, _stops):
             check_unusual_changes_replicate(a, replica)
         check_restarts_keep_replicas_complete(binary, root / "restarts")
         check_replicate_at_runtime(binary, root / "replicate")
@@ -1155,9 +1342,15 @@ def main(binary):
         check_cut_off_primary_stops(binary, root / "cutoff")
         check_split_has_one_primary(binary, root / "split")
         check_wait(binary, root)
+        check_restarted_replica_follows_soon(binary, root / "soon")
         check_wait_never_overstates(binary, root / "honest")
         check_full_disk(binary, root / "full")
         check_killed_primary_keeps_its_writes(binary, root / "killed")
+        check_primary_without_its_writes_is_replaced(binary, root / "lost")
+        check_pair_gets_its_writes_back(binary, root / "lost-pair")
+        check_writes_that_cannot_be_kept_are_refused(binary, root / "refused")
+        check_journal_is_saved_before_it_is_dropped(binary, root / "long")
+        check_rejected_record_is_not_sent_forever(binary, root / "rejected")
 
         timeout_ms = 6000
         with cluster(binary, root / "startup", [*primaries, ("r", "slave a", "")],
@@ -1165,9 +1358,8 @@ def main(binary):
             check_healthy_startup(*clients)
             check_primary_loss(clients[1], clients[2], stop[0], timeout_ms)
 
-        # Same scenario after a topology change: every bus frame used to carry
-        # the startup epoch, so the first change silently stopped replication,
-        # heartbeats and failover.
+        # After a topology change too: every bus frame used to carry the startup epoch, so the
+        # first change silently stopped replication, heartbeats and failover.
         timeout_ms = 3000
         with cluster(binary, root / "changed", [*primaries, ("r", "slave a", "")],
                      FYRODB_CLUSTER_SUSPECT_MS=str(timeout_ms)) as (clients, ports, stop):

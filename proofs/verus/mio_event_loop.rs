@@ -1,7 +1,5 @@
-// Formal Verus specification and proof for the mio event loop in src/worker.rs:
-// 1. Reserved token separation: LISTENER_TOKEN (0) vs WAKER_TOKEN (MAX) vs Connection tokens (1..MAX-1).
-// 2. Token allocation, active set disjointness, and free list recycling.
-// 3. Unambiguous event dispatch theorem (no cross-talk or token aliasing).
+// Verified model of the mio event loop in src/worker.rs: reserved tokens (LISTENER 0, WAKER MAX) never alias
+// connection tokens, freed tokens are recycled safely, and every event reaches one target.
 
 use vstd::prelude::*;
 
@@ -44,9 +42,7 @@ pub proof fn unambiguous_dispatch_theorem(t: nat)
 {
 }
 
-// -------------------------------------------------------------
-// Token Allocator Model
-// -------------------------------------------------------------
+// Token allocator model
 
 pub struct AllocatorState {
     pub next_token: nat,

@@ -247,6 +247,13 @@ fn main() {
             rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval, aof_growth)
          })
          .expect("failed to spawn RDB saver thread");
+      if store_ref.cluster.enabled {
+         std::thread::Builder::new()
+            .name("fyrodb-journal".into())
+            .stack_size(64 * 1024)
+            .spawn_scoped(scope, || store_ref.keep_journal())
+            .expect("failed to spawn journal thread");
+      }
       std::thread::Builder::new()
          .name("fyrodb-signal".into())
          .stack_size(64 * 1024)
@@ -345,9 +352,8 @@ impl Config {
    fn from_env() -> Self {
       let mut workers = env_usize("FYRODB_WORKERS", 0);
       let mut port = env_u16("FYRODB_PORT", 8000);
-      // Set but unusable must not pass for unset, which listens on every
-      // interface and asks for no password: a value that is not UTF-8 reads as
-      // empty, and empty is refused below.
+      // Set but unusable must not pass for unset, which listens on every interface without a
+      // password: a value that is not UTF-8 reads as empty, and empty is refused below.
       let set = |name| env::var_os(name).map(|v| v.into_string().unwrap_or_default());
       let mut bind = set("FYRODB_UNIX_SOCKET")
          .map(|path| format!("unix:{path}"))
@@ -587,7 +593,7 @@ fn open_aof(store: &Store, rdb_path: &str) {
    let recover = recover_requested();
    if recover && let Ok(files) = std::fs::read_dir(&dir) {
       for path in files.flatten().map(|f| f.path()) {
-         if path.extension().is_some_and(|x| x == "log") {
+         if path.extension().is_some_and(|x| x == "log") || path.ends_with("aof-sizes") {
             keep_copy("aof", &path.to_string_lossy());
          }
       }
@@ -761,8 +767,9 @@ fn signal_loop(store: &Arc<Store>, rdb_path: &str) {
       .map(|h| h.join());
    initiate_shutdown();
    std::thread::sleep(Duration::from_millis(100));
-   if let Err(e) = rdb::save(store, rdb_path) {
-      eprintln!("fyrodb: save failed: {e}");
+   match rdb::save(store, rdb_path) {
+      Ok(()) => store.note_clean_shutdown(),
+      Err(e) => eprintln!("fyrodb: save failed: {e}"),
    }
    eprintln!("fyrodb: shutdown complete");
    std::process::exit(0);

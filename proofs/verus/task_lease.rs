@@ -1,12 +1,5 @@
-// Verified model of the AI.TASK blackboard lease protocol for one task
-// (src/ai/blackboard.rs): ready zset, leased zset scored by deadline, owner
-// recorded in the meta hash.
-//
-// Faithfulness: every AI.TASK command runs under the exclusive command
-// guard (registry flag `atomic`), so each operation is one atomic step on
-// the board. `claim` first requeues expired leases (modelled by `expire`),
-// then pops from `ready`; the pop takes each task at most once. Tasks are
-// independent, so one task's state machine covers the board.
+// Verified model of the AI.TASK lease protocol (src/ai/blackboard.rs) for one task, which stands for all. Each command
+// is one atomic step, as it runs under the exclusive command guard; `expire` models `claim`'s requeueing.
 
 use vstd::prelude::*;
 verus! {

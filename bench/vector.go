@@ -87,7 +87,6 @@ const (
 // every vec: key lands on the single pinned node. Empty in single-node mode.
 var vecKeyTag []byte
 
-// vecKey builds the key "vec:" + tag + id into dst.
 func vecKey(dst []byte, id int) []byte {
 	dst = append(dst[:0], vecKeyPrefix...)
 	dst = append(dst, vecKeyTag...)
@@ -318,7 +317,6 @@ func runVector() {
 
 	rng := rand.New(rand.NewPCG(42, 42))
 
-	// ── Vector load (pipelined HSET with binary blobs) ──────────────────────
 	var keyBuf [32]byte
 	vecBuf := make([]byte, VEC_DIM*4)
 	vecs := make([]float32, 0, VEC_DOCS*VEC_DIM)
@@ -363,7 +361,6 @@ func runVector() {
 	loadElapsed := time.Since(loadStart)
 	recordResult("Vector HSET load", int64(sent), loadElapsed)
 
-	// ── KNN search ───────────────────────────────────────────────────────────
 	qvec := make([]byte, VEC_DIM*4)
 	qf := make([]float32, VEC_DIM)
 	for i := range VEC_DIM {
@@ -417,7 +414,6 @@ func runVector() {
 	recordResult("Vector KNN-10", int64(VEC_QUERIES), knnElapsed)
 	recalls["flat"] = vecRecall(conn, r, knnCmd, gtAll)
 
-	// ── Filtered KNN (tag pre-filter) ───────────────────────────────────────
 	fknnCmd := buildSearchOn(vecIndexName, "(@category:{a})=>[KNN 10 @embedding $v AS score]")
 	for range 20 {
 		writeFull(conn, fknnCmd)
@@ -432,7 +428,6 @@ func runVector() {
 	recordResult("Vector KNN-10 +tag filter", int64(VEC_QUERIES/2), fknnElapsed)
 	recalls["flat+tag"] = vecRecall(conn, r, fknnCmd, gtA)
 
-	// ── Tag+numeric filter only ─────────────────────────────────────────────
 	filCmd := buildSearchOn(vecIndexName, "@category:{a} @views:[50 150]")
 	for range 20 {
 		writeFull(conn, filCmd)
@@ -446,7 +441,6 @@ func runVector() {
 	filElapsed := time.Since(filStart)
 	recordResult("Filter Tag+Num", int64(VEC_QUERIES/2), filElapsed)
 
-	// ── Text term ───────────────────────────────────────────────────────────
 	textCmd := func(idx, query string) []byte {
 		out := appendArrayHdr(nil, 11)
 		out = appendBulkStr(out, "FT.SEARCH")
@@ -475,7 +469,6 @@ func runVector() {
 	termElapsed := time.Since(termStart)
 	recordResult("Text term", int64(VEC_QUERIES/2), termElapsed)
 
-	// ── Text + tag (mixed predicate) ────────────────────────────────────────
 	ttCmd := textCmd(vecIndexName, "(@title:alpha @category:{a})")
 	for range 20 {
 		writeFull(conn, ttCmd)
@@ -489,7 +482,6 @@ func runVector() {
 	ttElapsed := time.Since(ttStart)
 	recordResult("Text + Tag", int64(VEC_QUERIES/2), ttElapsed)
 
-	// ── Negated text term ───────────────────────────────────────────────────
 	negCmd := textCmd(vecIndexName, "-@title:alpha")
 	for range 20 {
 		writeFull(conn, negCmd)
@@ -503,7 +495,6 @@ func runVector() {
 	negElapsed := time.Since(negStart)
 	recordResult("Text negation", int64(VEC_QUERIES/2), negElapsed)
 
-	// ── Concurrent KNN (8 connections) ──────────────────────────────────────
 	const concN = 8
 	conns := make([]*net.TCPConn, concN)
 	readers := make([]*bufio.Reader, concN)

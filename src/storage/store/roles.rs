@@ -2,6 +2,7 @@
 //! the keys it is handing to another node.
 
 use super::*;
+use crate::cluster::{Change, Replayed, SaveNeed};
 
 /// The keys of `CLUSTER` slots being moved that are on the wire right now.
 #[derive(Default)]
@@ -32,6 +33,11 @@ fn monotonic_ms() -> u64 {
       .get_or_init(std::time::Instant::now)
       .elapsed()
       .as_millis() as u64
+}
+
+/// What tells one run of the operating system from the next.
+fn system_run() -> Option<Vec<u8>> {
+   std::fs::read("/proc/sys/kernel/random/boot_id").ok()
 }
 
 impl Store {
@@ -114,32 +120,114 @@ impl Store {
       }
    }
 
+   /// Syncs the journal every second, and refuses writes while a crash would
+   /// lose them.
+   pub fn keep_journal(&self) {
+      use crate::storage::persistence::aof;
+      loop {
+         std::thread::sleep(std::time::Duration::from_secs(1));
+         let Some(log) = self.replication.get().filter(|_| !aof::enabled()) else {
+            continue;
+         };
+         if log.is_relied_on()
+            && let Some(last) = log.flush_journal()
+         {
+            self.note_journal_end(last);
+         }
+         let replicated = (self.peer_manager.get()).map_or(0, |peers| peers.most_replicated());
+         aof::set_journal_full(log.cannot_keep_writes(replicated));
+      }
+   }
+
+   /// Where it is noted how far the journal went, and after it under which run of
+   /// the system. While that goes on, a crash loses nothing it was handed.
+   fn journal_run_path(&self) -> Option<String> {
+      self.rdb_path().map(|path| format!("{path}.repllog.run"))
+   }
+
+   /// The last record the journal is known to have had, and whether the system stopped
+   /// while this node ran: then its last second may be missing, without a trace.
+   fn last_run(&self) -> Option<(u64, bool)> {
+      let run = std::fs::read(self.journal_run_path()?).ok()?;
+      let end = run.first_chunk().copied().map_or(0, u64::from_le_bytes);
+      Some((end, run.get(8..) != system_run().as_deref()))
+   }
+
+   /// Not synced, as it only counts while the system goes on.
+   fn note_journal_end(&self, last: u64) {
+      use std::os::unix::fs::FileExt;
+      if self.last_run().is_none_or(|(noted, _)| noted != last)
+         && let Some(path) = self.journal_run_path()
+         && let Ok(file) = std::fs::OpenOptions::new().write(true).open(path)
+      {
+         let _ = file.write_all_at(&last.to_le_bytes(), 0);
+      }
+   }
+
+   fn note_system_run(&self) {
+      if let (Some(path), Some(run)) = (self.journal_run_path(), system_run())
+         && let Err(error) =
+            crate::storage::rdb::write_synced(&path, &[&[0; 8], run.as_slice()].concat())
+      {
+         eprintln!("[cluster] cannot save {path}: {error}");
+      }
+   }
+
+   /// Everything is saved, and nothing is written after this.
+   pub fn note_clean_shutdown(&self) {
+      if let Some(log) = self.replication.get() {
+         log.flush_journal();
+      }
+      if let Some(path) = self.journal_run_path() {
+         let _ = std::fs::remove_file(path);
+      }
+   }
+
    pub(super) fn open_replication_journal(&self, log: &crate::cluster::ReplicationCoordinator) {
       let Some(path) = self.rdb_path() else {
          return;
       };
+      self.note_system_run();
       let path = format!("{path}.repllog");
       let identity = self.replication_identity();
       if log.open_journal(&path, identity).is_err() {
          self.remove_replication_journal();
          let _ = log.open_journal(&path, identity);
       }
+      // The append-only file makes up for what an RDB file lacks.
+      if !crate::storage::persistence::aof::enabled() {
+         log.follow_saves(None);
+      }
    }
 
-   /// Continues the log that was written before this start. Its journal can be
-   /// ahead of the data, which is as old as the last save: what is missing is
-   /// made up for, or the log begins anew and replicas get a snapshot. Going on
-   /// regardless would leave them with other data than this node, for good.
+   /// Continues the log from before this start. What the last save lacks comes from its
+   /// journal, or the log begins anew and replicas get a snapshot, or they would differ.
    pub(super) fn restore_replication_journal(&self, log: &crate::cluster::ReplicationCoordinator) {
       let Some(path) = self.rdb_path() else {
          return;
       };
       // The append-only file has every change, and brought the data up to date.
+      let (noted, system_stopped) = self.last_run().unwrap_or_default();
       if crate::storage::persistence::aof::enabled() {
+         if system_stopped {
+            // Replicas may have more than this node still has.
+            self.remove_replication_journal();
+         }
          return self.open_replication_journal(log);
       }
       let mut replayed = 0;
-      if !self.replay_replication_journal(&path, &mut replayed) {
+      let (result, saved) = self.replay_replication_journal(&path, &mut replayed);
+      let complete = match result {
+         Replayed::All(last) | Replayed::Unfinished(last) => last >= noted && !system_stopped,
+         Replayed::Part => false,
+      };
+      // An unfinished record was not confirmed. The log begins anew after it.
+      let saved = saved.filter(|_| complete && matches!(result, Replayed::All(_)));
+      if !complete {
+         // Before anything is changed: it may be killed again meanwhile.
+         self.wait_to_be_replaced(&path);
+      }
+      if saved.is_none() {
          self.remove_replication_journal();
       }
       if replayed != 0 {
@@ -149,6 +237,9 @@ impl Store {
       let Some(identity) = log.identity() else {
          return;
       };
+      if saved.is_some() {
+         return log.follow_saves(saved);
+      }
       let offset = log.next_offset() - 1;
       if offset == 0 && replayed == 0 {
          // The data is that of the RDB file, and the log starts there.
@@ -158,7 +249,11 @@ impl Store {
                identity,
                offset,
             };
-            let _ = crate::storage::rdb::save_log_positions(&format!("{path}.logpos"), &[position]);
+            let saved =
+               crate::storage::rdb::save_log_positions(&format!("{path}.logpos"), &[position]);
+            if saved.is_ok() {
+               log.note_save(identity, offset, position.snapshot_len());
+            }
          }
       } else if offset == 0
          && let Err(error) = crate::storage::rdb::save(self, &path)
@@ -167,26 +262,92 @@ impl Store {
       }
    }
 
-   /// Whether the log can go on with the data there is now.
-   fn replay_replication_journal(&self, rdb_path: &str, replayed: &mut usize) -> bool {
-      let Ok(rdb) = crate::storage::rdb::rdb_mark(rdb_path) else {
-         return false;
-      };
+   /// This primary lost writes that a replica may have. If it is away for long
+   /// enough, that one takes over with them; going on would end them there too.
+   fn wait_to_be_replaced(&self, rdb_path: &str) {
+      let journal = format!("{rdb_path}.repllog");
+      let ran = self.journal_run_path();
+      let had_log = std::path::Path::new(&format!("{rdb_path}.logpos")).exists()
+         || ran.is_some_and(|path| std::path::Path::new(&path).exists())
+         || crate::cluster::is_journal(journal.as_ref())
+         || crate::cluster::is_journal(&crate::cluster::older_journal(journal.as_ref()));
+      if !had_log || !self.is_primary() {
+         return;
+      }
+      eprintln!(
+         "fyrodb: the replication journal is cut or damaged, or the system stopped: the last writes may be missing"
+      );
+      let mut nodes = self.cluster_topology().nodes;
+      let voters = nodes.len();
+      nodes.retain(|node| node.replica_of.as_deref() == Some(&self.cluster.local_id));
+      // This node votes for it too, or a pair would have no majority.
+      if nodes.is_empty() || voters < self.cluster_state_ref().votes_needed() {
+         return;
+      }
+      let heartbeat = self.cluster.heartbeat_interval;
+      let votes_last = crate::cluster::lease::report_lasts(heartbeat, self.cluster.suspect_timeout);
+      let wait = votes_last * 2;
+      eprintln!(
+         "fyrodb: starting in {:.0} s, so that a replica that has them can take over",
+         wait.as_secs_f64()
+      );
+      let begin = std::time::Instant::now();
+      while begin.elapsed() < wait {
+         // Its votes have to be void once this node goes on.
+         let votes = begin.elapsed() + heartbeat < wait - votes_last;
+         for replica in &nodes {
+            let topology = crate::cluster::ask_to_take_over(&self.cluster, replica, votes);
+            let replaced = topology.filter(|new| {
+               let mut nodes = new.nodes.iter().filter(|n| n.id == self.cluster.local_id);
+               nodes.any(|node| node.role == crate::cluster::NodeRole::Replica)
+            });
+            if replaced.is_some_and(|new| self.install_cluster_topology(new)) {
+               eprintln!("fyrodb: {} has taken over", replica.id);
+               return;
+            }
+         }
+         let rest = wait.saturating_sub(begin.elapsed());
+         std::thread::sleep(heartbeat.min(rest));
+      }
+   }
+
+   /// Brings the data up to date with the journal. Returns what that has, and
+   /// the last record that the RDB file has, and its length.
+   fn replay_replication_journal(
+      &self,
+      rdb_path: &str,
+      replayed: &mut usize,
+   ) -> (Replayed, Option<(u64, u64)>) {
+      let rdb = crate::storage::rdb::rdb_mark(rdb_path).ok();
       let positions = crate::storage::rdb::load_log_positions(&format!("{rdb_path}.logpos"));
-      let Some(position) = positions.iter().find(|position| position.rdb == rdb) else {
-         return false;
+      let Some(position) = positions.iter().find(|p| Some(p.rdb) == rdb) else {
+         return (Replayed::Part, None);
       };
       let journal = format!("{rdb_path}.repllog");
-      crate::cluster::replay_journal(
+      let result = crate::cluster::replay_journal(
          journal.as_ref(),
          position.identity,
          position.offset,
-         |record| {
-            let applied = self.apply_replica_mutation(record).is_ok();
+         |change| {
+            let applied = match change {
+               Change::Record(record) => self.apply_replica_mutation(record).is_ok(),
+               Change::Flush => {
+                  self.clear_data();
+                  true
+               }
+            };
             *replayed += usize::from(applied);
             applied
          },
-      )
+      );
+      (result, Some((position.offset, position.snapshot_len())))
+   }
+
+   pub(crate) fn log_save_need(&self) -> SaveNeed {
+      match self.replication.get() {
+         Some(log) if self.replication_log_mark().is_some() => log.save_need(),
+         _ => SaveNeed::None,
+      }
    }
 
    /// Taken before a save reads the keyspace: the log's journal, and the last
@@ -227,6 +388,10 @@ impl Store {
       positions.push(new);
       if let Err(error) = save_log_positions(&path, &positions) {
          eprintln!("[cluster] cannot save {path}: {error}");
+      } else if written == rdb_path
+         && let Some(log) = self.replication.get()
+      {
+         log.note_save(identity, offset, new.snapshot_len());
       }
    }
 
@@ -356,9 +521,8 @@ impl Store {
          .store(monotonic_ms(), Ordering::Release);
    }
 
-   /// Whether this replica may take over: it was brought up to date, and has
-   /// not heard from its primary lately. The nodes that vote may still count a
-   /// primary as lost that is back already.
+   /// Whether this replica may take over: it was brought up to date, and has not heard from
+   /// its primary lately. Voters may still count a primary as lost that is back already.
    pub(crate) fn can_take_over(&self) -> bool {
       let silence = monotonic_ms().saturating_sub(self.replica_fed_at_ms.load(Ordering::Acquire));
       self.replica_in_sync.load(Ordering::Acquire)
@@ -435,7 +599,6 @@ impl Store {
    pub(crate) fn last_write_offset(&self) -> Option<u64> {
       self.settle_records();
       let log = self.replication.get()?;
-      self.write_replication_journal();
       Some(log.next_offset() - 1)
    }
 
@@ -462,7 +625,6 @@ impl Store {
       self.cluster.enabled && self.is_primary() && !self.holds_write_lease()
    }
 
-   /// Sends the current topology to every peer.
    pub fn share_cluster_topology(&self) {
       if let Some(manager) = self.peer_manager.get() {
          manager.send_topology(&self.cluster_topology_arc());

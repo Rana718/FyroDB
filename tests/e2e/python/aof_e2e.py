@@ -1,6 +1,8 @@
 """E2E test for AOF persistence across kill -9 with TTL preservation."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
+import random
 import resource
 import shlex
 import shutil
@@ -8,6 +10,7 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -191,6 +194,129 @@ def check_log_starts_over_after_recovery(binary):
     check(True, "a recovered log starts over like any other")
 
 
+def refusal(binary, work, env):
+    """What a server that must not start says."""
+    try:
+        with start_server(binary, work, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            raise AssertionError(f"it started, with {client.call('DBSIZE')} keys")
+    except RuntimeError:
+        return (work / "server.log").read_text()
+
+
+def check_lost_segments(binary, fsync):
+    # A segment without what was on disk must not pass for an unused one.
+    with tempfile.TemporaryDirectory(prefix="fyro-lost-e2e-") as tmp:
+        work = Path(tmp)
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(work / "aof"), "FYRODB_AOF_FSYNC": fsync}
+        with start_server(binary, work, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as client:
+            for turn in range(300):
+                assert client.call("SET", f"k{turn}", "x" * 100) == "OK"
+            # Segments are listed within a second.
+            time.sleep(2.5)
+
+        def cut(log):
+            data = log.read_bytes()
+            first = 4 + (int.from_bytes(data[:4], "little") & 0x7fffffff)
+            assert len(data) > 10 * first
+            log.write_bytes(data[:first])
+
+        lose = {"emptied": lambda log: log.write_bytes(b""), "deleted": Path.unlink, "cut between records": cut}
+        for how, damage in lose.items():
+            again = work / how.split()[0]
+            shutil.copytree(work / "aof", again / "aof")
+            log = max((again / "aof").glob("*.log"), key=lambda file: file.stat().st_size)
+            damage(log)
+            env["FYRODB_AOF_DIR"] = str(again / "aof")
+            try:
+                said = refusal(binary, again, env)
+            except AssertionError as error:
+                raise AssertionError(f"a segment was {how} ({fsync}): {error}") from None
+            assert log.name in said and "bytes of it were on disk" in said and "FYRODB_RECOVER=1" in said, said
+            # What is left can be had, and is a normal log from then on.
+            left = 1 if how.startswith("cut") else 0
+            with start_server(binary, again, extra_env=env | {"FYRODB_RECOVER": "1"}, kill_on_exit=True) as (_proc, port), \
+                    Client(port=port, timeout=10) as client:
+                assert client.call("DBSIZE") == left
+                assert client.call("SET", "new", "v") == "OK"
+            with start_server(binary, again, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                    Client(port=port, timeout=10) as client:
+                assert client.call("DBSIZE") == left + 1
+    check(True, f"an emptied, deleted or cut segment is noticed ({fsync})")
+
+
+def check_kills_are_no_damage(binary, lanes=12, kills=12):
+    # Under writes and compactions, at any moment: what a kill leaves must
+    # start, with everything that was confirmed.
+    seen = {"listed": 0, "compacted": 0}
+
+    def write(port, keys, confirmed, sent):
+        try:
+            with Client(port=port, timeout=10) as client:
+                while True:
+                    batch = [(random.choice(keys), str(random.getrandbits(60)) + "x" * random.randrange(2000))
+                             for _ in range(random.randrange(1, 20))]
+                    sent.append(batch)
+                    client.send_pipeline([("SET", *pair) for pair in batch])
+                    for key, value in batch:
+                        assert client.read() == "OK"
+                        confirmed[key] = value
+        except (OSError, ValueError):
+            pass
+
+    def save(port):
+        try:
+            with Client(port=port, timeout=10) as client:
+                while True:
+                    time.sleep(random.uniform(0, 4))
+                    client.call("SAVE")
+        except (OSError, ValueError):
+            pass
+
+    def lane(number):
+        with tempfile.TemporaryDirectory(prefix="fyro-kills-e2e-") as tmp:
+            work = Path(tmp)
+            fsync = ("everysec", "always", "no")[number % 3]
+            env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(work / "aof"), "FYRODB_AOF_FSYNC": fsync,
+                   "FYRODB_AOF_REWRITE_MB": "0"}
+            owned = [[f"{writer}:{key}" for key in range(50)] for writer in range(3)]
+            confirmed, possible = {}, {}
+            for turn in range(kills + 1):
+                with start_server(binary, work, extra_env=env, kill_on_exit=True) as (proc, port):
+                    with Client(port=port, timeout=10) as client:
+                        for key in sum(owned, []):
+                            value = client.call("GET", key)
+                            assert value in possible.get(key, set()) | {confirmed.get(key)}, \
+                                f"{key} is not what was confirmed ({fsync}, kill {turn})"
+                            confirmed[key] = value
+                    if turn == kills:
+                        break
+                    sent = [[] for _ in owned]
+                    threads = [threading.Thread(target=write, args=(port, keys, confirmed, batches))
+                               for keys, batches in zip(owned, sent)]
+                    threads.append(threading.Thread(target=save, args=(port,)))
+                    for thread in threads:
+                        thread.start()
+                    time.sleep(random.uniform(0, 5))
+                    proc.kill()
+                    proc.wait()
+                    for thread in threads:
+                        thread.join()
+                # The batch without all its replies may be there or not.
+                possible = {}
+                for key, value in sum((batches[-1] for batches in sent if batches), []):
+                    possible.setdefault(key, set()).add(value)
+                sizes = work / "aof" / "aof-sizes"
+                seen["listed"] += sizes.exists() and ".log" in sizes.read_text()
+                seen["compacted"] += (work / "aof" / "aof-base").exists()
+
+    with ThreadPoolExecutor(lanes) as pool:
+        list(pool.map(lane, range(lanes)))
+    assert min(seen.values()) > lanes * kills / 4, f"the kills came too early to show anything: {seen}"
+    check(True, f"{lanes * kills} kills under writes and saves never look like damage ({seen})")
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("CARGO_TARGET_DIR", "target"), "release", "fyro_db")
     main(str(Path(bin_path).resolve()))
@@ -199,3 +325,7 @@ if __name__ == "__main__":
     check_log_starts_over_after_recovery(str(Path(bin_path).resolve()))
     for policy in ("everysec", "no"):
         check_full_disk(str(Path(bin_path).resolve()), policy)
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda policy: check_lost_segments(str(Path(bin_path).resolve()), policy),
+                      ("always", "everysec", "no")))
+    check_kills_are_no_damage(str(Path(bin_path).resolve()))

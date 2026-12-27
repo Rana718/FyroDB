@@ -71,6 +71,8 @@ struct Scratch {
    links: Vec<u32>,
    layer: Vec<(f32, u32)>,
    sel: Vec<(f32, u32)>,
+   /// `(level, distance, neighbor)` chosen for the node being linked.
+   picked: Vec<(usize, f32, u32)>,
    over: Vec<(f32, u32)>,
    over_sel: Vec<(f32, u32)>,
    rejected: Vec<(f32, u32)>,
@@ -88,6 +90,7 @@ impl Scratch {
          links: Vec::new(),
          layer: Vec::new(),
          sel: Vec::new(),
+         picked: Vec::new(),
          over: Vec::new(),
          over_sel: Vec::new(),
          rejected: Vec::new(),
@@ -134,6 +137,15 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
       // a traversal, while it helps drain the queue): use a fresh one.
       Err(_) => f(&mut Scratch::new()),
    })
+}
+
+/// Heap capacity a thread keeps between searches.
+const SCRATCH_CAP_MAX: usize = 512;
+
+fn trim_heap<T: Ord>(heap: &mut BinaryHeap<T>) {
+   if heap.capacity() > SCRATCH_CAP_MAX * 2 {
+      heap.shrink_to(SCRATCH_CAP_MAX);
+   }
 }
 
 const MIN_CHUNK: usize = 16;
@@ -269,7 +281,6 @@ impl Inner {
       unsafe { std::slice::from_raw_parts(self.base(id as u32) as *const f32, self.dims) }
    }
 
-   /// The encoded payload of `id`.
    #[inline(always)]
    fn payload(&self, id: u32) -> &[u32] {
       // SAFETY: as `vector_of`.
@@ -1133,6 +1144,49 @@ impl HnswGraph {
       );
    }
 
+   /// Links nodes again that no path leads to, so that searches find them.
+   /// Older versions could leave some behind. `vector` gives a node's vector.
+   pub fn relink_unreachable(&self, vector: impl Fn(u32) -> Option<Vec<f32>>) -> usize {
+      if self.is_flat() {
+         return 0;
+      }
+      let _m = self.maint.lock();
+      let g = self.inner.read();
+      let mut relinked = 0;
+      // A new link can push out the last one to another node.
+      for _ in 0..3 {
+         let entry = self.entry.load(Ordering::Acquire);
+         if entry == NO_ENTRY {
+            break;
+         }
+         let start = unpack(entry).0;
+         let mut reached = vec![false; g.len];
+         reached[start as usize] = true;
+         let (mut next, mut links) = (vec![start], Vec::new());
+         while let Some(id) = next.pop() {
+            self.read_links(&g, id, 0, &mut links);
+            for &id in &links {
+               if !std::mem::replace(&mut reached[id as usize], true) {
+                  next.push(id);
+               }
+            }
+         }
+         let mut lost = 0;
+         for id in (0..g.len as u32).filter(|&id| !reached[id as usize] && g.flag(id) == 0) {
+            let Some(vector) = vector(id) else { continue };
+            g.flags[id as usize].fetch_or(F_PENDING, Ordering::AcqRel);
+            self.pending.fetch_add(1, Ordering::AcqRel);
+            with_scratch(|sc| self.link_one_direct(&g, sc, id, &vector));
+            lost += 1;
+         }
+         relinked += lost;
+         if lost == 0 {
+            break;
+         }
+      }
+      relinked
+   }
+
    // Reverse Cuthill-McKee reorder: cache-adjacent nodes, ~40% faster queries.
    // Tombstones dropped; returns new graph + old→new id map (u32::MAX = dropped).
    pub fn reordered(&self) -> (HnswGraph, Vec<u32>) {
@@ -1517,6 +1571,8 @@ impl HnswGraph {
       }
       let mut w = std::mem::take(&mut sc.layer);
       let mut sel = std::mem::take(&mut sc.sel);
+      let mut picked = std::mem::take(&mut sc.picked);
+      picked.clear();
       for level in (0..=lvl.min(top)).rev() {
          let ef = self.build_ef.load(Ordering::Relaxed);
          self.search_layer(
@@ -1531,20 +1587,27 @@ impl HnswGraph {
          if let Some(&(d, n)) = w.first() {
             (cur_d, cur) = (d, n);
          }
-         let cap = if level == 0 { self.m0 } else { self.m };
          self.select_heuristic(k, g, &mut sc.rejected, &w, self.m, &mut sel);
+         picked.extend(sel.iter().map(|&(d, n)| (level, d, n)));
+      }
+      // Bottom-up: a traversal that meets `id` goes on from it on the levels below. With
+      // empty lists there, a concurrent insert would link to `id` alone and be unreachable.
+      for of_level in picked.chunk_by(|a, b| a.0 == b.0).rev() {
+         let level = of_level[0].0;
+         let cap = if level == 0 { self.m0 } else { self.m };
          {
             let _l = g.locks[id as usize].lock();
             let (cnt, slots) = g.links(id, level, self.m, self.m0);
-            for (slot, &(_, n)) in slots.iter().zip(sel.iter()) {
+            for (slot, &(_, _, n)) in slots.iter().zip(of_level) {
                slot.store(n, Ordering::Relaxed);
             }
-            cnt.store(sel.len().min(cap) as u32, Ordering::Release);
+            cnt.store(of_level.len().min(cap) as u32, Ordering::Release);
          }
-         for &(d, n) in sel.iter() {
+         for &(_, d, n) in of_level {
             self.connect(k, g, sc, (n, id, d), level, cap);
          }
       }
+      sc.picked = picked;
       sc.layer = w;
       sc.sel = sel;
       self.finish_link(g, id);
@@ -1776,13 +1839,8 @@ impl HnswGraph {
       out.clear();
       out.extend(res.drain().map(|(Dist(d), id)| (d, id)));
       out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-      const SCRATCH_CAP_MAX: usize = 512;
-      if cand.capacity() > SCRATCH_CAP_MAX * 2 {
-         cand.shrink_to(SCRATCH_CAP_MAX);
-      }
-      if res.capacity() > SCRATCH_CAP_MAX * 2 {
-         res.shrink_to(SCRATCH_CAP_MAX);
-      }
+      trim_heap(&mut cand);
+      trim_heap(&mut res);
       sc.cand = cand;
       sc.res = res;
       sc.links = links;

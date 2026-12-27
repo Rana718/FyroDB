@@ -1,12 +1,5 @@
-//! Writes that bypass the proxy must be found by polling the upstream counters.
-//!
-//! The last test needs a real PostgreSQL and skips without one:
-//!
-//! ```text
-//! docker run -d --rm --name pg -e POSTGRES_PASSWORD=secret -p 127.0.0.1:55432:5432 postgres:16
-//! FYRODB_TEST_PG_URL='postgres://postgres:secret@127.0.0.1:55432/postgres?sslmode=disable' \
-//!   cargo test --release -p fyro-dbcache --test external_sync -- --nocapture
-//! ```
+//! Writes that bypass the proxy must be found by polling the upstream counters. The last test skips unless
+//! `FYRODB_TEST_PG_URL` names a real PostgreSQL, e.g. `postgres://postgres:secret@127.0.0.1:55432/postgres?sslmode=disable`.
 
 use fyro_dbcache::protocol::{
    encode_command_complete, encode_row_description, encode_startup, put_message,
@@ -485,10 +478,8 @@ fn a_view_redefined_outside_is_retired_by_every_process_on_the_bus() {
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-/// A snapshot taken after a view was redefined shows nothing to report: it is
-/// the first look. The poller says so on the bus once, so a process that relies
-/// on it drops what it cached against the old definitions, and not at the polls
-/// that find nothing new.
+/// The first snapshot after a view was redefined shows nothing to report, so the poller says so on the bus once:
+/// a process that relies on it drops what it cached against the old definitions.
 #[cfg(unix)]
 #[test]
 fn the_first_snapshot_reconciles_a_peer_on_the_bus_once() {
@@ -533,9 +524,8 @@ fn the_first_snapshot_reconciles_a_peer_on_the_bus_once() {
          .load(Ordering::Relaxed)
    };
    assert_eq!(received(), 1);
-   // And only that. The poller dropped its own results at the first snapshot,
-   // and polls again only while it holds something, so it caches again, and
-   // the polls that follow, which find nothing new, say nothing.
+   // And only that. The poller dropped its own results and polls only while it holds something, so it caches again,
+   // and the polls that follow, which find nothing new, say nothing.
    cache(&mut polling, &upstream, "SELECT name FROM users");
    assert!(polling_manager.tracked_key_count() > 0);
    let polls = upstream.polls.load(Ordering::SeqCst);
@@ -605,9 +595,8 @@ fn two_pollers_on_one_bus_do_not_flush_each_other_in_turn() {
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-/// A bus whose directory does not exist yet: the process can neither reach a
-/// broker nor become one. Another process's broker appears there when `release`
-/// moves its directory in.
+/// A bus whose directory does not exist yet: the process can neither reach a broker nor become one. Another
+/// process's broker appears there when `release` moves its directory in.
 #[cfg(unix)]
 struct HeldBus {
    /// Where the held process will look.
@@ -643,9 +632,8 @@ impl HeldBus {
    }
 }
 
-/// The poller's first snapshot, taken while it cannot yet reach the bus, is
-/// not lost: the flush it could not send goes out when it joins, once, without
-/// any further change in the database.
+/// The poller's first snapshot, taken while it cannot yet reach the bus, is not lost: its flush goes out once when
+/// it joins, without any further change in the database.
 #[cfg(unix)]
 #[test]
 fn a_first_snapshot_flush_that_cannot_be_sent_goes_out_at_the_first_join() {
@@ -915,10 +903,8 @@ impl Gate {
       let _ = server.shutdown(std::net::Shutdown::Both);
    }
 
-   /// Closes the gate, drops what is cached and reads `warm` until a poll is
-   /// held: every earlier one has then been applied, and everything done before
-   /// `open` happens before PostgreSQL sees the next. Returns how many polls
-   /// have been let through.
+   /// Closes the gate, drops what is cached and reads `warm` until a poll is held: all before `open` then happens
+   /// before PostgreSQL sees the next. Returns how many polls have been let through.
    fn close(&self, manager: &DbCacheManager, client: &mut Client, warm: &str) -> usize {
       self.state.closed.store(true, Ordering::SeqCst);
       manager.flush_all("db:");
@@ -1070,9 +1056,8 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
          - invalidated;
       (retired, invalidated)
    };
-   // Maintenance that does rewrite a catalog row costs a reload, although it
-   // says nothing new. The former parent goes first: `ANALYZE` of the whole
-   // database would rewrite it too.
+   // Maintenance that rewrites a catalog row costs a reload, although it says nothing new. The former parent goes
+   // first: `ANALYZE` of the whole database would rewrite it too.
    for sql in [
       format!("ANALYZE {former}"),
       format!("ALTER TABLE {table} ALTER COLUMN name SET STATISTICS 100"),
@@ -1159,9 +1144,8 @@ fn postgres_maintenance_does_not_retire_the_catalog() {
 #[cfg(unix)]
 type ProxyOnBus = (String, Arc<DbCacheManager>);
 
-/// Two processes on one bus, one of them polling: the first snapshot the poller
-/// takes is the first look at changes made before it, and the other process must
-/// hear of them.
+/// Two processes on one bus, one of them polling: its first snapshot is the first look at changes made before it,
+/// and the other process must hear of them.
 #[cfg(unix)]
 fn two_on_a_bus(
    url: &str,
@@ -1186,9 +1170,8 @@ fn two_on_a_bus(
    (listening, polling, path)
 }
 
-/// A view redefined before the first poll: a process that relies on the poller
-/// drops what it cached against the old definition, and a write to the new base
-/// reaches what it caches next.
+/// A view redefined before the first poll: a process that relies on the poller drops what it cached against the old
+/// definition, and a write to the new base reaches what it caches next.
 #[cfg(unix)]
 #[test]
 fn postgres_a_view_redefined_before_the_first_poll_reaches_a_peer_on_the_bus() {
@@ -1302,9 +1285,8 @@ fn postgres_a_privilege_revoked_before_the_first_poll_reaches_a_peer_on_the_bus(
    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-/// The poller's first snapshot, taken before it can reach the bus, is
-/// delivered when it joins: a view redefined before it reaches the peer without
-/// any further change.
+/// The poller's first snapshot, taken before it can reach the bus, is delivered when it joins: a view redefined
+/// before it reaches the peer without any further change.
 #[cfg(unix)]
 #[test]
 fn postgres_a_first_snapshot_before_the_join_reaches_the_peer_at_the_join() {
@@ -1429,9 +1411,8 @@ fn cached_read(client: &mut Client, manager: &DbCacheManager, sql: &str) -> Vec<
    let mut rows = client.query(sql);
    let metrics = manager.metrics();
    wait_until("a cache hit", || {
-      // A session's thread counts its hits 64 at a time, so as many reads of a
-      // cached result must move the counter. A read that only goes upstream
-      // moves neither counter, so unchanged misses alone would prove nothing.
+      // A session's thread counts its hits 64 at a time, so as many reads of a cached result must move the counter. A
+      // read that only goes upstream moves neither, so unchanged misses alone would prove nothing.
       let misses = metrics.misses.load(Ordering::Relaxed);
       let hits = metrics.hits.load(Ordering::Relaxed);
       for _ in 0..64 {
@@ -1458,7 +1439,6 @@ fn served_from_cache(client: &mut Client, manager: &DbCacheManager, sql: &str) -
    rows
 }
 
-/// The server's `server_version_num`.
 fn server_version(client: &mut Client) -> u32 {
    client.query("SHOW server_version_num")[0].parse().unwrap()
 }
@@ -1740,9 +1720,8 @@ fn postgres_changes_that_are_undone_are_still_seen() {
    direct.query(&format!("DROP ROLE {reader}, {group}"));
 }
 
-/// A catalog loaded while a table is renamed says a view reads the new name. The
-/// rename being undone must retire it, or writes to the table never reach the
-/// view's results again.
+/// A catalog loaded while a table is renamed says a view reads the new name. The rename being undone must retire
+/// it, or writes to the table never reach the view's results again.
 #[test]
 fn postgres_a_catalog_loaded_during_an_undone_rename_is_retired() {
    let Some((url, _alone)) = postgres() else {
@@ -1786,9 +1765,8 @@ fn postgres_a_catalog_loaded_during_an_undone_rename_is_retired() {
    direct.query(&format!("DROP TABLE {a}, {other}"));
 }
 
-/// A session keeps its role when roles are renamed, so it is someone else
-/// afterwards. Neither what it reads next nor a pooled connection it left behind
-/// may be handed to whoever now has its old name.
+/// A session keeps its role when roles are renamed, so it is someone else afterwards. Neither what it reads next nor
+/// a pooled connection it left behind may go to whoever now has its old name.
 #[test]
 fn postgres_sessions_are_identified_again_after_roles_are_swapped() {
    let Some((url, _alone)) = postgres() else {
@@ -3421,9 +3399,8 @@ fn postgres_opening_a_transaction_in_a_batch_is_no_reason_to_drop_the_cache() {
    direct.query(&format!("DROP TABLE {name}"));
 }
 
-/// With `standard_conforming_strings` off, a switch of role can sit inside what
-/// the proxy takes for a string, so it never learns of it. Such a session uses
-/// no cache, or it would go on reading the rows of the role it was.
+/// With `standard_conforming_strings` off, a switch of role can sit inside what the proxy takes for a string. Such a
+/// session uses no cache, or it would go on reading the rows of the role it was.
 #[test]
 fn postgres_a_role_switch_hidden_by_legacy_strings_reads_no_cached_rows() {
    let Some((url, _alone)) = legacy_strings_server() else {
@@ -3628,9 +3605,8 @@ fn postgres_drop_before_the_first_poll_is_seen() {
    wait_until("the drop", || client.0.execute_select(&select).is_err());
 }
 
-/// One row is inserted before the reset and one after, both between two polls, so
-/// the counts read the same. Runs inside the test below: a reset drops every
-/// cache watching the database, which would disturb its cache-hit assertions.
+/// One row is inserted before the reset and one after, both between two polls, so the counts read the same. Runs
+/// inside the test below, as a reset drops every cache watching the database.
 fn statistics_reset_is_seen(url: &str, direct: &mut Client, table: &str) {
    direct.query(&format!("DROP TABLE IF EXISTS {table}"));
    direct.query(&format!("CREATE TABLE {table} (name text)"));
@@ -4104,9 +4080,8 @@ fn batch(client: &mut Client, messages: &[(u8, &[u8])]) -> bool {
    !outcome.error
 }
 
-/// PostgreSQL remembers whether a login was a superuser when it logged in, and
-/// `SET ROLE NONE` brings that back, so sessions that probe alike until then can
-/// differ after it.
+/// PostgreSQL remembers whether a login was a superuser when it logged in, and `SET ROLE NONE` brings that back, so
+/// sessions that probe alike until then can differ after it.
 #[test]
 fn postgres_a_role_switched_back_is_read_not_assumed() {
    let Some((url, _alone)) = postgres() else {
@@ -4409,9 +4384,8 @@ impl Drop for Broker {
    }
 }
 
-/// Changes a server setting of the sessions already open, has the proxy told of
-/// it by the bus alone, and expects it to identify them all again. With `late`,
-/// there is no broker to join until after the change.
+/// Changes a server setting of open sessions, tells the proxy by the bus alone, and expects it to identify them all
+/// again. With `late`, there is no broker to join until after the change.
 #[cfg(unix)]
 fn follows_the_bus(
    tag: &str,

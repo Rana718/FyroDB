@@ -2234,9 +2234,8 @@ fn the_upstream_password_is_in_no_printable_form_of_the_config() {
          }
       }
    }
-   // Cut so, with neither a port nor a database in the URL, it reads as a valid
-   // one: PostgreSQL's own library takes `er2` for the host. Nothing of it may
-   // be printed all the same.
+   // Cut so, without a port or a database in the URL, it reads as a valid one: PostgreSQL's own library takes `er2` for
+   // the host. Nothing of it may be printed all the same.
    let url = "postgres://app:hunt@er2/secret@db.internal".to_string();
    let config =
       DbCacheConfig::from_lookup(|name| (name == "FYRODB_PROXY_UPSTREAM_URL").then(|| url.clone()));

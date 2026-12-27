@@ -2089,8 +2089,7 @@ pub(super) fn try_mset_shared(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -
    true
 }
 
-/// Answers an `MSETNX` that some existing key refuses. Nothing is written, so
-/// seeing that key once settles it. `false`: it has to run under the exclusive
+/// Answers an `MSETNX` that some existing key refuses, writing nothing. `false`: it has to run under the exclusive
 /// guard, which alone can tell that every key is absent.
 pub(super) fn msetnx_refused(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
    if raw.len() < 3

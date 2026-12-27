@@ -532,11 +532,7 @@ fn knn_search(
       if let Some(plan) = plan {
          let (results, total) = match &plan {
             None => {
-               let r = if entry.is_linked() {
-                  finish(graph.search(qv, depth, ef.max(depth)))
-               } else {
-                  graph.brute_search(qv, knn.k)
-               };
+               let r = finish(entry.nearest(qv, depth, ef));
                (r, entry.len())
             }
             Some(vids) if vids.is_empty() => (Vec::new(), 0),

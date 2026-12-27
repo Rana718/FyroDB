@@ -1023,7 +1023,6 @@ impl Store {
       self.get_to_buf_fallback_bytes(key, hash, out)
    }
 
-   /// Bytes-key fallback (get_to_buf_fallback twin).
    fn get_to_buf_fallback_bytes(&self, key: &[u8], hash: u64, out: &mut Vec<u8>) -> bool {
       let idx = self.data.shard_of(hash);
       let mut expired = false;

@@ -277,11 +277,8 @@ impl<'a> UrlParts<'a> {
       }
    }
 
-   /// Whether an `@` follows the first `/` or `?`. Either one left unencoded in
-   /// a password puts the rest of it there, along with the `@` that ends it, and
-   /// the host, port and database may then all be pieces of the password. A
-   /// database name holding `@` looks the same, so such a URL is read as
-   /// written, and nothing it could have been cut into is printed or quoted.
+   /// Whether an `@` follows the first `/` or `?`: either one left unencoded in a password cuts the URL there, and
+   /// host, port and database may be pieces of the password. Nothing of such a URL is printed or quoted.
    fn may_hold_password_pieces(&self) -> bool {
       [self.path, self.query]
          .into_iter()
@@ -289,10 +286,8 @@ impl<'a> UrlParts<'a> {
          .any(|part| part.contains('@'))
    }
 
-   /// What keeps the proxy from being sure of what this URL says. Read wrongly,
-   /// a URL can lose its user and password, and then every name gets in, so what
-   /// only looks misread is refused just where neither is given: a user that is
-   /// named is the only one let in. No reason quotes the URL.
+   /// What keeps the proxy from being sure of what this URL says. Read wrongly, it can lose its user, and then every
+   /// name gets in, so what looks misread is refused if no user or password is given. No reason quotes the URL.
    fn flaw(&self) -> Option<&'static str> {
       let (userinfo, hosts) = self.userinfo_and_hosts();
       if !hosts.split(',').all(is_host) {
@@ -446,9 +441,8 @@ pub struct DbCacheConfig {
    pub enabled: bool,
    pub mode: DbProxyMode,
    pub upstream_addr: Option<String>,
-   // `address:port` the proxy listens on. The address comes from
-   // FYRODB_PROXY_BIND, 0.0.0.0 when unset and refused when empty; --db-port
-   // replaces only the port.
+   // `address:port` the proxy listens on. The address comes from FYRODB_PROXY_BIND, 0.0.0.0 when unset and refused
+   // when empty; --db-port replaces only the port.
    pub listen_addr: String,
    pub default_ttl_ms: u64,
    pub key_prefix: String,
@@ -467,11 +461,8 @@ pub struct DbCacheConfig {
    // connections. Zero disables the pool.
    pub pool_max_idle: usize,
    pub pool_idle_timeout_ms: u64,
-   // Users besides the upstream URL's. For them and for it, the proxy terminates
-   // frontend authentication with SCRAM-SHA-256 and logs in to the origin with
-   // the same credentials; a password here wins over the URL's. Once
-   // this or the upstream URL names a role, or a users variable is set, clients
-   // using any other name are refused before the origin is contacted.
+   // Users besides the upstream URL's; a password here wins over the URL's. The proxy terminates SCRAM-SHA-256 for
+   // all of them. Once a role is named or a users variable is set, any other name is refused.
    pub auth_users: AuthUsers,
    // Disables the client password check: anyone who can reach the listener
    // queries the origin with the proxy's credentials, as any configured role.
@@ -582,8 +573,7 @@ impl DbCacheConfig {
       format!("postgres://{user}@127.0.0.1:{port}/{db}?sslmode=disable")
    }
 
-   /// Whether a client may start a session as `user`. Once a role is configured,
-   /// in the upstream URL or in `auth_users`, or a users variable is set, every
+   /// Whether a client may start a session as `user`. Once a role is configured or a users variable is set, every
    /// other name is refused. Otherwise PostgreSQL authenticates the client.
    pub(crate) fn admits_user(&self, user: &str) -> bool {
       if self.auth_users.password(user).is_some() {
@@ -676,10 +666,8 @@ impl DbCacheConfig {
       let is_on = |v: String| v == "1" || v.eq_ignore_ascii_case("true") || v == "yes";
       let flag = |names: &[&str]| -> Option<bool> { var(names).map(is_on) };
       let number = |names: &[&str]| -> Option<u64> { var(names).and_then(|v| v.parse().ok()) };
-      // For who gets in and where to listen, the first name that is set decides,
-      // even set to nothing: a template that filled in nothing must neither open
-      // the proxy to every name or interface nor hand over to a leftover legacy
-      // variable.
+      // The first name that is set decides, even set to nothing: a template that filled in nothing must neither open
+      // the proxy to everyone nor hand over to a leftover legacy variable.
       let given = |names: &[&str]| names.iter().find_map(|name| get(name));
 
       let upstream = var(&["FYRODB_PROXY_UPSTREAM_URL", "FYRODB_DB_UPSTREAM"]);

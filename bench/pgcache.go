@@ -1,13 +1,7 @@
 package main
 
-// pgcache.go — PostgreSQL wire-protocol benchmark for the fyro-dbcache proxy.
-//
-// Benchmarks two patterns against a running proxy (-pgport flag):
-//   1. Simple query  — Q message, one query per round-trip
-//   2. Extended protocol — Parse (once) + Bind/Execute/Sync loop
-//
-// Usage (proxy must already be running):
-//   cd bench && go run . -m pgcache -pgport 15433
+// pgcache.go benchmarks simple queries and Parse + Bind/Execute/Sync loops against a running fyro-dbcache proxy:
+// cd bench && go run . -m pgcache -pgport 15433
 
 import (
 	"bufio"
@@ -21,9 +15,7 @@ import (
 	"time"
 )
 
-// pgDial opens a TCP connection to the proxy, performs the PostgreSQL startup
-// handshake (protocol v3, user=postgres, database=test), and drains until
-// ReadyForQuery ('Z'). Returns a buffered reader over the connection.
+// pgDial connects to the proxy as user postgres, database test, and drains until ReadyForQuery ('Z').
 func pgDial(addr string) (net.Conn, *bufio.Reader, error) {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -91,7 +83,6 @@ func pgDrainReady(r *bufio.Reader) error {
 	}
 }
 
-// pgSimpleFrame builds a PG simple-query ('Q') frame for sql.
 func pgSimpleFrame(sql string) []byte {
 	b := make([]byte, 0, len(sql)+6)
 	b = append(b, 'Q')
@@ -144,7 +135,6 @@ func pgFrame(tag byte, body []byte) []byte {
 	return out
 }
 
-// ── Simple query benchmark ─────────────────────────────────────────────────
 
 func pgBenchSimple(addr string, clients, opsEach int) {
 	sql := "SELECT id, username, email FROM users WHERE id = 42;"
@@ -191,7 +181,6 @@ func pgBenchSimple(addr string, clients, opsEach int) {
 	mixResults = append(mixResults, benchResult{"PG Simple Query", got, elapsed})
 }
 
-// ── Extended protocol benchmark ────────────────────────────────────────────
 
 func pgBenchExtended(addr string, clients, opsEach int) {
 	sql := "SELECT id, username, email FROM users WHERE id = $1;"
@@ -262,7 +251,6 @@ func pgBenchExtended(addr string, clients, opsEach int) {
 // b_S is 'S' as a byte constant for use in composite literals.
 const b_S = byte('S')
 
-// runPGCache runs the full dbcache proxy benchmark suite against pgAddr.
 func runPGCache(pgAddr string, clients, opsEach int) {
 	fmt.Printf("── dbcache PostgreSQL Proxy Benchmark  (%s) ─────────────────────────\n", pgAddr)
 	fmt.Printf("   clients=%d  ops/client=%d  total=%d\n\n",

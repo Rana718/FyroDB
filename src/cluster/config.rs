@@ -1065,8 +1065,8 @@ pub(crate) fn write_and_sync_temp(path: &str, content: &str) -> std::io::Result<
    Ok(tmp)
 }
 
-pub(crate) fn sync_parent_dir(path: &str) -> std::io::Result<()> {
-   let parent = match std::path::Path::new(path).parent() {
+pub(crate) fn sync_parent_dir(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+   let parent = match path.as_ref().parent() {
       Some(p) if !p.as_os_str().is_empty() => p,
       _ => std::path::Path::new("."),
    };

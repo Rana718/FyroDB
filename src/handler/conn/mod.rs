@@ -149,7 +149,6 @@ pub struct Conn<'a> {
    pub(crate) pop_scratch: String,
    pub(crate) prefetch: Option<Box<prefetch::PrefetchState>>,
    local_primary: bool,
-   /// This node's place in the cached topology.
    local_index: usize,
    /// The place of the node whose data this one has: its own or its primary's.
    source_index: usize,

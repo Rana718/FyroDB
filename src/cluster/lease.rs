@@ -1,9 +1,5 @@
-//! How long a primary may go on accepting writes without hearing from the others.
-//!
-//! The other nodes replace a primary once most of them have not heard from it
-//! for the suspect timeout, and only with a replica that has not either. So a
-//! primary stops by itself earlier than that when it has lost both. Every node
-//! has to run with the same timeouts.
+//! How long a primary may accept writes without hearing from the others: it stops before most nodes and a replica could
+//! have missed it for the suspect timeout, and so replace it. Every node has to run with the same timeouts.
 
 use std::time::Duration;
 

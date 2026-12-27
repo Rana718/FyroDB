@@ -400,7 +400,6 @@ fn worker_loop<const BATCH_SEND: bool>(
          }
          crate::storage::persistence::aof::replies_dropped();
       }
-      store.write_replication_journal();
       if dirty.len() == 2 {
          if dirty[0] == dirty[1] {
             dirty.pop();

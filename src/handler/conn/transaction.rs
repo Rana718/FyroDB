@@ -273,7 +273,7 @@ pub(super) fn handle(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
             let mut commands = queue.commands();
             while commands.next_into(&mut raw) {
                if crate::cluster::is_write_command(unsafe { part_bytes(raw[0]) }) {
-                  let refusal = crate::storage::persistence::aof::FULL_REPLY;
+                  let refusal = crate::storage::persistence::aof::full_reply();
                   conn.parser.wbuf.extend_from_slice(refusal);
                   conn.mode.clear_transaction();
                   return;

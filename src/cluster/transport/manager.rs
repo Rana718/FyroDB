@@ -597,6 +597,12 @@ impl PeerManager {
       offsets.iter().filter(|&&has| has >= offset.max(1)).count()
    }
 
+   /// The last record that a replica has confirmed.
+   pub(crate) fn most_replicated(&self) -> u64 {
+      let offsets = self.of_replicas(PeerHandle::confirmed_offset);
+      offsets.into_iter().max().unwrap_or(0)
+   }
+
    /// The last time at which `count` replicas had everything; 0 for never.
    pub(crate) fn replicated_at(&self, count: usize) -> u64 {
       let mut times = self.of_replicas(PeerHandle::complete_at);
@@ -833,6 +839,9 @@ fn start_replication_stream(
                 let mut up_to_date_at = None;
                 let mut told_up_to_date = false;
                 let mut peer: Option<PeerHandle> = None;
+                // The offset that a replica does not get past, although it answers.
+                let mut stuck = Stuck::default();
+                let mut snapshot_pause = SNAPSHOT_PAUSE;
                 loop {
                     if let Some((version, topology, _)) =
                         store.cluster_state_ref().topology_if_newer(topology_version)
@@ -899,11 +908,14 @@ fn start_replication_stream(
                         let started_over;
                         let applied = (reply.payload.len() == 24 && reply.payload[..16] == identity)
                             .then(|| u64::from_be_bytes(reply.payload[16..24].try_into().unwrap()));
-                        if let Some(offset) = applied.filter(|&offset| can_resume(&log, offset)) {
+                        if let Some(offset) = applied.filter(|&offset| can_resume(&log, offset) && !stuck.for_good(offset)) {
                             next_to_send = offset.saturating_add(1);
                             next_to_ack = next_to_send;
                             confirmed(&store, peer.as_ref(), connection, offset);
                         } else if let Some(snapshot_offset) = {
+                            if let Some(offset) = applied.filter(|&offset| stuck.for_good(offset)) {
+                                log_async(format!("[cluster] replica {replica_id} cannot apply record {}; it gets a snapshot", offset + 1));
+                            }
                             started_over = lease::mono_ms();
                             if let Some(peer) = &peer {
                                 peer.starts_over();
@@ -916,8 +928,16 @@ fn start_replication_stream(
                             next_to_send = snapshot_offset.saturating_add(1);
                             next_to_ack = next_to_send;
                             confirmed(&store, peer.as_ref(), connection, snapshot_offset);
+                            stuck = Stuck::default();
+                            snapshot_pause = SNAPSHOT_PAUSE;
                         } else {
-                            thread::sleep(Duration::from_millis(100));
+                            // Each try costs both sides a full copy. A broken
+                            // connection says nothing against the next one.
+                            if peer.as_ref().and_then(|peer| manager.connection(peer)) != connection {
+                                snapshot_pause = SNAPSHOT_PAUSE;
+                            }
+                            thread::sleep(snapshot_pause);
+                            snapshot_pause = (snapshot_pause * 2).min(MOST_SNAPSHOT_PAUSE);
                         }
                         continue;
                     }
@@ -1045,13 +1065,14 @@ fn start_replication_stream(
                                     decode_replication_message(&response.payload)
                                 {
                                     if let Some(pause) = short_ack_backoff(next_to_ack, applied_offset) {
+                                        stuck.again(applied_offset);
                                         thread::sleep(pause);
                                     }
                                     let went_back = applied_offset.saturating_add(1) < next_to_ack;
                                     confirmed(&store, peer.as_ref(), connection, applied_offset);
                                     next_to_ack = applied_offset.saturating_add(1);
                                     // It restarted with less data: 0 begins the stream anew.
-                                    next_to_send = if went_back { 0 } else { next_to_ack };
+                                    next_to_send = if went_back || stuck.for_good(applied_offset) { 0 } else { next_to_ack };
                                 } else {
                                     next_to_send = 0;
                                 }
@@ -1061,6 +1082,10 @@ fn start_replication_stream(
                             // The replica may have restarted: ask it where it is.
                             for (request_id, ..) in pending.drain(..) {
                                 manager.cancel_request(&replica_id, request_id);
+                            }
+                            if peer.as_ref().and_then(|peer| manager.connection(peer)) == connection {
+                                // It does not answer to a lone record that it rejects.
+                                stuck.again(next_to_ack.saturating_sub(1));
                             }
                             next_to_send = 0;
                             thread::sleep(Duration::from_millis(100));
@@ -1129,12 +1154,37 @@ pub(crate) fn short_ack_backoff(next_to_ack: u64, applied_offset: u64) -> Option
    (applied_offset.saturating_add(1) <= next_to_ack).then_some(Duration::from_millis(100))
 }
 
+/// Pause after a failed snapshot, doubled each time.
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(100);
+const MOST_SNAPSHOT_PAUSE: Duration = Duration::from_secs(10);
+
+/// Counts how often in a row a replica stayed at one offset.
+#[derive(Default)]
+struct Stuck {
+   offset: u64,
+   times: u32,
+}
+
+impl Stuck {
+   fn again(&mut self, offset: u64) {
+      if self.offset != offset {
+         *self = Self { offset, times: 0 };
+      }
+      self.times += 1;
+   }
+
+   /// Whether sending the next record once more would be in vain. A replica
+   /// that is merely slow gets a few tries.
+   fn for_good(&self, offset: u64) -> bool {
+      self.offset == offset && self.times >= 5
+   }
+}
+
 /// How often a replica with nothing to receive is asked for its offset.
 const IDLE_REPLICA_CHECK: Duration = Duration::from_secs(1);
 
-/// Whether the log alone brings a replica at `applied` up to date. At 0 it has
-/// nothing, and the log does not tell what this node held before its first
-/// record. Ahead of the log, it followed another one.
+/// Whether the log alone brings a replica at `applied` up to date. Not from 0, as the log
+/// does not tell what came before it, nor from ahead of it: that was another log.
 fn can_resume(log: &ReplicationCoordinator, applied: u64) -> bool {
    applied != 0 && applied < log.next_offset() && log.record_at(applied + 1).is_ok()
 }
@@ -1151,13 +1201,12 @@ fn send_snapshot(
    store.record_snapshot_attempt();
    if log.next_offset() == 1 {
       // Offset 0 is a replica without data, so a snapshot needs a later one.
-      log.require_snapshot();
+      log.skip_offset();
    }
    let path = store.snapshot_transfer_path("to", replica_id);
    let boundary = store.command_guard(usize::MAX);
-   // Read first: entries are whole values, so one that is also in the snapshot
-   // may be replayed, while a skipped one would be lost. A record follows its
-   // write, so all up to this one are in the snapshot, and writers can go on.
+   // Read first: replaying an entry that is also in the snapshot is harmless, skipping one
+   // loses it. A record follows its write, so all up to this one are in the snapshot.
    let snapshot_offset = log.next_offset().saturating_sub(1);
    if crate::storage::rdb::save_copy(store, path.to_str().unwrap_or(""), boundary).is_err() {
       return None;
@@ -1606,6 +1655,10 @@ fn run_peer_worker(
                   // An unplugged machine never answers and never closes.
                   let _ = connection.set_unanswered_limit(ctx.suspect_timeout * 2);
                   let generation = health.connected();
+                  // What was written to the last connection as it broke went
+                  // nowhere, and no answer to it will come.
+                  batch.extend(receiver.try_iter());
+                  requests.fail_sent(&batch);
                   if !id_replaced && let Ok(reader) = connection.try_clone() {
                      let pending = requests.clone();
                      let peer_health = health.clone();
@@ -2051,6 +2104,50 @@ where
    // Resolver owns the permit until return, keeping the running-thread cap
    // intact after caller deadline.
    resolved
+}
+
+/// Tells `replica` that this primary lost writes and does not serve, with a takeover vote
+/// if `votes`. Sends no ping, a sign of life. Returns the replica's topology.
+pub(crate) fn ask_to_take_over(
+   config: &ClusterConfig,
+   replica: &NodeInfo,
+   votes: bool,
+) -> Option<crate::cluster::Topology> {
+   let timeout = config.heartbeat_interval.min(CONNECT_TIMEOUT);
+   let deadline = Instant::now() + timeout;
+   let running = AtomicBool::new(false);
+   let address =
+      *resolve_peer_address_cancellable(&replica.cluster_address, &replica.id, deadline, &running)
+         .first()?;
+   let (mut peer, _, topology) = connect_and_handshake(
+      address,
+      deadline,
+      timeout,
+      &running,
+      &config.local_id,
+      replica,
+      config.topology.epoch,
+      config.auth_token.as_deref(),
+      false,
+   )
+   .ok()?;
+   if votes {
+      let report = crate::cluster::FailureReport {
+         target_id: config.local_id.clone(),
+         reporter_id: config.local_id.clone(),
+         epoch: topology.epoch,
+      };
+      let _ = peer.send(&Frame {
+         message_type: MessageType::FailureReport,
+         flags: 0,
+         request_id: 0,
+         source_id: stable_id(&config.local_id),
+         target_id: stable_id(&replica.id),
+         epoch: topology.epoch,
+         payload: crate::cluster::encode_failure_report(&report)?,
+      });
+   }
+   Some(topology)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -43,10 +43,8 @@ pub struct InvalidationBus {
    /// connection to its own listener, which nothing else would reopen.
    #[cfg(unix)]
    broker: AtomicBool,
-   /// A message was dropped because there was no connection to send it on, so
-   /// peers are owed one flush: the first connection sends it. One flag, not a
-   /// queue: whatever was dropped, a flush covers it, and a received message
-   /// never sets it, so two processes cannot flush each other in turn.
+   /// A message was dropped without a connection, so the first connection owes peers one flush, which covers all.
+   /// A received message never sets it, so two processes cannot flush each other in turn.
    #[cfg(unix)]
    owed: AtomicBool,
 }
@@ -64,9 +62,8 @@ impl InvalidationBus {
       self.publish(FLUSH_LINE);
    }
 
-   /// The definitions of `tables` changed, so what views read may have too: a
-   /// peer retires its catalog along with their results. A process from before
-   /// this message reads only its `flush`, which retires the catalog as well.
+   /// The definitions of `tables` changed, and maybe what views read: a peer retires its catalog and their results.
+   /// A process from before this message reads only its `flush`, which retires the catalog as well.
    pub(crate) fn redefined(&self, tables: &[String]) {
       let message = serde_json::json!({ "flush": true, "schema": tables });
       self.publish(&format!("{message}\n"));
@@ -178,9 +175,8 @@ impl InvalidationBus {
       loop {
          if let Ok(stream) = UnixStream::connect(&self.path) {
             let rejoined = ever_connected;
-            // A broker already there may have relayed what this process was
-            // not listening for, whether it was down or could not yet join:
-            // entries it holds, and sessions already open.
+            // A broker already there may have relayed what this process was not listening for: entries it holds, and
+            // sessions already open.
             self.recover();
             ever_connected = true;
             self.serve_client(stream, rejoined);
@@ -213,9 +209,8 @@ impl InvalidationBus {
       }
       *self.writer.lock() = Some(write_half);
       self.set_connected(true);
-      // Flush peers to reconcile invalidations missed while disconnected, or
-      // dropped before there was a connection (the first poll's flush among
-      // them). Once: the flag is cleared as it is read.
+      // Flush peers for invalidations missed while disconnected, or dropped before there was a connection.
+      // Once: the flag is cleared as it is read.
       let owed = self.owed.swap(false, Ordering::AcqRel);
       if rejoined || owed {
          self.publish(FLUSH_LINE);
@@ -406,9 +401,8 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> io::Result<usize>
    Ok(count)
 }
 
-/// What was flushed elsewhere, or missed, may have changed roles or settings:
-/// as after such a change seen here, sessions and pooled connections are
-/// identified again.
+/// What was flushed elsewhere, or missed, may have changed roles or settings, so sessions and pooled
+/// connections are identified again.
 #[cfg(unix)]
 fn apply_flush(manager: &DbCacheManager, prefix: &str) {
    manager.mark_catalog_stale();

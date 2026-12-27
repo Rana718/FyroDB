@@ -105,9 +105,8 @@ fn harmonic(registers: &[u8]) -> (u128, usize) {
    (sum, zeros)
 }
 
-/// `harmonic` with 32 registers at a time: a table lookup turns each rho up to 15
-/// into its share of 2^15, in two bytes, and the bytes are summed. A block with a
-/// larger rho, which few have, goes through `harmonic`.
+/// `harmonic` with 32 registers at a time: a table lookup turns each rho up to 15 into its share of 2^15, in two
+/// bytes, which are summed. A block with a larger rho, which few have, goes through `harmonic`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn harmonic_avx2(registers: &[u8]) -> (u128, usize) {
@@ -306,9 +305,8 @@ fn add_to(value: &mut SmallStr, element: &[u8]) -> bool {
 /// sorted insert per element.
 const SPARSE_RUN_MIN: usize = 8;
 
-/// Adds a run of elements to a sparse value in one merge pass. The result is
-/// byte for byte what `add_to` gives one element at a time: the same sorted
-/// triplets, or the dense form once more than the sparse limit is in use.
+/// Adds a run of elements to a sparse value in one merge pass, byte for byte what `add_to` gives one at a time: the
+/// same sorted triplets, or the dense form past the sparse limit.
 fn add_sparse_run(value: &mut SmallStr, elements: &[&str]) -> bool {
    let mut adds: Vec<(u16, u8)> = elements
       .iter()

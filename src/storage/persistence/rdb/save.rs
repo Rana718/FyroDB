@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::SaveNeed;
 
 fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<()> {
    let ttl_ms = val.expires_ms;
@@ -332,38 +333,50 @@ pub(crate) fn write_single_value(out: &mut Vec<u8>, value: &StoreValue) -> io::R
    Ok(())
 }
 
-/// Saves every `interval`, if it is not zero, and when the append-only file has
-/// grown by the size of the last snapshot, but at least by `aof_growth` bytes
-/// (0 for never), because a snapshot lets it start over.
+/// Saves every `interval`, if not zero, and when the append-only file has grown by the
+/// last snapshot's size, but at least by `aof_growth` bytes (0 for never).
 pub fn background_save_loop(store: &Store, path: &str, interval: Duration, aof_growth: u64) {
-   const CHECK: Duration = Duration::from_secs(1);
+   // Fast writers log hundreds of megabytes in a second.
+   const CHECK: Duration = Duration::from_millis(100);
    const AFTER_FAILURE: Duration = Duration::from_secs(30);
    let aof = crate::storage::persistence::aof::get().filter(|_| aof_growth != 0);
-   if interval.is_zero() && aof.is_none() {
+   // Without an append-only file, the replication journal is what a crashed
+   // primary gets its last writes from.
+   let has_journal = store.cluster.enabled && crate::storage::persistence::aof::get().is_none();
+   let by_growth = aof.is_some() || has_journal;
+   if interval.is_zero() && !by_growth {
       return;
    }
    let mut waited = Duration::ZERO;
    let mut rest = Duration::ZERO;
+   let mut failed = false;
    loop {
-      let step = match aof {
-         Some(_) if interval.is_zero() => CHECK,
-         Some(_) => CHECK.min(interval - waited),
-         None => interval,
+      let step = match by_growth {
+         true if interval.is_zero() => CHECK,
+         true => CHECK.min(interval - waited),
+         false => interval,
       };
       std::thread::sleep(step);
       waited += step;
       rest = rest.saturating_sub(step);
-      let grown = rest.is_zero()
-         && aof.is_some_and(|aof| {
-            let snapshot = fs::metadata(path).map_or(0, |file| file.len());
-            aof.logged_bytes() >= snapshot.max(aof_growth)
-         });
+      let need = match has_journal {
+         true => store.log_save_need(),
+         false => SaveNeed::None,
+      };
+      let grown = need == SaveNeed::Urgent && !failed
+         || rest.is_zero()
+            && (aof.is_some_and(|aof| {
+               let snapshot = fs::metadata(path).map_or(0, |file| file.len());
+               aof.logged_bytes() >= snapshot.max(aof_growth)
+            }) || need != SaveNeed::None);
       if !grown && (interval.is_zero() || waited < interval) {
          continue;
       }
       waited = Duration::ZERO;
       let started = std::time::Instant::now();
-      match save(store, path) {
+      let saved = save(store, path);
+      failed = saved.is_err();
+      match saved {
          // Not more than a tenth of the time, however fast the file grows.
          Ok(()) => {
             rest = started.elapsed() * 9;
@@ -372,12 +385,16 @@ pub fn background_save_loop(store: &Store, path: &str, interval: Duration, aof_g
             }
          }
          Err(e) => {
-            rest = AFTER_FAILURE;
+            // Writes may be refused until it works.
+            rest = match crate::storage::persistence::aof::is_full() {
+               true => Duration::from_secs(5),
+               false => AFTER_FAILURE,
+            };
+            if let Some(log) = store.replication_coordinator() {
+               log.note_failed_save();
+            }
             eprintln!("[rdb] background save error: {e}");
          }
-      }
-      if let Some(log) = store.replication_coordinator() {
-         log.flush_journal();
       }
    }
 }

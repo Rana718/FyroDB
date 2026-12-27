@@ -72,6 +72,33 @@ def knn(c, idx, v, k=5, flt="*", ef=64):
     return r[1:]
 
 
+def check_queries_while_building(c):
+    count, dim = 30_000, DIM
+    rnd = random.Random(2)
+    vecs = [blob([rnd.random() for _ in range(dim)]) for _ in range(count)]
+    for start in range(0, count, 1000):
+        c.send_pipeline([("HSET", f"b:{i}", "vec", vecs[i]) for i in range(start, start + 1000)])
+        assert all(c.read() == 1 for _ in range(1000))
+    assert c.call("FT.CREATE", "built", "ON", "HASH", "PREFIX", "1", "b:", "SCHEMA", "vec", "VECTOR", "HNSW", "6",
+                  "TYPE", "FLOAT32", "DIM", str(dim), "DISTANCE_METRIC", "L2") == "OK"
+
+    def nearest(vec):
+        return c.call("FT.SEARCH", "built", "*=>[KNN 1 @vec $v]", "NOCONTENT", "DIALECT", "2", "PARAMS", "2", "v", vec)[1:]
+
+    asked, written = 0, 0
+    while info(c, "built").get("indexing") != "0":
+        asked += 1
+        i = rnd.randrange(count)
+        assert nearest(vecs[i]) == [f"b:{i}"], f"b:{i} is not found while the index is built"
+        if asked % 2 == 0 and asked > 40:
+            written += 1
+            new = blob([5 + rnd.random() for _ in range(dim)])
+            c.call("HSET", f"b:new{written}", "vec", new)
+            assert nearest(new) == [f"b:new{written}"], "a new document is not found while the index is built"
+    check(asked > 0, f"queries miss nothing while an index is built ({asked} queries, {written} writes)")
+    c.call("FT.DROPINDEX", "built", "DD")
+
+
 def main():
     tmp = tempfile.mkdtemp()
     rdb = os.path.join(tmp, "s.rdb")
@@ -168,6 +195,7 @@ def main():
         wait_indexed(c, "flat")
         flat_before = knn(c, "flat", [5.125] * DIM)
         check(flat_before[0] == "flat:5", "FLAT finds a stored vector")
+        check_queries_while_building(c)
         before = knn(c, "idx", vecs[42], k=10)
         check(c.call("SAVE") == "OK", "SAVE")
     finally:

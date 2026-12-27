@@ -198,7 +198,7 @@ fn hand_over(
    batch: &[MutationRecord],
 ) -> Result<usize, String> {
    if !request.copy && aof::is_full() {
-      let refusal = String::from_utf8_lossy(aof::FULL_REPLY);
+      let refusal = String::from_utf8_lossy(aof::full_reply());
       return Err(refusal.trim_start_matches('-').trim_end().to_owned());
    }
    let manager = store
@@ -222,7 +222,6 @@ fn hand_over(
       // Threads of the pool are reused: what an earlier job left does not count.
       aof::replies_dropped();
       store.settle_records();
-      store.write_replication_journal();
       if aof::withholds_replies() {
          aof::replies_dropped();
          return Err(

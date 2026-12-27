@@ -12,10 +12,8 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A port no other test in this file has had: `bind(:0)` repeats one often
-/// enough for two tests to reach each other's servers. The socket never listens,
-/// so a copy a sibling test's child holds until `exec` cannot take a connection
-/// meant for the server.
+/// A port no other test in this file has had, as `bind(:0)` can repeat one. The socket never listens, so a copy that a
+/// sibling test's child holds until `exec` cannot take a connection meant for the server.
 fn free_port() -> u16 {
    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
    loop {

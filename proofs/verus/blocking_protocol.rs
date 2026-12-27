@@ -1,8 +1,5 @@
-// Verified model of the BlockRegistry waiter registration and wakeup protocol
-// in src/storage/blocking.rs:
-//   - waiting: AtomicUsize tracking total registered waiters
-//   - per-key waiter lists behind shard mutexes
-//   - signal: fast-path check against waiting counter, wake dispatch to waiters
+// Verified model of BlockRegistry in src/storage/blocking.rs: the `waiting` counter, the per-key waiter lists
+// behind shard mutexes, and `signal`'s fast-path check of the counter.
 
 use vstd::prelude::*;
 verus! {
@@ -60,9 +57,8 @@ pub proof fn any_step_preserves_inv(s: BlockingState, s2: BlockingState)
 {
 }
 
-/// No-Lost-Wakeup Theorem:
-/// When a write occurs and registered_waiters > 0, the waiting_counter is strictly positive,
-/// so the writer fast-path check (waiting == 0) CANNOT skip signaling.
+/// No lost wakeup: when a write occurs and registered_waiters > 0, waiting_counter is positive, so the writer's
+/// fast-path check (waiting == 0) cannot skip signaling.
 pub proof fn no_lost_wakeup_theorem(s: BlockingState)
     requires
         inv(s),

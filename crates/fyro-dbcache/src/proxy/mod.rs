@@ -16,18 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-/// Who the upstream session is and the built-in settings that can change what a
-/// `SELECT` returns. Its values are part of every cache key. Custom and
-/// extension settings are not listed; the guide says what that means.
-///
-/// `system_user` is a keyword from PostgreSQL 16 on. Older servers, which have
-/// no such thing, read the column of that name instead.
-///
-/// A role's name can pass to another role while a session keeps the one it had,
-/// by OID, to go back to, so both roles come with their OIDs too.
-///
-/// All but the first come as one row value, which keeps `NULL` apart from the
-/// empty string. A column each would grow every session thread's read buffers.
+/// Who the upstream session is and the built-in settings that can change a `SELECT`: part of every cache key. Roles
+/// come with OIDs, as names can pass on; one row value keeps `NULL` apart from '' and read buffers small.
 pub(crate) const CONTEXT_PROBE: &str = "SELECT current_setting('search_path', true), ROW(current_user, \
    session_user, current_setting('role', true), \
    pg_catalog.to_regrole(pg_catalog.quote_ident(session_user))::pg_catalog.oid, \
@@ -54,9 +44,8 @@ pub(crate) const CATALOG_FUNCTIONS_SQL: &str = "SELECT DISTINCT n.nspname, p.pro
    JOIN pg_namespace n ON n.oid = p.pronamespace \
    WHERE p.provolatile IN ('s', 'v')";
 
-/// Names are raw `relname`s, as the counter poll reports them; `regclass` text
-/// would quote and qualify them. Each pair comes once and each definition once,
-/// which keeps a reload small.
+/// Names are raw `relname`s, as the counter poll reports them; `regclass` text would quote and qualify them.
+/// Each pair and each definition comes once, which keeps a reload small.
 pub(crate) const CATALOG_VIEWS_SQL: &str = "SELECT relname, \
    CASE WHEN pg_catalog.row_number() OVER (PARTITION BY oid) = 1 THEN pg_get_viewdef(oid) END, \
    base FROM (SELECT DISTINCT v.oid, v.relname, b.relname AS base FROM pg_rewrite r \

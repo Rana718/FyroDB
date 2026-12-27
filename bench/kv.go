@@ -485,7 +485,6 @@ func readSetReplies(readers []*bufio.Reader, cnts []int) {
 	}
 }
 
-// readGetReplies reads cnt[n] GET replies from each node's reader.
 func readGetReplies(readers []*bufio.Reader, cnts []int) {
 	for n, cnt := range cnts {
 		if cnt > 0 {

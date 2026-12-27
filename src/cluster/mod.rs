@@ -25,7 +25,9 @@ pub use replication::{
    decode_replication_message, encode_mutation, encode_mutation_batch, encode_replication_message,
    encode_snapshot, mutation_wire_len,
 };
-pub(crate) use replication::{is_oversized, older_journal, replay_journal};
+pub(crate) use replication::{
+   Change, Replayed, SaveNeed, is_journal, is_oversized, older_journal, replay_journal,
+};
 pub(crate) use routing::is_single_key;
 pub use routing::{
    RouteDecision, RoutingScope, is_write_command, key_indices, route_command,
@@ -36,6 +38,7 @@ pub(crate) use server::stable_id;
 pub use server::start_listener;
 pub use state::{ClusterState, MeetHandshakeOutcome, TombstoneLimitError};
 pub use topology::{NodeInfo, NodeRole, RoutingTable, Topology};
+pub(crate) use transport::ask_to_take_over;
 pub use transport::{
    Frame, FrameCodec, MessageType, PeerConnection, PeerHealthSnapshot, PeerManager,
    PeerRequestError, PeerSendError, PeerState, ProtocolError, ReplicationSendError, RequestError,

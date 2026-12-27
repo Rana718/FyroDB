@@ -206,17 +206,21 @@ impl Store {
       )
    }
 
-   pub fn flush(&self) {
-      if let Some(aof) = crate::storage::persistence::aof::get() {
-         aof.record_flush();
-      }
+   pub(super) fn clear_data(&self) {
       self.data.clear();
       self.search.invalidate_graphs();
       self.reset_ttl_count();
       self.hash_field_index().clear();
       self.ai().clear();
+   }
+
+   pub fn flush(&self) {
+      if let Some(aof) = crate::storage::persistence::aof::get() {
+         aof.record_flush();
+      }
+      self.clear_data();
       if let Some(log) = self.replication_coordinator() {
-         log.require_snapshot();
+         log.note_flush();
       }
       // Give EBR multiple rounds to advance epochs and reclaim retired
       // entries before asking the allocator to return pages to the OS.
