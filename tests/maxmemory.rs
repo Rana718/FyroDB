@@ -107,7 +107,8 @@ fn eviction_goes_on_with_the_next_command() {
    let _own = std::hint::black_box(vec![1_u8; 8 * MB]);
    let calls = (0..20_000).take_while(|_| {
       assert!(!store.at_key_capacity());
-      rust_zmalloc::used_memory() > limit
+      // Up to 1/64 may be entries of evicted keys.
+      rust_zmalloc::used_memory() > limit + limit / 64
    });
    assert!(calls.count() < 20_000);
 }

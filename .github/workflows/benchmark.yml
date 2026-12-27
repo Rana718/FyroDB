@@ -22,6 +22,10 @@ jobs:
       (github.event_name == 'pull_request' &&
        contains(fromJSON('["benchmark", "bench", "perf", "benchmark-validation"]'), github.event.label.name))
     runs-on: ubuntu-latest
+    env:
+      # The build step reads cargo's output, where color codes are in the way.
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_BENCH_DEBUG: "0"
     steps:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,6 +45,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           workspaces: |
             base -> ../target-base
             pr -> ../target-pr

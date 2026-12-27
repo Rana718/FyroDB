@@ -67,8 +67,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --features io-uring,unix-sockets --locked --keep-going -- -D warnings
 
   test:
-    name: Rust Tests
+    name: Rust Tests (${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [units, integration 1, integration 2]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -79,11 +83,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Tests
-        run: cargo test --workspace --locked --no-run
-
       - name: Run Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: scripts/test_part.sh ${{ matrix.part }}
 
   # The servers that the suites below share, so that none of them compiles.
   build:
