@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.1] - 2026-12-29
+
+### Fixed
+- **Writes confirmed while the server stops are saved**: on `SIGTERM` or `SIGINT` the final save began after a fixed 100 ms, and a write that an idle worker confirmed later was lost. Earlier versions do this too, so stop your clients before you stop one of them. The server now waits for its workers first, for up to 5 seconds, and for idle ones not at all.
+
+### Changed
+- **Pub/sub costs less**: 7-27% less CPU per `SUBSCRIBE`, and half for `PUBSUB CHANNELS`, whose channels now come in no order, as in Redis.
+- **`BITOP NOT`** takes up to 12% less CPU for large values.
+
 ## [0.8.0] - 2026-12-28
 
 ### Security

@@ -121,7 +121,7 @@ For thousands of idle connections, memory per connection is minimal. Under load,
 
 - RDB v5 snapshots save every 300 seconds by default (`FYRODB_RDB_INTERVAL`) with a trailing CRC-32 checksum
 - Saves are atomic: temp file → fsync → rename
-- On SIGTERM/Ctrl+C, a final save is performed after draining client writes
+- On SIGTERM/Ctrl+C, a final save is performed once the workers have stopped. Give a server with much data time for it: Docker kills a container after 10 seconds unless `stop_grace_period` or `docker stop -t` says otherwise
 - Damaged snapshots or AOF files are refused at startup unless `FYRODB_RECOVER=1` is set
 - Enable AOF (`FYRODB_AOF=1`, `FYRODB_AOF_FSYNC=everysec`) for per-write durability across crashes (see [Persistence](/docs/persistence))
 
