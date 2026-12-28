@@ -231,11 +231,7 @@ impl ActiveState {
    }
 
    fn lookup_encoded(&self, parsed: &ParsedQuery, fp: u64) -> Option<Arc<EncodedResult>> {
-      let primary = parsed
-         .tables
-         .first()
-         .map(String::as_str)
-         .unwrap_or("default");
+      let primary = parsed.tables.first().map_or("default", String::as_str);
       if let Some(e) = self.mgr.get_encoded(&self.config.key_prefix, primary, fp) {
          return Some(e);
       }
@@ -803,8 +799,7 @@ impl ActiveState {
             };
             let oids = self
                .get_statement(name)
-               .map(|stmt| stmt.param_oids.clone())
-               .unwrap_or_default();
+               .map_or_default(|stmt| stmt.param_oids.clone());
             protocol::put_parameter_description(out, &oids);
             match row_description {
                Some(row_description) => out.extend_from_slice(&row_description),
@@ -1044,7 +1039,7 @@ pub(super) fn run_proxy_worker(mut listener: TcpListener, shared: WorkerShared) 
          Err(_) => continue,
       }
 
-      for event in events.iter() {
+      for event in &events {
          if event.token() == LISTENER_TK {
             do_accept(
                &mut listener,
@@ -1143,6 +1138,16 @@ fn handle_startup_event(conn: &mut ProxyConn, shared: &WorkerShared) -> Next {
          && shared.config.mode == crate::config::DbProxyMode::Dual
       {
          return Next::Offload(frame);
+      }
+
+      let user = match protocol::FrameReader::new(&frame[..]).read_frontend(true) {
+         Ok(protocol::FrontendMessage::Startup { user, .. }) => user,
+         _ => String::new(),
+      };
+      if !shared.config.admits_user(&user) {
+         let _ = crate::auth::write_auth_failure(&mut conn.wbuf.buf, &user);
+         let _ = conn.wbuf.flush_to(&mut conn.stream);
+         return Next::Close;
       }
 
       // No upstream: send AuthOk + params + ReadyForQuery inline.

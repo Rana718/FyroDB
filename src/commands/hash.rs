@@ -32,6 +32,14 @@ pub fn hget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+pub fn hstrlen(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, field] = parts else {
+      return resp::write_wrong_args(out, "hstrlen");
+   };
+   let len = wt!(out, store.hstrlen(key, field));
+   resp::write_integer(out, len as i64);
+}
+
 pub fn hmget(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, fields @ ..] if !fields.is_empty() => {
@@ -59,10 +67,10 @@ pub fn hset_raw(conn_key: &str, raw_pairs: &[(&[u8], &[u8])], store: &Store, out
    if raw_pairs.is_empty() {
       return resp::write_wrong_args(out, "hset");
    }
-   resp::write_integer(
-      out,
-      wt!(out, store.hset_bytes_raw(conn_key, raw_pairs)) as i64,
-   );
+   match store.hset_bytes_raw(conn_key, raw_pairs) {
+      Ok(added) => resp::write_integer(out, added as i64),
+      Err(error) => resp::write_store_err(out, error),
+   }
 }
 
 pub fn hgetall(parts: &[&str], store: &Store, out: &mut Vec<u8>) {

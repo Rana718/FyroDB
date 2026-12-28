@@ -310,7 +310,7 @@ impl Store {
                if use_bit {
                   let bit_len = bytes.len() * 8;
                   let s_idx = normalize_bit_index(start, bit_len);
-                  let e_idx = normalize_bit_index(end, bit_len);
+                  let e_idx = normalize_bit_index(end, bit_len).min(bit_len - 1);
                   if s_idx > e_idx {
                      return Ok(0);
                   }
@@ -379,12 +379,12 @@ impl Store {
             Some(s) => {
                let bytes = s.as_bytes();
                if bytes.is_empty() {
-                  return Ok(if bit == 0 { 0 } else { -1 });
+                  return Ok(-1);
                }
                if use_bit {
                   let bit_len = bytes.len() * 8;
                   let s_idx = normalize_bit_index(start, bit_len);
-                  let e_idx = normalize_bit_index(end, bit_len);
+                  let e_idx = normalize_bit_index(end, bit_len).min(bit_len - 1);
                   if s_idx > e_idx {
                      return Ok(-1);
                   }
@@ -437,11 +437,27 @@ impl Store {
    }
 
    pub fn bitop(&self, op: BitOp, dest: &str, keys: &[&str]) -> Result<usize, &'static str> {
+      if matches!(op, BitOp::Not) && keys.len() != 1 {
+         return Err("ERR BITOP NOT must be called with a single source key.");
+      }
+      let result = self.bitop_result(op, keys)?;
+      let len = result.len();
+      if len == 0 {
+         self.del(dest);
+      } else {
+         self
+            .data
+            .insert_str(dest, StoreValue::string_small(SmallStr::from_bytes(result)));
+      }
+      Ok(len)
+   }
+
+   fn bitop_result(&self, op: BitOp, keys: &[&str]) -> Result<Vec<u8>, &'static str> {
       let mut max_len = 0usize;
-      let _guard = customhash::pin();
+      let guard = customhash::pin();
       let mut refs = Vec::with_capacity(keys.len());
       for &k in keys {
-         let r = self.data.get_ref_pinned(k, &_guard);
+         let r = self.data.get_ref_pinned(k, &guard);
          if let Some(ref e) = r {
             if e.is_expired() {
                refs.push(None);
@@ -466,11 +482,9 @@ impl Store {
          }
       }
 
-      if slices.is_empty() {
-         self.data.insert_str(dest, StoreValue::string_str(""));
-         return Ok(0);
+      if max_len == 0 {
+         return Ok(Vec::new());
       }
-
       let mut result = Vec::with_capacity(max_len);
       result.extend_from_slice(slices[0]);
       result.resize(max_len, 0);
@@ -493,18 +507,11 @@ impl Store {
             }
          }
          BitOp::Not => {
-            if slices.len() != 1 {
-               return Err("ERR BITOP NOT must be called with a single source key.");
-            }
             result.iter_mut().for_each(|b| *b = !*b);
          }
       }
 
-      let len = result.len();
-      self
-         .data
-         .insert_str(dest, StoreValue::string_small(SmallStr::from_bytes(result)));
-      Ok(len)
+      Ok(result)
    }
 }
 
@@ -528,6 +535,6 @@ fn normalize_bit_index(idx: i64, bit_len: usize) -> usize {
    if idx < 0 {
       (bit_len as i64 + idx).max(0) as usize
    } else {
-      (idx as usize).min(bit_len.saturating_sub(1))
+      (idx as usize).min(bit_len)
    }
 }

@@ -26,8 +26,12 @@ impl Drop for SerialGuard {
 }
 
 pub fn guard() -> SerialGuard {
-   let inner = if DEPTH.with(|d| d.get()) == 0 {
-      Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+   let inner = if DEPTH.with(std::cell::Cell::get) == 0 {
+      Some(
+         LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+      )
    } else {
       None
    };

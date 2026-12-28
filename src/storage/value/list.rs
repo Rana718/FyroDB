@@ -65,6 +65,11 @@ impl ListValue {
       Self::Small(VecDeque::new())
    }
 
+   /// Sized for a first push of `n` values.
+   pub fn with_capacity(n: usize) -> Self {
+      Self::Small(VecDeque::with_capacity(n.min(SMALL_MAX)))
+   }
+
    pub fn from_strs<'a>(items: impl IntoIterator<Item = &'a str>) -> Self {
       let mut l = Self::new();
       for s in items {
@@ -204,6 +209,20 @@ impl ListValue {
             Either::A(v.range(start.min(end)..end).map(|s| s.as_str()))
          }
          Self::Packed(q) => Either::B(q.range(start, count)),
+      }
+   }
+
+   /// Passes the values of `range` to `f`.
+   #[inline]
+   pub fn for_range(&self, start: usize, count: usize, f: impl FnMut(&str)) {
+      match self {
+         Self::Small(v) => {
+            let end = start.saturating_add(count).min(v.len());
+            v.range(start.min(end)..end)
+               .map(SmallStr::as_str)
+               .for_each(f);
+         }
+         Self::Packed(q) => q.for_range(start, count, f),
       }
    }
 

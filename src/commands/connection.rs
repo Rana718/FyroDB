@@ -1,11 +1,25 @@
 use crate::parse_int;
 use crate::storage::rdb;
-use crate::storage::store::Store;
+use crate::storage::store::{Policy, Store};
 use crate::utils::resp;
+use crate::utils::util::{glob_match, parse_memory_size};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BGSAVE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Ends the background save however it ends, also when it never began.
+struct BgsaveRunning;
+
+impl Drop for BgsaveRunning {
+   fn drop(&mut self) {
+      BGSAVE_IN_PROGRESS.store(false, Ordering::Release);
+   }
+}
+
+pub(crate) fn bgsave_in_progress() -> bool {
+   BGSAVE_IN_PROGRESS.load(Ordering::Relaxed)
+}
 
 pub fn ping(parts: &[&str], out: &mut Vec<u8>) {
    match parts {
@@ -96,17 +110,24 @@ pub fn bgsave(store: &Arc<Store>, out: &mut Vec<u8>) {
    }
    let store = Arc::clone(store);
    let path = std::env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string());
-   std::thread::Builder::new()
+   let running = BgsaveRunning;
+   let started = std::thread::Builder::new()
       .name("fyrodb-bgsave".into())
       .spawn(move || {
+         let _running = running;
          match rdb::save(&store, &path) {
             Ok(()) => eprintln!("[rdb] BGSAVE complete"),
             Err(e) => eprintln!("[rdb] BGSAVE error: {e}"),
          }
-         BGSAVE_IN_PROGRESS.store(false, Ordering::Release);
-      })
-      .ok();
-   resp::write_simple(out, "Background saving started");
+      });
+   match started {
+      Ok(_) => resp::write_simple(out, "Background saving started"),
+      Err(e) => {
+         rdb::note_save_result(false);
+         eprintln!("[rdb] BGSAVE could not start: {e}");
+         resp::write_err(out, &format!("Background save could not start: {e}"));
+      }
+   }
 }
 
 pub fn time(_parts: &[&str], out: &mut Vec<u8>) {
@@ -142,12 +163,7 @@ pub fn save(store: &Arc<Store>, out: &mut Vec<u8>) {
 }
 
 pub fn lastsave(_parts: &[&str], out: &mut Vec<u8>) {
-   use std::time::{SystemTime, UNIX_EPOCH};
-   let ts = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .unwrap_or_default()
-      .as_secs();
-   resp::write_integer(out, ts as i64);
+   resp::write_integer(out, rdb::last_save() as i64);
 }
 
 pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
@@ -169,7 +185,7 @@ pub fn command_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
+pub(crate) fn resolve_socket_addrs(address: &str) -> Vec<std::net::SocketAddr> {
    if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
       return vec![parsed];
    }
@@ -275,6 +291,21 @@ fn socket_addrs_match(
    false
 }
 
+fn parse_slots(parts: &[&str]) -> Option<Vec<crate::cluster::Slot>> {
+   let slot = |raw: &&str| crate::cluster::Slot::new(raw.parse().ok()?);
+   parts.iter().map(slot).collect()
+}
+
+/// Every slot of the `start end` pairs, `None` for a number past the last slot.
+fn parse_slot_ranges(parts: &[&str]) -> Option<Vec<Option<crate::cluster::Slot>>> {
+   let mut slots = Vec::new();
+   for [start, end] in parts.as_chunks::<2>().0 {
+      let range = start.parse::<u16>().ok()?..=end.parse().ok()?;
+      slots.extend(range.map(crate::cluster::Slot::new));
+   }
+   Some(slots)
+}
+
 pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let cluster = &store.cluster;
    if !cluster.enabled {
@@ -292,27 +323,56 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
    if sub.eq_ignore_ascii_case("INFO") {
       let topology = store.cluster_topology();
-      let assigned: usize = topology
-         .nodes
-         .iter()
-         .filter(|n| n.role == crate::cluster::NodeRole::Primary)
-         .flat_map(|n| n.slots.iter())
-         .map(|r| usize::from(r.end.value() - r.start.value()) + 1)
-         .sum();
-      let state_str = if topology.is_complete() { "ok" } else { "fail" };
+      let (mut healthy, mut suspect, mut failed) = (0, 0, 0);
+      let (mut primary_count, mut links, mut my_epoch) = (0, 0, 0);
+      let has_peers = store.has_peer_manager();
+      for node in &topology.nodes {
+         let local = node.id == cluster.local_id;
+         if local {
+            my_epoch = node.epoch;
+         }
+         let connected = !local
+            && store.peer_health(&node.id).is_some_and(|health| {
+               matches!(
+                  health.state,
+                  crate::cluster::PeerState::Connected | crate::cluster::PeerState::Healthy
+               ) && health
+                  .last_pong_at
+                  .or(health.connected_at)
+                  .is_some_and(|at| at.elapsed() < cluster.suspect_timeout)
+            });
+         links += usize::from(connected);
+         if node.role != crate::cluster::NodeRole::Primary {
+            continue;
+         }
+         primary_count += 1;
+         let slots: usize = node
+            .slots
+            .iter()
+            .map(|r| usize::from(r.end.value() - r.start.value()) + 1)
+            .sum();
+         if local || !has_peers || connected {
+            healthy += slots;
+         } else if store
+            .cluster_state_ref()
+            .failure_report_count(&node.id, topology.epoch)
+            >= store.cluster_state_ref().votes_needed()
+         {
+            failed += slots;
+         } else {
+            suspect += slots;
+         }
+      }
+      let assigned = healthy + suspect + failed;
+      let state_str =
+         if suspect == 0 && failed == 0 && topology.is_complete() && !store.is_cut_off() {
+            "ok"
+         } else {
+            "fail"
+         };
       let total_nodes = topology.nodes.len();
-      let primary_count = topology
-         .nodes
-         .iter()
-         .filter(|n| n.role == crate::cluster::NodeRole::Primary)
-         .count();
-      let my_epoch = topology
-         .nodes
-         .iter()
-         .find(|n| n.id == cluster.local_id)
-         .map_or(0, |n| n.epoch);
       let info = format!(
-         "cluster_enabled:1\r\ncluster_state:{state_str}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{assigned}\r\ncluster_slots_pfail:0\r\ncluster_slots_fail:0\r\ncluster_known_nodes:{total_nodes}\r\ncluster_size:{primary_count}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\ntotal_cluster_links_established:0\r\n",
+         "cluster_enabled:1\r\ncluster_state:{state_str}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{healthy}\r\ncluster_slots_pfail:{suspect}\r\ncluster_slots_fail:{failed}\r\ncluster_known_nodes:{total_nodes}\r\ncluster_size:{primary_count}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\ntotal_cluster_links_established:{links}\r\n",
          topology.epoch,
       );
       return resp::write_bulk(out, &info);
@@ -460,15 +520,8 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          return resp::write_ok(out);
       }
 
-      let new_node = crate::cluster::NodeInfo {
-         id: new_id.clone(),
-         address,
-         cluster_address,
-         role: crate::cluster::NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: Vec::new(),
-      };
+      let new_node =
+         crate::cluster::NodeInfo::primary(new_id.clone(), address, cluster_address, 1, Vec::new());
       match store.cluster_state_ref().try_meet_node(new_node) {
          Ok(Some(_)) => {
             store.persist_cluster_topology();
@@ -484,16 +537,9 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 3 {
          return resp::write_wrong_args(out, "cluster addslots");
       }
-      let mut slots = Vec::new();
-      for raw in &parts[2..] {
-         match raw.parse::<u16>() {
-            Ok(n) => match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            },
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         }
-      }
+      let Some(slots) = parse_slots(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       match store
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
@@ -510,25 +556,11 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
          return resp::write_wrong_args(out, "cluster addslotsrange");
       }
-      let mut slots = Vec::new();
-      let mut i = 2;
-      while i + 1 < parts.len() {
-         let start: u16 = match parts[i].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         let end: u16 = match parts[i + 1].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         for n in start..=end {
-            match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            }
-         }
-         i += 2;
-      }
+      let Some(slots) = parse_slot_ranges(&parts[2..])
+         .and_then(|slots| slots.into_iter().collect::<Option<Vec<_>>>())
+      else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       match store
          .cluster_state_ref()
          .add_slots(&cluster.local_id, &slots)
@@ -545,16 +577,9 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 3 {
          return resp::write_wrong_args(out, "cluster delslots");
       }
-      let mut slots = Vec::new();
-      for raw in &parts[2..] {
-         match raw.parse::<u16>() {
-            Ok(n) => match crate::cluster::Slot::new(n) {
-               Some(s) => slots.push(s),
-               None => return resp::write_err(out, "Invalid slot number"),
-            },
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         }
-      }
+      let Some(slots) = parse_slots(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
       if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
@@ -569,24 +594,10 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
          return resp::write_wrong_args(out, "cluster delslotsrange");
       }
-      let mut slots = Vec::new();
-      let mut i = 2;
-      while i + 1 < parts.len() {
-         let start: u16 = match parts[i].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         let end: u16 = match parts[i + 1].parse() {
-            Ok(n) => n,
-            Err(_) => return resp::write_err(out, "Invalid slot number"),
-         };
-         for n in start..=end {
-            if let Some(s) = crate::cluster::Slot::new(n) {
-               slots.push(s);
-            }
-         }
-         i += 2;
-      }
+      let Some(slots) = parse_slot_ranges(&parts[2..]) else {
+         return resp::write_err(out, "Invalid slot number");
+      };
+      let slots: Vec<_> = slots.into_iter().flatten().collect();
       if store
          .cluster_state_ref()
          .del_slots(&cluster.local_id, &slots)
@@ -671,18 +682,25 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 
    if sub.eq_ignore_ascii_case("REPLICATE") {
-      let primary_id = match parts.get(2) {
-         Some(id) => *id,
-         None => return resp::write_wrong_args(out, "cluster replicate"),
+      let Some(&primary) = parts.get(2) else {
+         return resp::write_wrong_args(out, "cluster replicate");
       };
-      let topology = store.cluster_topology();
-      if !topology
-         .nodes
-         .iter()
-         .any(|n| n.id == primary_id && n.role == crate::cluster::NodeRole::Primary)
-      {
-         return resp::write_err(out, "Unknown node or not a primary");
+      let state = store.cluster_state_ref();
+      let is_primary =
+         state.topology_arc().nodes.iter().any(|node| {
+            node.id == cluster.local_id && node.role == crate::cluster::NodeRole::Primary
+         });
+      if is_primary && store.dbsize() != 0 {
+         return resp::write_err(
+            out,
+            "To set a master the node must be empty and without assigned slots.",
+         );
       }
+      if let Err(error) = state.follow(&cluster.local_id, primary) {
+         return resp::write_err(out, error);
+      }
+      store.persist_cluster_topology();
+      store.share_cluster_topology();
       return resp::write_ok(out);
    }
 
@@ -705,37 +723,60 @@ pub fn cluster_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          store.cluster_state_ref().finish_slot_import(slot);
       } else if state_arg.eq_ignore_ascii_case("IMPORTING") {
          let source = parts.get(4).copied().unwrap_or("");
-         store
+         if !store
             .cluster_state_ref()
-            .begin_slot_import(slot, source.to_owned());
+            .begin_slot_import(slot, source.to_owned())
+         {
+            return resp::write_err(out, "I don't know about that node");
+         }
       } else if state_arg.eq_ignore_ascii_case("MIGRATING") {
          let target = parts.get(4).copied().unwrap_or("");
-         store
+         if !store
             .cluster_state_ref()
-            .begin_slot_migration(slot, target.to_owned());
+            .begin_slot_migration(slot, target.to_owned())
+         {
+            return resp::write_err(out, "I don't know about that node, or nobody owns the slot");
+         }
       } else if state_arg.eq_ignore_ascii_case("NODE") {
          let target = match parts.get(4) {
             Some(id) => *id,
             None => return resp::write_wrong_args(out, "cluster setslot"),
          };
-         // Update non-source nodes with the new owner so routing matches bus topology.
-         if store
-            .cluster_state_ref()
-            .commit_slot_migration(slot)
-            .is_some()
-            || store
-               .cluster_state_ref()
-               .assign_slot(slot, target)
-               .is_some()
+         let state = store.cluster_state_ref();
+         let topology = state.topology_arc();
+         if !topology.nodes.iter().any(|node| node.id == target) {
+            return resp::write_err(out, &format!("Unknown node {target}"));
+         }
+         // Nobody could reach these keys any more.
+         if target != cluster.local_id
+            && topology
+               .owner(slot)
+               .is_some_and(|node| node.id == cluster.local_id)
+            && !store.keys_in_slot(slot, 1).is_empty()
          {
+            return resp::write_err(
+               out,
+               "Can't assign hashslot to a different node while I still hold keys for this hash slot.",
+            );
+         }
+         // Update non-source nodes with the new owner so routing matches bus topology.
+         let committed = state.migrating_target(slot).as_deref() == Some(target)
+            && state.commit_slot_migration(slot).is_some();
+         let changed = committed || state.assign_slot(slot, target).is_some();
+         state.finish_slot_migration(slot);
+         if target == cluster.local_id {
+            state.finish_slot_import(slot);
+         }
+         if changed {
             store.persist_cluster_topology();
+            store.share_cluster_topology();
          }
       }
       return resp::write_ok(out);
    }
 
    if sub.eq_ignore_ascii_case("FAILOVER") {
-      return resp::write_ok(out);
+      return resp::write_err(out, "Manual failover is not supported");
    }
 
    if sub.eq_ignore_ascii_case("SAVECONFIG") {
@@ -839,7 +880,7 @@ pub fn hello(_parts: &[&str], out: &mut Vec<u8>) {
       .and_then(|p| p.parse::<u32>().ok())
       .unwrap_or(2);
    if proto == 3 {
-      crate::utils::resp3::write_hello_resp3(out);
+      crate::utils::resp3::write_hello_resp3(out, "standalone", "master");
    } else {
       resp::write_array_header(out, 14);
       resp::write_bulk(out, "server");
@@ -900,18 +941,69 @@ pub fn client_cmd(parts: &[&str], out: &mut Vec<u8>) {
    }
 }
 
-pub fn config_cmd(parts: &[&str], out: &mut Vec<u8>) {
-   match parts {
-      [_, sub, ..] if sub.eq_ignore_ascii_case("GET") => {
-         resp::write_array_header(out, 0);
+/// `CONFIG GET|SET` of the `maxmemory` settings. `GET` finds no other parameter, and
+/// `SET` answers `OK` to one without doing anything.
+pub fn config_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, sub, args @ ..] = parts else {
+      return resp::write_wrong_args(out, "config");
+   };
+   if sub.eq_ignore_ascii_case("GET") {
+      if args.is_empty() {
+         return resp::write_wrong_args(out, "config|get");
       }
-      [_, sub, ..] if sub.eq_ignore_ascii_case("SET") => {
-         resp::write_ok(out);
+      let mut found = vec![
+         ("maxmemory", store.maxmemory().to_string()),
+         ("maxmemory-policy", store.maxmemory_policy().name().into()),
+         ("maxmemory-samples", store.maxmemory_samples().to_string()),
+      ];
+      found.retain(|(name, _)| {
+         let matches = |pattern: &&str| glob_match(&pattern.to_ascii_lowercase(), name);
+         args.iter().any(matches)
+      });
+      resp::write_array_header(out, found.len() * 2);
+      for (name, value) in found {
+         resp::write_bulk(out, name);
+         resp::write_bulk(out, &value);
       }
-      [_, sub] if sub.eq_ignore_ascii_case("RESETSTAT") => {
-         resp::write_ok(out);
+   } else if sub.eq_ignore_ascii_case("SET") {
+      let (pairs, []) = args.as_chunks::<2>() else {
+         return resp::write_wrong_args(out, "config|set");
+      };
+      if pairs.is_empty() {
+         return resp::write_wrong_args(out, "config|set");
       }
-      _ => resp::write_ok(out),
+      let mut limit = store.maxmemory();
+      let mut policy = store.maxmemory_policy();
+      let mut samples = store.maxmemory_samples();
+      let mut changed = false;
+      // Nothing changes unless every value is valid.
+      for [name, value] in pairs {
+         let name = name.to_ascii_lowercase();
+         let problem = match name.as_str() {
+            "maxmemory" => parse_memory_size(value)
+               .map(|bytes| limit = bytes)
+               .ok_or("argument must be a memory value"),
+            "maxmemory-policy" => Policy::parse(value).map(|known| policy = known).ok_or(
+               "argument must be one of: noeviction, volatile-lru, allkeys-lru, volatile-ttl",
+            ),
+            "maxmemory-samples" => (value.parse().ok().filter(|n| (1..=64).contains(n)))
+               .map(|n| samples = n)
+               .ok_or("argument must be between 1 and 64"),
+            _ => continue,
+         };
+         if let Err(problem) = problem {
+            let error =
+               format!("CONFIG SET failed (possibly related to argument '{name}') - {problem}");
+            return resp::write_err(out, &error);
+         }
+         changed = true;
+      }
+      if changed {
+         store.set_maxmemory(limit, policy, samples);
+      }
+      resp::write_ok(out);
+   } else {
+      resp::write_ok(out);
    }
 }
 
@@ -1011,6 +1103,8 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let mut desc = false;
    let mut limit_offset = 0usize;
    let mut limit_count = 0usize;
+   let mut by = None;
+   let mut get = Vec::new();
    let mut store_dst: Option<&str> = None;
    let mut i = 0;
 
@@ -1034,8 +1128,21 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
             return resp::write_err(out, "syntax error");
          }
          store_dst = Some(rest[i]);
-      } else if rest[i].eq_ignore_ascii_case("BY") || rest[i].eq_ignore_ascii_case("GET") {
+      } else if (rest[i].eq_ignore_ascii_case("BY") || rest[i].eq_ignore_ascii_case("GET"))
+         && i + 1 < rest.len()
+      {
+         let pattern = rest[i + 1];
+         if store.cluster.enabled && pattern.contains('*') {
+            return resp::write_err(out, "BY and GET patterns are denied in cluster mode");
+         }
+         if rest[i].eq_ignore_ascii_case("BY") {
+            by = Some(pattern);
+         } else {
+            get.push(pattern);
+         }
          i += 1;
+      } else {
+         return resp::write_err(out, "syntax error");
       }
       i += 1;
    }
@@ -1050,23 +1157,36 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          crate::storage::value::FyroDB::Set(s) => s.iter().map(|m| m.to_small_str()).collect(),
          crate::storage::value::FyroDB::ZSet(z) => z.members().cloned().collect(),
          _ => {
-            return resp::write_err(out, "WRONGTYPE");
+            return resp::write_wrong_type(out);
          }
       },
    };
 
-   if alpha {
-      items.sort();
-   } else {
-      let mut keyed: Vec<(f64, _)> = items
-         .into_iter()
-         .map(|item| (item.as_str().parse().unwrap_or(0.0), item))
-         .collect();
-      keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+   // A pattern that names no element asks for no sorting.
+   let sorted = by.is_none_or(|pattern| pattern.contains('*'));
+   if sorted && by.is_none() && alpha {
+      items.sort_unstable();
+   } else if sorted && alpha {
+      let pattern = by.unwrap_or("#");
+      items.sort_by_cached_key(|item| (sort_lookup(store, pattern, item), item.clone()));
+   } else if sorted {
+      let mut keyed = Vec::with_capacity(items.len());
+      for item in items {
+         // What is missing or not a number counts as 0.
+         let number = |text: &crate::storage::value::SmallStr| {
+            crate::utils::resp::fast_parse_f64_bytes(text.as_bytes())
+         };
+         let weight = match by {
+            None => number(&item),
+            Some(pattern) => sort_lookup(store, pattern, &item).as_ref().and_then(number),
+         };
+         keyed.push((weight.unwrap_or(0.0), item));
+      }
+      keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
       items = keyed.into_iter().map(|(_, item)| item).collect();
    }
 
-   if desc {
+   if desc && sorted {
       items.reverse();
    }
 
@@ -1083,24 +1203,68 @@ pub fn sort_cmd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
    }
 
+   let per_item = get.len().max(1);
+   let values = |item: &crate::storage::value::SmallStr, at: usize| match get.get(at) {
+      Some(pattern) => sort_lookup(store, pattern, item),
+      None => Some(item.clone()),
+   };
    if let Some(dst) = store_dst {
-      let len = items.len();
-      let l: std::collections::VecDeque<String> =
-         items.into_iter().map(|s| s.into_string()).collect();
+      let l: std::collections::VecDeque<String> = items
+         .iter()
+         .flat_map(|item| (0..per_item).map(move |at| (item, at)))
+         .map(|(item, at)| values(item, at).unwrap_or_default().into_string())
+         .collect();
+      let len = l.len();
       store.store_collection(dst, crate::storage::value::StoreValue::list(l));
       resp::write_integer(out, len as i64);
-   } else {
-      resp::write_array_header(out, items.len());
-      for item in &items {
+      return;
+   }
+   resp::write_array_header(out, items.len() * per_item);
+   for item in &items {
+      if get.is_empty() {
          item.write_resp(out);
+         continue;
       }
+      for pattern in &get {
+         match sort_lookup(store, pattern, item) {
+            Some(value) => value.write_resp(out),
+            None => resp::write_nil(out),
+         }
+      }
+   }
+}
+
+/// What a `BY` or `GET` pattern of `SORT` stands for with `item` in place of its
+/// `*`: the string at that key, or a field of the hash there after a `->`.
+fn sort_lookup(
+   store: &Store,
+   pattern: &str,
+   item: &crate::storage::value::SmallStr,
+) -> Option<crate::storage::value::SmallStr> {
+   if pattern == "#" {
+      return Some(item.clone());
+   }
+   let (before, after) = pattern.split_once('*')?;
+   let (after, field) = match after.split_once("->") {
+      Some((after, field)) if !field.is_empty() => (after, Some(field)),
+      _ => (after, None),
+   };
+   let key = [before.as_bytes(), item.as_bytes(), after.as_bytes()].concat();
+   let entry = store.data.get_ref_bytes(&key)?;
+   if entry.is_expired() {
+      return None;
+   }
+   match (&entry.value, field) {
+      (crate::storage::value::FyroDB::String(value), None) => Some(value.clone()),
+      (crate::storage::value::FyroDB::Hash(hash), Some(field)) => hash.get(field).cloned(),
+      _ => None,
    }
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::cluster::{NodeInfo, NodeRole, Topology};
+   use crate::cluster::{NodeInfo, Topology};
    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
    #[test]
@@ -1156,15 +1320,13 @@ mod tests {
       store.cluster.nodes_config_file = String::new();
       store.cluster.topology = Topology::new(
          1,
-         vec![NodeInfo {
-            id: "wild-local".into(),
-            address: format!("0.0.0.0:{client_port}"),
-            cluster_address: format!("0.0.0.0:{bus_port}"),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 1,
-            slots: vec![],
-         }],
+         vec![NodeInfo::primary(
+            "wild-local",
+            format!("0.0.0.0:{client_port}"),
+            format!("0.0.0.0:{bus_port}"),
+            1,
+            vec![],
+         )],
       );
       assert!(
          store

@@ -19,10 +19,15 @@ fn spawn_server() -> u16 {
 }
 
 fn frame(command: &str) -> Vec<u8> {
-   let parts: Vec<&str> = command.split(' ').collect();
+   frame_bytes(&command.split(' ').map(str::as_bytes).collect::<Vec<_>>())
+}
+
+fn frame_bytes(parts: &[&[u8]]) -> Vec<u8> {
    let mut out = format!("*{}\r\n", parts.len()).into_bytes();
    for part in parts {
-      out.extend_from_slice(format!("${}\r\n{part}\r\n", part.len()).as_bytes());
+      out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+      out.extend_from_slice(part);
+      out.extend_from_slice(b"\r\n");
    }
    out
 }
@@ -246,5 +251,190 @@ fn a_key_of_another_type_is_left_alone() {
             "-ERR source and destination objects are the same\r\n",
          ),
       ],
+   );
+}
+
+#[test]
+fn copy_options_do_not_consume_keys_or_overwrite_on_error() {
+   check(
+      spawn_server(),
+      &[
+         ("SET REPLACE a", OK),
+         ("SET dst b", OK),
+         ("COPY REPLACE dst", ZERO),
+         ("COPY dst REPLACE", ZERO),
+         ("COPY dst REPLACE invalid", "-ERR syntax error\r\n"),
+         (
+            "COPY dst REPLACE DB 1 REPLACE",
+            "-ERR FyroDB only supports DB 0\r\n",
+         ),
+         ("GET REPLACE", "$1\r\na\r\n"),
+         ("GET dst", "$1\r\nb\r\n"),
+         ("COPY dst REPLACE DB 0 REPLACE", ONE),
+         ("GET REPLACE", "$1\r\nb\r\n"),
+      ],
+   );
+}
+
+#[test]
+fn bit_operations_handle_aliases_empty_results_and_out_of_range_starts() {
+   check(
+      spawn_server(),
+      &[
+         ("SET mask A", OK),
+         ("BITOP NOT mask mask", ONE),
+         ("BITOP XOR mask mask mask", ONE),
+         ("BITPOS mask 0 8 -1 BIT", ":-1\r\n"),
+         ("SETBIT mask 7 1", ZERO),
+         ("BITCOUNT mask 8 8 BIT", ZERO),
+         ("BITCOUNT mask 0 8 bogus", "-ERR syntax error\r\n"),
+         ("BITPOS mask 0 0 8 bogus", "-ERR syntax error\r\n"),
+         (
+            "GETBIT mask 4294967296",
+            "-ERR bit offset is not an integer or out of range\r\n",
+         ),
+         ("BITOP OR mask missing", ZERO),
+         ("EXISTS mask", ZERO),
+      ],
+   );
+}
+
+#[test]
+fn past_deadlines_delete_and_overflow_leaves_expiry_unchanged() {
+   check(
+      spawn_server(),
+      &[
+         ("SET k v", OK),
+         ("EXPIREAT k -1", ONE),
+         ("EXISTS k", ZERO),
+         ("SET k v", OK),
+         ("PEXPIREAT k -1", ONE),
+         ("EXISTS k", ZERO),
+         ("SET k v", OK),
+         (
+            "EXPIRE k 9223372036854776",
+            "-ERR invalid expire time in 'expire' command\r\n",
+         ),
+         (
+            "PEXPIRE k 9223372036854775807",
+            "-ERR invalid expire time in 'pexpire' command\r\n",
+         ),
+         ("PTTL k", ":-1\r\n"),
+         ("SADD s member", ONE),
+         ("GETEX s", WRONGTYPE),
+         ("GETEX s EX 1", WRONGTYPE),
+         ("PTTL s", ":-1\r\n"),
+      ],
+   );
+}
+
+#[test]
+fn zadd_applies_modifiers_to_repeated_members_on_creation() {
+   check(
+      spawn_server(),
+      &[
+         ("ZADD s NX 2 a 3 a", ONE),
+         ("ZSCORE s a", "$1\r\n2\r\n"),
+         ("ZADD t CH 2 a 3 a", TWO),
+         ("ZADD u GT 2 a 1 a", ONE),
+         ("ZSCORE u a", "$1\r\n2\r\n"),
+      ],
+   );
+}
+
+#[test]
+fn invalid_options_return_errors_before_writing() {
+   check(
+      spawn_server(),
+      &[
+         ("ZADD z 1 a", ONE),
+         (
+            "ZADD z NX GT 2 b",
+            "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n",
+         ),
+         (
+            "ZADD z LT GT 2 a",
+            "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n",
+         ),
+         ("ZCARD z", ONE),
+         ("ZSCORE z a", "$1\r\n1\r\n"),
+         ("ZREVRANGE z 0 -1 invalid", "-ERR syntax error\r\n"),
+         ("LCS a b invalid", "-ERR syntax error\r\n"),
+         (
+            "RANDOMKEY extra",
+            "-ERR wrong number of arguments for 'randomkey' command\r\n",
+         ),
+         (
+            "SINTERCARD 0",
+            "-ERR wrong number of arguments for 'sintercard' command\r\n",
+         ),
+      ],
+   );
+}
+
+#[test]
+fn watch_survives_denied_set_ifne_but_aborts_after_an_applied_write() {
+   let port = spawn_server();
+   for (command, reply) in [
+      ("SET k after IFNE before", NIL),
+      ("SET k after IFNE before GET", "$6\r\nbefore\r\n"),
+   ] {
+      check(
+         port,
+         &[
+            ("SET k before", OK),
+            ("WATCH k", OK),
+            (command, reply),
+            ("MULTI", OK),
+            ("GET k", "+QUEUED\r\n"),
+            ("EXEC", "*1\r\n$6\r\nbefore\r\n"),
+         ],
+      );
+   }
+   check(
+      port,
+      &[
+         ("SET k before", OK),
+         ("WATCH k", OK),
+         ("SET k after IFNE other GET", "$6\r\nbefore\r\n"),
+         ("MULTI", OK),
+         ("GET k", "+QUEUED\r\n"),
+         ("EXEC", "*-1\r\n"),
+      ],
+   );
+}
+
+#[test]
+fn set_accepts_binary_comparison_operands_over_resp() {
+   let port = spawn_server();
+   let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+   s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+   let commands: &[&[&[u8]]] = &[
+      &[b"SET", b"k", b"\xff\0"],
+      &[b"SET", b"k", b"x", b"iFnE", b"\xff\0"],
+      &[b"SET", b"k", b"x", b"IFEQ", b"\xff\x01"],
+      &[b"SET", b"k", b"\xff\x02", b"ifEq", b"\xff\0"],
+      &[b"SET", b"k", b"y", b"IFNE", b"\xff\x01"],
+      &[b"SET", b"k", b"z", b"IFNE", b"IFNE"],
+      &[b"SET", b"k", b"x", b"IFNE", b"IFNE", b"\xff"],
+      &[b"SET", b"k", b"x", b"PX", b"IFNE", b"\xff"],
+      &[b"SET", b"b", b"\xff\0"],
+      &[b"DELIFEQ", b"b", b"\xff\x01"],
+      &[b"DELIFEQ", b"b", b"\xff\0"],
+      &[b"GET", b"k"],
+      &[b"ECHO", b"~done~"],
+   ];
+   let pipeline: Vec<u8> = commands
+      .iter()
+      .flat_map(|parts| frame_bytes(parts))
+      .collect();
+   s.write_all(&pipeline).unwrap();
+   assert_eq!(
+      read_until(&mut s, b"$6\r\n~done~\r\n"),
+      concat!(
+         "+OK\r\n$-1\r\n$-1\r\n+OK\r\n+OK\r\n+OK\r\n",
+         "-ERR syntax error\r\n-ERR syntax error\r\n+OK\r\n:0\r\n:1\r\n",
+         "$1\r\nz\r\n$6\r\n~done~\r\n"
+      )
    );
 }

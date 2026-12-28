@@ -80,7 +80,7 @@ export function Navbar({
          <header className="site-header">
             <nav className="site-nav" aria-label="Main">
                <Link href="/" className="site-logo" aria-label="FyroDB home">
-                  <Image src="/logo.png" alt="" width={26} height={26} className="object-contain" priority />
+                  <Image src="/brand/logo.svg" alt="" width={26} height={26} className="object-contain" priority />
                   <span>Fyro<span className="site-logo-accent">DB</span></span>
                </Link>
 

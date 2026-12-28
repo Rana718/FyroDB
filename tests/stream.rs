@@ -1,4 +1,5 @@
 mod common;
+mod wire;
 use common::*;
 use fyro_db::storage::stream::{Trim, TrimBy};
 
@@ -70,7 +71,7 @@ fn xrange_full() {
    let s = store();
    for i in 1..=3 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let entries = s.xrange("k", "-", "+", 0).unwrap();
@@ -84,7 +85,7 @@ fn xrange_with_count() {
    let s = store();
    for i in 1..=5 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let entries = s.xrange("k", "-", "+", 2).unwrap();
@@ -96,7 +97,7 @@ fn xrange_subset() {
    let s = store();
    for i in 1..=5 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let entries = s.xrange("k", "2-0", "4-0", 0).unwrap();
@@ -108,7 +109,7 @@ fn xrevrange_full() {
    let s = store();
    for i in 1..=3 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let entries = s.xrevrange("k", "+", "-", 0).unwrap();
@@ -122,7 +123,7 @@ fn xtrim_reduces_length() {
    let s = store();
    for i in 1..=10 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let removed = s
@@ -144,7 +145,7 @@ fn xdel_removes_entries() {
    let s = store();
    for i in 1..=3 {
       let fields = vec![("v".to_string(), i.to_string())];
-      s.xadd("k", &format!("{}-0", i), &fields, None, false)
+      s.xadd("k", &format!("{i}-0"), &fields, None, false)
          .unwrap();
    }
    let removed = s.xdel("k", &["2-0"]).unwrap();
@@ -303,4 +304,112 @@ fn streamed_ranges_and_exact_trims_match_the_owned_api_and_a_model() {
    run(&["SET", "str", "v"]);
    assert!(run(&["XREAD", "STREAMS", "x", "str", "0", "0"]).starts_with("-WRONGTYPE"));
    assert!(run(&["XRANGE", "str", "-", "+"]).starts_with("-WRONGTYPE"));
+}
+
+/// Outside MULTI these commands skip the general dispatcher; the replies must not show it.
+#[test]
+fn direct_and_queued_stream_commands_answer_alike() {
+   use std::io::Write;
+   let (mut direct, mut direct_replies) = wire::conn(wire::spawn_server(1_000));
+   let (mut queued, mut queued_replies) = wire::conn(wire::spawn_server(1_000));
+   let mut run = |parts: &[&[u8]]| {
+      let command = wire::command(parts);
+      direct.write_all(&command).unwrap();
+      let want = wire::read_reply(&mut direct_replies);
+      let batch = [wire::cmd(&["MULTI"]), command, wire::cmd(&["EXEC"])].concat();
+      queued.write_all(&batch).unwrap();
+      wire::read_reply(&mut queued_replies);
+      let accepted = wire::read_reply(&mut queued_replies);
+      let mut got = wire::read_reply(&mut queued_replies);
+      if accepted == b"+QUEUED\r\n" {
+         got.drain(..4);
+      } else {
+         got = accepted;
+      }
+      assert_eq!(
+         String::from_utf8_lossy(&got),
+         String::from_utf8_lossy(&want),
+         "{}",
+         String::from_utf8_lossy(&parts.join(&b' '))
+      );
+      want
+   };
+   for line in [
+      "SET text v",
+      "XADD s 1-1 a 1",
+      "xadd s 1-1 a 1",
+      "XADD s 0-0 a 1",
+      "XADD s bad a 1",
+      "XADD s 2-1 a",
+      "XADD s",
+      "XADD text 1-1 a 1",
+      "XADD none NOMKSTREAM 1-1 a 1",
+      "XADD s MAXLEN ~ 100 2-1 a 1 b 2",
+      "XADD s MAXLEN = 2 3-1 a 1",
+      "XADD s MAXLEN x 4-1 a 1",
+      "XADD s MINID 2 4-1 a 1",
+      "XRANGE s - +",
+      "XRANGE s (2-1 + COUNT 1",
+      "XRANGE s - + COUNT 0",
+      "XRANGE s - + COUNT x",
+      "XRANGE s x +",
+      "XRANGE s -",
+      "XRANGE text - +",
+      "XRANGE none - +",
+      "XREVRANGE s + - COUNT 2",
+      "XREVRANGE text + -",
+      "XREAD STREAMS s 0",
+      "XREAD COUNT 1 STREAMS s none 0 0",
+      "XREAD STREAMS s 4-1",
+      "XREAD STREAMS s $",
+      "XREAD STREAMS s +",
+      "XREAD STREAMS s none 0",
+      "XREAD STREAMS text 0",
+      "XREAD COUNT x STREAMS s 0",
+      "XREAD s 0",
+      "XREAD BLOCK 1 STREAMS s $",
+      "XREAD STREAMS s >",
+      "XREADGROUP GROUP g c STREAMS s >",
+      "XGROUP CREATE s g 0",
+      "XREADGROUP GROUP g c COUNT 1 STREAMS s >",
+      "XREADGROUP GROUP g c COUNT 1 STREAMS s none > >",
+      "XREADGROUP GROUP g c STREAMS s 0",
+      "XREADGROUP GROUP g c NOACK STREAMS s >",
+      "XREADGROUP GROUP g c STREAMS s >",
+      "XREADGROUP GROUP g c BLOCK 1 STREAMS s >",
+      "XREADGROUP GROUP g c STREAMS s $",
+      "XREADGROUP GROUP g c STREAMS text >",
+      "XREADGROUP GROUP g STREAMS s >",
+      "XPENDING s g",
+      "XACK s g 2-1 2-1 9-9",
+      "XACK s g bad",
+      "XACK s g",
+      "XACK s nogroup 1-1",
+      "XACK none g 1-1",
+      "XACK text g 1-1",
+      "XPENDING s g",
+      "SCAN 0 MATCH none* COUNT 100000000 TYPE stream",
+      "SCAN x",
+      "SCAN 0 COUNT 0",
+      "SCAN 0 COUNT",
+   ] {
+      run(&line.split(' ').map(str::as_bytes).collect::<Vec<_>>());
+   }
+   run(&[b"XADD", b"bin", b"1-1", b"f", b"\xff\x00"]);
+   run(&[b"XADD", b"\xff", b"1-1", b"f", b"v"]);
+   run(&[b"XREAD", b"STREAMS", b"\xff", b"0"]);
+   run(&[b"XACK", b"\xff", b"g", b"1-1"]);
+
+   assert_eq!(run(&[b"PEXPIRE", b"s", b"1"]), b":1\r\n");
+   std::thread::sleep(std::time::Duration::from_millis(20));
+   for line in [
+      "XRANGE s - +",
+      "XREAD STREAMS s 0",
+      "XREADGROUP GROUP g c STREAMS s >",
+      "XACK s g 3-1",
+      "XADD s 1-1 a 1",
+      "XRANGE s - +",
+   ] {
+      run(&line.split(' ').map(str::as_bytes).collect::<Vec<_>>());
+   }
 }

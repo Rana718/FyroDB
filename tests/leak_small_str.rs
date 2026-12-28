@@ -30,7 +30,10 @@ fn drop_returns_heap_allocations() {
          let strs: Vec<SmallStr> = (0..256).map(|i| make_str(24 + (i % 64), round)).collect();
          assert!(strs.iter().all(|s| s.len() > 23));
          // Touch them so the heap pointer is actually dereferenced.
-         let total: usize = strs.iter().map(|s| s.len()).sum();
+         let total: usize = strs
+            .iter()
+            .map(fyro_db::storage::value::SmallStr::len)
+            .sum();
          assert!(total > 0);
          drop(strs);
       }
@@ -54,9 +57,7 @@ fn inline_strings_never_touch_the_heap_counter() {
    let during = used();
    assert!(
       during.saturating_sub(before) <= TOLERANCE,
-      "inline SmallStr allocated heap bytes: {} -> {}",
-      before,
-      during
+      "inline SmallStr allocated heap bytes: {before} -> {during}"
    );
    drop(strs);
    drain();

@@ -178,53 +178,6 @@ pub fn ms_to_secs_rounded(ms: u64) -> i64 {
    (ms.saturating_add(500) / 1000) as i64
 }
 
-/// Stand-ins for arguments that aren't UTF-8; told apart by address.
-static MARKS: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-
-thread_local! {
-   static BLOBS: std::cell::RefCell<Vec<(*const u8, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Binary arguments of the command being dispatched on this thread.
-pub struct Blobs(());
-
-impl Blobs {
-   pub fn begin() -> Self {
-      BLOBS.with_borrow_mut(|b| b.clear());
-      Self(())
-   }
-
-   /// A placeholder for `blob`, or `None` when the command has too many.
-   /// `blob` must stay valid until `self` is dropped.
-   pub fn add(&mut self, blob: &[u8]) -> Option<&'static str> {
-      BLOBS.with_borrow_mut(|b| {
-         let mark = MARKS.get(b.len()..b.len() + 1)?;
-         b.push((blob.as_ptr(), blob.len()));
-         Some(mark)
-      })
-   }
-}
-
-impl Drop for Blobs {
-   fn drop(&mut self) {
-      BLOBS.with_borrow_mut(|b| b.clear());
-   }
-}
-
-/// The bytes of an argument that may be binary.
-#[inline]
-pub fn bytes(arg: &str) -> &[u8] {
-   let offset = (arg.as_ptr() as usize).wrapping_sub(MARKS.as_ptr() as usize);
-   if arg.len() != 1 || offset >= MARKS.len() {
-      return arg.as_bytes();
-   }
-   let blob = BLOBS.with_borrow(|b| b.get(offset).copied());
-   // SAFETY: `Blobs` outlives the dispatch that `arg` belongs to.
-   blob.map_or(arg.as_bytes(), |(ptr, len)| unsafe {
-      std::slice::from_raw_parts(ptr, len)
-   })
-}
-
 /// Parses `VALUES n f1..fn`, `FP32 <blob>`, comma/space list, or JSON `[f1, ...]`.
 /// Returns `(vector, args_consumed)`.
 pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
@@ -248,7 +201,7 @@ pub fn vector(args: &[&str]) -> Result<(Vec<f32>, usize), &'static str> {
    }
    if eq(first, "FP32") {
       let blob = args.get(1).ok_or("ERR FP32 requires a blob")?;
-      return Ok((fp32_blob(bytes(blob))?, 2));
+      return Ok((fp32_blob(blob.as_bytes())?, 2));
    }
    Ok((float_list(first)?, 1))
 }

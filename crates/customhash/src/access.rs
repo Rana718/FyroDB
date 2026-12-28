@@ -146,7 +146,7 @@ impl Access {
       }
       self.readers.count.fetch_add(1, Ordering::SeqCst);
       let backoff = crossbeam_utils::Backoff::new();
-      for stripe in self.writers.iter() {
+      for stripe in &self.writers {
          while stripe.active() {
             backoff.snooze();
          }
@@ -224,6 +224,18 @@ impl Access {
          access: self,
          _thread: PhantomData,
       }
+   }
+}
+
+impl ReadEpochGuard<'_> {
+   pub(crate) fn guards(&self, access: &Access) -> bool {
+      std::ptr::eq(self.access, access)
+   }
+
+   /// A scheduling hint only. The epoch still protects all reads until dropped.
+   #[inline]
+   pub fn writer_waiting(&self) -> bool {
+      self.access.readers.waiting.load(Ordering::Relaxed) != 0
    }
 }
 

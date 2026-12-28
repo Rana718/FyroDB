@@ -1,6 +1,6 @@
 [package]
 name = "fyro_db"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 autobins = false
@@ -23,6 +23,10 @@ debug = 1
 incremental = true
 codegen-units = 256
 
+# Its tests build large indexes and take minutes without optimization.
+[profile.dev.package.fyro-vector]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -41,7 +45,7 @@ fyro-semcache = { path = "crates/fyro-semcache" }
 rust-zmalloc = { path = "crates/rust-zmalloc" }
 
 libc = "0.2"
-mio = { version = "1.2", features = ["net", "os-poll"] }
+mio = { version = "1.2", features = ["net", "os-ext", "os-poll"] }
 num_cpus = "1.17"
 socket2 = { version = "0.6", features = ["all"] }
 
@@ -89,8 +93,6 @@ bench-tools = []
 unix-sockets = []
 unix = ["unix-sockets"]
 unix-socket = ["unix-sockets"]
-# Test-harness features (loom dep is a non-optional dev-dependency; the
-# feature only drives the cfg gate in tests/loom_protocols.rs).
 loom = []
 shuttle = ["dep:shuttle"]
 turmoil = ["dep:turmoil", "dep:tokio"]

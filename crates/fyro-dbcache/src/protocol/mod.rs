@@ -189,9 +189,11 @@ impl<R: Read> FrameReader<R> {
       let mut user = String::new();
       let mut database = String::new();
       for (key, value) in &params {
-         if key.eq_ignore_ascii_case("user") {
+         // Exactly as PostgreSQL reads them: the proxy judges `user`, and the
+         // packet is relayed as it came.
+         if key == "user" {
             user.clone_from(value);
-         } else if key.eq_ignore_ascii_case("database") {
+         } else if key == "database" {
             database.clone_from(value);
          }
       }

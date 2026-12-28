@@ -43,18 +43,30 @@ impl Store {
    pub fn has_unsettled_records(&self) -> bool {
       self.has_replication()
          && (crate::storage::persistence::aof::has_uncommitted()
-            || DEFERRED.with_borrow(|keys| !keys.is_empty()))
+            || DEFERRED.with_borrow(|keys| !keys.is_empty())
+            || self
+               .replication
+               .get()
+               .is_some_and(|log| log.has_journal_buffer()))
    }
 
-   /// Logs and commits everything this thread still owes the AOF and replicas.
+   /// Logs and commits everything this thread still owes the AOF, the replicas
+   /// and the replication journal. No reply to a write may leave before.
    #[inline]
    pub fn settle_records(&self) {
       if self.has_replication() {
-         let keys = DEFERRED.with_borrow_mut(std::mem::take);
-         for key in keys {
-            self.record_now(&key);
-         }
+         DEFERRED.with_borrow_mut(|keys| {
+            for key in keys.drain() {
+               self.record_now(&key);
+            }
+         });
          crate::storage::persistence::aof::commit_before_reply();
+         if let Some(log) = self.replication.get()
+            && !log.write_journal_buffer()
+         {
+            crate::storage::persistence::aof::withhold_replies();
+            crate::storage::persistence::aof::set_journal_full(true);
+         }
       }
    }
 
@@ -107,7 +119,7 @@ impl Store {
 
    #[inline(always)]
    pub fn has_replication(&self) -> bool {
-      self.replication.is_some() || crate::storage::persistence::aof::enabled()
+      self.replication.get().is_some() || crate::storage::persistence::aof::enabled()
    }
 
    /// Logs `key`'s live state to AOF and replication under read guard (or
@@ -120,33 +132,36 @@ impl Store {
 
    fn record_now(&self, key: &[u8]) {
       let aof = crate::storage::persistence::aof::get();
-      let log = self.replication.as_ref();
+      let log = self.replication.get();
       if aof.is_none() && log.is_none() {
          return;
       }
       loop {
          if let Some(value) = self.data.get_ref_bytes(key) {
-            let mut encoded: Option<Vec<u8>> = None;
-            let mut expire_at_ms: Option<u64> = None;
             let live = !value.is_expired();
-            if live {
-               if aof.is_some() {
-                  encoded = crate::storage::persistence::aof::encode_live(&value);
+            let encoded = if live && log.is_some() {
+               match crate::storage::rdb::encode_single_value(&value) {
+                  Ok(bytes) => Some(bytes),
+                  Err(error) => {
+                     if let Some(aof) = aof {
+                        aof.stop_on_error("encode value", error);
+                     }
+                     None
+                  }
                }
-               expire_at_ms = Some(value.expires_ms).filter(|expiry| *expiry != 0);
-               if log.is_some() && encoded.is_none() {
-                  encoded = crate::storage::rdb::encode_single_value(&value).ok();
-               }
-            }
+            } else {
+               None
+            };
             if let Some(aof) = aof {
-               aof.record_encoded_bytes(key, encoded.as_deref());
+               if live && log.is_none() {
+                  aof.record_value(key, &value);
+               } else {
+                  aof.record_encoded_bytes(key, encoded.as_deref());
+               }
             }
             if let Some(log) = log {
-               let _ = log.append(Self::mutation_record(
-                  key,
-                  if live { encoded } else { None },
-                  expire_at_ms,
-               ));
+               let expiry = Some(value.expires_ms).filter(|expiry| live && *expiry != 0);
+               let _ = log.append(Self::mutation_record(key, encoded, expiry));
             }
             // The read guard is released only after both numbers are assigned.
             drop(value);
@@ -217,29 +232,18 @@ impl Store {
       }
       self.cluster_meta_path.store(Some(Arc::new(path)));
       let _ = self.persist_cluster_metadata();
-      if let Some(log) = &self.replication {
-         let journal_path = format!("{rdb_path}.repllog");
-         let mut identity = [0u8; 16];
-         use std::hash::{Hash, Hasher};
-         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-         self.cluster.local_id.hash(&mut hasher);
-         let digest = hasher.finish();
-         identity[..8].copy_from_slice(&digest.to_le_bytes());
-         identity[8..].copy_from_slice(&self.cluster_state.topology().epoch.to_le_bytes());
-         if log.open_journal(&journal_path, identity).is_err() {
-            let _ = std::fs::remove_file(&journal_path);
-            let _ = log.open_journal(&journal_path, identity);
-         }
+      self.remove_snapshot_transfers();
+      match self.replication.get() {
+         Some(log) => self.restore_replication_journal(log),
+         // Writes made from here on are in no log, so nothing may go on from it.
+         None => self.remove_replication_journal(),
       }
-   }
-
-   /// Writes the replication journal's buffered entries; called by workers
-   /// once per event-loop pass, just before the AOF flush.
-   #[inline]
-   pub fn write_replication_journal(&self) {
-      if let Some(log) = &self.replication {
-         log.write_journal_buffer();
-      }
+      let primary = self
+         .cluster
+         .local_node()
+         .is_none_or(|node| node.role == crate::cluster::NodeRole::Primary);
+      let own = primary || (self.replica_identity().is_none() && self.dbsize() != 0);
+      self.own_data.store(own, Ordering::Release);
    }
 
    /// Installs a topology learned from a peer (newer, or merged with a
@@ -298,9 +302,8 @@ impl Store {
       record: &crate::cluster::MutationRecord,
    ) -> Result<(), crate::cluster::ApplyError> {
       let _guard = self.command_guard(usize::MAX);
-      let key =
-         std::str::from_utf8(&record.key).map_err(|_| crate::cluster::ApplyError::InvalidKey)?;
-      if crate::cluster::hash_slot(record.key.as_slice()) != record.slot {
+      let key = record.key.as_slice();
+      if crate::cluster::hash_slot(key) != record.slot {
          return Err(crate::cluster::ApplyError::WrongSlot);
       }
       match record.kind {
@@ -309,49 +312,47 @@ impl Store {
                .map_err(|_| crate::cluster::ApplyError::InvalidValue)?;
             let old_has_ttl = self
                .data
-               .get_ref(key)
+               .get_ref_bytes(key)
                .is_some_and(|old| old.expires_ms != 0);
             if value.is_expired() {
-               self.data.remove_no_clone(key);
+               self.data.remove_no_clone_bytes(key);
                if old_has_ttl {
                   self.sub_ttl();
                }
             } else {
                let new_has_ttl = value.expires_ms != 0;
-               self.data.insert_str(key, value);
+               self.data.insert_bytes(key, value);
                self.adjust_replaced_ttl(old_has_ttl, new_has_ttl);
             }
          }
          crate::cluster::MutationKind::Set => {
-            let value = std::str::from_utf8(&record.value)
-               .map_err(|_| crate::cluster::ApplyError::InvalidValue)?;
             let expires_ms = record.expire_at_ms.unwrap_or(0);
             let store_value = StoreValue {
-               value: crate::storage::value::FyroDB::String(crate::storage::value::SmallStr::new(
-                  value,
-               )),
+               value: crate::storage::value::FyroDB::String(
+                  crate::storage::value::SmallStr::from_slice(&record.value),
+               ),
                expires_ms,
             };
             let old_has_ttl = self
                .data
-               .get_ref(key)
+               .get_ref_bytes(key)
                .is_some_and(|old| old.expires_ms != 0);
             if store_value.is_expired() {
-               self.data.remove_no_clone(key);
+               self.data.remove_no_clone_bytes(key);
                if old_has_ttl {
                   self.sub_ttl();
                }
             } else {
-               self.data.set_str(key, store_value);
+               self.data.insert_bytes(key, store_value);
                self.adjust_replaced_ttl(old_has_ttl, expires_ms != 0);
             }
          }
          crate::cluster::MutationKind::Delete => {
             let old_has_ttl = self
                .data
-               .get_ref(key)
+               .get_ref_bytes(key)
                .is_some_and(|old| old.expires_ms != 0);
-            self.data.remove_no_clone(key);
+            self.data.remove_no_clone_bytes(key);
             if old_has_ttl {
                self.sub_ttl();
             }
@@ -362,7 +363,7 @@ impl Store {
                .ok_or(crate::cluster::ApplyError::InvalidValue)?;
             let became_ttl = self
                .data
-               .update_with(key, |value| {
+               .update_with_hinted_bytes(key, None, |value| {
                   let persistent = value.expires_ms == 0;
                   value.expires_ms = expires_ms;
                   persistent
@@ -390,11 +391,13 @@ impl Store {
    }
 
    pub fn replication_coordinator(&self) -> Option<crate::cluster::ReplicationCoordinator> {
-      self.replication.clone()
+      self.replication.get().cloned()
    }
 
    pub fn set_replica_identity(&self, identity: [u8; 16]) {
       if self.replica_identity() != Some(identity) {
+         // Whatever a save under way covers was counted by the other log.
+         self.replica_installs.fetch_add(1, Ordering::AcqRel);
          self.replica_applied_offset.store(0, Ordering::Release);
          if let Some(path) = self.replica_meta_path.load().as_ref() {
             let _ = crate::storage::rdb::save_replication_metadata(
@@ -402,53 +405,14 @@ impl Store {
                self.cluster_state.topology().epoch,
                0,
             );
+            let _ = std::fs::write(format!("{path}.id"), identity);
          }
-      }
-      self.replica_identity.store(Some(Arc::new(identity)));
-      if let Some(path) = self.replica_meta_path.load().as_ref() {
-         let _ = std::fs::write(format!("{path}.id"), identity);
+         self.replica_identity.store(Some(Arc::new(identity)));
       }
    }
 
    pub fn replica_identity(&self) -> Option<[u8; 16]> {
       self.replica_identity.load().as_ref().map(|id| **id)
-   }
-
-   /// Visit live values in one hash slot. The callback receives an owned
-   /// mutation record, keeping migration payloads bounded to one key.
-   pub fn for_each_slot_record(
-      &self,
-      slot: crate::cluster::Slot,
-      mut visit: impl FnMut(crate::cluster::MutationRecord),
-   ) {
-      self.data.for_each(|key, value| {
-         if crate::cluster::hash_slot(key.as_bytes()) != slot || value.is_expired() {
-            return;
-         }
-         if let Ok(encoded) = crate::storage::rdb::encode_single_value(value) {
-            visit(crate::cluster::MutationRecord::replace(
-               slot,
-               key.as_bytes().to_vec(),
-               encoded,
-               Some(value.expires_ms).filter(|expiry| *expiry != 0),
-            ));
-         }
-      });
-   }
-
-   pub fn remove_slot_values(&self, slot: crate::cluster::Slot) -> usize {
-      let mut removed = 0usize;
-      self.data.retain(|key, value| {
-         if crate::cluster::hash_slot(key.as_bytes()) != slot {
-            return true;
-         }
-         if value.expires_ms != 0 {
-            self.sub_ttl();
-         }
-         removed += 1;
-         false
-      });
-      removed
    }
 
    pub fn count_keys_in_slot(&self, slot: crate::cluster::Slot) -> usize {
@@ -562,21 +526,45 @@ impl Store {
       self.replica_applied_offset.store(offset, Ordering::Release);
    }
 
-   pub fn persist_replica_offset(&self) {
+   /// Taken before a save reads the keyspace: the offset the save will cover
+   /// at least, unless a snapshot from the primary is installed meanwhile.
+   pub(crate) fn replica_save_mark(&self) -> Option<(u64, u64)> {
+      let installs = self.replica_installs.load(Ordering::Acquire);
       let offset = self.replica_applied_offset();
-      if let Some(path) = self.replica_meta_path.load().as_deref() {
-         let _ = crate::storage::rdb::save_replication_metadata(
-            path,
-            self.cluster_state.topology_arc().epoch,
-            offset,
-         );
+      (!self.replica_installing()).then_some((offset, installs))
+   }
+
+   /// Records what the keyspace just saved to `rdb_path` covers. A restarted
+   /// replica continues from there, so this never runs ahead of the data.
+   pub(crate) fn persist_replica_offset(&self, rdb_path: &str, mark: Option<(u64, u64)>) {
+      let meta_path = self.replica_meta_path.load();
+      let Some(path) = meta_path.as_deref() else {
+         return;
+      };
+      if self.replica_identity().is_none() || path.strip_suffix(".repl") != Some(rdb_path) {
+         return;
       }
+      let offset = mark
+         .filter(|&(_, installs)| {
+            installs == self.replica_installs.load(Ordering::Acquire) && !self.replica_installing()
+         })
+         .map_or(0, |(offset, _)| offset);
+      if offset == 0 && !std::path::Path::new(path).exists() {
+         return;
+      }
+      let _ = crate::storage::rdb::save_replication_metadata(
+         path,
+         self.cluster_state.topology_arc().epoch,
+         offset,
+      );
    }
 
    pub fn load_replication_metadata(&self, rdb_path: &str) {
       let path = format!("{rdb_path}.repl");
       if let Ok(Some((epoch, offset))) = crate::storage::rdb::load_replication_metadata(&path)
          && epoch == self.cluster.topology.epoch
+         // Without the data it counts, everything has to be sent again.
+         && self.dbsize() != 0
       {
          self.replica_applied_offset.store(offset, Ordering::Release);
       }
@@ -650,6 +638,43 @@ impl Store {
    }
 
    pub fn set_replica_installing(&self, installing: bool) {
+      if installing {
+         self.replica_installs.fetch_add(1, Ordering::AcqRel);
+      }
       self.replica_installing.store(installing, Ordering::Release);
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_reply_waits_until_the_journal_file_has_the_write() {
+      let rdb = std::env::temp_dir().join(format!("fyrodb-settle-{}.rdb", std::process::id()));
+      let rdb = rdb.to_str().unwrap();
+      let journal = format!("{rdb}.repllog");
+      let store = Store::with_config_workers(1, 16, 2);
+      store
+         .cluster_meta_path
+         .store(Some(Arc::new(format!("{rdb}.cluster"))));
+      store.replication_log();
+      store.settle_records();
+      let before = std::fs::metadata(&journal).unwrap().len();
+      assert!(!store.has_unsettled_records());
+
+      store.record_current_value_bytes(b"key");
+      assert!(
+         store.has_unsettled_records(),
+         "the reply must not leave yet"
+      );
+      store.settle_records();
+      assert!(!store.has_unsettled_records());
+      let after = std::fs::metadata(&journal).unwrap().len();
+      store.remove_replication_journal();
+      assert!(
+         after > before,
+         "the reply may leave, the write is not on file"
+      );
    }
 }

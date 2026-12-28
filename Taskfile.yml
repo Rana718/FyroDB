@@ -151,6 +151,18 @@ tasks:
          - curl -fL -o temp/datasets/sift.tar.gz ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
          - tar -xzf temp/datasets/sift.tar.gz -C temp/datasets
 
+   bench-ann-cohere:
+      desc: "ANN benchmark on Cohere 768-d text embeddings, 100k (run task cohere-download first)"
+      cmds:
+         - cd bench && go run . -m ann -ann-dir ../temp/datasets/cohere100k -ann-n 0 -ann-metric COSINE {{.CLI_ARGS}}
+
+   cohere-download:
+      desc: Download VectorDBBench Cohere 100k (~310 MB parquet) and convert to .fvecs/.ivecs (needs uv)
+      cmds:
+         - mkdir -p temp/datasets/cohere100k_raw temp/datasets/cohere100k
+         - for f in train test neighbors; do curl -fL --retry 5 --retry-all-errors -o temp/datasets/cohere100k_raw/$f.parquet https://assets.zilliz.com/benchmark/cohere_small_100k/$f.parquet; done
+         - uv run scripts/parquet2texmex.py temp/datasets/cohere100k_raw temp/datasets/cohere100k cohere 768 100000
+
    bench-json:
       desc: "Full suite writing results to temp/bench/<name>.json (task bench-json NAME=candidate)"
       vars:
@@ -213,22 +225,21 @@ tasks:
          - task: build-prof
          - heaptrack target/release/{{.BINARY}}
 
-   # ── PGO (needs: cargo install cargo-pgo; rustup component add llvm-tools) ─
+   # ── PGO (needs: rustup component add llvm-tools; pgo-bolt also cargo install cargo-pgo) ─
    pgo:
-      desc: "Profile-guided build: instrument, train on the Go bench mix, rebuild optimized"
+      desc: "Profile-guided build: instrument, train on a command mix, rebuild optimized"
       cmds:
-         - cargo pgo build
-         - ./scripts/pgo_train.sh
-         - cargo pgo optimize build
-         - echo "optimized binary in ${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/{{.BINARY}}"
+         - ./scripts/pgo_build.sh {{.CLI_ARGS}}
 
    pgo-bolt:
       desc: "PGO + BOLT: keep only if it measurably beats plain PGO"
+      env:
+         RUSTFLAGS: "-Cllvm-args=-inline-max-stacksize=1024"
       cmds:
          - cargo pgo build
-         - ./scripts/pgo_train.sh
+         - python3 scripts/pgo_train.py ${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/{{.BINARY}}
          - cargo pgo bolt build --with-pgo
-         - ./scripts/pgo_train.sh bolt
+         - python3 scripts/pgo_train.py ${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/{{.BINARY}}-bolt-instrumented
          - cargo pgo bolt optimize --with-pgo
 
    without-tcp:

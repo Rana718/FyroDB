@@ -22,7 +22,7 @@ impl Store {
       loop {
          let result = self.update_collection(key, |val| {
             if val.is_expired() {
-               let mut l = ListInner::new();
+               let mut l = ListInner::with_capacity(values.len());
                let n = push(&mut l);
                val.value = FyroDB::List(Box::new(l));
                val.expires_ms = 0;
@@ -42,7 +42,7 @@ impl Store {
             }
             return r;
          }
-         let mut l = ListInner::new();
+         let mut l = ListInner::with_capacity(values.len());
          let n = push(&mut l);
          let v = StoreValue {
             value: FyroDB::List(Box::new(l)),
@@ -59,6 +59,16 @@ impl Store {
 
    pub fn lpush(&self, key: &str, values: &[&str]) -> Result<usize, &'static str> {
       self.list_push(key, values, true, true)
+   }
+
+   /// A push that leaves waking blocked clients to the caller's `signal_each`.
+   pub(crate) fn push_unsignalled(
+      &self,
+      key: &str,
+      values: &[&str],
+      front: bool,
+   ) -> Result<usize, &'static str> {
+      self.list_push(key, values, front, false)
    }
 
    pub fn rpush(&self, key: &str, values: &[&str]) -> Result<usize, &'static str> {
@@ -195,13 +205,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<bool, &'static str> {
       let found = self.list_read(key, |l| {
-         if let Some(i) = normalize_index(index, l.len())
-            && let Some(s) = l.get(i)
-         {
-            crate::utils::resp::write_bulk(out, s);
-            return true;
-         }
-         false
+         write_at(l, index, out);
+         true
       })?;
       if !found {
          crate::utils::resp::write_nil(out);
@@ -256,18 +261,7 @@ impl Store {
             return Ok(0);
          }
          match val.value.as_list() {
-            Some(l) => {
-               let Some((s, n)) = range_bounds(start, stop, l.len()) else {
-                  crate::utils::resp::write_array_header(out, 0);
-                  return Ok(0);
-               };
-               out.reserve(n * 20);
-               crate::utils::resp::write_array_header(out, n);
-               for v in l.range(s, n) {
-                  crate::utils::resp::write_bulk(out, v);
-               }
-               Ok(n)
-            }
+            Some(l) => Ok(write_range(l, start, stop, out)),
             None => Err("WRONGTYPE"),
          }
       });
@@ -423,6 +417,23 @@ impl Store {
          return Err(e);
       }
       Ok(Some(value))
+   }
+}
+
+/// The `LRANGE` reply; returns the number of values.
+pub(crate) fn write_range(l: &ListInner, start: i64, stop: i64, out: &mut Vec<u8>) -> usize {
+   let (s, n) = range_bounds(start, stop, l.len()).unwrap_or((0, 0));
+   out.reserve(n * 20);
+   crate::utils::resp::write_array_header(out, n);
+   l.for_range(s, n, |v| crate::utils::resp::write_bulk(out, v));
+   n
+}
+
+/// The `LINDEX` reply.
+pub(crate) fn write_at(l: &ListInner, index: i64, out: &mut Vec<u8>) {
+   match normalize_index(index, l.len()).and_then(|i| l.get(i)) {
+      Some(v) => crate::utils::resp::write_bulk(out, v),
+      None => crate::utils::resp::write_nil(out),
    }
 }
 

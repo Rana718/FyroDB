@@ -244,7 +244,7 @@ impl TopK {
          ));
       }
       for _ in 0..n {
-         let name = r.string()?;
+         let name = crate::storage::key_str(r.bytes()?).to_owned();
          let count = r.u64()?;
          t.heap.push((name, count));
       }

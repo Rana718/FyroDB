@@ -4,10 +4,10 @@
 #![cfg(feature = "turmoil")]
 
 use fyro_db::cluster::{
-   ClusterState, FailureReport, FailureTracker, MutationKind, MutationRecord, NodeInfo, NodeRole,
-   ReplicaApplier, ReplicationCoordinator, ReplicationMessage, RoutingTable, Slot, SlotRange,
-   Topology, decode_failure_report, decode_replication_message, decode_topology,
-   encode_failure_report, encode_replication_message, encode_topology, hash_slot,
+   ClusterState, FailureReport, MutationKind, MutationRecord, NodeInfo, NodeRole, ReplicaApplier,
+   ReplicationCoordinator, ReplicationMessage, RoutingTable, Slot, SlotRange, Topology,
+   decode_failure_report, decode_replication_message, decode_topology, encode_failure_report,
+   encode_replication_message, encode_topology, hash_slot,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,12 +49,6 @@ fn initial_topology() -> Topology {
          node("r1", NodeRole::Replica, vec![], Some("p1")),
       ],
    )
-}
-
-/// A simulated cluster node: holds its ClusterState and serves one TCP link
-/// at a time. Gossip messages are the real wire formats.
-struct SimNode {
-   state: Arc<ClusterState>,
 }
 
 /// One gossip round-trip over a turmoil TCP link: send my topology (or a
@@ -126,6 +120,7 @@ fn turmoil_gossip_convergence_and_failover() {
    // Shared observation point for assertions from the driver host.
    let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
+   let mut survivors = Vec::new();
    for name in ["p1", "p2", "p3", "r1"] {
       let topology = initial_topology();
       let state = Arc::new(ClusterState::with_topology(
@@ -133,19 +128,10 @@ fn turmoil_gossip_convergence_and_failover() {
          Duration::from_secs(300),
          topology,
       ));
-      let name = name.to_string();
-      let peers: Vec<String> = ["p1", "p2", "p3", "r1"]
-         .iter()
-         .map(|s| s.to_string())
-         .filter(|s| *s != name)
-         .collect();
-      let observed = Arc::clone(&observed);
-
-      let state_for_host = Arc::clone(&state);
-      let observed_for_host = Arc::clone(&observed);
-      let name_for_host = name.clone();
-      let peers_for_host = peers.clone();
-      let state_for_host = Arc::clone(&state);
+      if name != "p1" {
+         survivors.push((name, Arc::clone(&state)));
+      }
+      let state_for_host = state;
       let observed_for_host = Arc::clone(&observed);
       let name_for_host = name.to_string();
       let peers_for_host: Vec<String> = ["p1", "p2", "p3", "r1"]
@@ -227,7 +213,13 @@ fn turmoil_gossip_convergence_and_failover() {
    assert!(result.is_ok(), "simulation errored: {:?}", result.err());
 
    let notes = observed.lock().unwrap().clone();
-   // Exactly one promotion (epoch 1 -> 2); later attempts see a stale epoch.
+   for (name, state) in survivors {
+      let topology = state.topology();
+      assert_eq!(topology.epoch, 2, "{name}");
+      let owner = topology.owner(Slot(42)).expect("promoted slot owner");
+      assert_eq!(owner.id, "r1", "{name}");
+      assert_eq!(owner.role, NodeRole::Primary, "{name}");
+   }
    let promotions = notes.iter().filter(|n| n.contains("promoted")).count();
    assert!(
       promotions >= 1,
@@ -252,7 +244,7 @@ fn turmoil_replication_stream_resumes_after_partition() {
    sim.host("primary", move || {
       let coordinator = Arc::clone(&coordinator_for_primary);
       async move {
-         let mut listener = turmoil::net::TcpListener::bind("0.0.0.0:9000")
+         let listener = turmoil::net::TcpListener::bind("0.0.0.0:9000")
             .await
             .expect("bind");
          // Fill the log: 8 mutations with contiguous offsets.
@@ -269,14 +261,13 @@ fn turmoil_replication_stream_resumes_after_partition() {
                .expect("append");
          }
          let mut served = 0u32;
-         const replay_len_max: usize = usize::MAX;
          loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                break;
             };
             served += 1;
             // Stream from offset 1; replica deduplicates via applied offset.
-            let limit = if served == 1 { 3 } else { replay_len_max };
+            let limit = if served == 1 { 3 } else { usize::MAX };
             let replay = coordinator.replay_from(1).expect("replay");
             for record in replay.iter().take(limit) {
                let message = ReplicationMessage::Entry(Arc::new(record.clone()));
@@ -291,14 +282,14 @@ fn turmoil_replication_stream_resumes_after_partition() {
                }
                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            use tokio::io::AsyncWriteExt;
+            if served == 1 {
+               continue;
+            }
             let finish = encode_replication_message(&ReplicationMessage::Finish { offset: 8 })
                .expect("encode finish");
             let _ = stream.write_all(&(finish.len() as u32).to_be_bytes()).await;
             let _ = stream.write_all(&finish).await;
-            if served >= 2 {
-               break;
-            }
+            break;
          }
          Ok::<(), Box<dyn std::error::Error>>(())
       }
@@ -309,9 +300,7 @@ fn turmoil_replication_stream_resumes_after_partition() {
       let result_box = Arc::clone(&result_box_for_replica);
       async move {
          let mut applier = ReplicaApplier::new(0);
-         // Two connection attempts: the first is broken mid-stream by the
-         // partition (hold_failures below).
-         for _ in 0..2 {
+         for attempt in 0..2 {
             let mut stream = match turmoil::net::TcpStream::connect("primary:9000").await {
                Ok(stream) => stream,
                Err(_) => {
@@ -335,16 +324,20 @@ fn turmoil_replication_stream_resumes_after_partition() {
                   Err(_) => break,
                };
                if let ReplicationMessage::Entry(record) = &message {
-                  let applied = applier.try_apply(record, |_| Ok(())).expect("applier");
-                  let _ = applied;
+                  applier
+                     .try_apply(record, |entry| {
+                        result_box.lock().unwrap().push(entry.offset);
+                        Ok(())
+                     })
+                     .expect("applier");
                }
                if matches!(message, ReplicationMessage::Finish { .. }) {
                   break;
                }
             }
+            assert_eq!(applier.applied_offset(), if attempt == 0 { 3 } else { 8 });
             tokio::time::sleep(Duration::from_millis(100)).await;
          }
-         result_box.lock().unwrap().push(applier.applied_offset());
          Ok::<(), Box<dyn std::error::Error>>(())
       }
    });
@@ -364,8 +357,8 @@ fn turmoil_replication_stream_resumes_after_partition() {
 
    let applied = result_box.lock().unwrap();
    assert_eq!(
-      applied.first().copied(),
-      Some(8),
+      applied.as_slice(),
+      &[1, 2, 3, 4, 5, 6, 7, 8],
       "replica must have applied all 8 mutations exactly once after reconnect"
    );
 }

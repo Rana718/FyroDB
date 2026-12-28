@@ -62,21 +62,36 @@ pub fn record_raw_arrival(bytes: usize) {
    RAW_ARRIVAL_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+static OUTPUT_LIMIT: std::sync::atomic::AtomicUsize =
+   std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Unsent reply bytes at which a client is disconnected; `0` for no limit.
+/// Applies to connections made from now on.
+pub fn set_output_limit(bytes: usize) {
+   let limit = if bytes == 0 { usize::MAX } else { bytes };
+   OUTPUT_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) const SUB_WRITE_BATCH_BYTES: usize = 256 * 1024;
 const RETAINED_WRITE_BUFFER: usize = 18 * 1024;
 
 mod bulk;
 mod coalesce;
+mod collection_run;
 pub(crate) mod fast_path;
+mod migrate;
 pub mod park;
 mod prefetch;
 mod read_run;
 mod sock;
+mod string_ops;
 mod transaction;
 
 use coalesce::*;
+use collection_run::*;
 use fast_path::*;
 use read_run::dispatch_read_run;
+use string_ops::*;
 
 pub enum ConnMode {
    Normal,
@@ -119,18 +134,38 @@ pub struct Conn<'a> {
    pub auth_required: Option<&'a str>,
    pub authenticated: bool,
    pub asking: bool,
+   /// `READONLY`: a replica may answer reads for its primary.
+   pub readonly: bool,
    pub writable_registered: bool,
+   /// The client sent `HELLO 3`.
+   pub resp3: bool,
+   /// Where replies begin that are still RESP2, and what they become. `usize::MAX`
+   /// outside of command processing and for RESP2 clients.
+   reply_from: usize,
+   reply_shape: crate::utils::resp3::Shape,
    /// The client will send nothing more; its replies may still be due.
    pub peer_closed: bool,
+   /// The last read stopped at its budget, so the socket may hold more.
+   pub read_again: bool,
+   /// Counts it for its worker.
+   pub(crate) place: Option<crate::handler::net::Place>,
+   /// What `read_early` got from the socket, until the connection has its turn.
+   early: Option<io::Result<(usize, usize)>>,
+   /// Bytes of the last read that got any.
+   last_read: usize,
+   output_limit: usize,
+   /// Passed the output limit once: replies may be missing, so it must close.
+   over_limit: bool,
    pub worker: usize,
    /// Process-unique id (tokens are recycled; this is not).
    pub uid: u64,
    /// Set while the current command waits off-worker or on a key.
    pub park: Option<park::Parked>,
-   /// Reusable scratch for element pops to build RESP replies outside entry lock.
-   pub(crate) pop_scratch: String,
    pub(crate) prefetch: Option<Box<prefetch::PrefetchState>>,
    local_primary: bool,
+   local_index: usize,
+   /// The place of the node whose data this one has: its own or its primary's.
+   source_index: usize,
    topology_cache: Option<(
       u64,
       Arc<crate::cluster::Topology>,
@@ -163,14 +198,25 @@ impl<'a> Conn<'a> {
          auth_required: auth,
          authenticated,
          asking: false,
+         readonly: false,
          writable_registered: false,
+         resp3: false,
+         reply_from: usize::MAX,
+         reply_shape: crate::utils::resp3::Shape::Plain,
          peer_closed: false,
+         read_again: false,
+         place: None,
+         early: None,
+         last_read: 0,
+         output_limit: OUTPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+         over_limit: false,
          worker,
          uid: park::next_uid(),
          park: None,
-         pop_scratch: String::new(),
          prefetch: None,
          local_primary: false,
+         local_index: usize::MAX,
+         source_index: usize::MAX,
          topology_cache: None,
       }
    }
@@ -185,11 +231,30 @@ impl<'a> Conn<'a> {
          .as_ref()
          .map_or(0, |(version, ..)| *version);
       if let Some(fresh) = state.topology_if_newer(cached) {
-         self.local_primary = fresh.1.nodes.iter().any(|node| {
-            node.id == self.store.cluster.local_id && node.role == crate::cluster::NodeRole::Primary
-         });
+         let local_id = &self.store.cluster.local_id;
+         let local = fresh.1.nodes.iter().position(|node| node.id == *local_id);
+         self.local_index = local.unwrap_or(usize::MAX);
+         self.local_primary =
+            local.is_some_and(|at| fresh.1.nodes[at].role == crate::cluster::NodeRole::Primary);
+         self.source_index = local
+            .and_then(|at| fresh.1.nodes[at].replica_of.as_ref())
+            .and_then(|primary| fresh.1.nodes.iter().position(|node| node.id == *primary))
+            .unwrap_or(self.local_index);
          self.topology_cache = Some(fresh);
       }
+   }
+
+   /// Whether the cached topology lets this node answer for `key` right away.
+   #[inline]
+   fn serves(&self, key: &[u8]) -> bool {
+      let slot = crate::cluster::hash_slot(key);
+      let (_, routing) = self.cached_topology();
+      let index = if self.readonly {
+         self.source_index
+      } else {
+         self.local_index
+      };
+      routing.owner_index(slot) == Some(index) && !self.store.cluster_state_ref().is_migrating(slot)
    }
 
    #[inline]
@@ -213,6 +278,12 @@ impl Drop for Conn<'_> {
 #[inline(always)]
 pub(super) unsafe fn part_bytes<'a>(part: (*const u8, usize)) -> &'a [u8] {
    unsafe { std::slice::from_raw_parts(part.0, part.1) }
+}
+
+/// A key, which may be any bytes; see [`crate::storage::key_str`].
+#[inline(always)]
+pub(super) fn part_key<'a>(part: (*const u8, usize)) -> &'a str {
+   crate::storage::key_str(unsafe { part_bytes(part) })
 }
 
 #[inline(always)]

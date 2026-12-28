@@ -20,6 +20,9 @@ ZADD leaderboard CH 300 "alice"      # count changed (not just added)
 
 ```bash
 ZREM leaderboard "alice"
+ZREMRANGEBYRANK leaderboard 0 9
+ZREMRANGEBYSCORE leaderboard -inf (100
+ZREMRANGEBYLEX names [a (c
 ZCARD leaderboard
 ZSCORE leaderboard "alice"
 ZMSCORE leaderboard "alice" "bob"
@@ -46,7 +49,11 @@ ZINCRBY leaderboard 50 "alice"
 ZRANGE leaderboard 0 -1                    # all, ascending
 ZRANGE leaderboard 0 9 WITHSCORES
 ZREVRANGE leaderboard 0 9 WITHSCORES       # descending
+ZRANGE leaderboard 0 9 REV WITHSCORES      # the same
+ZRANGE leaderboard (100 +inf BYSCORE LIMIT 0 10
+ZRANGE leaderboard + - BYLEX REV
 ZRANGESTORE dst leaderboard 0 9
+ZRANGESTORE dst leaderboard 100 200 BYSCORE
 ```
 
 ## ZRANGEBYSCORE / ZREVRANGEBYSCORE
@@ -57,11 +64,12 @@ ZRANGEBYSCORE leaderboard (100 200 WITHSCORES
 ZREVRANGEBYSCORE leaderboard 200 100
 ```
 
-## ZRANGEBYLEX / ZLEXCOUNT
+## ZRANGEBYLEX / ZREVRANGEBYLEX / ZLEXCOUNT
 
 ```bash
 ZRANGEBYLEX key "[a" "[z"
 ZRANGEBYLEX key "-" "+"
+ZREVRANGEBYLEX key "+" "[a"
 ZLEXCOUNT key "[a" "[z"
 ```
 
@@ -101,10 +109,10 @@ ZSCAN leaderboard 0 MATCH "user:*" COUNT 100
 
 ## Compatibility notes
 
-- **`ZRANGE` options**: `ZRANGE` accepts only `WITHSCORES`. Unsupported options such as `REV`, `BYSCORE`, `BYLEX`, and `LIMIT` are rejected with `ERR syntax error` before checking the key type; use `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, and `ZRANGEBYLEX` instead.
-
-- **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, and `ZMPOP` are not supported.
-- **Members & scanning**: Members must be valid UTF-8 (`ERR invalid UTF-8 in request`), emptied sorted sets disappear automatically, and `ZSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
+- **`ZRANGE` options**: `ZRANGE` and `ZRANGESTORE` accept `BYSCORE`, `BYLEX`, `REV` and `LIMIT`, and `ZRANGE` also `WITHSCORES`. An unknown option is a syntax error.
+- **Range bounds**: a score bound that is not a number, and a lex bound without `[`, `(`, `-` or `+`, are errors.
+- **Missing options & commands**: `ZADD ... INCR`, `ZRANK ... WITHSCORE`, `ZINTERCARD`, `ZMPOP`, and `BZMPOP` are not supported.
+- **Members & scanning**: Members can be any bytes, emptied sorted sets disappear automatically, and `ZSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
 
 ## Use cases
 

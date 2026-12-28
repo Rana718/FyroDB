@@ -36,15 +36,15 @@ pub(super) fn decode_hash_ttl(bytes: &[u8]) -> io::Result<HashInner> {
    let now = now_ms();
    let mut h = HashInner::with_capacity(n.min(1024));
    for _ in 0..n {
-      let field = r.string()?;
+      let field = crate::storage::key_str(r.bytes()?);
       let value = r.bytes()?;
       let at = r.u64()?;
       if at != 0 && at <= now {
          continue;
       }
-      h.insert_bytes(&field, value);
+      h.insert_bytes(field, value);
       if at != 0 {
-         h.set_field_expiry(&field, at);
+         h.set_field_expiry(field, at);
       }
    }
    r.finish()?;
@@ -72,7 +72,7 @@ pub(super) fn read_stream_with_nacks(r: &mut impl Read) -> io::Result<StreamData
    let mut s = read_stream(r)?;
    let groups = read_count_bounded(r)?;
    for _ in 0..groups {
-      let group = read_string_bounded(r)?;
+      let group = read_member(r)?;
       let n = read_count_bounded(r)?;
       for _ in 0..n {
          let id = StreamId::new(read_u64(r)?, read_u64(r)?);

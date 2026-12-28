@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# A/B throughput: build BASE (default 5fc1252) and the working tree, run the
-# Go bench RUNS times per MODE on throwaway servers bound to free ports,
-# alternating sides, and print per-benchmark medians.
-#   scripts/ab_bench.sh                  BASE=c391cfd RUNS=3 MODES="key" scripts/ab_bench.sh
+# A/B throughput of BASE and the working tree on throwaway servers, alternating sides; prints per-benchmark medians:
+# BASE=c391cfd RUNS=3 MODES="key" scripts/ab_bench.sh
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 base="${BASE:-5fc1252}"

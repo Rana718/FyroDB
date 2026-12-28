@@ -1,8 +1,5 @@
-// Verified model of multi-stripe writer admission and reader epoch isolation
-// in crates/customhash/src/access.rs:
-//   - active_writers counter (SeqCst)
-//   - readers.count counter (SeqCst)
-//   - Dekker handshake ensuring read epochs and write epochs are mutually exclusive.
+// Verified model of writer admission and reader epochs in crates/customhash/src/access.rs: the Dekker handshake of the
+// SeqCst counters active_writers and readers.count makes read and write epochs mutually exclusive.
 
 use vstd::prelude::*;
 verus! {
@@ -19,11 +16,8 @@ pub struct StripedAdmState {
     pub writer_in_critical_section: bool,
 }
 
-/// Mutual exclusion invariant:
-/// 1. Committed readers cannot exceed pending readers.
-/// 2. If any reader is committed, no writer can be in its critical section.
-/// 3. If a writer is in its critical section, active_writers must be > 0.
-/// 4. If a writer is in its critical section, committed_readers must be 0.
+/// Committed readers never exceed pending ones and exclude any writer in its critical section; such a writer has
+/// active_writers > 0.
 pub open spec fn inv(s: StripedAdmState) -> bool {
     s.committed_readers <= s.pending_readers
         && (s.committed_readers == 0nat || !s.writer_in_critical_section)
@@ -101,9 +95,7 @@ pub proof fn any_step_preserves_inv(s: StripedAdmState, s2: StripedAdmState)
 {
 }
 
-/// Core Safety Theorem:
-/// A committed reader holding a ReadEpoch and a writer in its critical section
-/// CAN NEVER COEXIST simultaneously.
+/// Core safety: a committed reader holding a ReadEpoch and a writer in its critical section never coexist.
 pub proof fn mutual_exclusion_theorem(s: StripedAdmState)
     requires
         inv(s),

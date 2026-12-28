@@ -1,10 +1,11 @@
 use crate::storage::store::Store;
 use crate::storage::stream::{
-   ClaimOpts, Claimed, ERR_INVALID_ID, StreamEntry, StreamId, Trim, TrimBy, parse_range_end,
-   parse_range_start,
+   ClaimOpts, Claimed, ERR_INVALID_ID, ERR_NOGROUP, StreamEntry, StreamId, Trim, TrimBy,
+   parse_range_end, parse_range_start,
 };
 use crate::utils::resp;
 use crate::{parse_int, wt};
+use smallvec::SmallVec;
 
 macro_rules! st {
    ($out:expr, $e:expr) => {
@@ -78,8 +79,8 @@ pub fn xadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "xadd");
    }
    let mut run_xadd =
-      |fields: &[(&str, &str)]| match store.xadd(key, id_str, fields, trim, nomkstream) {
-         Ok(Some(id)) => resp::write_bulk(out, &id),
+      |fields: &[(&str, &str)]| match store.xadd_id(key, id_str, fields, trim, nomkstream) {
+         Ok(Some(id)) => id.write_to_resp(out),
          Ok(None) => resp::write_nil(out),
          Err(e) => resp::write_store_err(out, e),
       };
@@ -323,17 +324,12 @@ pub fn xpending(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 fn write_claimed(out: &mut Vec<u8>, items: &Claimed, justid: bool) {
    resp::write_array_header(out, items.len());
-   for (id, fields) in items {
-      if justid {
+   if justid {
+      for (id, _) in items {
          id.write_to_resp(out);
-         continue;
       }
-      resp::write_array_header(out, 2);
-      id.write_to_resp(out);
-      match fields {
-         Some(f) => write_fields(out, f),
-         None => out.extend_from_slice(b"*-1\r\n"),
-      }
+   } else {
+      crate::storage::stream::write_claimed(out, items);
    }
 }
 
@@ -531,24 +527,48 @@ pub fn xinfo(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
-pub struct XReadReq {
-   pub count: usize,
-   pub block: Option<u64>,
-   pub group: Option<(String, String)>,
-   pub noack: bool,
-   pub keys: Vec<String>,
-   pub ids: Vec<String>,
+/// Where `XREAD` or `XREADGROUP` reads a stream from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadFrom {
+   After(StreamId),
+   /// `>`: what the group has not delivered yet.
+   New,
+   /// `+`: the last entry only.
+   Last,
+   /// `$`: what comes after the entries of now.
+   Now,
 }
 
-pub fn parse_xread(parts: &[&str], grouped: bool) -> Result<XReadReq, String> {
+impl ReadFrom {
+   fn parse(id: &str, grouped: bool) -> Option<Self> {
+      Some(match (grouped, id) {
+         (true, ">") => Self::New,
+         (false, "$") => Self::Now,
+         (false, "+") => Self::Last,
+         _ => Self::After(StreamId::parse(id)?),
+      })
+   }
+}
+
+/// `S` is `&str` for a read served at once and `String` for one that may wait.
+pub struct XReadReq<S> {
+   pub count: usize,
+   pub block: Option<u64>,
+   pub group: Option<(S, S)>,
+   pub noack: bool,
+   pub keys: SmallVec<[S; 1]>,
+   pub from: SmallVec<[ReadFrom; 1]>,
+}
+
+pub fn parse_xread<'a>(parts: &[&'a str], grouped: bool) -> Result<XReadReq<&'a str>, String> {
    let name = if grouped { "xreadgroup" } else { "xread" };
    let mut req = XReadReq {
       count: 0,
       block: None,
       group: None,
       noack: false,
-      keys: Vec::new(),
-      ids: Vec::new(),
+      keys: SmallVec::new(),
+      from: SmallVec::new(),
    };
    let mut i = 1;
    let mut streams = 0;
@@ -570,7 +590,7 @@ pub fn parse_xread(parts: &[&str], grouped: bool) -> Result<XReadReq, String> {
          req.block = Some(n as u64);
          i += 2;
       } else if grouped && a.eq_ignore_ascii_case("GROUP") && i + 2 < parts.len() {
-         req.group = Some((parts[i + 1].to_string(), parts[i + 2].to_string()));
+         req.group = Some((parts[i + 1], parts[i + 2]));
          i += 3;
       } else if grouped && a.eq_ignore_ascii_case("NOACK") {
          req.noack = true;
@@ -594,59 +614,70 @@ pub fn parse_xread(parts: &[&str], grouped: bool) -> Result<XReadReq, String> {
    if args.len() % 2 != 0 {
       return Err("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.".into());
    }
-   let half = args.len() / 2;
-   req.keys = args[..half].iter().map(|s| s.to_string()).collect();
-   req.ids = args[half..].iter().map(|s| s.to_string()).collect();
-   for id in &req.ids {
-      let ok = match (grouped, id.as_str()) {
-         (true, ">") | (false, "$") | (false, "+") => true,
-         (true, "$") => false,
-         _ => StreamId::parse(id).is_some(),
-      };
-      if !ok {
+   let (keys, ids) = args.split_at(args.len() / 2);
+   req.keys = SmallVec::from_slice(keys);
+   for &id in ids {
+      let Some(from) = ReadFrom::parse(id, grouped) else {
          return Err(if grouped && id == "$" {
             "ERR The $ ID is meaningless in the context of XREADGROUP: you want to read the history of this consumer by specifying a proper ID, or use the > ID to get new messages. The $ ID would just return an empty result set.".into()
          } else {
             ERR_INVALID_ID.into()
          });
-      }
+      };
+      req.from.push(from);
    }
    Ok(req)
 }
 
-impl XReadReq {
-   pub fn resolve_dollar(&mut self, store: &Store) {
-      if self.group.is_some() {
-         return;
+impl XReadReq<&str> {
+   pub fn into_owned(self) -> XReadReq<String> {
+      XReadReq {
+         count: self.count,
+         block: self.block,
+         group: self.group.map(|(g, c)| (g.to_string(), c.to_string())),
+         noack: self.noack,
+         keys: self.keys.iter().map(|k| k.to_string()).collect(),
+         from: self.from,
       }
-      for (k, id) in self.keys.iter().zip(self.ids.iter_mut()) {
-         if id == "$" {
-            *id = store.xlast_id(k).unwrap_or(StreamId::MIN).to_string();
+   }
+}
+
+impl<S: AsRef<str>> XReadReq<S> {
+   pub fn resolve_dollar(&mut self, store: &Store) {
+      for (k, from) in self.keys.iter().zip(&mut self.from) {
+         if *from == ReadFrom::Now {
+            *from = ReadFrom::After(store.xlast_id(k.as_ref()).unwrap_or(StreamId::MIN));
          }
       }
    }
 
    pub fn serve(&self, store: &Store, out: &mut Vec<u8>, allow_empty: bool) -> bool {
-      match &self.group {
-         None => self.serve_plain(store, out, allow_empty),
-         Some((g, c)) => self.serve_group(store, g, c, out, allow_empty),
-      }
-   }
-
-   fn serve_plain(&self, store: &Store, out: &mut Vec<u8>, allow_empty: bool) -> bool {
       let at = out.len();
       let mut streams = 0;
-      for (key, id) in self.keys.iter().zip(&self.ids) {
-         let after = match id.as_str() {
-            "$" => continue,
-            "+" => None,
-            _ => Some(StreamId::parse(id).unwrap_or(StreamId::MIN)),
+      for (key, &from) in self.keys.iter().zip(&self.from) {
+         let key = key.as_ref();
+         let written = match &self.group {
+            None => match from {
+               ReadFrom::After(id) => store.xread_to_buf(key, Some(id), self.count, out),
+               ReadFrom::Last => store.xread_to_buf(key, None, self.count, out),
+               ReadFrom::New | ReadFrom::Now => continue,
+            },
+            Some((g, c)) => self.read_group(store, key, (g.as_ref(), c.as_ref()), from, out),
          };
-         match store.xread_to_buf(key, after, self.count, out) {
+         match written {
             Ok(written) => streams += usize::from(written),
             Err(e) => {
                out.truncate(at);
-               resp::write_store_err(out, e);
+               match &self.group {
+                  Some((g, _)) if e == ERR_NOGROUP => {
+                     let g = g.as_ref();
+                     let msg = format!(
+                        "NOGROUP No such key '{key}' or consumer group '{g}' in XREADGROUP with GROUP option"
+                     );
+                     resp::write_store_err(out, &msg);
+                  }
+                  _ => resp::write_store_err(out, e),
+               }
                return true;
             }
          }
@@ -659,51 +690,31 @@ impl XReadReq {
       streams != 0 || allow_empty
    }
 
-   fn serve_group(
+   /// Writes one `[key, entries]` element of an XREADGROUP reply, or nothing.
+   fn read_group(
       &self,
       store: &Store,
-      g: &str,
-      c: &str,
+      key: &str,
+      (group, consumer): (&str, &str),
+      from: ReadFrom,
       out: &mut Vec<u8>,
-      allow_empty: bool,
-   ) -> bool {
-      let mut results: Vec<(&str, Claimed)> = Vec::new();
-      let mut any = false;
-      for (k, id) in self.keys.iter().zip(&self.ids) {
-         let after = if id == ">" { None } else { StreamId::parse(id) };
-         let items = match store.xreadgroup(k, g, c, after, self.count, self.noack) {
-            Ok(v) => v,
-            Err(e) => {
-               if e == crate::storage::stream::ERR_NOGROUP {
-                  let msg = format!(
-                     "NOGROUP No such key '{k}' or consumer group '{g}' in XREADGROUP with GROUP option"
-                  );
-                  resp::write_store_err(out, &msg);
-               } else {
-                  resp::write_store_err(out, e);
-               }
-               return true;
-            }
-         };
-         if after.is_some() || !items.is_empty() {
-            any = true;
-            results.push((k, items));
-         }
+   ) -> Result<bool, &'static str> {
+      let at = out.len();
+      out.extend_from_slice(b"*2\r\n");
+      resp::write_bulk(out, key);
+      if let ReadFrom::After(id) = from {
+         let entries = store.xreadgroup(key, group, consumer, Some(id), self.count, self.noack)?;
+         write_claimed(out, &entries, false);
+         return Ok(true);
       }
-      if !any {
-         if allow_empty {
-            out.extend_from_slice(b"*-1\r\n");
-            return true;
-         }
-         return false;
+      let entries_at = out.len();
+      let written = store.xreadgroup_to_buf(key, group, consumer, self.count, self.noack, out)?;
+      if written == 0 {
+         out.truncate(at);
+         return Ok(false);
       }
-      resp::write_array_header(out, results.len());
-      for (key, items) in &results {
-         resp::write_array_header(out, 2);
-         resp::write_bulk(out, key);
-         write_claimed(out, items, false);
-      }
-      true
+      resp::insert_array_header(out, entries_at, written);
+      Ok(true)
    }
 }
 

@@ -14,6 +14,7 @@ use super::{
    Frame, FrameCodec, MessageType, PeerConnection, PeerHealthSnapshot, RequestError,
    RequestRegistry, decode_topology,
 };
+use crate::cluster::lease;
 use crate::cluster::server::stable_id;
 use crate::cluster::{
    ClusterConfig, ClusterState, MeetHandshakeOutcome, NodeInfo, ReplicationCoordinator,
@@ -47,6 +48,9 @@ struct PeerManagerInner {
    nodes_config_file: String,
    peer_queue_capacity: usize,
    heartbeat_interval: Duration,
+   suspect_timeout: Duration,
+   /// How old a replica's data may be, where writes need replicas.
+   min_replicas_max_lag: Option<Duration>,
    connect_timeout: Duration,
    auth_token: Option<String>,
    state: ClusterState,
@@ -69,6 +73,67 @@ struct PeerHandle {
    requests: RequestRegistry,
    health: PeerHealth,
    replication_lag: Arc<AtomicU64>,
+   replication: Arc<Followed>,
+}
+
+/// How far a replica of this node has followed it.
+#[derive(Default)]
+struct Followed {
+   /// The connection on which it confirmed what follows; without that one, it
+   /// may have restarted with less.
+   connection: AtomicU64,
+   /// The last offset it has confirmed, 0 for nothing.
+   offset: AtomicU64,
+   /// When it had everything, on the `mono_ms` clock.
+   complete_at: AtomicU64,
+   /// It has everything, as long as it is in touch.
+   complete: AtomicBool,
+   /// The thread that feeds it.
+   stream: Mutex<Option<thread::Thread>>,
+}
+
+impl PeerHandle {
+   /// When this replica last had everything, on the `mono_ms` clock.
+   fn complete_at(&self) -> u64 {
+      let known = self.replication.complete_at.load(Ordering::Acquire);
+      if !self.replication.complete.load(Ordering::Acquire) {
+         return known;
+      }
+      // In this order, the answer is one of the connection that is checked.
+      let seen = self.health.in_touch();
+      let seen = seen.filter(|_| self.is_same_connection());
+      known.max(seen.map_or(0, |(last, _)| last))
+   }
+
+   fn is_same_connection(&self) -> bool {
+      self.health.connection() == Some(self.replication.connection.load(Ordering::Acquire))
+   }
+
+   /// What it has for certain; 0 for nothing.
+   fn confirmed_offset(&self) -> u64 {
+      if self.is_same_connection() {
+         self.replication.offset.load(Ordering::Acquire)
+      } else {
+         0
+      }
+   }
+
+   /// It confirmed everything that was written before `at`.
+   fn had_everything(&self, at: u64) {
+      self.replication.complete_at.fetch_max(at, Ordering::AcqRel);
+   }
+
+   /// It has nothing that counts until it confirms something.
+   fn starts_over(&self) {
+      self.replication.complete.store(false, Ordering::Release);
+      self.replication.offset.store(0, Ordering::Release);
+   }
+
+   /// There is something it does not have yet, or may not have.
+   fn is_behind(&self) {
+      self.had_everything(self.complete_at());
+      self.replication.complete.store(false, Ordering::Release);
+   }
 }
 
 impl Drop for PeerManager {
@@ -85,8 +150,6 @@ const REPLICATION_WINDOW: usize = 64;
 /// Upper bounds for one replication frame (records, key + value bytes).
 const REPLICATION_BATCH_RECORDS: usize = 512;
 const REPLICATION_BATCH_BYTES: usize = 256 * 1024;
-const MIGRATE_BATCH_RECORDS: usize = 128;
-const MIGRATE_BATCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerSendError {
@@ -160,11 +223,18 @@ impl PeerManagerInner {
          requests: requests.clone(),
          health: health.clone(),
          replication_lag,
+         replication: Arc::default(),
       };
       let local_id = self.local_id.clone();
       let nodes_config_file = self.nodes_config_file.clone();
       let worker_state = self.state.clone();
-      let heartbeat_interval = self.heartbeat_interval;
+      let suspect_timeout = self.suspect_timeout;
+      let mut heartbeat_interval = lease::ping_interval(self.heartbeat_interval, suspect_timeout);
+      if let Some(lag) = self.min_replicas_max_lag {
+         heartbeat_interval = heartbeat_interval
+            .min(lag / 4)
+            .max(Duration::from_millis(1));
+      }
       let connect_timeout = self.connect_timeout;
       let auth_token = self.auth_token.clone();
       let worker_reconnect_count = Arc::clone(&self.reconnect_count);
@@ -184,6 +254,7 @@ impl PeerManagerInner {
                nodes_config_file: &nodes_config_file,
                state: worker_state,
                heartbeat_interval,
+               suspect_timeout,
                connect_timeout,
                auth_token: auth_token.as_deref(),
             };
@@ -405,6 +476,59 @@ impl PeerManager {
          .map(|peer| peer.health.snapshot())
    }
 
+   /// `health`, after counting `peer_id` as lost if it fell silent.
+   fn checked_health(&self, peer_id: &str, timeout: Duration) -> Option<PeerHealthSnapshot> {
+      let peers = self.inner.peers.load();
+      let health = &peers.get(&stable_id(peer_id))?.health;
+      health.note_silence(timeout);
+      Some(health.snapshot())
+   }
+
+   /// Until when this node may accept writes as a primary, on the `mono_ms`
+   /// clock. Past `now`: it cannot have been replaced without knowing.
+   pub(crate) fn write_lease(&self, now: u64) -> u64 {
+      let inner = &self.inner;
+      let lasts = lease::answer_lasts(inner.suspect_timeout);
+      let free = now + lasts;
+      let topology = inner.state.topology_arc();
+      // The caller may have looked just before this node was replaced.
+      let leads = |node: &NodeInfo| {
+         node.id == inner.local_id && node.role == crate::cluster::NodeRole::Primary
+      };
+      if !topology.nodes.iter().any(leads) {
+         return 0;
+      }
+      let votes = inner.state.votes_needed();
+      // With fewer votes than a majority, both sides of a cut can go on, and
+      // whoever set that prefers it to stopping.
+      if votes < inner.state.majority() {
+         return free;
+      }
+      let settled = lease::report_lasts(inner.heartbeat_interval, inner.suspect_timeout);
+      let settled = settled.as_millis() as u64;
+      let took_over_at = inner.state.took_over_at();
+      let peers = inner.peers.load();
+      let others: Vec<lease::Contact> = topology
+         .nodes
+         .iter()
+         .filter(|node| node.id != inner.local_id)
+         .map(|node| {
+            let seen = peers
+               .get(&stable_id(&node.id))
+               .and_then(|peer| peer.health.in_touch());
+            lease::Contact {
+               until: seen.map_or(0, |(last, _)| last + lasts),
+               shaky: seen.is_none_or(|(_, steady_since)| {
+                  // A takeover begins an epoch, and reports of earlier ones are void.
+                  steady_since > took_over_at && now < steady_since + settled
+               }),
+               follows_us: follows(node, &inner.local_id),
+            }
+         })
+         .collect();
+      lease::lease_until(&others, votes, free)
+   }
+
    pub fn record_failure_report(&self, payload: &[u8]) -> bool {
       decode_failure_report(payload).is_some_and(|report| self.inner.state.record_failure(report))
    }
@@ -439,119 +563,128 @@ impl PeerManager {
          })
    }
 
+   fn peer(&self, id: &str) -> Option<PeerHandle> {
+      self.inner.peers.load().get(&stable_id(id)).cloned()
+   }
+
+   /// The connection to `peer`, unless the peer was forgotten and added again.
+   fn connection(&self, peer: &PeerHandle) -> Option<u64> {
+      let peers = self.inner.peers.load();
+      let current = peers.get(&stable_id(&peer.id))?;
+      Arc::ptr_eq(&current.replication, &peer.replication)
+         .then(|| current.health.connection())
+         .flatten()
+   }
+
+   /// `f` of every replica of this node.
+   fn of_replicas<T>(&self, f: impl Fn(&PeerHandle) -> T) -> Vec<T> {
+      let inner = &self.inner;
+      let topology = inner.state.topology_arc();
+      let peers = inner.peers.load();
+      let followers = topology
+         .nodes
+         .iter()
+         .filter(|node| follows(node, &inner.local_id));
+      followers
+         .filter_map(|node| peers.get(&stable_id(&node.id)).map(&f))
+         .collect()
+   }
+
+   /// How many replicas have confirmed everything up to `offset`. A log without
+   /// records says nothing about what this node holds, so 0 does not count.
+   pub(crate) fn replicas_with(&self, offset: u64) -> usize {
+      let offsets = self.of_replicas(PeerHandle::confirmed_offset);
+      offsets.iter().filter(|&&has| has >= offset.max(1)).count()
+   }
+
+   /// The last record that a replica has confirmed.
+   pub(crate) fn most_replicated(&self) -> u64 {
+      let offsets = self.of_replicas(PeerHandle::confirmed_offset);
+      offsets.into_iter().max().unwrap_or(0)
+   }
+
+   /// The last time at which `count` replicas had everything; 0 for never.
+   pub(crate) fn replicated_at(&self, count: usize) -> u64 {
+      let mut times = self.of_replicas(PeerHandle::complete_at);
+      times.sort_unstable_by(|a, b| b.cmp(a));
+      count
+         .checked_sub(1)
+         .and_then(|last| times.get(last).copied())
+         .unwrap_or(0)
+   }
+
+   /// Whether enough nodes are there to vote this one out, and a replica that
+   /// had everything lately, which alone may take over.
+   pub(crate) fn would_be_replaced(&self) -> bool {
+      let inner = &self.inner;
+      let healthy =
+         |peer: &&PeerHandle| peer.health.snapshot().state == crate::cluster::PeerState::Healthy;
+      let voters = inner.peers.load().values().filter(healthy).count();
+      let lately = inner.suspect_timeout.as_millis() as u64;
+      voters >= inner.state.votes_needed() && lease::mono_ms() < self.replicated_at(1) + lately
+   }
+
+   /// Has the replicas fed now, for a client that waits for them.
+   pub(crate) fn hurry_replicas(&self) {
+      self.of_replicas(|peer| {
+         if let Some(stream) = peer.replication.stream.lock().as_ref() {
+            stream.unpark();
+         }
+      });
+   }
+
    fn set_replication_lag(&self, peer_id: &str, lag: u64) {
       if let Some(peer) = self.inner.peers.load().get(&stable_id(peer_id)) {
          peer.replication_lag.store(lag, Ordering::Relaxed);
       }
    }
 
-   pub fn migrate_slot(
+   /// Hands `records` to the node importing their slots; `Ok` once it has them.
+   pub(crate) fn send_keys(
       &self,
-      store: &crate::storage::store::Store,
-      slot: crate::cluster::Slot,
+      local_id: &str,
       target_id: &str,
+      records: &[crate::cluster::MutationRecord],
       timeout: Duration,
-   ) -> Result<usize, PeerRequestError> {
-      let state = store.cluster_state();
-      if !state.begin_slot_migration(slot, target_id.to_owned()) {
-         return Err(PeerRequestError::UnknownPeer);
-      }
-      let epoch = state.topology().epoch;
-      let frame = |message_type, payload| Frame {
-         message_type,
-         flags: 0,
-         request_id: 0,
-         source_id: stable_id(&store.cluster.local_id),
-         target_id: stable_id(target_id),
-         epoch,
-         payload,
+   ) -> Result<(), PeerRequestError> {
+      let payload =
+         crate::cluster::encode_mutation_batch(records).map_err(|_| PeerRequestError::Codec)?;
+      self
+         .request(
+            target_id,
+            Frame {
+               message_type: MessageType::MigrateChunk,
+               flags: 0,
+               request_id: 0,
+               source_id: stable_id(local_id),
+               target_id: stable_id(target_id),
+               epoch: self.inner.state.epoch(),
+               payload,
+            },
+            timeout,
+         )
+         .map(|_| ())
+   }
+
+   /// Sends `topology` to every peer, without waiting for any.
+   pub fn send_topology(&self, topology: &crate::cluster::Topology) {
+      let Ok(payload) = super::encode_topology(topology) else {
+         return;
       };
-      self.request(
-         target_id,
-         frame(
-            MessageType::MigrateBegin,
-            slot.value().to_be_bytes().to_vec(),
-         ),
-         timeout,
-      )?;
-      // One drain is enough: once the slot is marked migrating, new writes to
-      // it are ASK-redirected, so the scan below cannot race a local write.
-      store.drain_writes();
-      let mut sent = 0usize;
-      let mut failed: Option<PeerRequestError> = None;
-      let mut batch: Vec<crate::cluster::MutationRecord> =
-         Vec::with_capacity(MIGRATE_BATCH_RECORDS);
-      let mut batch_bytes = 0usize;
-      {
-         let flush = |batch: &mut Vec<crate::cluster::MutationRecord>,
-                      batch_bytes: &mut usize,
-                      sent: &mut usize,
-                      failed: &mut Option<PeerRequestError>| {
-            if batch.is_empty() {
-               return;
-            }
-            let result = crate::cluster::encode_mutation_batch(batch)
-               .map_err(|_| PeerRequestError::Codec)
-               .and_then(|payload| {
-                  self.request(
-                     target_id,
-                     frame(MessageType::MigrateChunk, payload),
-                     timeout,
-                  )
-               });
-            match result {
-               Ok(_) => *sent += batch.len(),
-               Err(error) => *failed = Some(error),
-            }
-            batch.clear();
-            *batch_bytes = 0;
-         };
-         store.for_each_slot_record(slot, |record| {
-            if failed.is_some() {
-               return;
-            }
-            batch_bytes = batch_bytes.saturating_add(record.key.len() + record.value.len());
-            batch.push(record);
-            if batch.len() >= MIGRATE_BATCH_RECORDS || batch_bytes >= MIGRATE_BATCH_BYTES {
-               flush(&mut batch, &mut batch_bytes, &mut sent, &mut failed);
-            }
-         });
-         flush(&mut batch, &mut batch_bytes, &mut sent, &mut failed);
+      for peer_id in self.peer_ids() {
+         let _ = self.try_send(
+            &peer_id,
+            Frame {
+               message_type: MessageType::Topology,
+               flags: 0,
+               request_id: 0,
+               source_id: stable_id(&self.inner.local_id),
+               target_id: stable_id(&peer_id),
+               epoch: topology.epoch,
+               payload: payload.clone(),
+            },
+         );
       }
-      if let Some(error) = failed {
-         return Err(error);
-      }
-      self.request(
-         target_id,
-         frame(
-            MessageType::MigrateFinish,
-            slot.value().to_be_bytes().to_vec(),
-         ),
-         timeout,
-      )?;
-      // Remove the source only after full ack: a failed partial transfer stays
-      // authoritative and retryable.
-      store.remove_slot_values(slot);
-      if let Some(topology) = state.commit_slot_migration(slot) {
-         store.persist_cluster_topology();
-         if let Ok(payload) = super::encode_topology(&topology) {
-            for peer_id in self.peer_ids() {
-               let _ = self.try_send(
-                  &peer_id,
-                  Frame {
-                     message_type: MessageType::Topology,
-                     flags: 0,
-                     request_id: 0,
-                     source_id: stable_id(&store.cluster.local_id),
-                     target_id: stable_id(&peer_id),
-                     epoch: topology.epoch,
-                     payload: payload.clone(),
-                  },
-               );
-            }
-         }
-      }
-      Ok(sent)
    }
 }
 
@@ -573,6 +706,8 @@ pub(crate) fn start_peer_manager_with_connect_timeout(
       nodes_config_file: config.nodes_config_file.clone(),
       peer_queue_capacity: config.peer_queue_capacity,
       heartbeat_interval: config.heartbeat_interval,
+      suspect_timeout: config.suspect_timeout,
+      min_replicas_max_lag: (config.min_replicas != 0).then_some(config.min_replicas_max_lag),
       connect_timeout,
       auth_token: config.auth_token.clone(),
       state,
@@ -601,66 +736,208 @@ pub(crate) fn start_peer_manager_with_connect_timeout(
    PeerManager { inner }
 }
 
-/// One bounded ACK-driven stream per replica; one mutation outside the
-/// retained log, so memory is independent of lag.
-pub fn start_replication_streams(
-   config: &ClusterConfig,
+/// Keeps replication in step with the live topology: this node feeds exactly the
+/// replicas that follow it now, and gives up its own data before it follows.
+pub fn start_replication(
+   local_id: String,
+   timeout: Duration,
+   manager: Arc<PeerManager>,
+   store: Arc<crate::storage::store::Store>,
+) {
+   let _ = thread::Builder::new()
+      .name("fyrodb-replication".into())
+      .stack_size(256 * 1024)
+      .spawn(move || {
+         let mut streams = HashMap::<String, thread::JoinHandle<()>>::new();
+         let mut leading = None;
+         let mut seen = 0;
+         loop {
+            // Blocked clients whose slots moved have to be told.
+            let version = store.cluster_state_ref().topology_version();
+            if std::mem::replace(&mut seen, version) != version {
+               store.blocking.wake_all();
+            }
+            streams.retain(|_, stream| !stream.is_finished());
+            let topology = store.cluster_topology_arc();
+            let primary = topology
+               .nodes
+               .iter()
+               .find(|node| node.id == local_id)
+               .is_none_or(|node| node.role == crate::cluster::NodeRole::Primary);
+            // The streams of the role before end by themselves.
+            if leading != Some(primary) && streams.is_empty() {
+               if primary {
+                  store.start_leading();
+               } else if let Err(error) = store.start_following() {
+                  eprintln!(
+                     "[cluster] not following the primary yet, cannot save this node's own data: {error}"
+                  );
+                  thread::sleep(Duration::from_secs(5));
+                  continue;
+               }
+               leading = Some(primary);
+            }
+            if primary && leading == Some(true) {
+               for replica in topology.nodes.iter().filter(|node| follows(node, &local_id)) {
+                  if streams.contains_key(&replica.id) {
+                     continue;
+                  }
+                  let stream = start_replication_stream(
+                     replica.id.clone(),
+                     local_id.clone(),
+                     timeout,
+                     Arc::clone(&manager),
+                     Arc::clone(&store),
+                     store.replication_log(),
+                  );
+                  if let Ok(stream) = stream {
+                     streams.insert(replica.id.clone(), stream);
+                  }
+               }
+            }
+            thread::sleep(Duration::from_millis(100));
+         }
+      });
+}
+
+fn follows(node: &NodeInfo, primary_id: &str) -> bool {
+   node.role == crate::cluster::NodeRole::Replica && node.replica_of.as_deref() == Some(primary_id)
+}
+
+/// One bounded ACK-driven stream to a replica, until it follows another node;
+/// one mutation outside the retained log, so memory is independent of lag.
+fn start_replication_stream(
+   replica_id: String,
+   local_id: String,
+   timeout: Duration,
    manager: Arc<PeerManager>,
    store: Arc<crate::storage::store::Store>,
    log: ReplicationCoordinator,
-) {
-   let local_id = config.local_id.clone();
-   let timeout = config.suspect_timeout;
-   for replica in config.topology.nodes.iter().filter(|node| {
-      node.role == crate::cluster::NodeRole::Replica
-         && node.replica_of.as_deref() == Some(local_id.as_str())
-   }) {
-      let replica_id = replica.id.clone();
-      let manager = Arc::clone(&manager);
-      let log = log.clone();
-      let store = Arc::clone(&store);
-      let local_id = local_id.clone();
-      let _ = thread::Builder::new()
+) -> std::io::Result<thread::JoinHandle<()>> {
+   thread::Builder::new()
             .name(format!("fyrodb-repl-{replica_id}"))
             .stack_size(64 * 1024)
             .spawn(move || {
-                let identity = log.identity().unwrap_or([0; 16]);
+                // Without a journal nothing outlives this stream, so no replica
+                // may take a later log for this one.
+                let identity = log.identity().unwrap_or_else(|| store.replication_identity());
                 // A window of in-flight entries keeps the socket busy instead
                 // of paying a full request/reply round trip per mutation.
                 let mut next_to_send = 0u64;
                 let mut next_to_ack = 0u64;
                 let mut pending: VecDeque<(u64, u64)> = VecDeque::new();
+                // An end of the log, and a time by which all before it was written.
+                let mut mark: Option<(u64, u64)> = None;
+                // The connection that the replica was last asked on.
+                let mut connection = None;
                 // Whether this replica accepts batched entries; learned from
                 // its reply to every ReplicationBegin.
                 let mut replica_batches = false;
+                let mut last_reply = Instant::now();
+                let mut topology_version = 0;
+                // The offset at which the replica had everything, if it did.
+                let mut up_to_date_at = None;
+                let mut told_up_to_date = false;
+                let mut peer: Option<PeerHandle> = None;
+                // The offset that a replica does not get past, although it answers.
+                let mut stuck = Stuck::default();
+                let mut snapshot_pause = SNAPSHOT_PAUSE;
                 loop {
+                    if let Some((version, topology, _)) =
+                        store.cluster_state_ref().topology_if_newer(topology_version)
+                    {
+                        topology_version = version;
+                        let still_fed = topology.nodes.iter().any(|node| {
+                            node.id == replica_id && follows(node, &local_id)
+                        }) && topology.nodes.iter().any(|node| {
+                            node.id == local_id && node.role == crate::cluster::NodeRole::Primary
+                        });
+                        if !still_fed {
+                            for (request_id, ..) in pending.drain(..) {
+                                manager.cancel_request(&replica_id, request_id);
+                            }
+                            manager.set_replication_lag(&replica_id, 0);
+                            if let Some(peer) = manager.peer(&replica_id) {
+                                peer.starts_over();
+                            }
+                            return;
+                        }
+                    }
                     // Frames carry the live epoch; a startup epoch made peers
                     // drop every frame after the first topology change.
                     let epoch = store.cluster_state_ref().epoch();
+                    let now_on = peer.as_ref().and_then(|peer| manager.connection(peer));
+                    if next_to_send != 0 && now_on != connection {
+                        // It may have restarted: ask it where it is.
+                        for (request_id, ..) in pending.drain(..) {
+                            manager.cancel_request(&replica_id, request_id);
+                        }
+                        next_to_send = 0;
+                    }
+                    if next_to_send == 0 {
+                        peer = manager.peer(&replica_id);
+                        if let Some(peer) = &peer {
+                            *peer.replication.stream.lock() = Some(thread::current());
+                            peer.is_behind();
+                        }
+                        connection = peer.as_ref().and_then(|peer| manager.connection(peer));
+                        mark = None;
+                    }
                     if next_to_send == 0 {
                         pending.clear();
                         let mut begin = Vec::with_capacity(33);
                         begin.push(1);
                         begin.extend_from_slice(&epoch.to_be_bytes());
-                        begin.extend_from_slice(&store.replica_applied_offset().to_be_bytes());
+                        let up_to_date_at = up_to_date_at.take();
+                        told_up_to_date = up_to_date_at.is_some();
+                        let flags = crate::cluster::FLAG_TELLS_UP_TO_DATE
+                            | if up_to_date_at.is_some() { crate::cluster::FLAG_UP_TO_DATE } else { 0 };
+                        begin.extend_from_slice(&up_to_date_at.unwrap_or(0u64).to_be_bytes());
                         begin.extend_from_slice(&identity);
-                        let resumed = manager.request(&replica_id, Frame { message_type: MessageType::ReplicationBegin, flags: 0, request_id: 0, source_id: stable_id(&local_id), target_id: stable_id(&replica_id), epoch, payload: begin }, timeout)
-                            .ok()
-                            .and_then(|frame| {
-                                replica_batches = frame.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
-                                if frame.payload.len() != 24 || frame.payload[..16] != identity { return None; }
-                                Some(u64::from_be_bytes(frame.payload[16..24].try_into().unwrap()))
-                            })
-                            .filter(|offset| *offset == 0 || log.record_at(offset.saturating_add(1)).is_ok())
-                            .map(|offset| offset.saturating_add(1));
-                        if let Some(offset) = resumed {
-                            next_to_send = offset.max(1);
+                        let Ok(reply) = manager.request(&replica_id, Frame { message_type: MessageType::ReplicationBegin, flags, request_id: 0, source_id: stable_id(&local_id), target_id: stable_id(&replica_id), epoch, payload: begin }, timeout) else {
+                            // Not reachable: no use in preparing a snapshot for it.
+                            thread::sleep(Duration::from_millis(100));
+                            continue;
+                        };
+                        last_reply = Instant::now();
+                        if reply.flags & crate::cluster::FLAG_REPLICA_NOT_READY != 0 {
+                            thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        replica_batches = reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
+                        let started_over;
+                        let applied = (reply.payload.len() == 24 && reply.payload[..16] == identity)
+                            .then(|| u64::from_be_bytes(reply.payload[16..24].try_into().unwrap()));
+                        if let Some(offset) = applied.filter(|&offset| can_resume(&log, offset) && !stuck.for_good(offset)) {
+                            next_to_send = offset.saturating_add(1);
                             next_to_ack = next_to_send;
-                        } else if let Some(snapshot_offset) = send_snapshot(&manager, &replica_id, &local_id, epoch, timeout, &store, &log) {
+                            confirmed(&store, peer.as_ref(), connection, offset);
+                        } else if let Some(snapshot_offset) = {
+                            if let Some(offset) = applied.filter(|&offset| stuck.for_good(offset)) {
+                                log_async(format!("[cluster] replica {replica_id} cannot apply record {}; it gets a snapshot", offset + 1));
+                            }
+                            started_over = lease::mono_ms();
+                            if let Some(peer) = &peer {
+                                peer.starts_over();
+                            }
+                            send_snapshot(&manager, &replica_id, &local_id, epoch, timeout, &store, &log)
+                        } {
+                            if let Some(peer) = &peer {
+                                peer.had_everything(started_over);
+                            }
                             next_to_send = snapshot_offset.saturating_add(1);
                             next_to_ack = next_to_send;
+                            confirmed(&store, peer.as_ref(), connection, snapshot_offset);
+                            stuck = Stuck::default();
+                            snapshot_pause = SNAPSHOT_PAUSE;
                         } else {
-                            thread::sleep(Duration::from_millis(100));
+                            // Each try costs both sides a full copy. A broken
+                            // connection says nothing against the next one.
+                            if peer.as_ref().and_then(|peer| manager.connection(peer)) != connection {
+                                snapshot_pause = SNAPSHOT_PAUSE;
+                            }
+                            thread::sleep(snapshot_pause);
+                            snapshot_pause = (snapshot_pause * 2).min(MOST_SNAPSHOT_PAUSE);
                         }
                         continue;
                     }
@@ -669,6 +946,8 @@ pub fn start_replication_streams(
                     while pending.len() < REPLICATION_WINDOW {
                         // Ship the log up to a batch bound: lone writes leave immediately, bursts leave as one frame with one ack.
                         let max_records = if replica_batches { REPLICATION_BATCH_RECORDS } else { 1 };
+                        let taken_at = lease::mono_ms();
+                        let end = log.next_offset();
                         let (mut batch, behind) =
                             take_replication_batch(&log, next_to_send, max_records, REPLICATION_BATCH_BYTES);
                         fell_behind = behind;
@@ -688,7 +967,7 @@ pub fn start_replication_streams(
                             &replica_id,
                             Frame {
                                 message_type: MessageType::ReplicationEntry,
-                                flags: 0,
+                                flags: if last + 1 >= end { crate::cluster::FLAG_UP_TO_DATE } else { 0 },
                                 request_id: 0,
                                 source_id: stable_id(&local_id),
                                 target_id: stable_id(&replica_id),
@@ -697,6 +976,10 @@ pub fn start_replication_streams(
                             },
                         ) {
                             Ok(request_id) => {
+                                mark.get_or_insert((end, taken_at));
+                                if let Some(peer) = &peer {
+                                    peer.is_behind();
+                                }
                                 pending.push_back((request_id, last));
                                 next_to_send = last.saturating_add(1);
                             }
@@ -706,7 +989,7 @@ pub fn start_replication_streams(
                     }
 
                     if fell_behind {
-                        for (request_id, _) in pending.drain(..) {
+                        for (request_id, ..) in pending.drain(..) {
                             manager.cancel_request(&replica_id, request_id);
                         }
                         eprintln!(
@@ -714,6 +997,11 @@ pub fn start_replication_streams(
                             next_to_send,
                             log.first_retained_offset()
                         );
+                        let started_over = lease::mono_ms();
+                        if let Some(peer) = &peer {
+                            peer.starts_over();
+                        }
+                        mark = None;
                         if let Some(snapshot_offset) = send_snapshot(
                             &manager,
                             &replica_id,
@@ -723,19 +1011,34 @@ pub fn start_replication_streams(
                             &store,
                             &log,
                         ) {
+                            if let Some(peer) = &peer {
+                                peer.had_everything(started_over);
+                            }
                             next_to_send = snapshot_offset.saturating_add(1);
                             next_to_ack = next_to_send;
+                            confirmed(&store, peer.as_ref(), connection, snapshot_offset);
                         }
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     }
 
                     let Some(&(request_id, record_offset)) = pending.front() else {
-                        thread::sleep(Duration::from_millis(10));
+                        let caught_up = next_to_ack == log.next_offset();
+                        if let Some(peer) = &peer {
+                            peer.replication.complete.store(caught_up, Ordering::Release);
+                        }
+                        if last_reply.elapsed() >= IDLE_REPLICA_CHECK || (caught_up && !told_up_to_date) {
+                            // It may have restarted with less data since.
+                            up_to_date_at = caught_up.then(|| next_to_ack.saturating_sub(1));
+                            next_to_send = 0;
+                            continue;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
                         continue;
                     };
                     match manager.wait_request(&replica_id, request_id, timeout) {
                         Ok(response) => {
+                            last_reply = Instant::now();
                             pending.pop_front();
                             if let Ok(ReplicationMessage::Ack { applied_offset }) =
                                 decode_replication_message(&response.payload)
@@ -747,34 +1050,64 @@ pub fn start_replication_streams(
                                         .saturating_sub(applied_offset.saturating_add(1)),
                                 );
                                 next_to_ack = applied_offset.saturating_add(1);
+                                if let Some((_, at)) = mark.take_if(|(end, _)| next_to_ack >= *end)
+                                    && let Some(peer) = &peer
+                                {
+                                    peer.had_everything(at);
+                                }
+                                confirmed(&store, peer.as_ref(), connection, applied_offset);
                             } else {
                                 // Replica acked where it is: resend from there, but back off if it made no progress since the last ack.
-                                for (request_id, _) in pending.drain(..) {
+                                for (request_id, ..) in pending.drain(..) {
                                     manager.cancel_request(&replica_id, request_id);
                                 }
                                 if let Ok(ReplicationMessage::Ack { applied_offset }) =
                                     decode_replication_message(&response.payload)
                                 {
                                     if let Some(pause) = short_ack_backoff(next_to_ack, applied_offset) {
+                                        stuck.again(applied_offset);
                                         thread::sleep(pause);
                                     }
+                                    let went_back = applied_offset.saturating_add(1) < next_to_ack;
+                                    confirmed(&store, peer.as_ref(), connection, applied_offset);
                                     next_to_ack = applied_offset.saturating_add(1);
+                                    // It restarted with less data: 0 begins the stream anew.
+                                    next_to_send = if went_back || stuck.for_good(applied_offset) { 0 } else { next_to_ack };
+                                } else {
+                                    next_to_send = 0;
                                 }
-                                next_to_send = next_to_ack.max(1);
                             }
                         }
                         Err(_) => {
-                            // Rewind to the last applied offset; the replica is
-                            // idempotent, so re-sending is safe.
-                            for (request_id, _) in pending.drain(..) {
+                            // The replica may have restarted: ask it where it is.
+                            for (request_id, ..) in pending.drain(..) {
                                 manager.cancel_request(&replica_id, request_id);
                             }
-                            next_to_send = next_to_ack.max(1);
+                            if peer.as_ref().and_then(|peer| manager.connection(peer)) == connection {
+                                // It does not answer to a lone record that it rejects.
+                                stuck.again(next_to_ack.saturating_sub(1));
+                            }
+                            next_to_send = 0;
                             thread::sleep(Duration::from_millis(100));
                         }
                     }
                 }
-            });
+            })
+}
+
+/// Notes that a replica has everything up to `offset`, for `WAIT`.
+fn confirmed(
+   store: &crate::storage::store::Store,
+   replica: Option<&PeerHandle>,
+   connection: Option<u64>,
+   offset: u64,
+) {
+   if let (Some(replica), Some(connection)) = (replica, connection) {
+      let state = &replica.replication;
+      // Read the other way round: the connection never goes with an older offset.
+      state.offset.store(offset, Ordering::Release);
+      state.connection.store(connection, Ordering::Release);
+      store.blocking.signal(crate::handler::conn::park::WAIT_KEY);
    }
 }
 
@@ -821,6 +1154,41 @@ pub(crate) fn short_ack_backoff(next_to_ack: u64, applied_offset: u64) -> Option
    (applied_offset.saturating_add(1) <= next_to_ack).then_some(Duration::from_millis(100))
 }
 
+/// Pause after a failed snapshot, doubled each time.
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(100);
+const MOST_SNAPSHOT_PAUSE: Duration = Duration::from_secs(10);
+
+/// Counts how often in a row a replica stayed at one offset.
+#[derive(Default)]
+struct Stuck {
+   offset: u64,
+   times: u32,
+}
+
+impl Stuck {
+   fn again(&mut self, offset: u64) {
+      if self.offset != offset {
+         *self = Self { offset, times: 0 };
+      }
+      self.times += 1;
+   }
+
+   /// Whether sending the next record once more would be in vain. A replica
+   /// that is merely slow gets a few tries.
+   fn for_good(&self, offset: u64) -> bool {
+      self.offset == offset && self.times >= 5
+   }
+}
+
+/// How often a replica with nothing to receive is asked for its offset.
+const IDLE_REPLICA_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the log alone brings a replica at `applied` up to date. Not from 0, as the log
+/// does not tell what came before it, nor from ahead of it: that was another log.
+fn can_resume(log: &ReplicationCoordinator, applied: u64) -> bool {
+   applied != 0 && applied < log.next_offset() && log.record_at(applied + 1).is_ok()
+}
+
 fn send_snapshot(
    manager: &PeerManager,
    replica_id: &str,
@@ -831,17 +1199,18 @@ fn send_snapshot(
    log: &ReplicationCoordinator,
 ) -> Option<u64> {
    store.record_snapshot_attempt();
-   let path = std::env::temp_dir().join(format!("fyrodb-repl-{local_id}-{replica_id}.rdb"));
-   // Isolation before the fence, the order every writer uses.
+   if log.next_offset() == 1 {
+      // Offset 0 is a replica without data, so a snapshot needs a later one.
+      log.skip_offset();
+   }
+   let path = store.snapshot_transfer_path("to", replica_id);
    let boundary = store.command_guard(usize::MAX);
-   let write_guard = store.cluster_write_guard();
-   // Read first: entries are whole values, so one that is also in the snapshot
-   // may be replayed, while a skipped one would be lost.
+   // Read first: replaying an entry that is also in the snapshot is harmless, skipping one
+   // loses it. A record follows its write, so all up to this one are in the snapshot.
    let snapshot_offset = log.next_offset().saturating_sub(1);
-   if crate::storage::rdb::save_within(store, path.to_str().unwrap_or(""), boundary).is_err() {
+   if crate::storage::rdb::save_copy(store, path.to_str().unwrap_or(""), boundary).is_err() {
       return None;
    }
-   drop(write_guard);
    let Ok(mut file) = std::fs::File::open(&path) else {
       return None;
    };
@@ -948,7 +1317,7 @@ pub fn start_health_monitor(
                .iter()
                .filter(|node| node.id != config.local_id)
             {
-               let Some(health) = manager.health(&node.id) else {
+               let Some(health) = manager.checked_health(&node.id, config.suspect_timeout) else {
                   continue;
                };
                if health.unavailable_for(Instant::now(), config.suspect_timeout) {
@@ -963,12 +1332,7 @@ pub fn start_health_monitor(
                         epoch,
                      };
                      // Count own observation first, or quorum can never be reached.
-                     let confirmed = state.record_failure(report.clone());
-                     let promoted = if confirmed {
-                        state.promote_replica(&report.target_id, report.epoch)
-                     } else {
-                        None
-                     };
+                     state.record_failure(report.clone());
                      let payload =
                         crate::cluster::encode_failure_report(&report).unwrap_or_default();
                      // Voters need the reports; the failed target cannot help form quorum.
@@ -990,26 +1354,14 @@ pub fn start_health_monitor(
                            },
                         );
                      }
-                     if let Some(topology) = promoted
-                        && let Ok(topology_payload) = super::encode_topology(&topology)
-                     {
-                        store.persist_cluster_topology();
-                        for peer_id in manager.peer_ids() {
-                           let _ = manager.try_send(
-                              &peer_id,
-                              Frame {
-                                 message_type: MessageType::Topology,
-                                 flags: 0,
-                                 request_id: 0,
-                                 source_id: stable_id(&config.local_id),
-                                 target_id: stable_id(&peer_id),
-                                 epoch: topology.epoch,
-                                 payload: topology_payload.clone(),
-                              },
-                           );
-                        }
-                     }
                      reported.insert(node.id.clone(), Instant::now());
+                  }
+                  // Tried again every time: a replica may be fit only later.
+                  if let Some(topology) = state.take_over(&config.local_id, &node.id, epoch, |id| {
+                     store.can_be_promoted(id)
+                  }) {
+                     store.persist_cluster_topology();
+                     manager.send_topology(&topology);
                   }
                } else {
                   if health.state == super::health::PeerState::Healthy {
@@ -1043,6 +1395,7 @@ struct PeerWorkerContext<'a> {
    nodes_config_file: &'a str,
    state: ClusterState,
    heartbeat_interval: Duration,
+   suspect_timeout: Duration,
    connect_timeout: Duration,
    auth_token: Option<&'a str>,
 }
@@ -1119,13 +1472,15 @@ fn run_peer_worker(
 ) {
    let mut peer: Option<PeerConnection> = None;
    let mut backoff = MIN_BACKOFF;
-   let mut request_id = 1u64;
+   // Apart from the ids of requests, which others number from 1.
+   let mut request_id = 1u64 << 63;
    let mut connected_once = false;
    let mut batch: Vec<Frame> = Vec::with_capacity(64);
    let mut scratch: Vec<[u8; 48]> = Vec::new();
    let mut pushed_version = 0u64;
    let mut target_id = node.id.clone();
    let mut active_meet = initial_meet;
+   let mut next_ping = Instant::now();
 
    loop {
       if shutdown.load(Ordering::Acquire) {
@@ -1137,28 +1492,17 @@ fn run_peer_worker(
          Some(remaining) => ctx.heartbeat_interval.min(remaining),
          None => ctx.heartbeat_interval,
       };
-      let first = match receiver.recv_timeout(wait_timeout) {
-         Ok(frame) => frame,
+      let until_ping = next_ping.saturating_duration_since(Instant::now());
+      match receiver.recv_timeout(wait_timeout.min(until_ping)) {
+         Ok(frame) => batch.push(frame),
          Err(mpsc::RecvTimeoutError::Timeout) => {
             if shutdown.load(Ordering::Acquire) {
                break;
             }
             expire_meet_pin_if_due(&mut active_meet, ctx);
-            let frame = Frame {
-               message_type: MessageType::Ping,
-               flags: 0,
-               request_id,
-               source_id: stable_id(ctx.local_id),
-               target_id: stable_id(&target_id),
-               epoch: ctx.state.epoch(),
-               payload: Vec::new(),
-            };
-            request_id = request_id.wrapping_add(1).max(1);
-            frame
          }
          Err(mpsc::RecvTimeoutError::Disconnected) => break,
-      };
-      batch.push(first);
+      }
       // Drain everything already queued so a replication burst leaves in
       // one writev instead of one syscall per frame.
       while batch.len() < 256 {
@@ -1166,6 +1510,24 @@ fn run_peer_worker(
             Ok(frame) => batch.push(frame),
             Err(_) => break,
          }
+      }
+      // By the clock, not when idle: a peer that is always sent something
+      // would never be asked for a sign of life.
+      if batch.is_empty() || Instant::now() >= next_ping {
+         health.ping_sent(request_id);
+         batch.push(Frame {
+            message_type: MessageType::Ping,
+            flags: 0,
+            request_id,
+            source_id: stable_id(ctx.local_id),
+            target_id: stable_id(&target_id),
+            epoch: ctx.state.epoch(),
+            payload: Vec::new(),
+         });
+         request_id = request_id.wrapping_add(1).max(1 << 63);
+         next_ping = Instant::now()
+            .checked_add(ctx.heartbeat_interval)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
       }
       let mut id_replaced = false;
       loop {
@@ -1290,14 +1652,24 @@ fn run_peer_worker(
                      connection.shutdown();
                      break;
                   }
+                  // An unplugged machine never answers and never closes.
+                  let _ = connection.set_unanswered_limit(ctx.suspect_timeout * 2);
                   let generation = health.connected();
+                  // What was written to the last connection as it broke went
+                  // nowhere, and no answer to it will come.
+                  batch.extend(receiver.try_iter());
+                  requests.fail_sent(&batch);
                   if !id_replaced && let Ok(reader) = connection.try_clone() {
                      let pending = requests.clone();
                      let peer_health = health.clone();
+                     let state = ctx.state.clone();
+                     let lasts = lease::answer_lasts(ctx.suspect_timeout);
                      thread::Builder::new()
                         .name(format!("fyrodb-cluster-in-{}", node.id))
                         .stack_size(64 * 1024)
-                        .spawn(move || read_replies(reader, pending, peer_health, generation))
+                        .spawn(move || {
+                           read_replies(reader, pending, peer_health, generation, &state, lasts)
+                        })
                         .ok();
                   }
                   peer = Some(connection);
@@ -1391,10 +1763,19 @@ fn read_replies(
    requests: RequestRegistry,
    health: PeerHealth,
    generation: u64,
+   state: &ClusterState,
+   answer_lasts: u64,
 ) {
    while let Ok(frame) = peer.receive() {
       if frame.message_type == MessageType::Pong {
-         health.pong(generation);
+         // A peer that is ahead may know of a new primary in this one's place.
+         if frame.epoch <= state.epoch() {
+            health.ping_answered(frame.request_id, answer_lasts);
+         }
+         health.pong(
+            generation,
+            frame.flags & crate::cluster::FLAG_CANNOT_TAKE_OVER == 0,
+         );
       }
       if matches!(
          frame.message_type,
@@ -1725,6 +2106,50 @@ where
    resolved
 }
 
+/// Tells `replica` that this primary lost writes and does not serve, with a takeover vote
+/// if `votes`. Sends no ping, a sign of life. Returns the replica's topology.
+pub(crate) fn ask_to_take_over(
+   config: &ClusterConfig,
+   replica: &NodeInfo,
+   votes: bool,
+) -> Option<crate::cluster::Topology> {
+   let timeout = config.heartbeat_interval.min(CONNECT_TIMEOUT);
+   let deadline = Instant::now() + timeout;
+   let running = AtomicBool::new(false);
+   let address =
+      *resolve_peer_address_cancellable(&replica.cluster_address, &replica.id, deadline, &running)
+         .first()?;
+   let (mut peer, _, topology) = connect_and_handshake(
+      address,
+      deadline,
+      timeout,
+      &running,
+      &config.local_id,
+      replica,
+      config.topology.epoch,
+      config.auth_token.as_deref(),
+      false,
+   )
+   .ok()?;
+   if votes {
+      let report = crate::cluster::FailureReport {
+         target_id: config.local_id.clone(),
+         reporter_id: config.local_id.clone(),
+         epoch: topology.epoch,
+      };
+      let _ = peer.send(&Frame {
+         message_type: MessageType::FailureReport,
+         flags: 0,
+         request_id: 0,
+         source_id: stable_id(&config.local_id),
+         target_id: stable_id(&replica.id),
+         epoch: topology.epoch,
+         payload: crate::cluster::encode_failure_report(&report)?,
+      });
+   }
+   Some(topology)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn connect_and_handshake(
    address: SocketAddr,
@@ -1785,6 +2210,39 @@ fn connect_and_handshake(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   /// A peer `seed-b` that answers one connection with its hello and `topology` after `delay`.
+   fn serve_seed_b(
+      listener: std::net::TcpListener,
+      topology: Topology,
+      delay: Duration,
+   ) -> thread::JoinHandle<()> {
+      thread::spawn(move || {
+         let (stream, _) = listener.accept().unwrap();
+         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
+         let hello = conn.receive().unwrap();
+         assert_eq!(hello.message_type, MessageType::Hello);
+         thread::sleep(delay);
+         let topology = super::super::encode_topology(&topology).unwrap();
+         for (message_type, payload) in [
+            (MessageType::Hello, b"seed-b".to_vec()),
+            (MessageType::Topology, topology),
+         ] {
+            let sent = conn.send(&Frame {
+               message_type,
+               flags: 0,
+               request_id: hello.request_id,
+               source_id: stable_id("seed-b"),
+               target_id: hello.source_id,
+               epoch: 3,
+               payload,
+            });
+            // A late answer may find the connection closed.
+            assert!(sent.is_ok() || !delay.is_zero(), "{sent:?}");
+         }
+         while conn.receive().is_ok() {}
+      })
+   }
 
    #[test]
    fn a_large_record_after_small_ones_starts_its_own_frame() {
@@ -1886,6 +2344,19 @@ mod tests {
    }
 
    #[test]
+   fn only_a_replica_the_log_covers_resumes_without_a_snapshot() {
+      use crate::cluster::{MutationRecord, ReplicationCoordinator, Slot};
+      let log = ReplicationCoordinator::new(2);
+      assert!(!can_resume(&log, 0), "this node may hold data from a file");
+      for _ in 0..4 {
+         let record = MutationRecord::replace(Slot(1), b"k".to_vec(), Vec::new(), None);
+         log.append(record).unwrap();
+      }
+      let resumes: Vec<u64> = (0..8).filter(|&at| can_resume(&log, at)).collect();
+      assert_eq!(resumes, [2, 3, 4], "retained from 3, next is 5");
+   }
+
+   #[test]
    fn a_replica_stuck_on_one_offset_is_retried_with_a_pause() {
       // Advanced since the last ack (lost frame / gap): resend at once.
       assert_eq!(short_ack_backoff(10, 14), None);
@@ -1893,17 +2364,17 @@ mod tests {
       assert!(short_ack_backoff(15, 14).is_some());
       assert!(short_ack_backoff(15, 3).is_some());
    }
-   use crate::cluster::{NodeRole, Slot, SlotRange, Topology};
+   use crate::cluster::{Slot, SlotRange, Topology};
 
    fn config() -> ClusterConfig {
-      let node = |id: &str, port| NodeInfo {
-         id: id.into(),
-         address: format!("127.0.0.1:{port}"),
-         cluster_address: format!("127.0.0.1:{}", port + 10_000),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![SlotRange::new(Slot(0), Slot(1)).unwrap()],
+      let node = |id: &str, port| {
+         NodeInfo::primary(
+            id,
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{}", port + 10_000),
+            1,
+            vec![SlotRange::new(Slot(0), Slot(1)).unwrap()],
+         )
       };
       ClusterConfig {
          enabled: true,
@@ -1912,6 +2383,8 @@ mod tests {
          peer_queue_capacity: 16,
          heartbeat_interval: Duration::from_secs(2),
          suspect_timeout: Duration::from_secs(6),
+         min_replicas: 0,
+         min_replicas_max_lag: Duration::from_secs(1),
          pending_meet_timeout: crate::cluster::DEFAULT_PENDING_MEET_TIMEOUT,
          tombstone_window_limit: crate::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
          tombstone_window: crate::cluster::DEFAULT_TOMBSTONE_WINDOW,
@@ -2128,15 +2601,7 @@ mod tests {
       let manager = start_peer_manager(&cfg, state.clone());
       assert_eq!(manager.peer_count(), 0);
 
-      let peer_b = NodeInfo {
-         id: "b".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let peer_b = NodeInfo::primary("b", "127.0.0.1:8001", "127.0.0.1:18001", 1, vec![]);
       assert!(state.meet_node(peer_b).is_some());
       manager.sync_peers();
       assert_eq!(manager.peer_count(), 1);
@@ -2195,15 +2660,13 @@ mod tests {
             .unwrap();
          let seed_topo = Topology::new(
             3,
-            vec![NodeInfo {
-               id: "seed-custom".into(),
-               address: format!("127.0.0.1:{}", seed_bus_addr.port().saturating_sub(10000)),
-               cluster_address: seed_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 3,
-               slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-            }],
+            vec![NodeInfo::primary(
+               "seed-custom",
+               format!("127.0.0.1:{}", seed_bus_addr.port().saturating_sub(10000)),
+               seed_bus_addr.to_string(),
+               3,
+               vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+            )],
          );
          let payload = super::super::encode_topology(&seed_topo).unwrap();
          let _ = peer.send(&Frame {
@@ -2227,15 +2690,13 @@ mod tests {
       let provisional_id = "127.0.0.1:9001";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: provisional_id.into(),
-               address: provisional_id.into(),
-               cluster_address: seed_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               provisional_id,
+               provisional_id,
+               seed_bus_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2275,15 +2736,13 @@ mod tests {
          let id = format!("127.0.0.1:{}", 19000 + i);
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: id.clone(),
-                  address: id.clone(),
-                  cluster_address: format!("127.0.0.1:{dead_port}"),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  id.clone(),
+                  id.clone(),
+                  format!("127.0.0.1:{dead_port}"),
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          manager.sync_peers();
@@ -2325,15 +2784,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "alias-self:8000".into(),
-               address: "alias-self:8000".into(),
-               cluster_address: self_bus_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "alias-self:8000",
+               "alias-self:8000",
+               self_bus_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2361,15 +2818,13 @@ mod tests {
       let (hello_seen_tx, hello_seen_rx) = mpsc::channel();
       let (release_tx, release_rx) = mpsc::channel();
 
-      let node_a = NodeInfo {
-         id: "node-a".into(),
-         address: "127.0.0.1:8001".into(),
-         cluster_address: "127.0.0.1:18001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(4095)).unwrap()],
-      };
+      let node_a = NodeInfo::primary(
+         "node-a",
+         "127.0.0.1:8001",
+         "127.0.0.1:18001",
+         2,
+         vec![SlotRange::new(Slot(0), Slot(4095)).unwrap()],
+      );
       let node_a_for_server = node_a.clone();
 
       let server = thread::spawn(move || {
@@ -2393,15 +2848,13 @@ mod tests {
          let seed_b_topo = Topology::new(
             4,
             vec![
-               NodeInfo {
-                  id: "seed-b".into(),
-                  address: format!("127.0.0.1:{}", seed_b_bus.port().saturating_sub(10000)),
-                  cluster_address: seed_b_bus.to_string(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 4,
-                  slots: vec![SlotRange::new(Slot(4096), Slot(8191)).unwrap()],
-               },
+               NodeInfo::primary(
+                  "seed-b",
+                  format!("127.0.0.1:{}", seed_b_bus.port().saturating_sub(10000)),
+                  seed_b_bus.to_string(),
+                  4,
+                  vec![SlotRange::new(Slot(4096), Slot(8191)).unwrap()],
+               ),
                node_a_for_server,
             ],
          );
@@ -2427,15 +2880,13 @@ mod tests {
       let prov_b = "127.0.0.1:9002";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: prov_b.into(),
-               address: prov_b.into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               prov_b,
+               prov_b,
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2490,14 +2941,7 @@ mod tests {
          }
       });
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-manager-expire-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("manager-expire");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
@@ -2513,15 +2957,13 @@ mod tests {
       let dead_id = format!("127.0.0.1:{}", dead_addr.port());
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: dead_id.clone(),
-               address: dead_addr.to_string(),
-               cluster_address: dead_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               dead_id.clone(),
+               dead_addr.to_string(),
+               dead_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2529,15 +2971,13 @@ mod tests {
       for i in 0..10_000usize {
          let id = format!("198.51.100.{}:{}", (i % 254) + 1, 25_000 + (i / 254));
          if state
-            .try_meet_node(NodeInfo {
-               id: id.clone(),
-               address: id.clone(),
-               cluster_address: format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .try_meet_node(NodeInfo::primary(
+               id.clone(),
+               id.clone(),
+               format!("198.51.100.{}:{}", (i % 254) + 1, 35_000 + (i / 254)),
+               1,
+               vec![],
+            ))
             .is_ok_and(|opt| opt.is_some())
          {
             let _ = state.try_forget_node(&id);
@@ -2587,60 +3027,18 @@ mod tests {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let seed_b_bus = listener.local_addr().unwrap();
 
-      let node_a = NodeInfo {
-         id: "node-a".into(),
-         address: "127.0.0.1:9001".into(),
-         cluster_address: "127.0.0.1:19001".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![],
-      };
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let node_a = NodeInfo::primary("node-a", "127.0.0.1:9001", "127.0.0.1:19001", 2, vec![]);
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b, node_a.clone()]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         thread::sleep(Duration::from_millis(220));
-         let _ = conn.send(&Frame {
-            message_type: MessageType::Hello,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: b"seed-b".to_vec(),
-         });
-         let _ = conn.send(&Frame {
-            message_type: MessageType::Topology,
-            flags: 0,
-            request_id: hello.request_id,
-            source_id: stable_id("seed-b"),
-            target_id: hello.source_id,
-            epoch: 3,
-            payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-         });
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::from_millis(220));
 
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-late-handshake-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("late-handshake");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
@@ -2655,15 +3053,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2696,27 +3092,12 @@ mod tests {
 
    #[test]
    fn late_handshake_vs_expiry_and_forget_race_leaves_no_persisted_handshake_in_nodes_conf() {
-      let path = std::env::temp_dir().join(format!(
-         "fyrodb-race-nodes-{}-{}.conf",
-         std::process::id(),
-         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-      ));
+      let path = crate::cluster::config::temp_conf("race-nodes");
       let path_str = path.to_str().unwrap().to_owned();
       let _ = std::fs::remove_file(&path);
 
       let local = config().topology.nodes[0].clone();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: "127.0.0.1:19002".into(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary("seed-b", "127.0.0.1:9002", "127.0.0.1:19002", 3, vec![]);
 
       // Case 1: expire_pending_meets races with apply_meet_handshake right at deadline.
       for iter in 0..8 {
@@ -2728,15 +3109,13 @@ mod tests {
          .with_meet_timeout(Duration::from_millis(20));
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: "127.0.0.1:9002".into(),
-                  address: "127.0.0.1:9002".into(),
-                  cluster_address: "127.0.0.1:19002".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  "127.0.0.1:9002",
+                  "127.0.0.1:9002",
+                  "127.0.0.1:19002",
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
@@ -2794,15 +3173,13 @@ mod tests {
          );
          assert!(
             state
-               .meet_node(NodeInfo {
-                  id: "127.0.0.1:9002".into(),
-                  address: "127.0.0.1:9002".into(),
-                  cluster_address: "127.0.0.1:19002".into(),
-                  role: NodeRole::Primary,
-                  replica_of: None,
-                  epoch: 1,
-                  slots: vec![],
-               })
+               .meet_node(NodeInfo::primary(
+                  "127.0.0.1:9002",
+                  "127.0.0.1:9002",
+                  "127.0.0.1:19002",
+                  1,
+                  vec![]
+               ))
                .is_some()
          );
          let gen_b = state.pending_meet_generation("127.0.0.1:9002").unwrap();
@@ -2859,15 +3236,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -2879,45 +3254,15 @@ mod tests {
       assert_eq!(manager.pending_meet_count(), 1);
 
       let listener = std::net::TcpListener::bind(seed_b_bus).unwrap();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         conn
-            .send(&Frame {
-               message_type: MessageType::Hello,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: b"seed-b".to_vec(),
-            })
-            .unwrap();
-         conn
-            .send(&Frame {
-               message_type: MessageType::Topology,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-            })
-            .unwrap();
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::ZERO);
 
       let deadline = Instant::now() + Duration::from_secs(10);
       while Instant::now() < deadline
@@ -2971,15 +3316,13 @@ mod tests {
       let prov_id = "127.0.0.1:9099";
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: prov_id.into(),
-               address: prov_id.into(),
-               cluster_address: blackhole_addr.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               prov_id,
+               prov_id,
+               blackhole_addr.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -3015,15 +3358,13 @@ mod tests {
             }
          }
       });
-      let dummy_node = NodeInfo {
-         id: "trickle".into(),
-         address: trickle_addr.to_string(),
-         cluster_address: trickle_addr.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![],
-      };
+      let dummy_node = NodeInfo::primary(
+         "trickle",
+         trickle_addr.to_string(),
+         trickle_addr.to_string(),
+         1,
+         vec![],
+      );
       let never = AtomicBool::new(false);
       let t0 = Instant::now();
       let res = super::connect_and_handshake(
@@ -3046,6 +3387,7 @@ mod tests {
       let _ = trickle_thread.join();
 
       // 3. Hung DNS lookup respects both deadline and shutdown cancellation.
+      let _guard = dns_test_guard();
       let t_dns = Instant::now();
       let resolved = super::resolve_with_deadline(
          "slow-dns.invalid:18000",
@@ -3093,45 +3435,15 @@ mod tests {
    fn live_seed_pending_meet_completes_before_deadline() {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let seed_b_bus = listener.local_addr().unwrap();
-      let seed_b = NodeInfo {
-         id: "seed-b".into(),
-         address: "127.0.0.1:9002".into(),
-         cluster_address: seed_b_bus.to_string(),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 3,
-         slots: vec![],
-      };
+      let seed_b = NodeInfo::primary(
+         "seed-b",
+         "127.0.0.1:9002",
+         seed_b_bus.to_string(),
+         3,
+         vec![],
+      );
       let seed_b_topo = Topology::new(3, vec![seed_b]);
-      let server = thread::spawn(move || {
-         let (stream, _) = listener.accept().unwrap();
-         let mut conn = PeerConnection::from_stream(stream, FrameCodec::default()).unwrap();
-         let hello = conn.receive().unwrap();
-         assert_eq!(hello.message_type, MessageType::Hello);
-         conn
-            .send(&Frame {
-               message_type: MessageType::Hello,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: b"seed-b".to_vec(),
-            })
-            .unwrap();
-         conn
-            .send(&Frame {
-               message_type: MessageType::Topology,
-               flags: 0,
-               request_id: hello.request_id,
-               source_id: stable_id("seed-b"),
-               target_id: hello.source_id,
-               epoch: 3,
-               payload: super::super::encode_topology(&seed_b_topo).unwrap(),
-            })
-            .unwrap();
-         while conn.receive().is_ok() {}
-      });
+      let server = serve_seed_b(listener, seed_b_topo, Duration::ZERO);
 
       let mut cfg = config();
       cfg.topology = Topology::new(1, vec![cfg.topology.nodes[0].clone()]);
@@ -3143,15 +3455,13 @@ mod tests {
 
       assert!(
          state
-            .meet_node(NodeInfo {
-               id: "127.0.0.1:9002".into(),
-               address: "127.0.0.1:9002".into(),
-               cluster_address: seed_b_bus.to_string(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            })
+            .meet_node(NodeInfo::primary(
+               "127.0.0.1:9002",
+               "127.0.0.1:9002",
+               seed_b_bus.to_string(),
+               1,
+               vec![]
+            ))
             .is_some()
       );
       manager.sync_peers();
@@ -3203,7 +3513,6 @@ mod tests {
          .count()
    }
 
-   #[cfg(target_os = "linux")]
    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
       let deadline = Instant::now() + timeout;
       loop {
@@ -3219,7 +3528,15 @@ mod tests {
 
    fn dns_test_guard() -> std::sync::MutexGuard<'static, ()> {
       static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-      LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+      let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+      // Lookups that a test gave up on hold the shared slots until they return.
+      let is_free =
+         || super::shared_dns_permits().load(Ordering::SeqCst) == super::DNS_MAX_CONCURRENT;
+      assert!(
+         wait_until(Duration::from_secs(30), is_free),
+         "another test's lookups never returned"
+      );
+      guard
    }
 
    #[cfg(target_os = "linux")]

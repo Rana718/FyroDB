@@ -9,11 +9,10 @@ use shuttle::thread;
 use fyro_db::pubsub::{PubSub, SubSlot, WorkerNotifier};
 use fyro_db::storage::store::Store;
 
-fn make_notifier(index: usize) -> Arc<WorkerNotifier> {
+fn make_notifier(index: usize) -> (mio::Poll, Arc<WorkerNotifier>) {
    let poll = mio::Poll::new().expect("poll");
    let waker = mio::Waker::new(poll.registry(), mio::Token(index + 1)).expect("waker");
-   let _ = Box::leak(Box::new(poll));
-   WorkerNotifier::new(Arc::new(waker), index)
+   (poll, WorkerNotifier::new(Arc::new(waker), index))
 }
 
 /// Verifies per-key atomicity and shared counter totals across shuttle schedules.
@@ -62,7 +61,10 @@ fn shuttle_store_shared_counter_and_roundtrip() {
       assert_eq!(counter, 12, "all 12 increments must land");
       assert_eq!(store.dbsize(), 7, "3 own + 3 own2 + shared");
    };
-   shuttle::check_dfs(test, Some(4000));
+   let mut config = shuttle::Config::new();
+   config.stack_size = 256 * 1024;
+   let scheduler = shuttle::scheduler::DfsScheduler::new(Some(4000), false);
+   shuttle::Runner::new(scheduler, config).run(test);
 }
 
 /// Verifies PubSub subscribe/publish/drain consistency under shuttle schedules.
@@ -70,16 +72,16 @@ fn shuttle_store_shared_counter_and_roundtrip() {
 fn shuttle_pubsub_subscribe_publish_unsubscribe() {
    let test = || {
       let pubsub = Arc::new(PubSub::new());
-      let notifier0 = make_notifier(0);
-      let notifier1 = make_notifier(1);
+      let (_poll0, notifier0) = make_notifier(0);
+      let (_poll1, notifier1) = make_notifier(1);
+      let slot_a = Arc::new(SubSlot::new(1, Arc::clone(&notifier0)));
+      pubsub.subscribe("news", Arc::clone(&slot_a));
 
       let registry = Arc::clone(&pubsub);
       let n0 = Arc::clone(&notifier0);
       let n1 = Arc::clone(&notifier1);
 
       let subscriber = thread::spawn(move || {
-         let slot_a = Arc::new(SubSlot::new(1, Arc::clone(&n0)));
-         registry.subscribe("news", Arc::clone(&slot_a));
          thread::yield_now();
          let slot_b = Arc::new(SubSlot::new(2, Arc::clone(&n1)));
          registry.subscribe("news", Arc::clone(&slot_b));
@@ -189,24 +191,14 @@ fn shuttle_cluster_state_slot_operations_consistent() {
       let topology = Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "a".into(),
-               address: "a:8000".into(),
-               cluster_address: "a:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-            },
-            NodeInfo {
-               id: "b".into(),
-               address: "b:8000".into(),
-               cluster_address: "b:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![],
-            },
+            NodeInfo::primary(
+               "a",
+               "a:8000",
+               "a:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+            ),
+            NodeInfo::primary("b", "b:8000", "b:18000", 1, vec![]),
          ],
       );
       let state = Arc::new(ClusterState::with_topology(

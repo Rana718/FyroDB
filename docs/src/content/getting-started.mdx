@@ -47,6 +47,8 @@ cargo build --release
 ./target/release/fyro_db
 ```
 
+The Docker image is built with a training run that makes most commands cheaper. For the same locally, run `rustup component add llvm-tools`, then `scripts/pgo_build.sh` in place of `cargo build --release`. It needs Python 3 and about twice the time.
+
 ## Requirements
 
 - **Docker** (recommended for production)

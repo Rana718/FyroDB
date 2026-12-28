@@ -1,15 +1,5 @@
-// Verified model of hash field expiration (src/storage/value/hash_volatile.rs,
-// src/storage/hash_ttl/):
-//   - a field is visible iff it exists and its deadline (if any) is in the future
-//   - readers filter on the clock; `purge` physically removes expired fields
-//   - HSET-style overwrites discard the field TTL
-//   - the FieldExpiryIndex records each key's earliest deadline for the sweep
-//
-// Faithfulness: one field of one hash is modelled; fields are independent
-// (no operation reads one field to decide another's TTL), so the per-field
-// result lifts to whole hashes. `now` is the millisecond clock, which only
-// moves forward. The index is modelled for one key: `tracked`/`deadline`
-// mirror the map entry `track(key, next_field_deadline)` leaves behind.
+// Verified model of hash field expiration (src/storage/value/hash_volatile.rs, src/storage/hash_ttl/). One field of
+// one key stands for all, as fields are independent; `tracked`/`deadline` mirror the key's FieldExpiryIndex entry.
 
 use vstd::prelude::*;
 verus! {
@@ -58,13 +48,10 @@ pub open spec fn hpersist(f: Field, now: nat) -> Field {
     if visible(f, now) { Field { exists: true, has_ttl: false, at: 0nat } } else { f }
 }
 
-// ------------------------------------------------------------------
 // Visibility theorems
-// ------------------------------------------------------------------
 
-/// Purging never changes what readers see: it only reclaims memory for
-/// fields that were already invisible. This is why lazy (reader-side)
-/// expiry and active (sweep) expiry can run in any interleaving.
+/// Purging never changes what readers see, as it only reclaims fields that were already invisible. So lazy and
+/// active expiry can run in any interleaving.
 pub proof fn purge_is_unobservable(f: Field, now: nat)
     ensures
         visible(purge(f, now), now) == visible(f, now),
@@ -129,9 +116,7 @@ pub proof fn hpersist_is_permanent(f: Field, now: nat, t: nat)
 {
 }
 
-// ------------------------------------------------------------------
 // Sweep index soundness
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Tracked {

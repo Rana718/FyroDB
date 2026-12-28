@@ -17,6 +17,26 @@ pub struct NodeInfo {
    pub slots: Vec<SlotRange>,
 }
 
+impl NodeInfo {
+   pub fn primary(
+      id: impl Into<String>,
+      address: impl Into<String>,
+      cluster_address: impl Into<String>,
+      epoch: u64,
+      slots: Vec<SlotRange>,
+   ) -> Self {
+      Self {
+         id: id.into(),
+         address: address.into(),
+         cluster_address: cluster_address.into(),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch,
+         slots,
+      }
+   }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Topology {
    pub epoch: u64,
@@ -154,83 +174,6 @@ fn node_rank(node: &NodeInfo) -> (u64, u64) {
    (node.epoch, hash)
 }
 
-#[cfg(test)]
-mod tests {
-   use super::*;
-
-   fn primary(id: &str, epoch: u64, ranges: &[(u16, u16)]) -> NodeInfo {
-      NodeInfo {
-         id: id.into(),
-         address: format!("{id}:8000"),
-         cluster_address: format!("{id}:18000"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch,
-         slots: ranges
-            .iter()
-            .map(|&(start, end)| SlotRange::new(Slot(start), Slot(end)).unwrap())
-            .collect(),
-      }
-   }
-
-   #[test]
-   fn concurrent_slot_additions_on_different_nodes_both_survive_a_merge() {
-      // a and b each ran ADDSLOTS for their own half from the same epoch 1.
-      let on_a = Topology::new(2, vec![primary("a", 2, &[(0, 8191)]), primary("b", 1, &[])]);
-      let on_b = Topology::new(
-         2,
-         vec![primary("a", 1, &[]), primary("b", 2, &[(8192, 16383)])],
-      );
-      let merged = Topology::merge_concurrent(&on_a, &on_b);
-      assert_eq!(
-         merged,
-         Topology::merge_concurrent(&on_b, &on_a),
-         "merge is order independent"
-      );
-      assert_eq!(merged.epoch, 3);
-      assert!(merged.is_complete());
-      assert_eq!(merged.owner(Slot(10)).unwrap().id, "a");
-      assert_eq!(merged.owner(Slot(9000)).unwrap().id, "b");
-   }
-
-   #[test]
-   fn a_doubly_claimed_slot_goes_to_the_higher_epoch_claimant() {
-      // a still holds 0-100 in one view; b was assigned slot 50 later (epoch 3).
-      let old = Topology::new(3, vec![primary("a", 1, &[(0, 100)]), primary("b", 1, &[])]);
-      let new = Topology::new(
-         3,
-         vec![primary("a", 1, &[(0, 100)]), primary("b", 3, &[(50, 50)])],
-      );
-      let merged = Topology::merge_concurrent(&old, &new);
-      assert_eq!(merged.owner(Slot(50)).unwrap().id, "b");
-      assert_eq!(merged.owner(Slot(49)).unwrap().id, "a");
-      assert_eq!(merged.owner(Slot(51)).unwrap().id, "a");
-      let a = merged.nodes.iter().find(|n| n.id == "a").unwrap();
-      assert_eq!(
-         a.slots.len(),
-         2,
-         "a's range is split around the reassigned slot"
-      );
-      assert_eq!(merged, Topology::merge_concurrent(&new, &old));
-   }
-
-   #[test]
-   fn resolves_primary_owner_and_complete_coverage() {
-      let node = |id: &str, start, end| NodeInfo {
-         id: id.into(),
-         address: format!("{id}:8000"),
-         cluster_address: format!("{id}:18000"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 1,
-         slots: vec![SlotRange::new(Slot(start), Slot(end)).unwrap()],
-      };
-      let topology = Topology::new(1, vec![node("a", 0, 8191), node("b", 8192, 16383)]);
-      assert_eq!(topology.owner(Slot(9000)).unwrap().id, "b");
-      assert!(topology.is_complete());
-   }
-}
-
 /// Redis-style flat slots[16384] (32 KiB) shared via Arc: owner lookups
 /// do not scan range lists on the command path.
 pub struct RoutingTable {
@@ -295,15 +238,13 @@ mod routing_table_tests {
       Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "a".into(),
-               address: "a:8000".into(),
-               cluster_address: "a:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
-            },
+            NodeInfo::primary(
+               "a",
+               "a:8000",
+               "a:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
+            ),
             NodeInfo {
                id: "r".into(),
                address: "r:8000".into(),
@@ -313,15 +254,13 @@ mod routing_table_tests {
                epoch: 1,
                slots: vec![SlotRange::new(Slot(0), Slot(5461)).unwrap()],
             },
-            NodeInfo {
-               id: "b".into(),
-               address: "b:8000".into(),
-               cluster_address: "b:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(5462), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "b",
+               "b:8000",
+               "b:18000",
+               1,
+               vec![SlotRange::new(Slot(5462), Slot(16383)).unwrap()],
+            ),
          ],
       )
    }
@@ -369,5 +308,82 @@ mod routing_table_tests {
       for raw in [0u16, 1, 8000, HASH_SLOTS - 1] {
          assert!(table.owner_index(Slot(raw)).is_none());
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn primary(id: &str, epoch: u64, ranges: &[(u16, u16)]) -> NodeInfo {
+      NodeInfo {
+         id: id.into(),
+         address: format!("{id}:8000"),
+         cluster_address: format!("{id}:18000"),
+         role: NodeRole::Primary,
+         replica_of: None,
+         epoch,
+         slots: ranges
+            .iter()
+            .map(|&(start, end)| SlotRange::new(Slot(start), Slot(end)).unwrap())
+            .collect(),
+      }
+   }
+
+   #[test]
+   fn concurrent_slot_additions_on_different_nodes_both_survive_a_merge() {
+      // a and b each ran ADDSLOTS for their own half from the same epoch 1.
+      let on_a = Topology::new(2, vec![primary("a", 2, &[(0, 8191)]), primary("b", 1, &[])]);
+      let on_b = Topology::new(
+         2,
+         vec![primary("a", 1, &[]), primary("b", 2, &[(8192, 16383)])],
+      );
+      let merged = Topology::merge_concurrent(&on_a, &on_b);
+      assert_eq!(
+         merged,
+         Topology::merge_concurrent(&on_b, &on_a),
+         "merge is order independent"
+      );
+      assert_eq!(merged.epoch, 3);
+      assert!(merged.is_complete());
+      assert_eq!(merged.owner(Slot(10)).unwrap().id, "a");
+      assert_eq!(merged.owner(Slot(9000)).unwrap().id, "b");
+   }
+
+   #[test]
+   fn a_doubly_claimed_slot_goes_to_the_higher_epoch_claimant() {
+      // a still holds 0-100 in one view; b was assigned slot 50 later (epoch 3).
+      let old = Topology::new(3, vec![primary("a", 1, &[(0, 100)]), primary("b", 1, &[])]);
+      let new = Topology::new(
+         3,
+         vec![primary("a", 1, &[(0, 100)]), primary("b", 3, &[(50, 50)])],
+      );
+      let merged = Topology::merge_concurrent(&old, &new);
+      assert_eq!(merged.owner(Slot(50)).unwrap().id, "b");
+      assert_eq!(merged.owner(Slot(49)).unwrap().id, "a");
+      assert_eq!(merged.owner(Slot(51)).unwrap().id, "a");
+      let a = merged.nodes.iter().find(|n| n.id == "a").unwrap();
+      assert_eq!(
+         a.slots.len(),
+         2,
+         "a's range is split around the reassigned slot"
+      );
+      assert_eq!(merged, Topology::merge_concurrent(&new, &old));
+   }
+
+   #[test]
+   fn resolves_primary_owner_and_complete_coverage() {
+      let node = |id: &str, start, end| {
+         NodeInfo::primary(
+            id,
+            format!("{id}:8000"),
+            format!("{id}:18000"),
+            1,
+            vec![SlotRange::new(Slot(start), Slot(end)).unwrap()],
+         )
+      };
+      let topology = Topology::new(1, vec![node("a", 0, 8191), node("b", 8192, 16383)]);
+      assert_eq!(topology.owner(Slot(9000)).unwrap().id, "b");
+      assert!(topology.is_complete());
    }
 }

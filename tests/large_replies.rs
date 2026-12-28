@@ -1,8 +1,11 @@
+mod wire;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use wire::reserve_port;
 
 struct Server {
    child: Child,
@@ -16,28 +19,7 @@ impl Server {
    }
 
    fn start_with_workers(workers: usize) -> Self {
-      let reservation = socket2::Socket::new(
-         socket2::Domain::IPV4,
-         socket2::Type::STREAM,
-         Some(socket2::Protocol::TCP),
-      )
-      .unwrap();
-      reservation.set_reuse_address(true).unwrap();
-      reservation.set_reuse_port(true).unwrap();
-      reservation
-         .bind(
-            &"127.0.0.1:0"
-               .parse::<std::net::SocketAddr>()
-               .unwrap()
-               .into(),
-         )
-         .unwrap();
-      let port = reservation
-         .local_addr()
-         .unwrap()
-         .as_socket()
-         .unwrap()
-         .port();
+      let (reservation, port) = reserve_port();
       let directory =
          std::env::temp_dir().join(format!("fyro-large-{}-{port}", std::process::id()));
       std::fs::create_dir_all(&directory).unwrap();
@@ -98,6 +80,7 @@ enum Reply {
    Simple(Vec<u8>),
    Bulk(Vec<u8>),
    Nil,
+   WrongType,
    Integer(i64),
 }
 
@@ -138,6 +121,7 @@ impl Client {
          b'+' => Reply::Simple(content.to_vec()),
          b':' => Reply::Integer(std::str::from_utf8(content).unwrap().parse().unwrap()),
          b'$' | b'*' if content == b"-1" => Reply::Nil,
+         b'-' if content.starts_with(b"WRONGTYPE ") => Reply::WrongType,
          b'$' => {
             let length: usize = std::str::from_utf8(content).unwrap().parse().unwrap();
             let mut payload = vec![0; length];
@@ -245,15 +229,15 @@ fn exercise_workers_pipeline(mode: u8, count: usize, bytes: usize, workers: usiz
          format!("large:{index}")
       };
       append(&mut wire, &[b"GET", key.as_bytes()]);
-      expected.push(
-         if (mode == 3 && index == count - 1) || (fallback && (index == 1 || index == 2)) {
-            Reply::Nil
-         } else if same_key || (duplicate && index == count - 1) || (mode == 3 && index == 1) {
-            Reply::Bulk(values[0].clone())
-         } else {
-            Reply::Bulk(value.clone())
-         },
-      );
+      expected.push(if fallback && index == 2 {
+         Reply::WrongType
+      } else if (mode == 3 && index == count - 1) || (fallback && index == 1) {
+         Reply::Nil
+      } else if same_key || (duplicate && index == count - 1) || (mode == 3 && index == 1) {
+         Reply::Bulk(values[0].clone())
+      } else {
+         Reply::Bulk(value.clone())
+      });
    }
    let script_key = if same_key || duplicate || mode == 3 {
       "large:0".to_owned()
@@ -339,7 +323,7 @@ fn heap_pipeline_handles_changing_sizes_missing_keys_and_other_types() {
       }
       assert_eq!(
          client.call(&[b"HSET", b"hash", b"field", b"value"]),
-         Reply::Integer(if round == 0 { 1 } else { 0 })
+         Reply::Integer(i64::from(round == 0))
       );
       wire.clear();
       let mut expected = Vec::new();
@@ -352,7 +336,8 @@ fn heap_pipeline_handles_changing_sizes_missing_keys_and_other_types() {
          };
          append(&mut wire, &[b"GET", key.as_bytes()]);
          expected.push(match index {
-            16 | 24 => Reply::Nil,
+            16 => Reply::Nil,
+            24 => Reply::WrongType,
             40 => Reply::Bulk(values[0].clone()),
             _ => Reply::Bulk(value.clone()),
          });

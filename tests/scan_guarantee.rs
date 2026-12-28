@@ -1,11 +1,14 @@
 //! SCAN, HSCAN, SSCAN and ZSCAN return every element that is present from the first
 //! call to the last, whatever else is written meanwhile.
 
+mod wire;
+
 use fyro_db::storage::store::Store;
 use fyro_db::storage::value::StoreValue;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use wire::page;
 
 struct Rng(u64);
 
@@ -30,29 +33,13 @@ fn run(store: &Arc<Store>, parts: &[&str]) -> String {
    reply
 }
 
-/// Cursor and elements of a scan reply.
-fn page(reply: &str) -> (String, Vec<String>) {
-   let mut bulks = reply
-      .split("\r\n")
-      .skip(1)
-      .filter(|l| !l.starts_with(['$', '*']));
-   let cursor = bulks.next().unwrap().to_string();
-   (
-      cursor,
-      bulks
-         .filter(|l| !l.is_empty())
-         .map(str::to_string)
-         .collect(),
-   )
-}
-
 fn set(store: &Arc<Store>, key: &str) {
    store.set(key, StoreValue::string_str("v"));
 }
 
 /// Shards whose first table has `first` slots; `None` is the server's default.
 fn store(shards: usize, first: Option<usize>) -> Arc<Store> {
-   Arc::new(Store::with_shard_capacity(shards, usize::MAX, 4, first))
+   Arc::new(Store::with_shard_capacity(shards, usize::MAX, 4, first, 0))
 }
 
 /// Missed stable keys of one SCAN, with `between` run after every page.

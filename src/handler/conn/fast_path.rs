@@ -1,7 +1,6 @@
 #![allow(clippy::collapsible_if)]
 
 use super::*;
-use crate::commands::args;
 
 // Small mixed runs keep entry guards so they do not delay concurrent writes.
 const READ_EPOCH_MIN: usize = 32;
@@ -67,6 +66,15 @@ pub(super) enum CmdId {
    Zrank,
    Zcount,
    Zrange,
+   Zrem,
+   Zincrby,
+   Zpopmin,
+   Zpopmax,
+   Zmscore,
+   Zrevrank,
+   Zrevrange,
+   Zrangebyscore,
+   Zrevrangebyscore,
    Lrange,
    Lindex,
    Hmget,
@@ -76,6 +84,29 @@ pub(super) enum CmdId {
    Getrange,
    Getbit,
    Xlen,
+   Setnx,
+   Setex,
+   Psetex,
+   Getset,
+   Decr,
+   Incrby,
+   Decrby,
+   Pexpire,
+   Append,
+   Setrange,
+   Mset,
+   Srem,
+   Spop,
+   Hdel,
+   Hincrby,
+   Hsetnx,
+   Lset,
+   Xrange,
+   Xrevrange,
+   Xread,
+   Xreadgroup,
+   Xack,
+   Scan,
 }
 
 impl CmdId {
@@ -84,6 +115,29 @@ impl CmdId {
       matches!(
          self,
          CmdId::Lpush | CmdId::Rpush | CmdId::Lpop | CmdId::Rpop
+      )
+   }
+
+   /// Commands on one sorted set, answered by `run_zset`.
+   #[inline(always)]
+   pub(super) fn is_zset(self) -> bool {
+      matches!(
+         self,
+         CmdId::Zadd
+            | CmdId::Zcard
+            | CmdId::Zscore
+            | CmdId::Zrank
+            | CmdId::Zcount
+            | CmdId::Zrange
+            | CmdId::Zrem
+            | CmdId::Zincrby
+            | CmdId::Zpopmin
+            | CmdId::Zpopmax
+            | CmdId::Zmscore
+            | CmdId::Zrevrank
+            | CmdId::Zrevrange
+            | CmdId::Zrangebyscore
+            | CmdId::Zrevrangebyscore
       )
    }
 
@@ -157,6 +211,22 @@ const W_ZSCORE: u64 = cmd_word(b"zscore");
 const W_ZRANK: u64 = cmd_word(b"zrank");
 const W_ZCOUNT: u64 = cmd_word(b"zcount");
 const W_ZRANGE: u64 = cmd_word(b"zrange");
+const W_ZREM: u64 = cmd_word(b"zrem");
+const W_ZINCRBY: u64 = cmd_word(b"zincrby");
+const W_ZPOPMIN: u64 = cmd_word(b"zpopmin");
+const W_ZPOPMAX: u64 = cmd_word(b"zpopmax");
+const W_ZMSCORE: u64 = cmd_word(b"zmscore");
+const W_ZREVRANK: u64 = cmd_word(b"zrevrank");
+// Both ends of the names longer than a word.
+const W_SISMEMBER: u64 = cmd_word(b"sismembe");
+const W_ISMEMBER: u64 = cmd_word(b"ismember");
+const W_ZREVRANG: u64 = cmd_word(b"zrevrang");
+const W_XREVRANG: u64 = cmd_word(b"xrevrang");
+const W_XREADGRO: u64 = cmd_word(b"xreadgro");
+const W_EADGROUP: u64 = cmd_word(b"eadgroup");
+const W_REVRANGE: u64 = cmd_word(b"revrange");
+const W_ZRANGEBY: u64 = cmd_word(b"zrangeby");
+const W_EBYSCORE: u64 = cmd_word(b"ebyscore");
 const W_LRANGE: u64 = cmd_word(b"lrange");
 const W_LINDEX: u64 = cmd_word(b"lindex");
 const W_HMGET: u64 = cmd_word(b"hmget");
@@ -166,20 +236,58 @@ const W_MGET: u64 = cmd_word(b"mget");
 const W_GETRANGE: u64 = cmd_word(b"getrange");
 const W_GETBIT: u64 = cmd_word(b"getbit");
 const W_XLEN: u64 = cmd_word(b"xlen");
+const W_SETNX: u64 = cmd_word(b"setnx");
+const W_SETEX: u64 = cmd_word(b"setex");
+const W_PSETEX: u64 = cmd_word(b"psetex");
+const W_GETSET: u64 = cmd_word(b"getset");
+const W_DECR: u64 = cmd_word(b"decr");
+const W_INCRBY: u64 = cmd_word(b"incrby");
+const W_DECRBY: u64 = cmd_word(b"decrby");
+const W_PEXPIRE: u64 = cmd_word(b"pexpire");
+const W_APPEND: u64 = cmd_word(b"append");
+const W_SETRANGE: u64 = cmd_word(b"setrange");
+const W_MSET: u64 = cmd_word(b"mset");
+const W_SREM: u64 = cmd_word(b"srem");
+const W_SPOP: u64 = cmd_word(b"spop");
+const W_HDEL: u64 = cmd_word(b"hdel");
+const W_HINCRBY: u64 = cmd_word(b"hincrby");
+const W_HSETNX: u64 = cmd_word(b"hsetnx");
+const W_LSET: u64 = cmd_word(b"lset");
+const W_XRANGE: u64 = cmd_word(b"xrange");
+const W_XREAD: u64 = cmd_word(b"xread");
+const W_XACK: u64 = cmd_word(b"xack");
+const W_SCAN: u64 = cmd_word(b"scan");
+
+/// `cmd_id` of a name that does not fit in its word.
+#[inline]
+fn long_cmd_id(cmd: &[u8]) -> CmdId {
+   let (Some(head), Some(tail)) = (cmd.first_chunk::<8>(), cmd.last_chunk::<8>()) else {
+      return CmdId::Other;
+   };
+   // Two words cover the name; as in `cmd_id`, bit 5 folds the case.
+   let fold = |word: &[u8; 8]| u64::from_le_bytes(*word) | 0x2020_2020_2020_2020;
+   match (cmd.len(), fold(head), fold(tail)) {
+      (9, W_SISMEMBER, W_ISMEMBER) => CmdId::Sismember,
+      (9, W_ZREVRANG, W_REVRANGE) => CmdId::Zrevrange,
+      (9, W_XREVRANG, W_REVRANGE) => CmdId::Xrevrange,
+      (10, W_XREADGRO, W_EADGROUP) => CmdId::Xreadgroup,
+      (13, W_ZRANGEBY, W_EBYSCORE) => CmdId::Zrangebyscore,
+      (16, W_ZREVRANG, W_EBYSCORE) => CmdId::Zrevrangebyscore,
+      _ => CmdId::Other,
+   }
+}
 
 #[inline(always)]
 pub(super) fn cmd_id(cmd: &[u8]) -> CmdId {
    let n = cmd.len();
    if n == 0 || n > 8 || cmd[n - 1] <= b' ' {
-      return if n == 9 && cmd.eq_ignore_ascii_case(b"SISMEMBER") {
-         CmdId::Sismember
-      } else {
-         CmdId::Other
-      };
+      return long_cmd_id(cmd);
    }
    // Two overlapping loads; a variable-length copy costs more than the match.
    let w = if n >= 4 {
-      let word = |at: usize| u32::from_le_bytes([cmd[at], cmd[at + 1], cmd[at + 2], cmd[at + 3]]);
+      // SAFETY: both offsets below leave four bytes. With checks this is a call.
+      let word =
+         |at: usize| u32::from_le(unsafe { cmd.as_ptr().add(at).cast::<u32>().read_unaligned() });
       u64::from(word(0)) | u64::from(word(n - 4)) << (8 * (n - 4))
    } else {
       u64::from(cmd[0])
@@ -228,6 +336,12 @@ pub(super) fn cmd_id(cmd: &[u8]) -> CmdId {
       W_ZRANK => CmdId::Zrank,
       W_ZCOUNT => CmdId::Zcount,
       W_ZRANGE => CmdId::Zrange,
+      W_ZREM => CmdId::Zrem,
+      W_ZINCRBY => CmdId::Zincrby,
+      W_ZPOPMIN => CmdId::Zpopmin,
+      W_ZPOPMAX => CmdId::Zpopmax,
+      W_ZMSCORE => CmdId::Zmscore,
+      W_ZREVRANK => CmdId::Zrevrank,
       W_LRANGE => CmdId::Lrange,
       W_LINDEX => CmdId::Lindex,
       W_HMGET => CmdId::Hmget,
@@ -237,6 +351,27 @@ pub(super) fn cmd_id(cmd: &[u8]) -> CmdId {
       W_GETRANGE => CmdId::Getrange,
       W_GETBIT => CmdId::Getbit,
       W_XLEN => CmdId::Xlen,
+      W_SETNX => CmdId::Setnx,
+      W_SETEX => CmdId::Setex,
+      W_PSETEX => CmdId::Psetex,
+      W_GETSET => CmdId::Getset,
+      W_DECR => CmdId::Decr,
+      W_INCRBY => CmdId::Incrby,
+      W_DECRBY => CmdId::Decrby,
+      W_PEXPIRE => CmdId::Pexpire,
+      W_APPEND => CmdId::Append,
+      W_SETRANGE => CmdId::Setrange,
+      W_MSET => CmdId::Mset,
+      W_SREM => CmdId::Srem,
+      W_SPOP => CmdId::Spop,
+      W_HDEL => CmdId::Hdel,
+      W_HINCRBY => CmdId::Hincrby,
+      W_HSETNX => CmdId::Hsetnx,
+      W_LSET => CmdId::Lset,
+      W_XRANGE => CmdId::Xrange,
+      W_XREAD => CmdId::Xread,
+      W_XACK => CmdId::Xack,
+      W_SCAN => CmdId::Scan,
       W_JSONSET if cmd[4] == b'.' => CmdId::JsonSet,
       W_JSONGET if cmd[4] == b'.' => CmdId::JsonGet,
       _ => CmdId::Other,
@@ -276,6 +411,20 @@ thread_local! {
    static POINT_CACHE: std::cell::RefCell<PointCache> = const { std::cell::RefCell::new(PointCache {
       key: [0; 32], key_len: 0, reply: [0; 32], reply_len: 0, stamp: None, failures: 0, backoff: 0,
    }) };
+}
+
+/// Whether another `name` (its `$3` header with it, in lower case) of `parts` parts comes next.
+#[inline(always)]
+fn next_is(conn: &Conn<'_>, parts: &[u8; 4], name: &[u8; 8]) -> bool {
+   const LOWER: u64 = u64::from_ne_bytes(*b"\0\0\0\0   \0");
+   let next = &conn.parser.rbuf[conn.parser.pos..conn.parser.filled];
+   match next.first_chunk::<12>() {
+      Some([a, b, c, d, rest @ ..]) => {
+         [*a, *b, *c, *d] == *parts
+            && u64::from_ne_bytes(*rest) | LOWER == u64::from_ne_bytes(*name)
+      }
+      None => false,
+   }
 }
 
 #[inline(always)]
@@ -322,14 +471,19 @@ fn dispatch_get_one<const STREAM_IO: bool>(
          return;
       }
    }
-   let (hash, idx) = store.data.locate_bytes(key);
+   let (hash, idx) = match conn.hint_for(key_part).0 {
+      Some(hash) => (hash, store.data.shard_of(hash)),
+      None => store.data.locate_bytes(key),
+   };
    let start = conn.parser.wbuf.len();
    if let Some((value, expires_ms)) = store.peek_inline(key, hash, idx, pin) {
       if let Some(s) = value.value.as_string() {
          s.write_resp(&mut conn.parser.wbuf);
       }
+      // A reply left out by the output limit is not one to repeat.
       if let Some(stamp) = learn
          && expires_ms == 0
+         && conn.parser.wbuf.len() > start
       {
          POINT_CACHE.with_borrow_mut(|cache| {
             let reply = &conn.parser.wbuf[start..];
@@ -340,6 +494,18 @@ fn dispatch_get_one<const STREAM_IO: bool>(
       }
       return;
    }
+   dispatch_pinned_get::<STREAM_IO>(conn, key, hash, idx, pin);
+}
+
+#[inline(always)]
+fn dispatch_pinned_get<const STREAM_IO: bool>(
+   conn: &mut Conn<'_>,
+   key: &[u8],
+   hash: u64,
+   idx: usize,
+   pin: &customhash::Guard,
+) {
+   let store = conn.store;
    let Some(read) = store.data.read_pinned_hashed(key, hash, idx, pin) else {
       return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
    };
@@ -351,14 +517,17 @@ fn dispatch_get_one<const STREAM_IO: bool>(
       return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
    }
    let Some(value) = read.value.as_string() else {
-      return crate::utils::resp::write_nil(&mut conn.parser.wbuf);
+      return crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
    };
    if STREAM_IO
       && value.len() >= super::bulk::DIRECT_SEND_MIN
       && conn.write_offset == conn.parser.wbuf.len()
    {
-      send_large_value(conn, value.as_bytes());
-      return;
+      conn.store.settle_records();
+      if !crate::storage::persistence::aof::withholds_replies() {
+         send_large_value(conn, value.as_bytes());
+         return;
+      }
    }
    value.write_resp(&mut conn.parser.wbuf);
 }
@@ -366,7 +535,6 @@ fn dispatch_get_one<const STREAM_IO: bool>(
 fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    use std::io::IoSlice;
 
-   conn.store.settle_records();
    let mut hdr = [0u8; 24];
    let hl = crate::utils::resp::format_bulk_header(payload.len(), &mut hdr);
    let total = hl + payload.len() + 2;
@@ -399,7 +567,12 @@ fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    }
 
    conn.parser.wbuf.clear();
-   conn.parser.wbuf.reserve(total - written);
+   conn.write_offset = 0;
+   if conn.parser.wbuf.capacity() < total - written
+      && !crate::utils::resp::reserve_resp(&mut conn.parser.wbuf, total - written)
+   {
+      return;
+   }
    let mut pos = written;
    for src in [&hdr[..hl], payload, b"\r\n" as &[u8]] {
       if pos >= src.len() {
@@ -425,17 +598,21 @@ fn same_parts(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn dispatch_get_run<const STREAM_IO: bool>(
+pub(super) fn dispatch_get_run<const STREAM_IO: bool, const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    first_key: (*const u8, usize),
    read_only: bool,
    pin: &customhash::Guard,
 ) {
-   if conn.parser.filled - conn.parser.pos < 20 && !is_null_store() {
+   // A batch notes its other keys.
+   if conn.store.tracks_use() {
+      conn.store.note_use(unsafe { part_bytes(first_key) });
+   }
+   if !next_is(conn, b"*2\r\n", b"$3\r\nget\r") && !is_null_store() {
       dispatch_get_one::<true>(conn, first_key, pin);
       return;
    }
-   dispatch_get_batch::<STREAM_IO>(conn, first_key, read_only, pin);
+   dispatch_get_batch::<STREAM_IO, CLUSTER>(conn, first_key, read_only, pin);
 }
 
 #[inline(never)]
@@ -454,7 +631,11 @@ fn dispatch_repeated_get<const STREAM_IO: bool>(
       .filter(|v| !v.is_expired())
       .and_then(|v| v.value.as_string())
    {
-      if STREAM_IO && value.len() >= super::bulk::MIN_STREAM_BYTES && store.worker_capacity() > 1 {
+      if STREAM_IO
+         && value.len() >= super::bulk::MIN_STREAM_BYTES
+         && store.worker_capacity() > 1
+         && value.len().saturating_mul(count) <= conn.output_limit
+      {
          super::bulk::send_repeated_value(
             &mut conn.stream,
             out,
@@ -464,21 +645,41 @@ fn dispatch_repeated_get<const STREAM_IO: bool>(
          );
          return;
       }
+      if value.len().saturating_mul(count) > conn.output_limit {
+         for _ in 0..count {
+            value.write_resp(&mut conn.parser.wbuf);
+            if conn.parser.wbuf.len() >= flush_at(conn) && !conn.do_write() {
+               return;
+            }
+         }
+         return;
+      }
       value.write_resp(out);
       drop(read);
    } else {
-      let expired = read.as_deref().is_some_and(|v| v.is_expired());
+      let expired = read.as_deref().map(|v| v.is_expired());
       drop(read);
-      if expired && !store.data.read_epoch_active() {
+      if expired == Some(true) && !store.data.read_epoch_active() {
          store.data.remove_if_bytes(key, |v| v.is_expired());
       }
-      crate::utils::resp::write_nil(out);
+      if expired == Some(false) {
+         crate::utils::resp::write_wrong_type(out);
+      } else {
+         crate::utils::resp::write_nil(out);
+      }
    }
    crate::utils::resp::repeat_reply(out, start, count);
 }
 
+const GET_EPOCH_BACKOFF: u8 = 8;
+const CONTENDED_GET_BACKOFF: u8 = 64;
+const LONG_GET_BATCH: usize = 16;
+thread_local! {
+   static SKIP_GET_EPOCHS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 #[inline(never)]
-fn dispatch_get_batch<const STREAM_IO: bool>(
+fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    first_key: (*const u8, usize),
    read_only: bool,
@@ -505,8 +706,14 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
       if tag != T2 {
          break;
       }
+      let start = conn.parser.pos;
       if let Some(k_ptr) = conn.parser.try_fast_get_key_at(buf, avail) {
-         keys[count] = unsafe { std::slice::from_raw_parts(k_ptr.0, k_ptr.1) };
+         let key = unsafe { std::slice::from_raw_parts(k_ptr.0, k_ptr.1) };
+         if CLUSTER && !conn.serves(key) {
+            conn.parser.pos = start;
+            break;
+         }
+         keys[count] = key;
          count += 1;
       } else {
          break;
@@ -539,7 +746,9 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
       return;
    }
    let store = conn.store;
-   let read_epoch = if read_only && count >= 4 {
+   let remaining = SKIP_GET_EPOCHS.get();
+   let try_epoch = read_only && remaining == 0;
+   let read_epoch = if try_epoch && count >= 4 {
       store.data.try_read_epoch()
    } else {
       None
@@ -548,12 +757,9 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    conn
       .store
       .prefetch_slots(&keys[..count], &mut hashes[..count], &mut tables[..count]);
-   // Retry read epoch once before falling back to per-entry guards.
-   let read_epoch = if read_epoch.is_none() && read_only && count >= 4 {
-      store.data.try_read_epoch()
-   } else {
-      read_epoch
-   };
+   if store.tracks_use() {
+      store.note_use_of(&hashes[..count]);
+   }
    conn
       .store
       .probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
@@ -562,14 +768,29 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    } else {
       unsafe { store.string_payload_len_unguarded(hashes[0], entries[0]) }
    };
-   let mut read_epoch = if read_epoch.is_none()
-      && read_only
-      && (count >= READ_EPOCH_MIN || first_payload_len >= super::bulk::MIN_STREAM_BYTES)
-   {
-      store.data.try_read_epoch()
-   } else {
-      read_epoch
+   let mut read_epoch =
+      if try_epoch && count < 4 && first_payload_len >= super::bulk::MIN_STREAM_BYTES {
+         store.data.try_read_epoch()
+      } else {
+         read_epoch
+      };
+   let next_is_set = || {
+      conn.parser.pos < conn.parser.filled
+         && prefetch::peek_cmd_key(&conn.parser.rbuf[conn.parser.pos..conn.parser.filled])
+            .is_some_and(|(cmd, _)| cmd.eq_ignore_ascii_case(b"SET"))
    };
+   let busy = try_epoch && read_epoch.is_none();
+   let long_batch = count >= LONG_GET_BATCH;
+   if first_payload_len >= super::bulk::MIN_STREAM_BYTES && (busy || !read_only || next_is_set()) {
+      drop(read_epoch.take());
+      SKIP_GET_EPOCHS.set(if busy && long_batch {
+         CONTENDED_GET_BACKOFF
+      } else {
+         GET_EPOCH_BACKOFF
+      });
+   } else if remaining != 0 {
+      SKIP_GET_EPOCHS.set(remaining - 1);
+   }
    let prefetch_payloads = (24..=8192).contains(&first_payload_len)
       && (first_payload_len <= 1024 || store.worker_capacity() == 1);
    let stream_minimum = if store.worker_capacity() == 1 {
@@ -577,12 +798,18 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
    } else {
       super::bulk::MIN_STREAM_BYTES
    };
-   let stream_floor = if read_epoch.is_some() {
+   let stream_floor = if read_epoch.is_some()
+      || (read_only && long_batch)
+      || (remaining != 0 && first_payload_len.saturating_mul(count) > RETAINED_WRITE_BUFFER)
+   {
       stream_minimum
    } else {
       super::bulk::DIRECT_SEND_MIN
    };
+   // Replies that may pass the output limit go out one by one, so it holds.
+   let one_by_one = first_payload_len.saturating_mul(count) > conn.output_limit;
    if STREAM_IO
+      && !one_by_one
       && first_payload_len >= stream_floor
       && unsafe {
          super::bulk::try_stream_get_run(
@@ -594,11 +821,26 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
          )
       }
    {
+      if long_batch
+         && read_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.writer_waiting())
+      {
+         SKIP_GET_EPOCHS.set(CONTENDED_GET_BACKOFF);
+      }
       return;
    }
    let mut i = 0;
    while i < count {
-      if conn.parser.wbuf.len() >= GET_BATCH_FLUSH_BYTES {
+      if read_epoch
+         .as_ref()
+         .is_some_and(|epoch| epoch.writer_waiting())
+      {
+         drop(read_epoch.take());
+         SKIP_GET_EPOCHS.set(GET_EPOCH_BACKOFF);
+      }
+      if conn.parser.wbuf.len() >= flush_at(conn) {
+         drop(read_epoch.take());
          if !conn.do_write() {
             return;
          }
@@ -610,7 +852,7 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
          unsafe { store.prefetch_string_epoch(entries[i + 16], epoch) };
       }
       let mut end = i + 1;
-      while end < count && same_parts(keys[end], keys[i]) {
+      while !one_by_one && end < count && same_parts(keys[end], keys[i]) {
          end += 1;
       }
       let run_len = end - i;
@@ -647,6 +889,12 @@ fn dispatch_get_batch<const STREAM_IO: bool>(
 /// per-connection output memory (8 MiB per connection before).
 const GET_BATCH_FLUSH_BYTES: usize = 1024 * 1024;
 
+/// Early enough for a client that reads to stay below its output limit.
+#[inline(always)]
+pub(super) fn flush_at(conn: &Conn<'_>) -> usize {
+   GET_BATCH_FLUSH_BYTES.min(conn.output_limit / 2)
+}
+
 #[inline(always)]
 fn dispatch_set_one(
    conn: &mut Conn<'_>,
@@ -668,25 +916,29 @@ fn dispatch_set_one(
 }
 
 #[inline(always)]
-pub(super) fn dispatch_set_run(
+pub(super) fn dispatch_set_run<const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    first_key: (*const u8, usize),
    first_val: (*const u8, usize),
    pin: &customhash::Guard,
 ) {
-   if conn.parser.filled - conn.parser.pos < 24 && !is_null_store() {
+   // A batch notes its other keys.
+   if conn.store.tracks_use() {
+      conn.store.note_use(unsafe { part_bytes(first_key) });
+   }
+   if !next_is(conn, b"*3\r\n", b"$3\r\nset\r") && !is_null_store() {
       dispatch_set_one(conn, first_key, first_val, pin);
       return;
    }
-   if first_val.1 >= 8192 {
-      dispatch_set_batch::<64, true>(conn, first_key, first_val, pin);
+   if first_val.1 >= 1024 {
+      dispatch_set_batch::<64, CLUSTER>(conn, first_key, first_val, pin);
    } else {
-      dispatch_set_batch::<256, false>(conn, first_key, first_val, pin);
+      dispatch_set_batch::<256, CLUSTER>(conn, first_key, first_val, pin);
    }
 }
 
 #[inline(never)]
-fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
+fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    first_key: (*const u8, usize),
    first_val: (*const u8, usize),
@@ -714,8 +966,14 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
       if tag != T3 {
          break;
       }
+      let start = conn.parser.pos;
       if let Some((k_ptr, v_ptr)) = conn.parser.try_fast_set_key_val_at(buf, avail) {
-         keys[count] = unsafe { std::slice::from_raw_parts(k_ptr.0, k_ptr.1) };
+         let key = unsafe { std::slice::from_raw_parts(k_ptr.0, k_ptr.1) };
+         if CLUSTER && !conn.serves(key) {
+            conn.parser.pos = start;
+            break;
+         }
+         keys[count] = key;
          vals[count] = v_ptr;
          count += 1;
       } else {
@@ -758,11 +1016,13 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
       }
    }
    store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
-   let prefetched = count.min(BATCH);
+   if store.tracks_use() {
+      store.note_use_of(&hashes[..count]);
+   }
    store.probe_and_prefetch_entries_write(
-      &tables[..prefetched],
-      &hashes[..prefetched],
-      &mut entries[..prefetched],
+      &tables[..count],
+      &hashes[..count],
+      &mut entries[..count],
    );
    let write_epoch = store.data.write_epoch();
    let has_replication = store.has_replication();
@@ -896,6 +1156,77 @@ fn dispatch_set_batch<const BATCH: usize, const STREAMING: bool>(
    }
 }
 
+/// Runs the `DEL key` commands that arrived together: each key is hashed once, and
+/// fetched from memory while the ones before it are removed.
+pub(super) fn dispatch_del_run<const CLUSTER: bool>(
+   conn: &mut Conn<'_>,
+   first_key: (*const u8, usize),
+   pin: &customhash::Guard,
+) {
+   const BATCH: usize = 64;
+   const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
+   let store = conn.store;
+   let first = unsafe { part_bytes(first_key) };
+   if !next_is(conn, b"*2\r\n", b"$3\r\ndel\r") {
+      let hint = conn.hint_for(first_key).0;
+      let hash = hint.unwrap_or_else(|| store.data.locate_bytes(first).0);
+      let deleted = store.del_hashed(first, hash, pin).0;
+      return crate::utils::resp::write_boolean(&mut conn.parser.wbuf, deleted);
+   }
+   let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
+   // Where the command after each key starts.
+   let mut ends = [0usize; BATCH];
+   keys[0] = first;
+   ends[0] = conn.parser.pos;
+   let mut count = 1;
+   while count < BATCH {
+      let start = conn.parser.pos;
+      let avail = conn.parser.filled - start;
+      if avail < 20 {
+         break;
+      }
+      let buf = unsafe { conn.parser.rbuf.as_ptr().add(start) };
+      if unsafe { std::ptr::read_unaligned(buf.cast::<u32>()) } != T2 {
+         break;
+      }
+      let Some(key) = conn.parser.try_fast_key_at(buf, avail, b"$3\r\ndel\r") else {
+         break;
+      };
+      let key = unsafe { part_bytes(key) };
+      if CLUSTER && !conn.serves(key) {
+         conn.parser.pos = start;
+         break;
+      }
+      keys[count] = key;
+      ends[count] = conn.parser.pos;
+      count += 1;
+   }
+   if count == 1 {
+      let deleted = store.del_bytes(keys[0]);
+      return crate::utils::resp::write_boolean(&mut conn.parser.wbuf, deleted);
+   }
+
+   let mut hashes = [0u64; BATCH];
+   let mut tables = [std::ptr::null(); BATCH];
+   let mut entries = [std::ptr::null(); BATCH];
+   store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+   store.probe_and_prefetch_entries_write(
+      &tables[..count],
+      &hashes[..count],
+      &mut entries[..count],
+   );
+   conn.parser.wbuf.reserve(count * 4);
+   for i in 0..count {
+      let (deleted, collection) = store.del_hashed(keys[i], hashes[i], pin);
+      crate::utils::resp::write_boolean(&mut conn.parser.wbuf, deleted);
+      // The caller looks at its time limits between large values.
+      if collection {
+         conn.parser.pos = ends[i];
+         return;
+      }
+   }
+}
+
 pub(super) fn dispatch_json_set_run(
    conn: &mut Conn<'_>,
    first_raw: &[(*const u8, usize)],
@@ -905,7 +1236,7 @@ pub(super) fn dispatch_json_set_run(
       return false;
    }
    let first_path = unsafe { part_bytes(first_raw[2]) };
-   if first_path != b"." {
+   if !matches!(first_path, b"." | b"$") {
       return false;
    }
    const BATCH: usize = 256;
@@ -936,9 +1267,7 @@ pub(super) fn dispatch_json_set_run(
    if count == 1 {
       let (hint, entry) = conn.hint_for(first_raw[1]);
       let out = &mut conn.parser.wbuf;
-      let Some(key) = part_str(out, first_raw[1]) else {
-         return true;
-      };
+      let key = part_key(first_raw[1]);
       let Some(val) = part_str(out, first_raw[3]) else {
          return true;
       };
@@ -962,10 +1291,7 @@ pub(super) fn dispatch_json_set_run(
    out.reserve(count * 5);
 
    for i in 0..count {
-      let Ok(key_str) = std::str::from_utf8(keys[i]) else {
-         crate::utils::resp::write_err(out, "invalid UTF-8 in request");
-         continue;
-      };
+      let key_str = crate::storage::key_str(keys[i]);
       let val_bytes = unsafe { std::slice::from_raw_parts(vals[i].0, vals[i].1) };
       let Ok(val_str) = std::str::from_utf8(val_bytes) else {
          crate::utils::resp::write_err(out, "invalid UTF-8 in request");
@@ -1097,10 +1423,7 @@ pub(super) fn dispatch_json_get_run(
    if count == 1 || keys[1..count].iter().all(|key| *key == keys[0]) {
       let out = &mut conn.parser.wbuf;
       let start = out.len();
-      let Some(key) = part_str(out, first_raw[1]) else {
-         crate::utils::resp::repeat_reply(out, start, count);
-         return true;
-      };
+      let key = part_key(first_raw[1]);
       match conn.store.json_get_to_buf(key, &["."], out) {
          Ok(true) => {}
          Ok(false) => crate::utils::resp::write_nil(out),
@@ -1169,10 +1492,7 @@ pub(super) fn dispatch_json_get_run(
          }
       }
       if !found {
-         let Ok(key_str) = std::str::from_utf8(keys[i]) else {
-            crate::utils::resp::write_err(out, "invalid UTF-8 in request");
-            continue;
-         };
+         let key_str = crate::storage::key_str(keys[i]);
          match conn.store.json_get_to_buf(key_str, &["."], out) {
             Ok(true) => {}
             Ok(false) => crate::utils::resp::write_nil(out),
@@ -1185,10 +1505,26 @@ pub(super) fn dispatch_json_get_run(
 
 type ReadHandler = fn(&[&str], &Store, &mut Vec<u8>);
 
+/// Stream commands that need no more of `dispatch` than the capture of what they changed.
+#[inline]
+fn stream_handler(id: CmdId, raw: &[(*const u8, usize)]) -> Option<ReadHandler> {
+   use crate::commands::stream;
+   let waits = || park::is_blocking_stream_read(unsafe { part_bytes(raw[0]) }, raw);
+   match id {
+      CmdId::Xadd => Some(stream::xadd),
+      CmdId::Xack => Some(stream::xack),
+      CmdId::Xread if !waits() => Some(stream::xread),
+      CmdId::Xreadgroup if !waits() => Some(stream::xreadgroup),
+      _ => None,
+   }
+}
+
 /// Reads whose handler is all that `dispatch` would run for them.
 #[inline]
 fn plain_read(id: CmdId) -> Option<ReadHandler> {
-   use crate::commands::{bitmap, connection, hash, json, keys, list, set, stream, string, zset};
+   use crate::commands::{
+      bitmap, connection, hash, json, keys, list, scan, set, stream, string, zset,
+   };
    Some(match id {
       CmdId::Exists => keys::exists_check,
       CmdId::Ttl => keys::ttl_check,
@@ -1202,9 +1538,6 @@ fn plain_read(id: CmdId) -> Option<ReadHandler> {
       CmdId::Hexists => hash::hexists,
       CmdId::Sismember => set::sismember,
       CmdId::Zscore => zset::zscore,
-      CmdId::Zrank => zset::zrank,
-      CmdId::Zcount => zset::zcount,
-      CmdId::Zrange => zset::zrange,
       CmdId::Lrange => list::lrange,
       CmdId::Lindex => list::lindex,
       CmdId::Hmget => hash::hmget,
@@ -1214,6 +1547,9 @@ fn plain_read(id: CmdId) -> Option<ReadHandler> {
       CmdId::Getrange => string::getrange,
       CmdId::Getbit => bitmap::getbit,
       CmdId::Xlen => stream::xlen,
+      CmdId::Xrange => stream::xrange,
+      CmdId::Xrevrange => stream::xrevrange,
+      CmdId::Scan => scan::scan,
       CmdId::JsonGet => json::json_get,
       _ => return None,
    })
@@ -1225,6 +1561,29 @@ pub(super) fn dispatch_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       return;
    }
    dispatch_raw_id(conn, raw, cmd_id(unsafe { part_bytes(raw[0]) }));
+}
+
+/// For the LRU policies of `maxmemory`. Looking at a key's state is no use of it.
+#[cold]
+fn note_key_use(store: &Store, cmd: &[u8], raw: &[(*const u8, usize)]) {
+   const LOOKS: [&[u8]; 6] = [
+      b"OBJECT",
+      b"TTL",
+      b"PTTL",
+      b"TYPE",
+      b"EXPIRETIME",
+      b"PEXPIRETIME",
+   ];
+   if LOOKS.iter().any(|name| cmd.eq_ignore_ascii_case(name)) {
+      return;
+   }
+   let args: smallvec::SmallVec<[&[u8]; 16]> = raw[1..]
+      .iter()
+      .map(|&part| unsafe { part_bytes(part) })
+      .collect();
+   for index in crate::cluster::key_indices(cmd, &args) {
+      store.note_use(args[index]);
+   }
 }
 
 /// `id` is `cmd_id` of `raw[0]`.
@@ -1254,7 +1613,14 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       return;
    }
 
-   if matches!(conn.mode, ConnMode::Subscribed { .. }) {
+   if conn.store.tracks_use() {
+      note_key_use(conn.store, cmd, raw);
+   }
+
+   // RESP3 tells messages from replies, so its subscribers may send any command.
+   if matches!(conn.mode, ConnMode::Subscribed { .. })
+      && (!conn.resp3 || crate::handler::dispatch::ends_subscription(cmd))
+   {
       if id == CmdId::Ping {
          if raw.len() > 2 {
             crate::utils::resp::write_wrong_args(&mut conn.parser.wbuf, "ping");
@@ -1301,11 +1667,11 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    {
       match id {
          CmdId::Get if raw.len() == 2 => {
-            dispatch_get_run::<false>(conn, raw[1], false, &customhash::pin());
+            dispatch_get_run::<false, false>(conn, raw[1], false, &customhash::pin());
             return;
          }
          CmdId::Set if raw.len() == 3 => {
-            dispatch_set_run(conn, raw[1], raw[2], &customhash::pin());
+            dispatch_set_run::<false>(conn, raw[1], raw[2], &customhash::pin());
             return;
          }
          CmdId::Del if raw.len() == 2 => {
@@ -1313,138 +1679,17 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
             crate::utils::resp::write_boolean(&mut conn.parser.wbuf, conn.store.del_bytes(key));
             return;
          }
-         CmdId::Hget if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(field) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.hget_to_buf(key, field, out) {
-               Ok(true) => {}
-               Ok(false) => crate::utils::resp::write_nil(out),
-               Err(_) => crate::utils::resp::write_wrong_type(out),
-            }
-            return;
-         }
-         CmdId::Hset if raw.len() == 4 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let pair = [(unsafe { part_bytes(raw[2]) }, unsafe { part_bytes(raw[3]) })];
-            crate::commands::hash::hset_raw(key, &pair, conn.store, out);
-            if conn.store.has_replication() {
-               conn.store.record_current_value(key);
-            }
-            return;
-         }
-         CmdId::Ping => {
-            if raw.len() == 1 {
-               conn.parser.wbuf.extend_from_slice(crate::utils::resp::PONG);
-               return;
-            } else if raw.len() == 2 {
-               let msg = unsafe { part_bytes(raw[1]) };
-               crate::utils::resp::write_bulk_bytes(&mut conn.parser.wbuf, msg);
-               return;
-            }
-         }
-         CmdId::Incr if raw.len() == 2 => {
-            let out = &mut conn.parser.wbuf;
-            let key = unsafe { part_bytes(raw[1]) };
-            match conn.store.incr_bytes(key) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value_bytes(key);
-                  }
-                  crate::utils::resp::write_integer(out, n)
-               }
-               Err(e) => crate::utils::resp::write_err(out, e),
-            }
-            return;
-         }
-         CmdId::Rpop if raw.len() == 2 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let popped = match conn
-               .store
-               .pop_one_to_scratch(key, true, &mut conn.pop_scratch)
-            {
-               Ok(popped) => popped,
-               Err(_) => {
-                  crate::utils::resp::write_wrong_type(out);
-                  return;
-               }
-            };
-            if popped {
-               crate::utils::resp::write_bulk_bytes(out, conn.pop_scratch.as_bytes());
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-            } else {
-               out.extend_from_slice(b"$-1\r\n");
-            }
-            return;
-         }
-         CmdId::Lpop if raw.len() == 2 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let popped = match conn
-               .store
-               .pop_one_to_scratch(key, false, &mut conn.pop_scratch)
-            {
-               Ok(popped) => popped,
-               Err(_) => {
-                  crate::utils::resp::write_wrong_type(out);
-                  return;
-               }
-            };
-            if popped {
-               crate::utils::resp::write_bulk_bytes(out, conn.pop_scratch.as_bytes());
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-            } else {
-               out.extend_from_slice(b"$-1\r\n");
-            }
-            return;
-         }
-         CmdId::Sadd if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(member) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.sadd(key, &[member]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(out, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(out),
-            }
-            return;
-         }
+         _ if id.is_string_op() && dispatch_string_op(conn, id, raw) => return,
+         _ if try_simple(conn, id, raw) => return,
          CmdId::Zadd if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
+            let key = part_key(raw[1]);
+            let score = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(raw[2]) });
+            if score.is_none() && part_str(out, raw[2]).is_none() {
                return;
-            };
-            let Some(score_str) = part_str(out, raw[2]) else {
-               return;
-            };
-            let Some(member) = part_str(out, raw[3]) else {
-               return;
-            };
-            if let Some(score) = score_str.parse::<f64>().ok().filter(|s| !s.is_nan()) {
+            }
+            let member = part_key(raw[3]);
+            if let Some(score) = score.filter(|s| !s.is_nan()) {
                match conn.store.zadd(key, &[(score, member)], Default::default()) {
                   Ok(n) => {
                      if conn.store.has_replication() {
@@ -1461,18 +1706,12 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Xadd if raw.len() == 5 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             let Some(id_str) = part_str(out, raw[2]) else {
                return;
             };
-            let Some(f) = part_str(out, raw[3]) else {
-               return;
-            };
-            let Some(v) = part_str(out, raw[4]) else {
-               return;
-            };
+            let f = part_key(raw[3]);
+            let v = part_key(raw[4]);
             match conn.store.xadd_id(key, id_str, &[(f, v)], None, false) {
                Ok(Some(id)) => {
                   id.write_to_resp(out);
@@ -1481,63 +1720,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                   }
                }
                Ok(None) => crate::utils::resp::write_nil(out),
-               Err(e) => crate::utils::resp::write_store_err(out, e),
-            }
-            return;
-         }
-         CmdId::Lpush if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(value) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.lpush(key, &[value]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(out, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(out),
-            }
-            return;
-         }
-         CmdId::Rpush if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(value) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.rpush(key, &[value]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(out, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(out),
-            }
-            return;
-         }
-         CmdId::Pfadd if raw.len() == 3 => {
-            let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(elem) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.pfadd(key, &[elem]) {
-               Ok(changed) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_boolean(out, changed);
-               }
                Err(e) => crate::utils::resp::write_store_err(out, e),
             }
             return;
@@ -1571,9 +1753,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Setbit if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             let Some(offset_str) = part_str(out, raw[2]) else {
                return;
             };
@@ -1601,18 +1781,14 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Geoadd if raw.len() == 5 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             let Some(lon_str) = part_str(out, raw[2]) else {
                return;
             };
             let Some(lat_str) = part_str(out, raw[3]) else {
                return;
             };
-            let Some(member) = part_str(out, raw[4]) else {
-               return;
-            };
+            let member = part_key(raw[4]);
             if let (Ok(lon), Ok(lat)) = (lon_str.parse::<f64>(), lat_str.parse::<f64>()) {
                if (-180.0..=180.0).contains(&lon) && (-85.05112878..=85.05112878).contains(&lat) {
                   match conn
@@ -1637,9 +1813,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Pfcount if raw.len() == 2 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             match conn.store.pfcount(&[key]) {
                Ok(n) => crate::utils::resp::write_integer(out, n as i64),
                Err(e) => crate::utils::resp::write_store_err(out, e),
@@ -1648,15 +1822,9 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Geodist if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
-            let Some(m1) = part_str(out, raw[2]) else {
-               return;
-            };
-            let Some(m2) = part_str(out, raw[3]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
+            let m1 = part_key(raw[2]);
+            let m2 = part_key(raw[3]);
             match conn
                .store
                .geodist(key, m1, m2, crate::storage::geo::GeoUnit::M)
@@ -1669,9 +1837,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Publish if raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
-            let Some(channel) = part_str(out, raw[1]) else {
-               return;
-            };
+            let channel = part_key(raw[1]);
             let message = unsafe { part_bytes(raw[2]) };
             let n = conn.pubsub.publish_bytes(channel, message);
             crate::utils::resp::write_integer(out, n as i64);
@@ -1679,9 +1845,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::Bitcount if raw.len() == 2 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             match conn.store.bitcount(key, 0, -1, false) {
                Ok(c) => crate::utils::resp::write_integer(out, c as i64),
                Err(_) => crate::utils::resp::write_wrong_type(out),
@@ -1690,9 +1854,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::JsonSet if raw.len() == 4 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             let Some(path) = part_str(out, raw[2]) else {
                return;
             };
@@ -1713,9 +1875,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          CmdId::JsonGet if raw.len() == 2 || raw.len() == 3 => {
             let out = &mut conn.parser.wbuf;
-            let Some(key) = part_str(out, raw[1]) else {
-               return;
-            };
+            let key = part_key(raw[1]);
             let res = if raw.len() == 2 {
                conn.store.json_get_to_buf(key, &[], out)
             } else {
@@ -1740,6 +1900,19 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                }
                return;
             }
+            if let Some(handler) = stream_handler(id, raw) {
+               let store = conn.store;
+               let out = &mut conn.parser.wbuf;
+               let at = out.len();
+               let ran = with_text_parts(raw, |parts| {
+                  handler(parts, store, out);
+                  crate::handler::dispatch::record_mutation(store, parts, &out[at..]);
+               });
+               if !ran {
+                  crate::utils::resp::write_err(out, "invalid UTF-8 in request");
+               }
+               return;
+            }
          }
       }
    }
@@ -1748,11 +1921,8 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    // command is a write.
    let cluster_is_write = conn.store.cluster.enabled && crate::cluster::is_write_command(cmd);
 
-   if conn.store.at_key_capacity() && crate::storage::capacity::is_denyoom_command(cmd) {
-      conn
-         .parser
-         .wbuf
-         .extend_from_slice(crate::storage::capacity::OOM_REPLY);
+   if cmd.len() == 4 && cmd.eq_ignore_ascii_case(b"WAIT") && !conn.mode.executing_transaction() {
+      park::dispatch_wait(conn, raw);
       return;
    }
 
@@ -1768,10 +1938,24 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
       }
    }
 
-   if conn.store.cluster.enabled && !cluster_admits(conn, id, cmd, raw, cluster_is_write) {
+   // EXEC has routed the commands of its transaction already.
+   if conn.store.cluster.enabled
+      && !conn.mode.executing_transaction()
+      && !cluster_admits(conn, id, cmd, raw, cluster_is_write)
+   {
+      return;
+   }
+   // Only now: the node that a client is sent to may have room.
+   if let Some(refusal) = store.refusal(cmd, conn.mode.executing_transaction()) {
+      conn.parser.wbuf.extend_from_slice(refusal);
       return;
    }
 
+   if !conn.mode.executing_transaction() && migrate::is_migrate(cmd) {
+      drop((_ticket, _isolation));
+      migrate::dispatch(conn, raw);
+      return;
+   }
    if !conn.mode.executing_transaction() && park::is_blocking_cmd(cmd) {
       park::dispatch_blocking(conn, raw);
       return;
@@ -1782,31 +1966,15 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    }
 
    match id {
-      CmdId::Set if raw.len() >= 3 => {
-         let (hint, entry) = conn.hint_for(raw[1]);
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if raw.len() == 3 {
-            let bytes = unsafe { part_bytes(raw[2]) };
-            conn
-               .store
-               .set_string_auto_bytes(key.as_bytes(), hint, entry, bytes, 0);
-            if conn.store.has_replication() {
-               conn.store.record_current_value_bytes(key.as_bytes());
-            }
-            conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
-            return;
-         }
+      CmdId::Set if raw.len() == 3 => {
+         dispatch_set_one(conn, raw[1], raw[2], &customhash::pin());
+         return;
       }
       CmdId::Get if raw.len() == 2 => {
          let (hint, entry) = conn.hint_for(raw[1]);
          let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if !conn.store.get_to_buf_auto(key, hint, entry, out) {
+         let key = unsafe { part_bytes(raw[1]) };
+         if !conn.store.get_to_buf_auto_bytes(key, hint, entry, out) {
             out.extend_from_slice(b"$-1\r\n");
          }
          return;
@@ -1820,164 +1988,11 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          }
          return;
       }
-      CmdId::Hget if raw.len() == 3 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         let Some(field) = part_str(out, raw[2]) else {
-            return;
-         };
-         match conn.store.hget_to_buf(key, field, out) {
-            Ok(true) => {}
-            Ok(false) => crate::utils::resp::write_nil(out),
-            Err(_) => crate::utils::resp::write_wrong_type(out),
-         }
-         return;
-      }
-      CmdId::Hset if raw.len() >= 4 && (raw.len() - 2).is_multiple_of(2) => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if raw.len() == 4 {
-            let pair = [(unsafe { part_bytes(raw[2]) }, unsafe { part_bytes(raw[3]) })];
-            crate::commands::hash::hset_raw(key, &pair, conn.store, &mut conn.parser.wbuf);
-         } else {
-            let n_pairs = (raw.len() - 2) / 2;
-            const STACK_PAIRS: usize = 16;
-            if n_pairs <= STACK_PAIRS {
-               let mut stack_pairs = [(&[][..], &[][..]); STACK_PAIRS];
-               for i in 0..n_pairs {
-                  stack_pairs[i] = (unsafe { part_bytes(raw[2 + i * 2]) }, unsafe {
-                     part_bytes(raw[3 + i * 2])
-                  });
-               }
-               crate::commands::hash::hset_raw(
-                  key,
-                  &stack_pairs[..n_pairs],
-                  conn.store,
-                  &mut conn.parser.wbuf,
-               );
-            } else {
-               let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(n_pairs);
-               for i in 0..n_pairs {
-                  pairs.push((unsafe { part_bytes(raw[2 + i * 2]) }, unsafe {
-                     part_bytes(raw[3 + i * 2])
-                  }));
-               }
-               crate::commands::hash::hset_raw(key, &pairs, conn.store, &mut conn.parser.wbuf);
-            }
-         }
-         if conn.store.has_replication() {
-            conn.store.record_current_value(key);
-         }
-         return;
-      }
-      CmdId::Ping => {
-         if raw.len() == 1 {
-            conn.parser.wbuf.extend_from_slice(crate::utils::resp::PONG);
-            return;
-         } else if raw.len() == 2 {
-            let msg = unsafe { part_bytes(raw[1]) };
-            crate::utils::resp::write_bulk_bytes(&mut conn.parser.wbuf, msg);
-            return;
-         }
-      }
-      CmdId::Incr if raw.len() == 2 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         match conn.store.incr(key) {
-            Ok(n) => {
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-               crate::utils::resp::write_integer(&mut conn.parser.wbuf, n)
-            }
-            Err(e) => crate::utils::resp::write_err(&mut conn.parser.wbuf, e),
-         }
-         return;
-      }
-      CmdId::Rpop if raw.len() == 2 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         let store = conn.store;
-         let popped = match store.pop_one_to_scratch(key, true, &mut conn.pop_scratch) {
-            Ok(popped) => popped,
-            Err(_) => {
-               crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
-               return;
-            }
-         };
-         if popped {
-            crate::utils::resp::write_bulk_bytes(
-               &mut conn.parser.wbuf,
-               conn.pop_scratch.as_bytes(),
-            );
-            if store.has_replication() {
-               store.record_current_value(key);
-            }
-         } else {
-            conn.parser.wbuf.extend_from_slice(b"$-1\r\n");
-         }
-         return;
-      }
-      CmdId::Lpop if raw.len() == 2 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         let store = conn.store;
-         let popped = match store.pop_one_to_scratch(key, false, &mut conn.pop_scratch) {
-            Ok(popped) => popped,
-            Err(_) => {
-               crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf);
-               return;
-            }
-         };
-         if popped {
-            crate::utils::resp::write_bulk_bytes(
-               &mut conn.parser.wbuf,
-               conn.pop_scratch.as_bytes(),
-            );
-            if store.has_replication() {
-               store.record_current_value(key);
-            }
-         } else {
-            conn.parser.wbuf.extend_from_slice(b"$-1\r\n");
-         }
-         return;
-      }
-      CmdId::Sadd if raw.len() >= 3 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         if raw.len() == 3 {
-            let Some(member) = part_str(out, raw[2]) else {
-               return;
-            };
-            match conn.store.sadd(key, &[member]) {
-               Ok(n) => {
-                  if conn.store.has_replication() {
-                     conn.store.record_current_value(key);
-                  }
-                  crate::utils::resp::write_integer(&mut conn.parser.wbuf, n as i64)
-               }
-               Err(_) => crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf),
-            }
-            return;
-         }
-      }
+      _ if id.is_string_op() && dispatch_string_op(conn, id, raw) => return,
+      _ if try_simple(conn, id, raw) => return,
       CmdId::Expire if raw.len() == 3 => {
          let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
+         let key = part_key(raw[1]);
          let Some(secs) = part_str(out, raw[2]) else {
             return;
          };
@@ -2002,25 +2017,6 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
          conn.parser.wbuf.extend_from_slice(reply);
          return;
       }
-      CmdId::Lpush if raw.len() == 3 => {
-         let out = &mut conn.parser.wbuf;
-         let Some(key) = part_str(out, raw[1]) else {
-            return;
-         };
-         let Some(value) = part_str(out, raw[2]) else {
-            return;
-         };
-         match conn.store.lpush(key, &[value]) {
-            Ok(n) => {
-               if conn.store.has_replication() {
-                  conn.store.record_current_value(key);
-               }
-               crate::utils::resp::write_integer(&mut conn.parser.wbuf, n as i64)
-            }
-            Err(_) => crate::utils::resp::write_wrong_type(&mut conn.parser.wbuf),
-         }
-         return;
-      }
       _ => {}
    }
    if cmd_len == 9
@@ -2041,6 +2037,81 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
    dispatch_text(conn, raw);
 }
 
+/// Runs the simple commands that need the same work with and without the checks of the full path.
+#[inline(always)]
+fn try_simple(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) -> bool {
+   let out = &mut conn.parser.wbuf;
+   match id {
+      CmdId::Hget if raw.len() == 3 => {
+         let key = part_key(raw[1]);
+         let field = part_key(raw[2]);
+         match conn.store.hget_to_buf(key, field, out) {
+            Ok(true) => {}
+            Ok(false) => crate::utils::resp::write_nil(out),
+            Err(_) => crate::utils::resp::write_wrong_type(out),
+         }
+      }
+      CmdId::Ping if raw.len() == 1 => out.extend_from_slice(crate::utils::resp::PONG),
+      CmdId::Ping if raw.len() == 2 => {
+         crate::utils::resp::write_bulk_bytes(out, unsafe { part_bytes(raw[1]) });
+      }
+      _ if id.is_collection_write(raw.len()) => write_collection(conn.store, id, raw, out),
+      _ if id.is_zset() => return run_zset(conn.store, id, raw, out),
+      _ => return false,
+   }
+   true
+}
+
+/// Runs a sorted set command without the steps of `dispatch_text` that do nothing
+/// for it; false, with nothing done, for the forms left to that.
+fn run_zset(store: &Store, id: CmdId, raw: &[(*const u8, usize)], out: &mut Vec<u8>) -> bool {
+   use crate::commands::zset;
+   const PARTS: usize = 8;
+   let (handler, writes, any_bytes): (ReadHandler, bool, bool) = match id {
+      // The caller answers a single new member, with an error text of its own.
+      CmdId::Zadd if raw.len() != 4 => (zset::zadd, true, true),
+      CmdId::Zincrby => (zset::zincrby, true, true),
+      CmdId::Zrem => (zset::zrem, true, true),
+      CmdId::Zpopmin => (zset::zpopmin, true, false),
+      CmdId::Zpopmax => (zset::zpopmax, true, false),
+      CmdId::Zcard => (zset::zcard, false, false),
+      CmdId::Zscore => (zset::zscore, false, true),
+      CmdId::Zmscore => (zset::zmscore, false, true),
+      CmdId::Zrank => (zset::zrank, false, true),
+      CmdId::Zrevrank => (zset::zrevrank, false, true),
+      CmdId::Zcount => (zset::zcount, false, false),
+      CmdId::Zrange => (zset::zrange, false, true),
+      CmdId::Zrevrange => (zset::zrevrange, false, true),
+      CmdId::Zrangebyscore => (zset::zrangebyscore, false, false),
+      CmdId::Zrevrangebyscore => (zset::zrevrangebyscore, false, false),
+      _ => return false,
+   };
+   let mut stack = [""; PARTS];
+   let mut heap = Vec::new();
+   let parts: &[&str] = if raw.len() <= PARTS {
+      for (text, &part) in stack.iter_mut().zip(raw) {
+         *text = part_key(part);
+      }
+      &stack[..raw.len()]
+   } else {
+      heap.extend(raw.iter().map(|&part| part_key(part)));
+      &heap
+   };
+   let start = out.len();
+   handler(parts, store, out);
+   if out.get(start) == Some(&b'-') {
+      // Nothing was done. Bytes that are not text have an error of their own.
+      let is_text = |part: &&str| std::str::from_utf8(part.as_bytes()).is_ok();
+      if !any_bytes && !parts.iter().skip(2).all(is_text) {
+         out.truncate(start);
+         return false;
+      }
+   } else if writes && store.has_replication() {
+      store.record_current_value(parts[1]);
+   }
+   true
+}
+
 fn dispatch_text(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    if !with_text_parts(raw, |parts| dispatch(conn, parts)) {
       crate::utils::resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request");
@@ -2059,38 +2130,156 @@ fn with_text_parts(raw: &[(*const u8, usize)], f: impl FnOnce(&[&str])) -> bool 
       heap.resize(raw.len(), "");
       &mut heap
    };
-   let mut blobs = None;
-   for (i, &part) in raw.iter().enumerate() {
-      let bytes = unsafe { part_bytes(part) };
-      let text = match std::str::from_utf8(bytes) {
-         Ok(text) => Some(text),
-         Err(_) if accepts_binary(raw, i) => {
-            blobs.get_or_insert_with(args::Blobs::begin).add(bytes)
-         }
-         Err(_) => None,
-      };
-      let Some(text) = text else { return false };
-      parts[i] = text;
+   let mut text = true;
+   for (part, &raw) in parts.iter_mut().zip(raw) {
+      text &= crate::utils::util::is_utf8(unsafe { part_bytes(raw) });
+      *part = part_key(raw);
+   }
+   if !text && !crate::commands::binary::accepts(parts) {
+      return false;
    }
    f(parts);
    true
 }
 
-/// Whether argument `i` is one its handler reads through `args::bytes`.
-#[cold]
-fn accepts_binary(raw: &[(*const u8, usize)], i: usize) -> bool {
-   let is = |part: (*const u8, usize), name: &[u8]| {
-      unsafe { part_bytes(part) }.eq_ignore_ascii_case(name)
-   };
-   let command = |names: &[&[u8]]| names.iter().any(|name| is(raw[0], name));
-   match i {
-      0 | 1 => false,
-      2 if command(&[b"SET", b"SETNX", b"GETSET", b"APPEND"]) => true,
-      3 if command(&[b"SETEX", b"PSETEX", b"SETRANGE"]) => true,
-      4 if command(&[b"AI.CACHE.STORE"]) => true,
-      _ if i.is_multiple_of(2) && command(&[b"MSET", b"MSETNX"]) => true,
-      _ => command(&[b"VADD", b"VSIM", b"VQUERY"]) && is(raw[i - 1], b"FP32"),
+/// `MSET` without stopping the other workers. `false`: nothing was done, and the
+/// command has to run under the exclusive guard.
+pub(super) fn try_mset_shared(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   let store = conn.store;
+   if raw.len() < 3
+      || raw.len().is_multiple_of(2)
+      || store.cluster.enabled
+      || store.at_key_capacity()
+      || is_null_store()
+   {
+      return false;
    }
+   let mut pairs: smallvec::SmallVec<[(&[u8], &[u8]); 16]> = smallvec::SmallVec::new();
+   for &[key, value] in raw[1..].as_chunks::<2>().0 {
+      let (key, value) = unsafe { (part_bytes(key), part_bytes(value)) };
+      pairs.push((key, value));
+   }
+   if !store.try_mset(conn.worker, &pairs) {
+      return false;
+   }
+   if store.tracks_use() {
+      pairs.iter().for_each(|(key, _)| store.note_use(key));
+   }
+   if store.has_replication() {
+      for (key, _) in &pairs {
+         store.record_current_value_bytes(key);
+      }
+   }
+   conn.parser.wbuf.extend_from_slice(b"+OK\r\n");
+   true
+}
+
+/// Answers an `MSETNX` that some existing key refuses, writing nothing. `false`: it has to run under the exclusive
+/// guard, which alone can tell that every key is absent.
+pub(super) fn msetnx_refused(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   if raw.len() < 3
+      || raw.len().is_multiple_of(2)
+      || conn.store.cluster.enabled
+      || conn.store.at_key_capacity()
+   {
+      return false;
+   }
+   let pairs = raw[1..].as_chunks::<2>().0;
+   let exists = pairs
+      .iter()
+      .any(|&[key, _]| conn.store.exists(part_key(key)));
+   if exists {
+      conn.parser.wbuf.extend_from_slice(crate::utils::resp::ZERO);
+   }
+   exists
+}
+
+/// Whether a command of `args` parts may look at more than one key. Unknown
+/// commands count.
+#[inline]
+pub(super) fn is_multi_key(id: CmdId, cmd: &[u8], args: usize) -> bool {
+   if id.is_string_op() || args == 2 && matches!(id, CmdId::Del | CmdId::Exists) {
+      return false;
+   }
+   if id.fits_read_run(args) || id.is_collection_write(args) {
+      return false;
+   }
+   // MGET reads under a map epoch, which an MSET cannot overlap.
+   !matches!(id, CmdId::Get | CmdId::Ping | CmdId::Publish | CmdId::Mget)
+      && !id.is_zset()
+      && (!crate::cluster::is_single_key(cmd)
+      // Routed by their first key, but they can name others.
+      || cmd.eq_ignore_ascii_case(b"SORT")
+      || cmd.eq_ignore_ascii_case(b"PFCOUNT"))
+}
+
+/// Whether a key of the command is being sent to another node right now.
+#[cold]
+fn names_moving_key(store: &Store, cmd: &[u8], raw: &[(*const u8, usize)]) -> bool {
+   let args: Vec<&[u8]> = raw[1..]
+      .iter()
+      .map(|&part| unsafe { part_bytes(part) })
+      .collect();
+   store.any_moving(crate::cluster::key_indices(cmd, &args).map(|index| args[index]))
+}
+
+/// How many of the command's keys this node still holds, and how many it has.
+#[cold]
+fn keys_held(conn: &Conn<'_>, cmd: &[u8], raw: &[(*const u8, usize)]) -> (usize, usize) {
+   let args: Vec<&[u8]> = raw[1..]
+      .iter()
+      .map(|&part| unsafe { part_bytes(part) })
+      .collect();
+   crate::cluster::key_indices(cmd, &args).fold((0, 0), |(held, keys), index| {
+      let value = conn.store.data.get_ref_bytes(args[index]);
+      let here = value.is_some_and(|value| !value.is_expired());
+      (held + usize::from(here), keys + 1)
+   })
+}
+
+/// Routes a command of a transaction; `false` when it cannot run here and the
+/// answer says why.
+pub(super) fn admits_queued(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+   let cmd = unsafe { part_bytes(raw[0]) };
+   let is_write = crate::cluster::is_write_command(cmd);
+   cluster_admits(conn, cmd_id(cmd), cmd, raw, is_write)
+}
+
+/// Whether a client blocked on `keys` may go on waiting here; `false` when it was
+/// answered, because they are now another node's.
+pub(super) fn admits_blocked(conn: &mut Conn<'_>, keys: &[String], writes: bool) -> bool {
+   let cmd: &[u8] = if writes { b"DEL" } else { b"EXISTS" };
+   let raw: Vec<_> = std::iter::once(cmd)
+      .chain(keys.iter().map(|key| key.as_bytes()))
+      .map(|part| (part.as_ptr(), part.len()))
+      .collect();
+   // It may have been let in by an ASKING, which only an importing slot heeds.
+   conn.asking = true;
+   cluster_admits(conn, cmd_id(cmd), cmd, &raw, writes)
+}
+
+/// What a client needs to connect and find its nodes, none of which reads a key:
+/// a replica answers it even while its data is being replaced.
+#[cold]
+fn answers_while_installing(cmd: &[u8], raw: &[(*const u8, usize)]) -> bool {
+   let any = |names: &[&[u8]], name: &[u8]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+   if cmd.eq_ignore_ascii_case(b"CLUSTER") {
+      let layout: &[&[u8]] = &[b"SLOTS", b"SHARDS", b"NODES", b"INFO", b"MYID", b"KEYSLOT"];
+      return raw
+         .get(1)
+         .is_some_and(|&part| any(layout, unsafe { part_bytes(part) }));
+   }
+   let session: &[&[u8]] = &[
+      b"HELLO",
+      b"AUTH",
+      b"CLIENT",
+      b"COMMAND",
+      b"SELECT",
+      b"INFO",
+      b"READONLY",
+      b"READWRITE",
+   ];
+   any(session, cmd)
 }
 
 #[inline]
@@ -2101,7 +2290,7 @@ fn cluster_admits(
    raw: &[(*const u8, usize)],
    cluster_is_write: bool,
 ) -> bool {
-   if conn.store.replica_installing() {
+   if conn.store.replica_installing() && !answers_while_installing(cmd, raw) {
       conn
          .parser
          .wbuf
@@ -2114,6 +2303,21 @@ fn cluster_admits(
          .parser
          .wbuf
          .extend_from_slice(b"-READONLY You can't write against a read only replica.\r\n");
+      return false;
+   }
+
+   if cluster_is_write && !conn.store.holds_write_lease() {
+      conn.parser.wbuf.extend_from_slice(
+         b"-CLUSTERDOWN The cluster is down: this primary cannot reach most of the nodes\r\n",
+      );
+      return false;
+   }
+
+   if cluster_is_write && !conn.store.has_enough_replicas() {
+      conn
+         .parser
+         .wbuf
+         .extend_from_slice(b"-NOREPLICAS Not enough good replicas to write.\r\n");
       return false;
    }
 
@@ -2159,8 +2363,40 @@ fn cluster_admits(
          }
       }
    };
+   let decision = match decision {
+      // Looked at before what is held: a key stops moving once it is gone.
+      crate::cluster::RouteDecision::Ask { .. }
+         if cluster_is_write && names_moving_key(conn.store, cmd, raw) =>
+      {
+         conn
+            .parser
+            .wbuf
+            .extend_from_slice(b"-TRYAGAIN The key is being moved to another node\r\n");
+         return false;
+      }
+      // A slot being handed off: keys that are still here are served here.
+      crate::cluster::RouteDecision::Ask { .. } => match keys_held(conn, cmd, raw) {
+         (0, _) => decision,
+         (held, keys) if held == keys => crate::cluster::RouteDecision::Local,
+         _ => {
+            conn
+               .parser
+               .wbuf
+               .extend_from_slice(b"-TRYAGAIN Multiple keys request during rehashing of slot\r\n");
+            return false;
+         }
+      },
+      decision => decision,
+   };
    match decision {
       crate::cluster::RouteDecision::Local => {}
+      // Nothing here wakes a client that blocks on the primary's keys.
+      crate::cluster::RouteDecision::MovedNode { node, .. }
+         if conn.readonly
+            && !cluster_is_write
+            && node == conn.source_index
+            && conn.store.is_replica_in_sync()
+            && !park::is_blocking_stream_read(cmd, raw) => {}
       other => {
          let topology = conn
             .topology_cache
@@ -2176,95 +2412,49 @@ fn cluster_admits(
 pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
    conn: &mut Conn<'_>,
    first: &[(*const u8, usize)],
+   read_only: bool,
    pin: &customhash::Guard,
 ) {
    let store = conn.store;
+   // Held from routing to the last write: a slot handoff waits for it.
    let _ticket = SET.then(|| store.begin_write(conn.worker));
-   let (id, cmd, header) = if SET {
-      (CmdId::Set, b"SET", b"*3\r\n")
+   let (id, cmd): (_, &[u8]) = if SET {
+      (CmdId::Set, b"SET")
    } else {
-      (CmdId::Get, b"GET", b"*2\r\n")
+      (CmdId::Get, b"GET")
    };
-   let mut parts = [
-      first[0],
-      first[1],
-      first.get(2).copied().unwrap_or(first[1]),
-   ];
-   let mut writer = None;
-   let mut view = None;
-   let read_limit = conn
-      .parser
-      .wbuf
-      .len()
-      .saturating_add(super::bulk::DIRECT_SEND_MIN);
-   for index in 0..64 {
-      if index != 0 {
-         let pending = &conn.parser.rbuf[conn.parser.pos..conn.parser.filled];
-         if !pending.starts_with(header) {
-            break;
-         }
-         let (ptr, len) = (pending.as_ptr(), pending.len());
-         if SET {
-            let Some((key, value)) = conn.parser.try_fast_set_key_val_at(ptr, len) else {
-               break;
-            };
-            parts[1] = key;
-            parts[2] = value;
-         } else {
-            let Some(key) = conn.parser.try_fast_get_key_at(ptr, len) else {
-               break;
-            };
-            parts[1] = key;
-         }
-      }
-      if SET && store.at_key_capacity() {
-         conn
-            .parser
-            .wbuf
-            .extend_from_slice(crate::storage::capacity::OOM_REPLY);
-         continue;
-      }
-      if !cluster_admits(conn, id, cmd, &parts[..first.len()], SET) {
-         continue;
-      }
-      let Some(key) = part_str(&mut conn.parser.wbuf, parts[1]) else {
-         continue;
-      };
-      if SET {
-         if index == 1 && !store.has_replication() {
-            writer = Some(store.data.write_epoch());
-         }
-         dispatch_set_one(conn, parts[1], parts[2], pin);
-      } else {
-         if index == 1 && conn.parser.wbuf.len() < read_limit {
-            view = store.data.try_read_view();
-         }
-         if let Some(batch) = &view {
-            match batch.get(key) {
-               None => {
-                  crate::utils::resp::write_nil(&mut conn.parser.wbuf);
-                  continue;
-               }
-               Some(v) if !v.is_expired() => match v.value.as_string() {
-                  None => {
-                     crate::utils::resp::write_nil(&mut conn.parser.wbuf);
-                     continue;
-                  }
-                  Some(s) if s.len() < read_limit.saturating_sub(conn.parser.wbuf.len()) => {
-                     s.write_resp(&mut conn.parser.wbuf);
-                     continue;
-                  }
-                  _ => {}
-               },
-               _ => {}
-            }
-            // Release writer exclusion before expiry cleanup or copying a large reply.
-            drop(view.take());
-         }
-         dispatch_get_one::<STREAM_IO>(conn, parts[1], pin);
-      }
+   if !cluster_admits(conn, id, cmd, first, SET) {
+      return;
    }
-   drop(writer);
+   if SET && let Some(refusal) = store.refusal(cmd, false) {
+      conn.parser.wbuf.extend_from_slice(refusal);
+      return;
+   }
+   // The run ends before the first key that needs a redirect.
+   if SET {
+      dispatch_set_run::<true>(conn, first[1], first[2], pin);
+   } else {
+      dispatch_get_run::<STREAM_IO, true>(conn, first[1], read_only, pin);
+   }
+}
+
+/// `dispatch_del_run` up to the first key that needs a redirect.
+pub(super) fn dispatch_cluster_del(
+   conn: &mut Conn<'_>,
+   first: &[(*const u8, usize)],
+   pin: &customhash::Guard,
+) {
+   let store = conn.store;
+   // Held from routing to the last delete: a slot handoff waits for it.
+   let _ticket = store.begin_write(conn.worker);
+   if !cluster_admits(conn, CmdId::Del, b"DEL", first, true) {
+      return;
+   }
+   if let Some(refusal) = store.refusal(b"DEL", false) {
+      conn.parser.wbuf.extend_from_slice(refusal);
+      return;
+   }
+   dispatch_del_run::<true>(conn, first[1], pin);
 }
 
 /// Route one command against this connection's cached topology snapshot.
@@ -2356,12 +2546,21 @@ pub(super) fn handle_auth(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
 
 #[inline(never)]
 pub(super) fn handle_hello(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut proto = 2u32;
+   let mut resp3 = conn.resp3;
    let mut auth_pass = None;
-   if raw.len() >= 2
-      && let Some(p) = part_str(&mut conn.parser.wbuf, raw[1])
-   {
-      proto = p.parse().unwrap_or(2);
+   if raw.len() >= 2 {
+      resp3 = match std::str::from_utf8(unsafe { part_bytes(raw[1]) }).map(str::parse) {
+         Ok(Ok(2)) => false,
+         Ok(Ok(3)) => true,
+         Ok(Ok(0..)) => {
+            let error = b"-NOPROTO unsupported protocol version\r\n";
+            return conn.parser.wbuf.extend_from_slice(error);
+         }
+         _ => {
+            let error = "Protocol version is not an integer or out of range";
+            return crate::utils::resp::write_err(&mut conn.parser.wbuf, error);
+         }
+      };
    }
    let mut i = 2;
    while i < raw.len() {
@@ -2390,8 +2589,19 @@ pub(super) fn handle_hello(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       conn.authenticated = true;
    }
 
-   if proto == 3 {
-      crate::utils::resp3::write_hello_resp3(&mut conn.parser.wbuf);
+   let clustered = conn.store.cluster.enabled;
+   if clustered {
+      conn.refresh_topology();
+   }
+   let mode = if clustered { "cluster" } else { "standalone" };
+   let role = if clustered && !conn.local_primary {
+      "replica"
+   } else {
+      "master"
+   };
+   conn.set_resp3(resp3);
+   if resp3 {
+      crate::utils::resp3::write_hello_resp3(&mut conn.parser.wbuf, mode, role);
    } else {
       let out = &mut conn.parser.wbuf;
       crate::utils::resp::write_array_header(out, 14);
@@ -2404,9 +2614,9 @@ pub(super) fn handle_hello(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
       crate::utils::resp::write_bulk(out, "id");
       crate::utils::resp::write_integer(out, 1);
       crate::utils::resp::write_bulk(out, "mode");
-      crate::utils::resp::write_bulk(out, "standalone");
+      crate::utils::resp::write_bulk(out, mode);
       crate::utils::resp::write_bulk(out, "role");
-      crate::utils::resp::write_bulk(out, "master");
+      crate::utils::resp::write_bulk(out, role);
       crate::utils::resp::write_bulk(out, "modules");
       crate::utils::resp::write_array_header(out, 0);
    }
@@ -2463,7 +2673,7 @@ fn extension_offload(
    let is = |name: &[u8]| cmd.eq_ignore_ascii_case(name);
    match cmd.len() {
       4 | 6 if is(b"VSIM") || is(b"VQUERY") => {
-         let key = std::str::from_utf8(unsafe { part_bytes(*raw.get(1)?) }).ok()?;
+         let key = part_key(*raw.get(1)?);
          let (len, dims) = store.vset_shape(key)?;
          let (mut filtered, mut depth) = (false, crate::storage::vset::DEFAULT_EF_SEARCH);
          for pair in raw[2..].windows(2) {
@@ -2633,6 +2843,56 @@ pub(super) fn ft_search_raw(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
    }
 }
 
+#[test]
+fn contended_get_backoff_scales_with_batch_length_and_expires() {
+   use super::sock::tests::{frame, run};
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+   let value = "a".repeat(super::bulk::MIN_STREAM_BYTES);
+   store.set_string("first", &value, 0);
+   store.set_string("second", &value, 0);
+   let first = frame(&[b"GET", b"first"]);
+   let second = frame(&[b"GET", b"second"]);
+   for (count, backoff) in [
+      (LONG_GET_BATCH - 1, GET_EPOCH_BACKOFF),
+      (LONG_GET_BATCH, CONTENDED_GET_BACKOFF),
+   ] {
+      let mut gets = first.clone();
+      gets.extend(second.repeat(count - 1));
+      let writer = store.data.write_epoch();
+      assert!(run(&store, gets.clone()).0);
+      drop(writer);
+      for remaining in (1..=backoff).rev() {
+         assert_eq!(SKIP_GET_EPOCHS.get(), remaining);
+         assert!(run(&store, gets.clone()).0);
+      }
+      assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+      assert!(run(&store, gets).0);
+      assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+   }
+}
+
+#[test]
+fn mixed_get_backoff_is_bounded_and_only_triggered_by_large_values() {
+   use super::sock::tests::{frame, run};
+   let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+   let mut gets = Vec::new();
+   for key in ["first", "second", "third", "fourth"] {
+      store.set_string(key, "small", 0);
+      gets.extend(frame(&[b"GET", key.as_bytes()]));
+   }
+   let mut mixed = gets.clone();
+   mixed.extend(frame(&[b"sEt", b"other", b"written"]));
+   assert!(run(&store, mixed.clone()).0);
+   assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+   store.set_string("first", &"a".repeat(super::bulk::MIN_STREAM_BYTES), 0);
+   assert!(run(&store, mixed).0);
+   for remaining in (1..=GET_EPOCH_BACKOFF).rev() {
+      assert_eq!(SKIP_GET_EPOCHS.get(), remaining);
+      assert!(run(&store, gets.clone()).0);
+   }
+   assert_eq!(SKIP_GET_EPOCHS.get(), 0);
+}
+
 #[cfg(test)]
 mod cmd_id_tests {
    use super::{CmdId, cmd_id};
@@ -2658,6 +2918,13 @@ mod cmd_id_tests {
       assert_eq!(cmd_id(b"JSON\x0eGET"), CmdId::Other);
       assert_eq!(cmd_id(b"JSON\x0eSET"), CmdId::Other);
       assert_eq!(cmd_id(b"FT.SEARCH"), CmdId::Other);
+      assert_eq!(cmd_id(b"SIsMEMBER"), CmdId::Sismember);
+      assert_eq!(cmd_id(b"zrevRANGE"), CmdId::Zrevrange);
+      assert_eq!(cmd_id(b"ZRANGEBYSCORE"), CmdId::Zrangebyscore);
+      assert_eq!(cmd_id(b"ZRevRangeByScore"), CmdId::Zrevrangebyscore);
+      assert_eq!(cmd_id(b"ZREVRANGEBYLEX"), CmdId::Other);
+      assert_eq!(cmd_id(b"SMISMEMBER"), CmdId::Other);
+      assert_eq!(cmd_id(b"ZRANGEBYSCORF"), CmdId::Other);
    }
 }
 

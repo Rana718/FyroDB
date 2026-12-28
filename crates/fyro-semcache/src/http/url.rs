@@ -81,7 +81,6 @@ impl UpstreamUrl {
       &self.authority
    }
 
-   /// The `Host` header value.
    #[inline]
    pub fn host_header(&self) -> &str {
       &self.host_header

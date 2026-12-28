@@ -1,4 +1,4 @@
-use crate::config::{SslMode, UpstreamTarget};
+use crate::config::{SslMode, UpstreamTarget, check_sslmode, may_hold_password_pieces};
 use crate::protocol::{self, FrameReader};
 use crate::row::{ColumnInfo, DbResultSet, DbRow, DbValue};
 use parking_lot::Mutex;
@@ -10,6 +10,35 @@ use std::time::Duration;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CAPTURE_BYTES: usize = 4 << 20;
+
+// Said in place of an error that could quote pieces of the upstream password.
+const WITHHELD: &str = "details withheld: the upstream URL has an '@' after a '/' or '?', so they \
+   could quote its password (write a wanted '@' as %40)";
+
+/// The origin turned the proxy's own login down.
+#[derive(Debug)]
+struct Refusal {
+   /// The origin's SQLSTATE.
+   code: String,
+   message: String,
+}
+
+impl std::fmt::Display for Refusal {
+   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.message)
+   }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The SQLSTATE for a session that could not be opened: the origin's own if it answered, so a client can tell a
+/// missing database from a network failure.
+pub(crate) fn failure_code(error: &io::Error) -> &str {
+   error
+      .get_ref()
+      .and_then(|inner| inner.downcast_ref::<Refusal>())
+      .map_or("08006", |refusal| &refusal.code)
+}
 
 #[derive(Debug)]
 pub enum HandshakeError {
@@ -121,11 +150,19 @@ pub struct UpstreamConnection {
    auth_ok: Vec<u8>,
    post_auth: Vec<u8>,
    required_password: bool,
+   /// The URL's host or database may be pieces of the password, so no failure
+   /// to open the session quotes them.
+   withhold: bool,
    /// A `DISCARD ALL` was sent at check-in and its reply not yet read.
    reset_pending: bool,
    /// Startup session-context hash; `DISCARD ALL` restores it, letting pooled
    /// reuse skip the probe round trip.
    baseline_context: Option<u64>,
+   /// `standard_conforming_strings` is off: the origin reads a backslash in a
+   /// string literal as an escape.
+   strings_off: bool,
+   /// The manager's context epoch when this session was opened.
+   context_epoch: u64,
 }
 
 impl UpstreamConnection {
@@ -137,7 +174,32 @@ impl UpstreamConnection {
    }
 
    fn open(target: &str) -> io::Result<Self> {
-      let parsed = UpstreamTarget::parse(target);
+      check_sslmode(target)?;
+      let withhold = may_hold_password_pieces(target);
+      let transport = Self::dial(&UpstreamTarget::parse(target)).map_err(|error| {
+         if !withhold {
+            return error;
+         }
+         let kind = error.kind();
+         io::Error::new(kind, format!("{kind}, {WITHHELD}"))
+      })?;
+      let shared = SharedTransport(Arc::new(Mutex::new(transport)));
+      let reader = FrameReader::new(BufReader::with_capacity(32 * 1024, shared.clone()));
+      Ok(Self {
+         writer: shared,
+         reader,
+         auth_ok: Vec::new(),
+         post_auth: Vec::new(),
+         required_password: false,
+         withhold,
+         reset_pending: false,
+         baseline_context: None,
+         strings_off: false,
+         context_epoch: 0,
+      })
+   }
+
+   fn dial(parsed: &UpstreamTarget) -> io::Result<TransportStream> {
       let socket_addr = parsed
          .addr()
          .to_socket_addrs()?
@@ -146,6 +208,8 @@ impl UpstreamConnection {
 
       let mut tcp = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(5))?;
       tcp.set_nodelay(true)?;
+      // Bounds the SSL negotiation; every caller then sets its own timeout.
+      tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
       let transport = if parsed.sslmode != SslMode::Disable {
          tcp.write_all(&protocol::SSL_REQUEST)?;
@@ -183,18 +247,7 @@ impl UpstreamConnection {
       } else {
          TransportStream::Plain(tcp)
       };
-
-      let shared = SharedTransport(Arc::new(Mutex::new(transport)));
-      let reader = FrameReader::new(BufReader::with_capacity(32 * 1024, shared.clone()));
-      Ok(Self {
-         writer: shared,
-         reader,
-         auth_ok: Vec::new(),
-         post_auth: Vec::new(),
-         required_password: false,
-         reset_pending: false,
-         baseline_context: None,
-      })
+      Ok(transport)
    }
 
    // Opens a session with the proxy's own credentials instead of relaying a
@@ -294,13 +347,26 @@ impl UpstreamConnection {
                }
             }
             b'E' => {
-               let message = error_message(self.reader.last_body());
+               let body = self.reader.last_body();
+               let message = if self.withhold {
+                  format!("SQLSTATE {}, {WITHHELD}", sqlstate(body))
+               } else {
+                  error_message(body)
+               };
                return Err(io::Error::new(
                   io::ErrorKind::PermissionDenied,
-                  format!("upstream rejected the proxy credentials: {message}"),
+                  Refusal {
+                     code: sqlstate(body).to_string(),
+                     message: format!("upstream rejected the proxy credentials: {message}"),
+                  },
                ));
             }
-            b'S' | b'K' => self.post_auth.extend_from_slice(self.reader.last_frame()),
+            b'S' | b'K' => {
+               self.post_auth.extend_from_slice(self.reader.last_frame());
+               if tag == b'S' {
+                  self.note_parameter();
+               }
+            }
             b'Z' => {
                self.post_auth.extend_from_slice(self.reader.last_frame());
                return Ok(());
@@ -308,6 +374,10 @@ impl UpstreamConnection {
             _ => {}
          }
       }
+   }
+
+   pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+      self.writer.set_read_timeout(timeout)
    }
 
    // True when the upstream demanded a password during the relayed handshake,
@@ -354,36 +424,34 @@ impl UpstreamConnection {
       Ok(())
    }
 
+   pub(crate) fn strings_off(&self) -> bool {
+      self.strings_off
+   }
+
+   // The origin reports this setting whenever it has changed by the end of a
+   // cycle, however it was changed.
+   fn note_parameter(&mut self) {
+      let mut parts = self.reader.last_body().split(|byte| *byte == 0);
+      if parts.next() == Some(b"standard_conforming_strings".as_slice()) {
+         let off = parts.next() == Some(b"off".as_slice());
+         self.strings_off = off;
+      }
+   }
+
+   pub(crate) fn context_epoch(&self) -> u64 {
+      self.context_epoch
+   }
+
+   pub(crate) fn set_context_epoch(&mut self, epoch: u64) {
+      self.context_epoch = epoch;
+   }
+
    pub fn baseline_context(&self) -> Option<u64> {
       self.baseline_context
    }
 
    pub fn set_baseline_context(&mut self, hash: Option<u64>) {
       self.baseline_context = hash;
-   }
-
-   // Restores session settings that `DISCARD ALL` clears. Only settings the
-   // pool key guarantees are re-appliable are permitted to reach this path.
-   pub fn apply_session_params(&mut self, application_name: Option<&str>) -> io::Result<()> {
-      let Some(name) = application_name else {
-         return Ok(());
-      };
-      let mut escaped = String::with_capacity(name.len());
-      for ch in name.chars() {
-         if ch == '\\' || ch == '\'' {
-            escaped.push('\\');
-         }
-         escaped.push(ch);
-      }
-      let outcome = self.forward_query(
-         &format!("SET application_name = E'{escaped}'"),
-         &mut Vec::new(),
-         false,
-      )?;
-      if outcome.error || outcome.status != b'I' {
-         return Err(io::Error::other("failed to restore session settings"));
-      }
-      Ok(())
    }
 
    // Cheap liveness probe for a pooled connection.
@@ -439,8 +507,16 @@ impl UpstreamConnection {
                }
             }
             b'E' => {
-               client.write_all(connection.reader.last_frame())?;
-               client.flush()?;
+               if connection.withhold {
+                  protocol::write_fatal_response(
+                     client,
+                     sqlstate(connection.reader.last_body()),
+                     &format!("upstream database refused the connection, {WITHHELD}"),
+                  )?;
+               } else {
+                  client.write_all(connection.reader.last_frame())?;
+                  client.flush()?;
+               }
                return Err(HandshakeError::Rejected);
             }
             b'Z' => {
@@ -456,7 +532,12 @@ impl UpstreamConnection {
             b'S' | b'K' => {
                post_auth.extend_from_slice(connection.reader.last_frame());
                client.write_all(connection.reader.last_frame())?;
+               if tag == b'S' {
+                  connection.note_parameter();
+               }
             }
+            // A notice is server text too.
+            b'N' if connection.withhold => {}
             _ => {
                client.write_all(connection.reader.last_frame())?;
             }
@@ -485,7 +566,6 @@ impl UpstreamConnection {
       self.writer.flush()
    }
 
-   // Forwards raw query text upstream and relays the response to sink.
    pub fn forward_raw<W: Write>(&mut self, sql: &str, sink: &mut W) -> io::Result<RelayOutcome> {
       self.forward_query(sql, sink, false)
    }
@@ -525,7 +605,11 @@ impl UpstreamConnection {
          sink.write_all(self.reader.last_frame())?;
 
          let terminal = match tag {
-            b'N' | b'A' | b'S' | b'K' => false,
+            b'S' => {
+               self.note_parameter();
+               false
+            }
+            b'N' | b'A' | b'K' => false,
             b'T' => {
                if capturing {
                   outcome.row_description = Some(self.reader.last_frame().to_vec());
@@ -613,6 +697,7 @@ impl UpstreamConnection {
          match tag {
             b'T' => columns = parse_row_description(self.reader.last_body())?,
             b'D' => rows.push(parse_data_row(self.reader.last_body())?),
+            b'S' => self.note_parameter(),
             b'E' => {
                // Drain the idle status that follows the error, otherwise the
                // next internal query would read a stale message.
@@ -665,6 +750,17 @@ fn put_frontend<W: Write>(writer: &mut W, tag: u8, body: &[u8]) -> io::Result<()
 }
 
 fn error_message(body: &[u8]) -> String {
+   error_field(body, b'M').unwrap_or("").to_string()
+}
+
+/// The error's code, the one part of it that cannot quote what was sent.
+fn sqlstate(body: &[u8]) -> &str {
+   error_field(body, b'C')
+      .filter(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+      .unwrap_or("08006")
+}
+
+fn error_field(body: &[u8], wanted: u8) -> Option<&str> {
    let mut pos = 0;
    while pos < body.len() {
       let field = body[pos];
@@ -672,17 +768,13 @@ fn error_message(body: &[u8]) -> String {
       if field == 0 {
          break;
       }
-      let Some(end) = body[pos..].iter().position(|byte| *byte == 0) else {
-         break;
-      };
-      if field == b'M' {
-         return std::str::from_utf8(&body[pos..pos + end])
-            .unwrap_or("")
-            .to_string();
+      let end = body[pos..].iter().position(|byte| *byte == 0)?;
+      if field == wanted {
+         return std::str::from_utf8(&body[pos..pos + end]).ok();
       }
       pos += end + 1;
    }
-   String::new()
+   None
 }
 
 pub fn parse_row_description(data: &[u8]) -> io::Result<Vec<ColumnInfo>> {

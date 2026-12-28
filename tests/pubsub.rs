@@ -345,7 +345,7 @@ fn concurrent_push_and_drain_never_wraps_queue_length() {
       scope.spawn(move || {
          let mut out = Vec::new();
          while slot.queue_len() != 0 {
-            slot.drain_into_limit(&mut out, 4096);
+            slot.drain_into_limit(&mut out, 4096, false);
             out.clear();
             assert!(slot.queue_len() <= producers * per_producer);
             std::hint::spin_loop();

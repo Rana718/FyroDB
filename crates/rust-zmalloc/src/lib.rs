@@ -277,6 +277,12 @@ pub fn used_memory() -> usize {
    total.max(0) as usize
 }
 
+/// What this thread has allocated and not freed. Only differences mean something.
+#[inline]
+pub fn thread_allocated() -> i64 {
+   TRACK.try_with(|t| t.get().total).unwrap_or(0)
+}
+
 /// Reads /proc/self/statm; maintenance/INFO cadences only.
 pub fn resident_memory() -> usize {
    rss_bytes_inner()
@@ -614,7 +620,9 @@ mod test_hooks {
    #[inline(always)]
    pub(super) fn maybe_pause_after_exited_total_load() {
       if PAUSE_ARMED.load(Ordering::Acquire)
-         && PAUSE_THIS_THREAD.try_with(|c| c.get()).unwrap_or(false)
+         && PAUSE_THIS_THREAD
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
       {
          READER_PAUSED.store(true, Ordering::Release);
          while PAUSE_ARMED.load(Ordering::Acquire) {

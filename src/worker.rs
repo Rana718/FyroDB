@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::handler::Conn;
 use crate::handler::conn::ConnMode;
-use crate::handler::net::{Listener, Stream};
+use crate::handler::net::{Arrival, Listener, Stream};
 use crate::pubsub::{PubSub, WorkerNotifier};
 use crate::storage::store::Store;
 use crate::storage::value::tick_clock;
+use crate::utils::resp3::append_messages;
 
 const LISTENER_TOKEN: Token = Token(0);
 const WAKER_TOKEN: Token = Token(usize::MAX);
+const TIMER_TOKEN: Token = Token(usize::MAX - 1);
 
 static MAX_CLIENTS: AtomicUsize = AtomicUsize::new(10_000);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -28,6 +30,59 @@ pub fn set_max_clients(n: usize) {
 
 pub fn initiate_shutdown() {
    SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Wakes an idle worker once. A timeout for the poll instead would set and cancel a kernel
+/// timer at every wait of a busy one.
+struct IdleTimer(#[cfg(target_os = "linux")] std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl IdleTimer {
+   fn new(registry: &mio::Registry) -> Option<Self> {
+      use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+      let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+      let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, flags) };
+      if fd < 0 {
+         return None;
+      }
+      // SAFETY: the descriptor is new and nothing else owns it.
+      let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+      registry
+         .register(
+            &mut mio::unix::SourceFd(&fd.as_raw_fd()),
+            TIMER_TOKEN,
+            Interest::READABLE,
+         )
+         .ok()?;
+      Some(Self(fd))
+   }
+
+   /// Fires after `ms`, at least one, and no longer at an earlier time set.
+   fn set(&self, ms: u64) {
+      use std::os::fd::AsRawFd;
+      let ms = ms.max(1);
+      let mut time: libc::itimerspec = unsafe { std::mem::zeroed() };
+      time.it_value.tv_sec = (ms / 1000) as _;
+      time.it_value.tv_nsec = (ms % 1000 * 1_000_000) as _;
+      unsafe { libc::timerfd_settime(self.0.as_raw_fd(), 0, &time, std::ptr::null_mut()) };
+   }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl IdleTimer {
+   fn new(_registry: &mio::Registry) -> Option<Self> {
+      None
+   }
+
+   fn set(&self, _ms: u64) {}
+}
+
+/// Notes a connection that stopped before it was through with its commands.
+fn take_turn_later(conns: &[Option<Conn<'_>>], unread: &mut Vec<usize>, id: usize) {
+   let waits = conns[id].as_ref().is_some_and(|conn| conn.read_again);
+   if waits && !unread.contains(&id) {
+      unread.push(id);
+   }
 }
 
 pub fn run_worker(
@@ -70,7 +125,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    customhash::bind_thread_stripe(worker_index);
    crate::storage::persistence::aof::commit_with_replies();
    Store::defer_bulky_records(true);
-   let mut listener = make_listener(port, bind, worker_index);
+   let mut listener = make_listener(port, bind);
 
    let mut poll = Poll::new().unwrap();
    let mut events = Events::with_capacity(256);
@@ -81,6 +136,8 @@ fn worker_loop<const BATCH_SEND: bool>(
       .unwrap();
 
    let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+   let seat = store.seats.join(Arc::clone(&waker));
+   let mut arrivals: Vec<Arrival> = Vec::new();
    let notifier = WorkerNotifier::new(waker, worker_index);
 
    let mut conns: Vec<Option<Conn>> = Vec::new();
@@ -88,6 +145,9 @@ fn worker_loop<const BATCH_SEND: bool>(
    let mut free: Vec<usize> = Vec::new();
    let mut dirty: Vec<usize> = Vec::with_capacity(32);
    let mut sub_dirty: Vec<usize> = Vec::with_capacity(16);
+   // Connections whose last read stopped at its budget, and those of the pass before.
+   let mut unread: Vec<usize> = Vec::new();
+   let mut resuming: Vec<usize> = Vec::new();
    let mut fanout_scratch: Vec<crate::pubsub::FanEntry> = Vec::new();
    let mut fanout_seen: Vec<u32> = Vec::new();
    let mut fanout_gen: u32 = 0;
@@ -104,6 +164,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    const IDLE_COLLECT_MS: u64 = 1_000;
    // Millisecond deadline (process clock), pushed back on every busy pass.
    let mut collect_due_ms: Option<u64> = None;
+   let idle_timer = IdleTimer::new(poll.registry());
    // Connections wait to be accepted; kept set while accepting fails.
    let mut accept_due = false;
    #[cfg(feature = "io-uring")]
@@ -138,10 +199,12 @@ fn worker_loop<const BATCH_SEND: bool>(
          timeout
       };
 
-      if !notifier.fanout.is_empty() || !notifier.pending.is_empty() {
+      if !unread.is_empty() || !notifier.fanout.is_empty() || !notifier.pending.is_empty() {
          timeout = Some(std::time::Duration::ZERO);
       }
-      if let Some(due) = collect_due_ms {
+      if idle_timer.is_none()
+         && let Some(due) = collect_due_ms
+      {
          let until = std::time::Duration::from_millis(
             due.saturating_sub(crate::storage::value::approx_now_ms()),
          );
@@ -159,10 +222,17 @@ fn worker_loop<const BATCH_SEND: bool>(
          Err(_) => continue,
       }
 
+      std::mem::swap(&mut unread, &mut resuming);
       tick_clock();
       let now_ms = crate::storage::value::approx_now_ms();
-      if !events.is_empty() {
-         collect_due_ms = Some(now_ms + IDLE_COLLECT_MS);
+      let timer_fired = events.iter().any(|event| event.token() == TIMER_TOKEN);
+      if events.iter().nth(timer_fired as usize).is_some() || !resuming.is_empty() {
+         let due = collect_due_ms.replace(now_ms + IDLE_COLLECT_MS);
+         if let Some(timer) = &idle_timer
+            && (due.is_none() || timer_fired)
+         {
+            timer.set(IDLE_COLLECT_MS);
+         }
       } else if collect_due_ms.is_some_and(|due| now_ms >= due) {
          collect_due_ms = None;
          buf_pool.clear();
@@ -181,16 +251,30 @@ fn worker_loop<const BATCH_SEND: bool>(
             &mut expired,
          );
          rust_zmalloc::purge();
+      } else if let (true, Some(timer), Some(due)) = (timer_fired, &idle_timer, collect_due_ms) {
+         timer.set((due - now_ms).min(IDLE_COLLECT_MS));
       }
       if busy_window.is_some() && !events.is_empty() {
          last_active = std::time::Instant::now();
       }
 
-      for event in events.iter() {
+      let several = events.iter().nth(1).is_some();
+      let mut read_to = 0;
+      for (at, event) in events.iter().enumerate() {
+         if at == read_to && several {
+            read_to += READ_TOGETHER;
+            read_together(
+               store,
+               &mut conns,
+               events.iter().skip(at).take(READ_TOGETHER),
+            );
+         }
          match event.token() {
             LISTENER_TOKEN => accept_due = true,
+            TIMER_TOKEN => {}
 
             WAKER_TOKEN => {
+               arrivals.extend(std::iter::from_fn(|| seat.next_arrival()));
                if notifier.take_fanout_overflow() {
                   for id in 0..conns.len() {
                      if conns[id]
@@ -213,6 +297,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                   };
                   if keep {
                      dirty.push(token);
+                     take_turn_later(&conns, &mut unread, token);
                   } else {
                      close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
                   }
@@ -257,67 +342,51 @@ fn worker_loop<const BATCH_SEND: bool>(
                if let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) {
                   // The last bytes may carry the close, which is not signalled again.
                   conn.peer_closed |= event.is_read_closed();
-                  let close = (event.is_readable() && !conn.do_read_with::<BATCH_SEND>())
-                     || (event.is_writable() && !conn.do_write())
-                     || !conn.in_use();
-                  if !close {
-                     let wants_writable = conn.has_pending_write();
-                     if wants_writable {
+                  let keep = (!event.is_readable() || conn.do_read_with::<BATCH_SEND>())
+                     && (!event.is_writable() || conn.do_write())
+                     && conn.in_use();
+                  if !keep {
+                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+                  } else {
+                     if conn.read_again && !unread.contains(&id) {
+                        unread.push(id);
+                     }
+                     if conn.has_pending_write() {
                         dirty.push(id);
                      } else if conn.writable_registered {
                         sync_write_interest(&mut conns, &mut poll, id);
                      }
-                  } else {
-                     close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
                   }
                }
             }
          }
       }
 
+      // One more turn for each connection that still had input after its last one.
+      for id in resuming.drain(..) {
+         let Some(conn) = conns.get_mut(id).and_then(|s| s.as_mut()) else {
+            continue;
+         };
+         if !conn.read_again || unread.contains(&id) {
+            continue;
+         }
+         if !conn.do_read_with::<BATCH_SEND>() || !conn.in_use() {
+            close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+            continue;
+         }
+         if conn.read_again {
+            unread.push(id);
+         }
+         if conn.has_pending_write() || conn.writable_registered {
+            dirty.push(id);
+         }
+      }
+
       if std::mem::take(&mut accept_due) {
          loop {
             match listener.accept() {
-               Ok(mut stream) => {
-                  let current = store.connected_clients();
-                  let max = MAX_CLIENTS.load(Ordering::Relaxed);
-                  if current >= max {
-                     let _ = std::io::Write::write_all(
-                        &mut stream,
-                        b"-ERR max number of clients reached\r\n",
-                     );
-                     drop(stream);
-                     continue;
-                  }
-
-                  match stream {
-                     Stream::Tcp(ref tcp) => {
-                        let sock_ref = socket2::SockRef::from(tcp);
-                        let _ = sock_ref.set_tcp_nodelay(true);
-                        if let Some(bytes) = socket_buffer_bytes() {
-                           let _ = sock_ref.set_send_buffer_size(bytes);
-                           let _ = sock_ref.set_recv_buffer_size(bytes);
-                        }
-                     }
-                     #[cfg(feature = "unix-sockets")]
-                     Stream::Unix(_) => {}
-                  }
-                  let id = alloc_slot(&mut free, &mut next_token, &mut conns);
-                  let registered =
-                     poll
-                        .registry()
-                        .register(&mut stream, Token(id), Interest::READABLE);
-                  if registered.is_err() {
-                     free.push(id);
-                     continue;
-                  }
-                  let mut conn =
-                     Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
-                  if let Some((rbuf, wbuf)) = buf_pool.pop() {
-                     conn.parser.rbuf = rbuf;
-                     conn.parser.wbuf = wbuf;
-                  }
-                  conns[id] = Some(conn);
+               Ok(stream) => {
+                  arrivals.extend(store.seats.assign(&seat, stream));
                }
                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                // The client gave up, or a signal came: the queue may hold more.
@@ -338,6 +407,45 @@ fn worker_loop<const BATCH_SEND: bool>(
          }
       }
 
+      for (mut stream, place) in arrivals.drain(..) {
+         let current = store.connected_clients();
+         let max = MAX_CLIENTS.load(Ordering::Relaxed);
+         if current >= max {
+            let _ =
+               std::io::Write::write_all(&mut stream, b"-ERR max number of clients reached\r\n");
+            drop(stream);
+            continue;
+         }
+
+         match stream {
+            Stream::Tcp(ref tcp) => {
+               let sock_ref = socket2::SockRef::from(tcp);
+               let _ = sock_ref.set_tcp_nodelay(true);
+               if let Some(bytes) = socket_buffer_bytes() {
+                  let _ = sock_ref.set_send_buffer_size(bytes);
+                  let _ = sock_ref.set_recv_buffer_size(bytes);
+               }
+            }
+            #[cfg(feature = "unix-sockets")]
+            Stream::Unix(_) => {}
+         }
+         let id = alloc_slot(&mut free, &mut next_token, &mut conns);
+         let registered = poll
+            .registry()
+            .register(&mut stream, Token(id), Interest::READABLE);
+         if registered.is_err() {
+            free.push(id);
+            continue;
+         }
+         let mut conn = Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
+         if let Some((rbuf, wbuf)) = buf_pool.pop() {
+            conn.parser.rbuf = rbuf;
+            conn.parser.wbuf = wbuf;
+         }
+         conn.place = Some(place);
+         conns[id] = Some(conn);
+      }
+
       crate::handler::conn::park::take_expired_into(&mut expired);
       if !expired.is_empty() {
          let now = std::time::Instant::now();
@@ -348,6 +456,7 @@ fn worker_loop<const BATCH_SEND: bool>(
             };
             if keep {
                dirty.push(token);
+               take_turn_later(&conns, &mut unread, token);
             } else {
                close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, token);
             }
@@ -355,8 +464,15 @@ fn worker_loop<const BATCH_SEND: bool>(
       }
 
       store.settle_records();
-      store.write_replication_journal();
-      crate::storage::persistence::aof::flush_local();
+      if crate::storage::persistence::aof::withholds_replies() {
+         // Their clients must not take for saved what is not.
+         for id in dirty.drain(..) {
+            if conns.get(id).is_some_and(Option::is_some) {
+               close_conn(&mut conns, &mut poll, &mut free, &mut buf_pool, id);
+            }
+         }
+         crate::storage::persistence::aof::replies_dropped();
+      }
       if dirty.len() == 2 {
          if dirty[0] == dirty[1] {
             dirty.pop();
@@ -473,6 +589,43 @@ fn worker_loop<const BATCH_SEND: bool>(
    }
 }
 
+/// Connections that read before the first of them runs its commands.
+const READ_TOGETHER: usize = customhash::PREFETCH_BATCH;
+
+/// Reads from the connections that are ready and loads the first key of each, so that
+/// one waits for memory while the others' keys are on their way too.
+fn read_together<'e>(
+   store: &Store,
+   conns: &mut [Option<Conn<'_>>],
+   events: impl Iterator<Item = &'e mio::event::Event> + Clone,
+) {
+   let ready = events
+      .filter(|event| {
+         event.is_readable() && !matches!(event.token(), LISTENER_TOKEN | WAKER_TOKEN | TIMER_TOKEN)
+      })
+      .map(|event| event.token().0);
+   if ready.clone().nth(1).is_none() {
+      return;
+   }
+   for id in ready.clone() {
+      if let Some(Some(conn)) = conns.get_mut(id) {
+         conn.read_early();
+      }
+   }
+   let mut keys: [&[u8]; READ_TOGETHER] = [&[]; READ_TOGETHER];
+   let mut n = 0;
+   for id in ready {
+      if let Some(Some(conn)) = conns.get(id)
+         && let Some(key) = conn.next_key()
+      {
+         keys[n] = key;
+         n += 1;
+      }
+   }
+   let mut hashes = [0; READ_TOGETHER];
+   store.data.prefetch_batch(&keys[..n], &mut hashes);
+}
+
 #[inline]
 fn is_slow_subscriber(conn: &Conn) -> bool {
    if let ConnMode::Subscribed { ref slot, .. } = conn.mode {
@@ -568,7 +721,7 @@ fn deliver_fanout(
             {
                conn.parser.wbuf.reserve(total);
                for entry in scratch.iter() {
-                  conn.parser.wbuf.extend_from_slice(&entry.frame);
+                  append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                }
             } else {
                let mut queued = slot.has_pending();
@@ -577,7 +730,7 @@ fn deliver_fanout(
                      && conn.parser.wbuf.len().saturating_add(entry.frame.len())
                         <= crate::handler::conn::SUB_WRITE_BATCH_BYTES
                   {
-                     conn.parser.wbuf.extend_from_slice(&entry.frame);
+                     append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                   } else {
                      slot.push_local(Arc::clone(&entry.frame));
                      queued = true;
@@ -623,7 +776,7 @@ fn deliver_fanout(
                   && conn.parser.wbuf.len().saturating_add(entry.frame.len())
                      <= crate::handler::conn::SUB_WRITE_BATCH_BYTES
                {
-                  conn.parser.wbuf.extend_from_slice(&entry.frame);
+                  append_messages(&mut conn.parser.wbuf, &entry.frame, conn.resp3);
                } else {
                   slot.push_local(Arc::clone(&entry.frame));
                }
@@ -657,7 +810,7 @@ fn parse_unix_path(bind: &str) -> Option<&str> {
 }
 
 #[cfg(feature = "unix-sockets")]
-fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
+fn make_unix_listener(path: &str) -> UnixListener {
    use std::os::unix::net::UnixListener as StdUnixListener;
 
    let mut lock = UNIX_LISTENERS.lock();
@@ -670,6 +823,9 @@ fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
       return UnixListener::from_std(clone);
    }
 
+   if unix_socket_in_use(path) {
+      cannot_listen(path, &std::io::ErrorKind::AddrInUse.into());
+   }
    let _ = std::fs::remove_file(path);
    let std_listener = StdUnixListener::bind(path).unwrap_or_else(|e| {
       panic!("failed to bind unix socket at {path}: {e}");
@@ -683,7 +839,76 @@ fn make_unix_listener(path: &str, _worker_index: usize) -> UnixListener {
    UnixListener::from_std(clone)
 }
 
-fn make_listener(port: u16, bind: &str, worker_index: usize) -> Listener {
+/// Whether a server answers there, and it is not just a file that one left behind.
+#[cfg(feature = "unix-sockets")]
+fn unix_socket_in_use(path: &str) -> bool {
+   let (Ok(socket), Ok(address)) = (
+      Socket::new(Domain::UNIX, Type::STREAM, None),
+      socket2::SockAddr::unix(path),
+   ) else {
+      return false;
+   };
+   // Not to wait for a server that is too busy to accept.
+   let _ = socket.set_nonblocking(true);
+   match socket.connect(&address) {
+      Ok(()) => true,
+      Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+   }
+}
+
+fn cannot_listen(address: &str, error: &std::io::Error) -> ! {
+   eprintln!("fyrodb: cannot listen on {address}: {error}");
+   std::process::exit(1);
+}
+
+fn parse_address(port: u16, bind: &str) -> SocketAddr {
+   format!("{bind}:{port}").parse().unwrap_or_else(|error| {
+      eprintln!("fyrodb: cannot listen on {bind}:{port}: {error}");
+      std::process::exit(1);
+   })
+}
+
+/// Ends the process if another server has the address; to be called before any data is
+/// touched. The port is not held yet, or clients would wait while the data loads.
+pub fn check_address(port: u16, bind: &str) {
+   if bind.starts_with("unix:") {
+      #[cfg(feature = "unix-sockets")]
+      if let Some(path) = parse_unix_path(bind)
+         && unix_socket_in_use(path)
+      {
+         cannot_listen(path, &std::io::ErrorKind::AddrInUse.into());
+      }
+      return;
+   }
+   let addr = parse_address(port, bind);
+   if let Err(error) = tcp_socket(false).and_then(|socket| socket.bind(&addr.into())) {
+      cannot_listen(&addr.to_string(), &error);
+   }
+}
+
+/// The listener that holds the port, until a worker takes it.
+static CLAIMED: parking_lot::Mutex<Option<(SocketAddr, Socket)>> = parking_lot::Mutex::new(None);
+
+/// Takes the port for this process, before its workers share it, or ends the process.
+pub fn claim_address(port: u16, bind: &str) {
+   if bind.starts_with("unix:") {
+      return;
+   }
+   let addr = parse_address(port, bind);
+   // It listens before it can be shared: of two servers only one gets that far.
+   let claimed = tcp_socket(false).and_then(|socket| {
+      socket.bind(&addr.into())?;
+      socket.listen(8192)?;
+      socket.set_reuse_port(true)?;
+      Ok(socket)
+   });
+   match claimed {
+      Ok(socket) => *CLAIMED.lock() = Some((addr, socket)),
+      Err(error) => cannot_listen(&addr.to_string(), &error),
+   }
+}
+
+fn make_listener(port: u16, bind: &str) -> Listener {
    #[cfg(not(feature = "unix-sockets"))]
    if bind.starts_with("unix:") || bind.starts_with("unix://") {
       panic!("Unix socket support is disabled; enable with feature 'unix-sockets'");
@@ -691,18 +916,18 @@ fn make_listener(port: u16, bind: &str, worker_index: usize) -> Listener {
 
    #[cfg(feature = "unix-sockets")]
    if let Some(path) = parse_unix_path(bind) {
-      return Listener::Unix(make_unix_listener(path, worker_index));
+      return Listener::Unix(make_unix_listener(path));
    }
 
-   let addr: SocketAddr = format!("{}:{}", bind, port).parse().unwrap();
-   Listener::Tcp(make_tcp_listener(addr, worker_index))
+   Listener::Tcp(make_tcp_listener(parse_address(port, bind)))
 }
 
-fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
-   let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-   socket.set_reuse_address(true).unwrap();
-   socket.set_reuse_port(true).unwrap();
-   socket.set_nonblocking(true).unwrap();
+/// With `shared`, other sockets with it can have the same address.
+fn tcp_socket(shared: bool) -> std::io::Result<Socket> {
+   let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+   socket.set_reuse_address(true)?;
+   socket.set_reuse_port(shared)?;
+   socket.set_nonblocking(true)?;
    #[cfg(target_os = "linux")]
    {
       // TCP_DEFER_ACCEPT delays wakeup until payload arrives.
@@ -725,9 +950,24 @@ fn make_tcp_listener(addr: SocketAddr, _worker_index: usize) -> TcpListener {
          let _ = socket.set_recv_buffer_size(bytes);
       }
    }
-   socket.bind(&addr.into()).unwrap();
-   socket.listen(8192).unwrap();
-   TcpListener::from_std(std::net::TcpListener::from(socket))
+   Ok(socket)
+}
+
+fn make_tcp_listener(addr: SocketAddr) -> TcpListener {
+   let claimed = CLAIMED.lock().take_if(|(claimed, _)| *claimed == addr);
+   let socket = claimed.map_or_else(
+      || {
+         let socket = tcp_socket(true)?;
+         socket.bind(&addr.into())?;
+         socket.listen(8192)?;
+         Ok(socket)
+      },
+      |(_, socket)| Ok(socket),
+   );
+   match socket {
+      Ok(socket) => TcpListener::from_std(std::net::TcpListener::from(socket)),
+      Err(error) => cannot_listen(&addr.to_string(), &error),
+   }
 }
 
 /// Kernel autotuning caused user-space backpressure (~22 MiB RSS, 3-6% slower
@@ -853,6 +1093,99 @@ fn sync_write_interest(conns: &mut [Option<Conn>], poll: &mut Poll, id: usize) {
       .is_ok()
    {
       conn.writable_registered = wants_writable;
+   }
+}
+
+#[cfg(test)]
+mod loop_tests {
+   use super::*;
+   use std::io::{Read, Write};
+   use std::time::Duration;
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn the_idle_timer_fires_once_for_each_time_it_is_set() {
+      let mut poll = Poll::new().unwrap();
+      let mut events = Events::with_capacity(4);
+      let timer = IdleTimer::new(poll.registry()).unwrap();
+      let mut fires = |ms| {
+         poll
+            .poll(&mut events, Some(Duration::from_millis(ms)))
+            .unwrap();
+         events.iter().any(|event| event.token() == TIMER_TOKEN)
+      };
+      assert!(!fires(20));
+      for ms in [0, 5] {
+         timer.set(ms);
+         assert!(fires(5_000));
+         assert!(!fires(20), "it is not repeated");
+      }
+   }
+
+   #[test]
+   fn many_ready_clients_each_get_their_own_replies() {
+      const PORT: u16 = 24_817;
+      const CLIENTS: usize = 100;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let pubsub = Arc::new(PubSub::new());
+      for index in 0..2 {
+         let (store, pubsub) = (Arc::clone(&store), Arc::clone(&pubsub));
+         std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(move || run_worker(&store, &pubsub, PORT, "127.0.0.1", None, index))
+            .unwrap();
+      }
+      let connect = || {
+         (0..500)
+            .find_map(|_| {
+               std::thread::sleep(Duration::from_millis(10));
+               std::net::TcpStream::connect(("127.0.0.1", PORT)).ok()
+            })
+            .expect("the server listens")
+      };
+      let mut clients: Vec<_> = (0..CLIENTS).map(|_| connect()).collect();
+      let ask = |clients: &mut [std::net::TcpStream], wire: &dyn Fn(usize) -> String| {
+         for (i, client) in clients.iter_mut().enumerate() {
+            client.write_all(wire(i).as_bytes()).unwrap();
+         }
+      };
+      let expect = |clients: &mut [std::net::TcpStream], reply: &dyn Fn(usize) -> String| {
+         for (i, client) in clients.iter_mut().enumerate() {
+            client
+               .set_read_timeout(Some(Duration::from_secs(10)))
+               .unwrap();
+            let expected = reply(i);
+            let mut got = vec![0; expected.len()];
+            client.read_exact(&mut got).unwrap();
+            assert_eq!(String::from_utf8_lossy(&got), expected, "client {i}");
+         }
+      };
+      for round in 0..20 {
+         // A write, a wrong type, a missing key and a transaction, all ready at once.
+         ask(&mut clients, &|i| match i % 4 {
+            0 => format!("SET k{i} {round}\r\nGET k{i}\r\n"),
+            1 => format!("*3\r\n$5\r\nLPUSH\r\n$4\r\nl{i:03}\r\n$1\r\nx\r\n"),
+            2 => format!("*2\r\n$3\r\nGET\r\n$4\r\nm{i:03}\r\n"),
+            _ => format!(
+               "*1\r\n$5\r\nMULTI\r\n*2\r\n$4\r\nINCR\r\n$4\r\nn{i:03}\r\n*1\r\n$4\r\nEXEC\r\n"
+            ),
+         });
+         expect(&mut clients, &|i| match i % 4 {
+            0 => format!("+OK\r\n${}\r\n{round}\r\n", round.to_string().len()),
+            1 => format!(":{}\r\n", round + 1),
+            2 => "$-1\r\n".into(),
+            _ => format!("+OK\r\n+QUEUED\r\n*1\r\n:{}\r\n", round + 1),
+         });
+      }
+      assert_eq!(store.connected_clients(), CLIENTS);
+      drop(clients);
+      for _ in 0..500 {
+         if store.connected_clients() == 0 {
+            return;
+         }
+         std::thread::sleep(Duration::from_millis(10));
+      }
+      panic!("closed connections are still counted");
    }
 }
 

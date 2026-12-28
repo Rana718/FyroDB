@@ -186,7 +186,7 @@ proptest! {
    fn tokenizer_invariants(text in "[ -~\u{00C0}-\u{00FF}]{0,120}") {
       for token in tokens(&text) {
          prop_assert!(!token.is_empty());
-         prop_assert!(token.chars().all(|c| c.is_alphanumeric()));
+         prop_assert!(token.chars().all(char::is_alphanumeric));
          let lowered = token.to_lowercase();
          prop_assert_eq!(token.clone(), lowered);
          prop_assert!(!is_stopword(&token));
@@ -340,9 +340,28 @@ fn cmp_covers_all_operators() {
       (Cmp::Le, "<="),
       (Cmp::Ge, ">="),
    ];
-   for _ in ops {
-      // The enum exists to support `@field:[< 5]` style bounds; presence of
-      // all four variants is asserted here so a dropped variant surfaces.
+   for (cmp, expected) in ops {
+      let mapped = match cmp {
+         Cmp::Lt => "<",
+         Cmp::Gt => ">",
+         Cmp::Le => "<=",
+         Cmp::Ge => ">=",
+      };
+      assert_eq!(mapped, expected);
+      let roundtrip = match mapped {
+         "<" => Cmp::Lt,
+         ">" => Cmp::Gt,
+         "<=" => Cmp::Le,
+         ">=" => Cmp::Ge,
+         other => panic!("unexpected operator: {other}"),
+      };
+      assert_eq!(roundtrip, cmp);
+   }
+   for i in 0..ops.len() {
+      for j in (i + 1)..ops.len() {
+         assert_ne!(ops[i].0, ops[j].0);
+         assert_ne!(ops[i].1, ops[j].1);
+      }
    }
 }
 

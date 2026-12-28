@@ -20,8 +20,20 @@ pub fn getbit(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, offset] = parts else {
       return resp::write_wrong_args(out, "getbit");
    };
-   let off = parse_int!(out, offset, u64);
-   resp::write_integer(out, wt!(out, store.getbit(key, off)) as i64);
+   let Ok(off) = offset.parse::<u32>() else {
+      return resp::write_err(out, "bit offset is not an integer or out of range");
+   };
+   resp::write_integer(out, wt!(out, store.getbit(key, u64::from(off))) as i64);
+}
+
+fn bit_unit(mode: &str) -> Result<bool, &'static str> {
+   if eq(mode, "BIT") {
+      Ok(true)
+   } else if eq(mode, "BYTE") {
+      Ok(false)
+   } else {
+      Err(ERR_SYNTAX)
+   }
 }
 
 pub fn bitcount(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -35,7 +47,7 @@ pub fn bitcount(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       [_, key, start, end, mode] => {
          let s = parse_int!(out, start);
          let e = parse_int!(out, end);
-         let use_bit = mode.eq_ignore_ascii_case("BIT");
+         let use_bit = tri!(out, bit_unit(mode));
          (*key, s, e, use_bit)
       }
       _ => return resp::write_wrong_args(out, "bitcount"),
@@ -59,7 +71,7 @@ pub fn bitpos(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       [s] => (parse_int!(out, s), -1i64, false, false),
       [s, e] => (parse_int!(out, s), parse_int!(out, e), true, false),
       [s, e, mode] => {
-         let use_bit = mode.eq_ignore_ascii_case("BIT");
+         let use_bit = tri!(out, bit_unit(mode));
          (parse_int!(out, s), parse_int!(out, e), true, use_bit)
       }
       _ => return resp::write_wrong_args(out, "bitpos"),

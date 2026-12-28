@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::SaveNeed;
 
 fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<()> {
    let ttl_ms = val.expires_ms;
@@ -75,7 +76,37 @@ fn write_record<W: Write>(w: &mut W, key: &str, val: &StoreValue) -> io::Result<
 }
 
 static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-static AOF_MARK: parking_lot::Mutex<Option<(u64, u64)>> = parking_lot::Mutex::new(None);
+/// Unix time of the last snapshot that succeeded; before any, of the start.
+static LAST_SAVE: AtomicU64 = AtomicU64::new(0);
+static LAST_SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn unix_seconds() -> u64 {
+   let now = std::time::SystemTime::now();
+   now.duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |since| since.as_secs())
+}
+
+pub fn last_save() -> u64 {
+   match LAST_SAVE.load(Ordering::Relaxed) {
+      0 => {
+         let _ =
+            LAST_SAVE.compare_exchange(0, unix_seconds(), Ordering::Relaxed, Ordering::Relaxed);
+         LAST_SAVE.load(Ordering::Relaxed)
+      }
+      at => at,
+   }
+}
+
+pub fn last_save_failed() -> bool {
+   LAST_SAVE_FAILED.load(Ordering::Relaxed)
+}
+
+pub fn note_save_result(ok: bool) {
+   LAST_SAVE_FAILED.store(!ok, Ordering::Relaxed);
+   if ok {
+      LAST_SAVE.store(unix_seconds(), Ordering::Relaxed);
+   }
+}
 
 struct SnapshotGuard<'a>(&'a Store);
 
@@ -89,6 +120,7 @@ fn write_keyspace(
    w: &mut impl Write,
    store: &Store,
    boundary: crate::storage::store::CommandGuard<'_>,
+   on_begin: impl FnOnce(),
 ) -> io::Result<()> {
    let side: std::sync::Arc<parking_lot::Mutex<Vec<u8>>> = Default::default();
    let sink_buf = std::sync::Arc::clone(&side);
@@ -104,7 +136,7 @@ fn write_keyspace(
       return Err(io::Error::other("snapshot already in progress"));
    }
    let guard = SnapshotGuard(store);
-   *AOF_MARK.lock() = crate::storage::persistence::aof::get().map(|a| a.rotate());
+   on_begin();
    drop(boards);
    drop(boundary);
    for shard in 0..store.data.shard_count() {
@@ -124,19 +156,85 @@ fn write_keyspace(
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
-   save_within(store, path, store.command_guard(usize::MAX))
+   let result = save_snapshot(store, path);
+   note_save_result(result.is_ok());
+   result
 }
 
-/// Saves under isolation already held, released once the snapshot has begun.
-pub fn save_within(
+fn save_snapshot(store: &Store, path: &str) -> io::Result<()> {
+   let _serial = SAVE_LOCK.lock();
+   let replica_mark = store.replica_save_mark();
+   let (mut aof_mark, mut logged) = (None, 0);
+   let boundary = store.command_guard(usize::MAX);
+   // Read first, as for a snapshot that goes to a replica.
+   let log_mark = store.replication_log_mark();
+   let on_written = |tmp: &str| store.note_log_position(path, tmp, log_mark);
+   write_file(store, path, boundary, on_written, || {
+      aof_mark = crate::storage::persistence::aof::get().map(|aof| {
+         logged = aof.logged_bytes();
+         aof.rotate()
+      });
+   })?;
+   store.persist_replica_offset(path, replica_mark);
+   store.note_log_position(path, path, log_mark);
+   sync_parent(path);
+   if let (Some(aof), Some((epoch, keep_from))) =
+      (crate::storage::persistence::aof::get(), aof_mark)
+   {
+      match aof.compact_before(epoch, keep_from) {
+         Ok(()) => aof.forget_logged(logged),
+         Err(e) => eprintln!("[aof] rewrite after snapshot failed: {e}"),
+      }
+   }
+   Ok(())
+}
+
+/// Writes a snapshot that a restart does not load, so the append-only file
+/// keeps every record. Isolation already held is released once it has begun.
+pub fn save_copy(
    store: &Store,
    path: &str,
    boundary: crate::storage::store::CommandGuard<'_>,
 ) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
-   let tmp = format!("{path}.tmp");
+   write_file(store, path, boundary, |_| {}, || {})?;
+   sync_parent(path);
+   Ok(())
+}
+
+fn sync_parent(path: &str) {
+   if let Some(parent) = Path::new(path).parent()
+      && let Ok(dir) = File::open(parent)
    {
-      let f = File::create(&tmp)?;
+      let _ = fsync_file(&dir);
+   }
+}
+
+fn write_file(
+   store: &Store,
+   path: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+   on_written: impl FnOnce(&str),
+   on_begin: impl FnOnce(),
+) -> io::Result<()> {
+   let tmp = format!("{path}.tmp");
+   write_whole(store, &tmp, boundary, on_begin)
+      .and_then(|()| {
+         on_written(&tmp);
+         fs::rename(&tmp, path)
+      })
+      // On a full disk, what was written would keep it full.
+      .inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+fn write_whole(
+   store: &Store,
+   tmp: &str,
+   boundary: crate::storage::store::CommandGuard<'_>,
+   on_begin: impl FnOnce(),
+) -> io::Result<()> {
+   {
+      let f = File::create(tmp)?;
       let out = CrcFile {
          file: f,
          crc: crc32fast::Hasher::new(),
@@ -144,7 +242,7 @@ pub fn save_within(
       let mut w = BufWriter::with_capacity(1 << 20, out);
       w.write_all(MAGIC)?;
       w.write_all(&[VERSION])?;
-      write_keyspace(&mut w, store, boundary)?;
+      write_keyspace(&mut w, store, boundary, on_begin)?;
       write_search_indexes(&mut w, store)?;
       write_vector_graphs(&mut w, store)?;
       write_semcache_record(&mut w, store)?;
@@ -152,22 +250,8 @@ pub fn save_within(
       w.flush()?;
       let mut out = w.into_inner().map_err(|e| e.into_error())?;
       out.file.write_all(&out.crc.finalize().to_le_bytes())?;
-      fsync_file(&out.file)?;
+      fsync_file(&out.file)
    }
-   fs::rename(&tmp, path)?;
-   if let Some(parent) = Path::new(path).parent()
-      && let Ok(dir) = File::open(parent)
-   {
-      let _ = fsync_file(&dir);
-   }
-   if let (Some(aof), Some((epoch, keep_from))) = (
-      crate::storage::persistence::aof::get(),
-      AOF_MARK.lock().take(),
-   ) && let Err(e) = aof.compact_before(epoch, keep_from)
-   {
-      eprintln!("[aof] rewrite after snapshot failed: {e}");
-   }
-   Ok(())
 }
 
 pub fn encode_string_value(bytes: &[u8], expires_ms: u64) -> Vec<u8> {
@@ -188,74 +272,129 @@ pub fn encode_single_value(value: &StoreValue) -> io::Result<Vec<u8>> {
       FyroDB::Json(json) => Vec::with_capacity(13 + json.len()),
       _ => Vec::new(),
    };
-   write_u64(&mut out, value.expires_ms)?;
+   write_single_value(&mut out, value)?;
+   Ok(out)
+}
+
+pub(crate) fn write_single_value(out: &mut Vec<u8>, value: &StoreValue) -> io::Result<()> {
+   write_u64(out, value.expires_ms)?;
    if let Some(ty) = ext_record_type(&value.value) {
-      write_u8(&mut out, ty)?;
-      write_ext_payload(&mut out, &value.value)?;
-      return Ok(out);
+      write_u8(out, ty)?;
+      write_ext_payload(out, &value.value)?;
+      return Ok(());
    }
    match &value.value {
       FyroDB::String(s) => {
-         write_u8(&mut out, TYPE_STRING)?;
-         write_bytes(&mut out, s.as_bytes())?;
+         write_u8(out, TYPE_STRING)?;
+         write_bytes(out, s.as_bytes())?;
       }
       FyroDB::Hash(h) => {
-         write_u8(&mut out, TYPE_HASH)?;
-         write_u32(&mut out, h.len() as u32)?;
+         write_u8(out, TYPE_HASH)?;
+         write_u32(out, h.len() as u32)?;
          for (field, val) in h.iter() {
-            write_bytes(&mut out, field.as_bytes())?;
-            write_bytes(&mut out, val.as_bytes())?;
+            write_bytes(out, field.as_bytes())?;
+            write_bytes(out, val.as_bytes())?;
          }
       }
       FyroDB::List(l) => {
-         write_u8(&mut out, TYPE_LIST)?;
-         write_u32(&mut out, l.len() as u32)?;
+         write_u8(out, TYPE_LIST)?;
+         write_u32(out, l.len() as u32)?;
          for item in l.iter() {
-            write_bytes(&mut out, item.as_bytes())?;
+            write_bytes(out, item.as_bytes())?;
          }
       }
       FyroDB::Set(s) => {
-         write_u8(&mut out, TYPE_SET)?;
-         write_u32(&mut out, s.len() as u32)?;
+         write_u8(out, TYPE_SET)?;
+         write_u32(out, s.len() as u32)?;
          for member in s.iter() {
-            write_bytes(&mut out, member.to_string().as_bytes())?;
+            write_bytes(out, member.to_string().as_bytes())?;
          }
       }
       FyroDB::ZSet(z) => {
-         write_u8(&mut out, TYPE_ZSET)?;
-         write_u32(&mut out, z.len() as u32)?;
+         write_u8(out, TYPE_ZSET)?;
+         write_u32(out, z.len() as u32)?;
          for entry in z.iter() {
-            write_bytes(&mut out, entry.member.as_bytes())?;
-            write_u64(&mut out, entry.score.to_bits())?;
+            write_bytes(out, entry.member.as_bytes())?;
+            write_u64(out, entry.score.to_bits())?;
          }
       }
       FyroDB::Json(json) => {
-         write_u8(&mut out, TYPE_JSON)?;
-         write_bytes(&mut out, json.as_bytes())?;
+         write_u8(out, TYPE_JSON)?;
+         write_bytes(out, json.as_bytes())?;
       }
       FyroDB::Stream(stream) => {
-         write_u8(&mut out, TYPE_STREAM2)?;
-         write_stream(&mut out, stream)?;
+         write_u8(out, TYPE_STREAM2)?;
+         write_stream(out, stream)?;
       }
       FyroDB::VectorSet(_) | FyroDB::Sketch(_) => {
          unreachable!("extension values are written by write_ext_payload")
       }
    }
-   Ok(out)
+   Ok(())
 }
 
-pub fn background_save_loop(store: &Store, path: &str, interval: Duration) {
-   if interval.is_zero() {
+/// Saves every `interval`, if not zero, and when the append-only file has grown by the
+/// last snapshot's size, but at least by `aof_growth` bytes (0 for never).
+pub fn background_save_loop(store: &Store, path: &str, interval: Duration, aof_growth: u64) {
+   // Fast writers log hundreds of megabytes in a second.
+   const CHECK: Duration = Duration::from_millis(100);
+   const AFTER_FAILURE: Duration = Duration::from_secs(30);
+   let aof = crate::storage::persistence::aof::get().filter(|_| aof_growth != 0);
+   // Without an append-only file, the replication journal is what a crashed
+   // primary gets its last writes from.
+   let has_journal = store.cluster.enabled && crate::storage::persistence::aof::get().is_none();
+   let by_growth = aof.is_some() || has_journal;
+   if interval.is_zero() && !by_growth {
       return;
    }
+   let mut waited = Duration::ZERO;
+   let mut rest = Duration::ZERO;
+   let mut failed = false;
    loop {
-      std::thread::sleep(interval);
-      match save(store, path) {
-         Ok(()) => {}
-         Err(e) => eprintln!("[rdb] background save error: {e}"),
+      let step = match by_growth {
+         true if interval.is_zero() => CHECK,
+         true => CHECK.min(interval - waited),
+         false => interval,
+      };
+      std::thread::sleep(step);
+      waited += step;
+      rest = rest.saturating_sub(step);
+      let need = match has_journal {
+         true => store.log_save_need(),
+         false => SaveNeed::None,
+      };
+      let grown = need == SaveNeed::Urgent && !failed
+         || rest.is_zero()
+            && (aof.is_some_and(|aof| {
+               let snapshot = fs::metadata(path).map_or(0, |file| file.len());
+               aof.logged_bytes() >= snapshot.max(aof_growth)
+            }) || need != SaveNeed::None);
+      if !grown && (interval.is_zero() || waited < interval) {
+         continue;
       }
-      if let Some(log) = store.replication_coordinator() {
-         log.flush_journal();
+      waited = Duration::ZERO;
+      let started = std::time::Instant::now();
+      let saved = save(store, path);
+      failed = saved.is_err();
+      match saved {
+         // Not more than a tenth of the time, however fast the file grows.
+         Ok(()) => {
+            rest = started.elapsed() * 9;
+            if aof.is_some_and(|aof| aof.is_stuck()) {
+               rest = rest.max(AFTER_FAILURE);
+            }
+         }
+         Err(e) => {
+            // Writes may be refused until it works.
+            rest = match crate::storage::persistence::aof::is_full() {
+               true => Duration::from_secs(5),
+               false => AFTER_FAILURE,
+            };
+            if let Some(log) = store.replication_coordinator() {
+               log.note_failed_save();
+            }
+            eprintln!("[rdb] background save error: {e}");
+         }
       }
    }
 }

@@ -22,7 +22,7 @@ fn bench_2_workers_max_qps() {
       let store_w = Arc::clone(&store);
       let pubsub_w = Arc::clone(&pubsub);
       std::thread::Builder::new()
-         .name(format!("worker-{}", idx))
+         .name(format!("worker-{idx}"))
          .spawn(move || {
             run_worker(&store_w, &pubsub_w, port, "127.0.0.1", None, idx);
          })
@@ -35,10 +35,7 @@ fn bench_2_workers_max_qps() {
    warmup.set_nodelay(true).unwrap();
    let mut warmup_r = BufReader::new(warmup.try_clone().unwrap());
    for i in 0..1000 {
-      let cmd = format!(
-         "*3\r\n$3\r\nSET\r\n$9\r\nperf:{:04}\r\n$16\r\n0123456789abcdef\r\n",
-         i
-      );
+      let cmd = format!("*3\r\n$3\r\nSET\r\n$9\r\nperf:{i:04}\r\n$16\r\n0123456789abcdef\r\n");
       warmup.write_all(cmd.as_bytes()).unwrap();
       let mut line = String::new();
       warmup_r.read_line(&mut line).unwrap();
@@ -61,7 +58,7 @@ fn bench_2_workers_max_qps() {
             let mut batch_buf = Vec::with_capacity(pipeline * 27);
             for i in 0..pipeline {
                let k = (client_id * 50 + i) % 1000;
-               let cmd = format!("*2\r\n$3\r\nGET\r\n$9\r\nperf:{:04}\r\n", k);
+               let cmd = format!("*2\r\n$3\r\nGET\r\n$9\r\nperf:{k:04}\r\n");
                batch_buf.extend_from_slice(cmd.as_bytes());
             }
 
@@ -101,10 +98,8 @@ fn bench_2_workers_max_qps() {
             let mut batch_buf = Vec::with_capacity(pipeline * 49);
             for i in 0..pipeline {
                let k = (client_id * 50 + i) % 1000;
-               let cmd = format!(
-                  "*3\r\n$3\r\nSET\r\n$9\r\nperf:{:04}\r\n$16\r\n0123456789abcdef\r\n",
-                  k
-               );
+               let cmd =
+                  format!("*3\r\n$3\r\nSET\r\n$9\r\nperf:{k:04}\r\n$16\r\n0123456789abcdef\r\n");
                batch_buf.extend_from_slice(cmd.as_bytes());
             }
 

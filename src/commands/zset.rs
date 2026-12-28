@@ -44,6 +44,13 @@ pub fn zadd(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_err(out, "XX and NX options at the same time are not compatible");
    }
 
+   if (gt && lt) || (nx && (gt || lt)) {
+      return resp::write_err(
+         out,
+         "GT, LT, and/or NX options at the same time are not compatible",
+      );
+   }
+
    let score_members = &rest[i..];
    if score_members.is_empty() || score_members.len() % 2 != 0 {
       return resp::write_wrong_args(out, "zadd");
@@ -79,6 +86,35 @@ pub fn zrem(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       }
       _ => resp::write_wrong_args(out, "zrem"),
    }
+}
+
+pub fn zremrangebyrank(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, start, stop] = parts else {
+      return resp::write_wrong_args(out, "zremrangebyrank");
+   };
+   let start = parse_int!(out, start, i64);
+   let stop = parse_int!(out, stop, i64);
+   let removed = wt!(out, store.zremrangebyrank(key, start, stop));
+   resp::write_integer(out, removed as i64);
+}
+
+pub fn zremrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, min, max] = parts else {
+      return resp::write_wrong_args(out, "zremrangebyscore");
+   };
+   let Some((min, max)) = parse_score_range(min, max) else {
+      return resp::write_err(out, "min or max is not a float");
+   };
+   let removed = wt!(out, store.zremrangebyscore(key, min, max));
+   resp::write_integer(out, removed as i64);
+}
+
+pub fn zremrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, min, max] = parts else {
+      return resp::write_wrong_args(out, "zremrangebylex");
+   };
+   let removed = store_ok!(out, store.zremrangebylex(key, min, max));
+   resp::write_integer(out, removed as i64);
 }
 
 pub fn zscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -131,8 +167,9 @@ pub fn zcount(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, min, max] = parts else {
       return resp::write_wrong_args(out, "zcount");
    };
-   let mn = parse_score_bound(min, f64::NEG_INFINITY);
-   let mx = parse_score_bound(max, f64::INFINITY);
+   let Some((mn, mx)) = parse_score_range(min, max) else {
+      return resp::write_err(out, "min or max is not a float");
+   };
    resp::write_integer(out, wt!(out, store.zcount(key, mn, mx)) as i64);
 }
 
@@ -144,21 +181,117 @@ pub fn zincrby(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_float(out, store_ok!(out, store.zincrby(key, by, member)));
 }
 
+enum RangeBy {
+   Rank,
+   Score,
+   Lex,
+}
+
+/// The range of `ZRANGE` and `ZRANGESTORE`. `min` and `max` are in this order
+/// for `REV` too, except for ranks.
+struct Range<'a> {
+   by: RangeBy,
+   min: &'a str,
+   max: &'a str,
+   rev: bool,
+   withscores: bool,
+   offset: usize,
+   count: usize,
+}
+
+impl<'a> Range<'a> {
+   fn parse(
+      start: &'a str,
+      stop: &'a str,
+      options: &[&str],
+      takes_scores: bool,
+   ) -> Result<Self, &'static str> {
+      let mut range = Range {
+         by: RangeBy::Rank,
+         min: start,
+         max: stop,
+         rev: false,
+         withscores: false,
+         offset: 0,
+         count: 0,
+      };
+      let mut limited = false;
+      let mut i = 0;
+      while i < options.len() {
+         let is = |name: &str| options[i].eq_ignore_ascii_case(name);
+         if is("BYSCORE") {
+            range.by = RangeBy::Score;
+         } else if is("BYLEX") {
+            range.by = RangeBy::Lex;
+         } else if is("REV") {
+            range.rev = true;
+         } else if takes_scores && is("WITHSCORES") {
+            range.withscores = true;
+         } else if is("LIMIT") && i + 2 < options.len() {
+            (range.offset, range.count) = parse_limit(options[i + 1], options[i + 2])
+               .ok_or("value is not an integer or out of range")?;
+            limited = true;
+            i += 2;
+         } else {
+            return Err("syntax error");
+         }
+         i += 1;
+      }
+      let by_rank = matches!(range.by, RangeBy::Rank);
+      if limited && by_rank {
+         return Err(
+            "syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+         );
+      }
+      if range.withscores && matches!(range.by, RangeBy::Lex) {
+         return Err("syntax error, WITHSCORES not supported in combination with BYLEX");
+      }
+      if range.rev && !by_rank {
+         std::mem::swap(&mut range.min, &mut range.max);
+      }
+      Ok(range)
+   }
+}
+
 pub fn zrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrange");
    };
-   let mut withscores = false;
-   for opt in rest {
-      if opt.eq_ignore_ascii_case("WITHSCORES") {
-         withscores = true;
-      } else {
-         return resp::write_err(out, "syntax error");
+   let range = match Range::parse(start, stop, rest, true) {
+      Ok(range) => range,
+      Err(e) => return resp::write_err(out, e),
+   };
+   let (offset, count, scores) = (range.offset, range.count, range.withscores);
+   match range.by {
+      RangeBy::Rank => {
+         let s = parse_int!(out, start);
+         let e = parse_int!(out, stop);
+         if range.rev {
+            wt!(out, store.zrevrange_to_buf(key, s, e, scores, out));
+         } else {
+            wt!(out, store.zrange_to_buf(key, s, e, scores, out));
+         }
+      }
+      RangeBy::Score => {
+         let Some((min, max)) = parse_score_range(range.min, range.max) else {
+            return resp::write_err(out, "min or max is not a float");
+         };
+         if range.rev {
+            let written = store.zrevrangebyscore_to_buf(key, max, min, offset, count, scores, out);
+            wt!(out, written);
+         } else {
+            let written = store.zrangebyscore_to_buf(key, min, max, offset, count, scores, out);
+            wt!(out, written);
+         }
+      }
+      RangeBy::Lex => {
+         let (min, max, rev) = (range.min, range.max, range.rev);
+         store_ok!(
+            out,
+            store.zrangebylex_to_buf(key, min, max, rev, offset, count, out)
+         );
       }
    }
-   let s = parse_int!(out, start);
-   let e = parse_int!(out, stop);
-   wt!(out, store.zrange_to_buf(key, s, e, withscores, out));
 }
 
 pub fn zrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
@@ -167,11 +300,24 @@ pub fn zrevrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let s = parse_int!(out, start);
    let e = parse_int!(out, stop);
-   let withscores = rest.iter().any(|r| r.eq_ignore_ascii_case("WITHSCORES"));
+   if !rest.iter().all(|r| r.eq_ignore_ascii_case("WITHSCORES")) {
+      return resp::write_err(out, "syntax error");
+   }
+   let withscores = !rest.is_empty();
    wt!(out, store.zrevrange_to_buf(key, s, e, withscores, out));
 }
 
 #[inline]
+/// `LIMIT` as the store takes it, where a count of 0 has no limit. A client says
+/// that with a negative count, and gets nothing for 0 or a negative offset.
+fn parse_limit(offset: &str, count: &str) -> Option<(usize, usize)> {
+   let (offset, count) = (offset.parse::<i64>().ok()?, count.parse::<i64>().ok()?);
+   if offset < 0 || count == 0 {
+      return Some((usize::MAX, 1));
+   }
+   Some((offset as usize, count.max(0) as usize))
+}
+
 fn parse_rangebyscore_options(
    rest: &[&str],
    withscores: &mut bool,
@@ -188,21 +334,15 @@ fn parse_rangebyscore_options(
             resp::write_err(out, "syntax error");
             return false;
          }
-         match rest[i + 1].parse::<usize>() {
-            Ok(v) => *offset = v,
-            Err(_) => {
-               resp::write_err(out, "value is not an integer or out of range");
-               return false;
-            }
-         }
-         match rest[i + 2].parse::<usize>() {
-            Ok(v) => *count = v,
-            Err(_) => {
-               resp::write_err(out, "value is not an integer or out of range");
-               return false;
-            }
-         }
+         let Some(limit) = parse_limit(rest[i + 1], rest[i + 2]) else {
+            resp::write_err(out, "value is not an integer or out of range");
+            return false;
+         };
+         (*offset, *count) = limit;
          i += 2;
+      } else {
+         resp::write_err(out, "syntax error");
+         return false;
       }
       i += 1;
    }
@@ -213,8 +353,9 @@ pub fn zrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, min, max, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrangebyscore");
    };
-   let mn = parse_score_bound(min, f64::NEG_INFINITY);
-   let mx = parse_score_bound(max, f64::INFINITY);
+   let Some((mn, mx)) = parse_score_range(min, max) else {
+      return resp::write_err(out, "min or max is not a float");
+   };
    let mut withscores = false;
    let mut offset = 0usize;
    let mut count = 0usize;
@@ -231,8 +372,9 @@ pub fn zrevrangebyscore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, max, min, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrevrangebyscore");
    };
-   let mx = parse_score_bound(max, f64::INFINITY);
-   let mn = parse_score_bound(min, f64::NEG_INFINITY);
+   let Some((mn, mx)) = parse_score_range(min, max) else {
+      return resp::write_err(out, "min or max is not a float");
+   };
    let mut withscores = false;
    let mut offset = 0usize;
    let mut count = 0usize;
@@ -333,16 +475,25 @@ fn write_zset_result(out: &mut Vec<u8>, items: &[(String, f64)], withscores: boo
    }
 }
 
-fn parse_score_bound(s: &str, default: f64) -> f64 {
-   if s == "-inf" || s == "-INF" {
-      f64::NEG_INFINITY
-   } else if s == "+inf" || s == "+INF" || s == "inf" || s == "INF" {
-      f64::INFINITY
-   } else if let Some(stripped) = s.strip_prefix('(') {
-      stripped.parse::<f64>().unwrap_or(default) + f64::EPSILON
-   } else {
-      s.parse::<f64>().unwrap_or(default)
+/// `min` and `max` of a score range as inclusive bounds. An exclusive one moves
+/// to the next float, whatever its size.
+fn parse_score_range(min: &str, max: &str) -> Option<(f64, f64)> {
+   let parse = |s: &str, next: fn(f64) -> f64| {
+      let (digits, exclusive) = match s.strip_prefix('(') {
+         Some(digits) => (digits, true),
+         None => (s, false),
+      };
+      let score = resp::fast_parse_f64(digits).filter(|score| !score.is_nan())?;
+      let outermost = exclusive && next(score) == score;
+      Some((if exclusive { next(score) } else { score }, outermost))
+   };
+   let (low, past_top) = parse(min, f64::next_up)?;
+   let (high, past_bottom) = parse(max, f64::next_down)?;
+   if past_top || past_bottom {
+      // Above infinity or below its negative there is nothing.
+      return Some((f64::INFINITY, f64::NEG_INFINITY));
    }
+   Some((low, high))
 }
 
 fn parse_store_args<'a>(
@@ -408,13 +559,32 @@ pub fn zlexcount(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, min, max] = parts else {
       return resp::write_wrong_args(out, "zlexcount");
    };
-   resp::write_integer(out, wt!(out, store.zlexcount(key, min, max)) as i64);
+   resp::write_integer(out, store_ok!(out, store.zlexcount(key, min, max)) as i64);
 }
 
 pub fn zrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, min, max, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrangebylex");
    };
+   range_by_lex(key, min, max, false, rest, store, out);
+}
+
+pub fn zrevrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, max, min, rest @ ..] = parts else {
+      return resp::write_wrong_args(out, "zrevrangebylex");
+   };
+   range_by_lex(key, min, max, true, rest, store, out);
+}
+
+fn range_by_lex(
+   key: &str,
+   min: &str,
+   max: &str,
+   rev: bool,
+   rest: &[&str],
+   store: &Store,
+   out: &mut Vec<u8>,
+) {
    let mut offset = 0usize;
    let mut count = 0usize;
    let mut i = 0;
@@ -423,17 +593,19 @@ pub fn zrangebylex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          if i + 2 >= rest.len() {
             return resp::write_err(out, "syntax error");
          }
-         offset = parse_int!(out, rest[i + 1], usize);
-         count = parse_int!(out, rest[i + 2], usize);
+         let Some(limit) = parse_limit(rest[i + 1], rest[i + 2]) else {
+            return resp::write_err(out, "value is not an integer or out of range");
+         };
+         (offset, count) = limit;
          i += 2;
       } else {
          return resp::write_err(out, "syntax error");
       }
       i += 1;
    }
-   wt!(
+   store_ok!(
       out,
-      store.zrangebylex_to_buf(key, min, max, offset, count, out)
+      store.zrangebylex_to_buf(key, min, max, rev, offset, count, out)
    );
 }
 
@@ -524,12 +696,48 @@ pub fn zscan(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 }
 
 pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   let [_, dst, src, min, max, _rest @ ..] = parts else {
+   let [_, dst, src, start, stop, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "zrangestore");
    };
-   let s = parse_int!(out, min);
-   let e = parse_int!(out, max);
-   let items = wt!(out, store.zrange(src, s, e, false));
+   let range = match Range::parse(start, stop, rest, false) {
+      Ok(range) => range,
+      Err(e) => return resp::write_err(out, e),
+   };
+   let (min, max, rev) = (range.min, range.max, range.rev);
+   let (offset, count) = (range.offset, range.count);
+   let items = match range.by {
+      RangeBy::Rank => {
+         let s = parse_int!(out, start);
+         let e = parse_int!(out, stop);
+         if rev {
+            wt!(out, store.zrevrange(src, s, e))
+         } else {
+            wt!(out, store.zrange(src, s, e, false))
+         }
+      }
+      RangeBy::Score => {
+         let Some((min, max)) = parse_score_range(min, max) else {
+            return resp::write_err(out, "min or max is not a float");
+         };
+         if rev {
+            wt!(out, store.zrevrangebyscore(src, max, min, offset, count))
+         } else {
+            wt!(out, store.zrangebyscore(src, min, max, offset, count))
+         }
+      }
+      RangeBy::Lex => {
+         let found = store.with_lex_range(src, min, max, rev, offset, count, vec![], |entries| {
+            entries
+               .iter()
+               .map(|entry| (entry.member.to_string(), entry.score))
+               .collect::<Vec<_>>()
+         });
+         match found {
+            Ok(items) => items,
+            Err(e) => return resp::write_store_err(out, e),
+         }
+      }
+   };
    let mut z = crate::storage::value::ZSetData::new();
    for (member, score) in &items {
       z.insert(*score, member.as_str());
@@ -539,17 +747,20 @@ pub fn zrangestore(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_integer(out, count as i64);
 }
 
-pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+fn bzpop(
+   parts: &[&str],
+   name: &str,
+   pop: impl Fn(&str) -> Result<Vec<(String, f64)>, &'static str>,
+   out: &mut Vec<u8>,
+) {
    if parts.len() < 3 {
-      return resp::write_wrong_args(out, "bzpopmin");
+      return resp::write_wrong_args(out, name);
    }
    let keys = &parts[1..parts.len() - 1];
    for &k in keys {
-      let items = match store.zpopmin(k, 1) {
-         Ok(v) => v,
-         Err(_) => continue,
-      };
-      if !items.is_empty() {
+      if let Ok(items) = pop(k)
+         && !items.is_empty()
+      {
          resp::write_array_header(out, 3);
          resp::write_bulk(out, k);
          resp::write_bulk(out, &items[0].0);
@@ -560,23 +771,10 @@ pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    resp::write_nil(out);
 }
 
+pub fn bzpopmin(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   bzpop(parts, "bzpopmin", |key| store.zpopmin(key, 1), out);
+}
+
 pub fn bzpopmax(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
-   if parts.len() < 3 {
-      return resp::write_wrong_args(out, "bzpopmax");
-   }
-   let keys = &parts[1..parts.len() - 1];
-   for &k in keys {
-      let items = match store.zpopmax(k, 1) {
-         Ok(v) => v,
-         Err(_) => continue,
-      };
-      if !items.is_empty() {
-         resp::write_array_header(out, 3);
-         resp::write_bulk(out, k);
-         resp::write_bulk(out, &items[0].0);
-         resp::write_float(out, items[0].1);
-         return;
-      }
-   }
-   resp::write_nil(out);
+   bzpop(parts, "bzpopmax", |key| store.zpopmax(key, 1), out);
 }

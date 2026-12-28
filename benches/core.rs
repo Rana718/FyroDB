@@ -39,7 +39,7 @@ fn fmt_rate(rate: f64) -> String {
    } else if rate >= 1e3 {
       format!("{:.1}k ops/sec", rate / 1e3)
    } else {
-      format!("{:.0} ops/sec", rate)
+      format!("{rate:.0} ops/sec")
    }
 }
 
@@ -83,7 +83,7 @@ fn bench_parser() {
    let start = Instant::now();
    for p in &mut parsers {
       let mut n = 0;
-      while let ParseResult::Complete = p.parse_one() {
+      while matches!(p.parse_one(), ParseResult::Complete) {
          n += p.parts_raw.len();
       }
       black_box(n);

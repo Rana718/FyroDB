@@ -57,4 +57,15 @@ impl DbCacheStorage for Store {
       });
       entries
    }
+
+   fn scan_keys_prefix(&self, prefix: &str) -> Vec<String> {
+      let _guard = self.command_guard(usize::MAX);
+      let mut keys = Vec::new();
+      self.data.for_each(|key, val| {
+         if key.starts_with(prefix) && !val.is_expired() {
+            keys.push(key.to_owned());
+         }
+      });
+      keys
+   }
 }

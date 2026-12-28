@@ -3,7 +3,7 @@ use common::*;
 use fyro_db::storage::rdb;
 
 fn tmp_path(name: &str) -> String {
-   format!("/tmp/fyrodb_test_{}.rdb", name)
+   format!("/tmp/fyrodb_test_{name}.rdb")
 }
 
 fn cleanup(path: &str) {
@@ -234,4 +234,17 @@ fn rdb_unicode_keys_and_values() {
    assert_eq!(s2.get("🔥"), Some("🚀".into()));
 
    cleanup(&path);
+}
+
+#[test]
+fn a_failed_save_leaves_no_partial_file_behind() {
+   let dir = std::env::temp_dir().join(format!("fyrodb-failed-save-{}", std::process::id()));
+   // A directory in its place: all is written, and then cannot be put there.
+   let target = dir.join("dump.rdb");
+   std::fs::create_dir_all(target.join("occupied")).unwrap();
+   let s = store();
+   s.set_string("k", "v", 0);
+   assert!(rdb::save(&s, target.to_str().unwrap()).is_err());
+   assert!(!dir.join("dump.rdb.tmp").exists());
+   std::fs::remove_dir_all(&dir).unwrap();
 }

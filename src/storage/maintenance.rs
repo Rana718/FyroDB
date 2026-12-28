@@ -10,9 +10,13 @@ const AI_EVERY_TICKS: u64 = 600;
 
 impl Store {
    pub fn background_maintenance(&self, tick: u64) {
-      if !self.hash_field_index().is_empty() {
+      // Each field that goes is logged; reads hide them without that.
+      if !self.hash_field_index().is_empty() && !crate::storage::persistence::aof::is_full() {
          let _guard = self.command_guard(usize::MAX);
          self.sweep_hash_field_ttls(FIELD_SWEEP_BUDGET);
+      }
+      if tick.is_multiple_of(10) && crate::storage::persistence::aof::enabled() {
+         crate::storage::persistence::aof::set_replaceable(self.is_replaceable());
       }
       if tick.is_multiple_of(10) {
          self.search_state().sweep_cursors();

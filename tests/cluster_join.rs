@@ -53,12 +53,18 @@ impl Drop for ClusterNode {
    }
 }
 
+/// Below the range for outgoing connections, so that none takes the port
+/// before the node does.
 fn free_port() -> u16 {
-   TcpListener::bind("127.0.0.1:0")
-      .unwrap()
-      .local_addr()
-      .unwrap()
-      .port()
+   use std::sync::atomic::{AtomicU32, Ordering};
+   static NEXT: AtomicU32 = AtomicU32::new(0);
+   loop {
+      let next = NEXT.fetch_add(1, Ordering::Relaxed);
+      let port = 12_000 + (std::process::id().wrapping_mul(97).wrapping_add(next)) % 20_000;
+      if TcpListener::bind(("127.0.0.1", port as u16)).is_ok() {
+         return port as u16;
+      }
+   }
 }
 
 fn start_node(node_id: Option<&str>) -> ClusterNode {
@@ -84,9 +90,7 @@ fn start_node_with_bind(
    bus_port: u16,
    node_id: Option<&str>,
 ) -> ClusterNode {
-   let id = node_id
-      .map(str::to_owned)
-      .unwrap_or_else(|| format!("127.0.0.1:{client_port}"));
+   let id = node_id.map_or_else(|| format!("127.0.0.1:{client_port}"), str::to_owned);
 
    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
    for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {

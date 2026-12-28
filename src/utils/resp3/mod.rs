@@ -1,3 +1,6 @@
+mod shape;
+pub use shape::{Shape, append_messages, convert, shape_of};
+
 pub const RESP3_NULL: &[u8] = b"_\r\n";
 pub const RESP3_TRUE: &[u8] = b"#t\r\n";
 pub const RESP3_FALSE: &[u8] = b"#f\r\n";
@@ -67,7 +70,7 @@ pub fn write_attribute_header(out: &mut Vec<u8>, len: usize) {
    out.extend_from_slice(b"\r\n");
 }
 
-pub fn write_hello_resp3(out: &mut Vec<u8>) {
+pub fn write_hello_resp3(out: &mut Vec<u8>, mode: &str, role: &str) {
    write_map_header(out, 7);
    super::resp::write_bulk(out, "server");
    super::resp::write_bulk(out, "fyrodb");
@@ -78,9 +81,9 @@ pub fn write_hello_resp3(out: &mut Vec<u8>) {
    super::resp::write_bulk(out, "id");
    super::resp::write_integer(out, 1);
    super::resp::write_bulk(out, "mode");
-   super::resp::write_bulk(out, "standalone");
+   super::resp::write_bulk(out, mode);
    super::resp::write_bulk(out, "role");
-   super::resp::write_bulk(out, "master");
+   super::resp::write_bulk(out, role);
    super::resp::write_bulk(out, "modules");
    write_set_header(out, 1);
    super::resp::write_bulk(out, "search");

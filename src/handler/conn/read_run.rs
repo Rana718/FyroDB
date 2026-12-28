@@ -2,16 +2,26 @@
 //! prefetch every key first, then read the entries found.
 
 use super::*;
-use crate::commands::{connection, hash, keys, list, set, string, zset};
+use crate::commands::{connection, hash, json, keys, list, set, string, zset};
+use crate::storage::hash::{write_hash, write_hash_values};
+use crate::storage::json::write_path;
+use crate::storage::list::{write_at, write_range};
+use crate::storage::set::write_members;
 use crate::storage::value::StoreValue;
 use crate::utils::resp;
+use smallvec::SmallVec;
 
 const RUN: usize = 64;
+/// The arguments after the keys that a run may have in all.
+const ARGS: usize = 2 * RUN;
+/// Shorter runs lock each entry, so that they do not hold up writers.
+const EPOCH_MIN: usize = 32;
+const MANY: usize = usize::MAX;
 
 impl CmdId {
-   /// Frame length of the commands a run can hold.
+   /// Whether a run can hold the command, of `parts` parts.
    #[inline(always)]
-   pub(super) fn read_run_arity(self) -> usize {
+   pub(super) fn fits_read_run(self, parts: usize) -> bool {
       match self {
          CmdId::Exists
          | CmdId::Ttl
@@ -21,41 +31,58 @@ impl CmdId {
          | CmdId::Hlen
          | CmdId::Llen
          | CmdId::Scard
-         | CmdId::Zcard => 2,
-         CmdId::Hget | CmdId::Hexists | CmdId::Sismember | CmdId::Zscore => 3,
-         _ => usize::MAX,
+         | CmdId::Zcard
+         | CmdId::Hgetall
+         | CmdId::Smembers => parts == 2,
+         CmdId::Hget
+         | CmdId::Hexists
+         | CmdId::Sismember
+         | CmdId::Zscore
+         | CmdId::Zrank
+         | CmdId::Zrevrank
+         | CmdId::Lindex => parts == 3,
+         CmdId::JsonGet => parts == 3,
+         CmdId::Lrange => parts == 4,
+         CmdId::Hmget => (3..=34).contains(&parts),
+         _ => false,
       }
    }
 }
 
-/// `raw` is a complete frame of `id.read_run_arity()` parts.
+/// These look at a key without using it; see `note_key_use`.
+#[inline]
+fn notes_use(id: CmdId) -> bool {
+   !matches!(id, CmdId::Ttl | CmdId::Pttl | CmdId::Type)
+}
+
+/// `raw` is a complete frame that `id.fits_read_run`.
 #[inline]
 pub(super) fn dispatch_read_run(
    conn: &mut Conn<'_>,
    id: CmdId,
    raw: &[(*const u8, usize)],
+   read_only: bool,
    pin: &customhash::Guard,
 ) {
    if next_is_same_command(conn, raw) {
-      return dispatch_batch(conn, id, raw, pin);
+      let run = match raw.len() {
+         2 => dispatch_batch::<0>,
+         3 => dispatch_batch::<1>,
+         _ => dispatch_batch::<MANY>,
+      };
+      return run(conn, id, raw, read_only, pin);
+   }
+   if notes_use(id) {
+      note_run_key(conn, raw);
    }
    let out = &mut conn.parser.wbuf;
-   let Some(key) = part_str(out, raw[1]) else {
-      return;
-   };
-   let arg = match raw.get(2) {
-      Some(&arg) => match part_str(out, arg) {
-         Some(arg) => arg,
-         None => return,
-      },
-      None => "",
-   };
-   answer_by_key(conn.store, id, key, arg, out);
+   let args: SmallVec<[&str; 8]> = raw[2..].iter().map(|&arg| part_key(arg)).collect();
+   answer_by_key(conn.store, id, part_key(raw[1]), &args, out);
 }
 
 /// Whether the next buffered frame has this one's name and argument count.
 #[inline(always)]
-fn next_is_same_command(conn: &Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
+pub(super) fn next_is_same_command(conn: &Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
    let p = &conn.parser;
    let cmd = unsafe { part_bytes(raw[0]) };
    // Every run command's name has fewer than ten letters.
@@ -67,40 +94,46 @@ fn next_is_same_command(conn: &Conn<'_>, raw: &[(*const u8, usize)]) -> bool {
             && rest[..cmd.len()].eq_ignore_ascii_case(cmd))
 }
 
+/// `ARGC` is the number of arguments after the key, or `MANY` for any.
 #[inline(never)]
-fn dispatch_batch(
+fn dispatch_batch<const ARGC: usize>(
    conn: &mut Conn<'_>,
    id: CmdId,
    raw: &[(*const u8, usize)],
+   read_only: bool,
    pin: &customhash::Guard,
 ) {
-   let arity = raw.len();
    // SAFETY: frames stay in the read buffer until the run is answered.
-   let part = |i: usize, raw: &[(*const u8, usize)]| unsafe { part_bytes(raw[i]) };
-   // A missing argument still points into the buffer: comparing empty slices at
-   // a dangling address stalls libc's masked `bcmp` for hundreds of cycles.
-   let arg = |raw: &[(*const u8, usize)]| {
-      if raw.len() > 2 {
-         part(2, raw)
-      } else {
-         &part(1, raw)[..0]
-      }
-   };
+   let bytes = |part| unsafe { part_bytes(part) };
    let mut keys: [&[u8]; RUN] = [&[]; RUN];
-   let mut args: [&[u8]; RUN] = [&[]; RUN];
-   (keys[0], args[0]) = (part(1, raw), arg(raw));
-   let mut count = 1;
-   while count < RUN && conn.parser.pos < conn.parser.filled {
+   // It stays on the stack, and is not cleared for a run that is shorter.
+   let mut args: SmallVec<[&str; ARGS]> = SmallVec::new();
+   // Where the frame of each command ends.
+   let mut ends = [0; RUN];
+   let mut count = 0;
+   let argc = if ARGC == MANY { raw.len() - 2 } else { ARGC };
+   let most = ARGS.checked_div(argc).map_or(RUN, |most| most.min(RUN));
+   let mut frame = raw;
+   loop {
+      keys[count] = bytes(frame[1]);
+      match argc {
+         0 => {}
+         1 => args.push(part_key(frame[2])),
+         _ => args.extend(frame[2..].iter().map(|&arg| part_key(arg))),
+      }
+      ends[count] = conn.parser.pos;
+      count += 1;
+      if count == most || conn.parser.pos >= conn.parser.filled {
+         break;
+      }
       let start = conn.parser.pos;
       match conn.parser.parse_one() {
          ParseResult::Complete => {
-            let next = &conn.parser.parts_raw;
-            if next.len() != arity || cmd_id(part(0, next)) != id {
+            frame = &conn.parser.parts_raw;
+            if frame.len() != argc + 2 || cmd_id(bytes(frame[0])) != id {
                conn.parser.pos = start;
                break;
             }
-            (keys[count], args[count]) = (part(1, next), arg(next));
-            count += 1;
          }
          ParseResult::Incomplete => break,
          ParseResult::Error => {
@@ -109,33 +142,61 @@ fn dispatch_batch(
          }
       }
    }
+   let (keys, args) = (&keys[..count], &args[..count * argc]);
 
    let store = conn.store;
+   let most = flush_at(conn);
+   let mut epoch = (read_only && count >= EPOCH_MIN)
+      .then(|| store.data.try_read_epoch())
+      .flatten();
    let out = &mut conn.parser.wbuf;
    let mut hashes = [0u64; RUN];
    let mut entries = [std::ptr::null(); RUN];
    if count > 1 {
       let mut tables = [std::ptr::null(); RUN];
-      store.prefetch_slots(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+      store.prefetch_slots(keys, &mut hashes[..count], &mut tables[..count]);
       store.probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
+      if store.tracks_use() && notes_use(id) {
+         store.note_use_of(&hashes[..count]);
+      }
+   } else if store.tracks_use() && notes_use(id) {
+      store.note_use(keys[0]);
    }
+   let args_of = |n: usize| &args[n * argc..][..argc];
    let mut i = 0;
    while i < count {
-      let same = |n: usize| keys[n] == keys[i] && args[n] == args[i];
-      let end = (i + 1..count).find(|&n| !same(n)).unwrap_or(count);
+      // Long replies go out between commands, where the output limit holds.
+      if i != 0 && (out.len() >= most || resp::ReplyCap::overflowed()) {
+         return conn.parser.rewind(ends[i - 1]);
+      }
+      if epoch.as_ref().is_some_and(|epoch| epoch.writer_waiting()) {
+         epoch = None;
+      }
+      let key = crate::storage::key_str(keys[i]);
+      let args = args_of(i);
       let start = out.len();
-      match (std::str::from_utf8(keys[i]), std::str::from_utf8(args[i])) {
-         (Ok(key), Ok(arg)) => {
-            let found = Found {
-               hash: hashes[i],
-               entry: entries[i],
-               pin,
-            };
-            if !answer(store, id, key, arg, found, out) {
-               answer_by_key(store, id, key, arg, out);
+      let found = Found {
+         hash: hashes[i],
+         entry: entries[i],
+         epoch: epoch.as_ref(),
+         pin,
+      };
+      if !answer(store, id, key, args, found, out) {
+         // Looking an expired key up may remove it, which waits for the epoch.
+         epoch = None;
+         answer_by_key(store, id, key, args, out);
+      }
+      let same = |n: usize| {
+         keys[n] == keys[i]
+            && match argc {
+               0 => true,
+               1 => args_of(n)[0] == args[0],
+               _ => args_of(n) == args,
             }
-         }
-         _ => resp::write_err(out, "invalid UTF-8 in request"),
+      };
+      let mut end = (i + 1..count).find(|&n| !same(n)).unwrap_or(count);
+      if (out.len() - start).saturating_mul(end - i) > most {
+         end = i + 1;
       }
       resp::repeat_reply(out, start, end - i);
       i = end;
@@ -145,6 +206,7 @@ fn dispatch_batch(
 struct Found<'a> {
    hash: u64,
    entry: *const (),
+   epoch: Option<&'a customhash::ReadEpochGuard<'a>>,
    pin: &'a customhash::Guard,
 }
 
@@ -154,11 +216,16 @@ fn answer(
    store: &Store,
    id: CmdId,
    key: &str,
-   arg: &str,
+   args: &[&str],
    found: Found<'_>,
    out: &mut Vec<u8>,
 ) -> bool {
-   let Found { hash, entry, pin } = found;
+   let Found {
+      hash,
+      entry,
+      epoch,
+      pin,
+   } = found;
    if entry.is_null() {
       return false;
    }
@@ -195,10 +262,25 @@ fn answer(
    if peeked.is_some() {
       return true;
    }
-   let Some(v) = (unsafe { store.data.read_entry(name, hash, entry, pin) }) else {
-      return false;
+   let locked;
+   // SAFETY: probed under `pin`, and under `epoch` when there is one.
+   let v: &StoreValue = match epoch {
+      Some(epoch) => {
+         let Some(v) = (unsafe { store.data.read_in_epoch(name, hash, entry, epoch) }) else {
+            return false;
+         };
+         v
+      }
+      None => {
+         locked = unsafe { store.data.read_entry(name, hash, entry, pin) };
+         let Some(v) = &locked else {
+            return false;
+         };
+         v
+      }
    };
    let live = !v.is_expired();
+   let arg = args.first().copied().unwrap_or_default();
    match id {
       CmdId::Hlen => write_len(out, part_of(live, v.value.as_hash(), 0, |h| h.len())),
       CmdId::Llen => write_len(out, part_of(live, v.value.as_list(), 0, |l| l.len())),
@@ -217,6 +299,17 @@ fn answer(
          Ok(None) => resp::write_nil(out),
          Err(_) => resp::write_wrong_type(out),
       },
+      CmdId::Zrank | CmdId::Zrevrank => {
+         let rank = part_of(live, v.value.as_zset(), None, |z| match id {
+            CmdId::Zrank => z.rank(arg),
+            _ => z.rev_rank(arg),
+         });
+         match rank {
+            Ok(Some(rank)) => resp::write_integer(out, rank as i64),
+            Ok(None) => resp::write_nil(out),
+            Err(_) => resp::write_wrong_type(out),
+         }
+      }
       CmdId::Hget => match (live, v.value.as_hash()) {
          (false, _) => resp::write_nil(out),
          (true, None) => resp::write_wrong_type(out),
@@ -225,6 +318,56 @@ fn answer(
             None => resp::write_nil(out),
          },
       },
+      CmdId::Hmget => match part_of(live, v.value.as_hash(), None, Some) {
+         Ok(h) => write_hash_values(h, args, out),
+         Err(_) => resp::write_wrong_type(out),
+      },
+      CmdId::Hgetall => match part_of(live, v.value.as_hash(), None, Some) {
+         Ok(Some(h)) => write_hash(h, out),
+         Ok(None) => resp::write_array_header(out, 0),
+         Err(_) => resp::write_wrong_type(out),
+      },
+      CmdId::Smembers => match part_of(live, v.value.as_set(), None, Some) {
+         Ok(Some(s)) => write_members(s, out),
+         Ok(None) => resp::write_array_header(out, 0),
+         Err(_) => resp::write_wrong_type(out),
+      },
+      CmdId::Lrange => {
+         let (Ok(start), Ok(stop)) = (arg.parse(), args[1].parse()) else {
+            return false;
+         };
+         match part_of(live, v.value.as_list(), None, Some) {
+            Ok(Some(l)) => {
+               write_range(l, start, stop, out);
+            }
+            Ok(None) => resp::write_array_header(out, 0),
+            Err(_) => resp::write_wrong_type(out),
+         }
+      }
+      CmdId::Lindex => {
+         let Ok(index) = arg.parse() else {
+            return false;
+         };
+         match part_of(live, v.value.as_list(), None, Some) {
+            Ok(Some(l)) => write_at(l, index, out),
+            Ok(None) => resp::write_nil(out),
+            Err(_) => resp::write_wrong_type(out),
+         }
+      }
+      CmdId::JsonGet => {
+         if !arg.is_ascii() {
+            return false;
+         }
+         match part_of(live, v.value.as_json_str(), None, Some) {
+            Ok(Some(raw)) => match write_path(raw, arg, out) {
+               Ok(true) => {}
+               Ok(false) => resp::write_nil(out),
+               Err(e) => resp::write_store_err(out, e),
+            },
+            Ok(None) => resp::write_nil(out),
+            Err(e) => resp::write_store_err(out, e),
+         }
+      }
       CmdId::Exists | CmdId::Type if v.is_expired_precise() || v.value.is_drained_collection() => {
          if id == CmdId::Exists {
             resp::write_boolean(out, false)
@@ -240,33 +383,51 @@ fn answer(
 }
 
 /// The way the text path answers: look the key up again.
-fn answer_by_key(store: &Store, id: CmdId, key: &str, arg: &str, out: &mut Vec<u8>) {
-   let (one, two) = (&["", key][..], &["", key, arg][..]);
+fn answer_by_key(store: &Store, id: CmdId, key: &str, args: &[&str], out: &mut Vec<u8>) {
+   let mut parts: SmallVec<[&str; 8]> = smallvec::smallvec!["", key];
+   parts.extend_from_slice(args);
+   let parts = &parts[..];
+   // Numbers and paths have to be text; see `commands::binary`.
+   if matches!(id, CmdId::Lrange | CmdId::Lindex | CmdId::JsonGet)
+      && args
+         .iter()
+         .any(|arg| std::str::from_utf8(arg.as_bytes()).is_err())
+   {
+      return resp::write_err(out, "invalid UTF-8 in request");
+   }
    match id {
-      CmdId::Exists => keys::exists_check(one, store, out),
-      CmdId::Ttl => keys::ttl_check(one, store, out),
-      CmdId::Pttl => keys::pttl_check(one, store, out),
-      CmdId::Type => connection::type_of(one, store, out),
-      CmdId::Strlen => string::strlen(one, store, out),
-      CmdId::Hlen => hash::hlen(one, store, out),
-      CmdId::Llen => list::llen(one, store, out),
-      CmdId::Scard => set::scard(one, store, out),
-      CmdId::Zcard => zset::zcard(one, store, out),
-      CmdId::Hget => hash::hget(two, store, out),
-      CmdId::Hexists => hash::hexists(two, store, out),
-      CmdId::Sismember => set::sismember(two, store, out),
-      CmdId::Zscore => zset::zscore(two, store, out),
+      CmdId::JsonGet => json::json_get(parts, store, out),
+      CmdId::Hmget => hash::hmget(parts, store, out),
+      CmdId::Hgetall => hash::hgetall(parts, store, out),
+      CmdId::Smembers => set::smembers(parts, store, out),
+      CmdId::Lrange => list::lrange(parts, store, out),
+      CmdId::Lindex => list::lindex(parts, store, out),
+      CmdId::Exists => keys::exists_check(parts, store, out),
+      CmdId::Ttl => keys::ttl_check(parts, store, out),
+      CmdId::Pttl => keys::pttl_check(parts, store, out),
+      CmdId::Type => connection::type_of(parts, store, out),
+      CmdId::Strlen => string::strlen(parts, store, out),
+      CmdId::Hlen => hash::hlen(parts, store, out),
+      CmdId::Llen => list::llen(parts, store, out),
+      CmdId::Scard => set::scard(parts, store, out),
+      CmdId::Zcard => zset::zcard(parts, store, out),
+      CmdId::Hget => hash::hget(parts, store, out),
+      CmdId::Hexists => hash::hexists(parts, store, out),
+      CmdId::Sismember => set::sismember(parts, store, out),
+      CmdId::Zscore => zset::zscore(parts, store, out),
+      CmdId::Zrank => zset::zrank(parts, store, out),
+      CmdId::Zrevrank => zset::zrevrank(parts, store, out),
       _ => unreachable!("not a run command"),
    }
 }
 
 /// `f` of the collection, `default` for an expired key, `Err` for another type.
 #[inline(always)]
-fn part_of<T, R>(
+fn part_of<'a, T: ?Sized, R>(
    live: bool,
-   part: Option<&T>,
+   part: Option<&'a T>,
    default: R,
-   f: impl FnOnce(&T) -> R,
+   f: impl FnOnce(&'a T) -> R,
 ) -> Result<R, &'static str> {
    if !live {
       Ok(default)

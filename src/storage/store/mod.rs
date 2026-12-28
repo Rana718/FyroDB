@@ -8,16 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod cluster;
 mod dbcache;
+mod eviction;
 mod fence;
 pub mod isolation;
 mod memory;
+mod roles;
 mod ttl;
 mod watch;
 
 use cluster::ClusterMetrics;
+pub use eviction::Policy;
 use fence::WriteFence;
 pub use fence::{WriteFenceGuard, WriteTicket};
 pub use isolation::CommandGuard;
+pub(crate) use isolation::MultiKeyGuard;
 pub use memory::*;
 use ttl::TtlCounters;
 pub use watch::WatchedKey;
@@ -46,12 +50,30 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
    pub(crate) data: CustomMap<StoreValue>,
-   pub(crate) replication: Option<crate::cluster::ReplicationCoordinator>,
+   /// Set once this node has a replica to feed; see `replication_log`.
+   pub(crate) replication: OnceLock<crate::cluster::ReplicationCoordinator>,
 
    pub(crate) connected_clients: AtomicUsize,
+   pub(crate) seats: crate::handler::net::Seats,
    ttl: TtlCounters,
    replica_applied_offset: AtomicU64,
    replica_installing: std::sync::atomic::AtomicBool,
+   /// Snapshots from a primary whose installation began.
+   replica_installs: AtomicU64,
+   /// Whether a primary has brought this replica up to date since it began
+   /// following it.
+   replica_in_sync: std::sync::atomic::AtomicBool,
+   /// When its primary last sent this replica something, by the health clock.
+   replica_fed_at_ms: AtomicU64,
+   /// Until when this node may accept writes as a primary, on `mono_ms`.
+   write_lease_until: AtomicU64,
+   /// Until when enough replicas are known to follow, on the same clock.
+   replicas_until: AtomicU64,
+   /// The keyspace is this node's own, not a copy of a primary's: it must be
+   /// saved aside before a primary may replace it.
+   own_data: std::sync::atomic::AtomicBool,
+   /// Keys on their way to the node that takes over their slot.
+   moving: roles::MovingKeys,
    pub(crate) search: crate::search::SearchState,
    /// Connections parked on blocking commands, by key.
    pub blocking: crate::storage::blocking::BlockRegistry,
@@ -66,6 +88,7 @@ pub struct Store {
    peer_manager: OnceLock<Arc<crate::cluster::PeerManager>>,
    dbcache_manager: OnceLock<std::sync::Arc<fyro_dbcache::DbCacheManager>>,
    pub(crate) store_id: u64,
+   eviction: eviction::Eviction,
    pub(crate) script_cache: parking_lot::RwLock<foldhash::HashMap<Arc<str>, CachedScript>>,
    script_clock: AtomicU64,
    /// Test hook run by SCRIPT LOAD between its read miss and its write-lock acquisition.
@@ -99,19 +122,24 @@ impl Store {
    /// `workers` sizes the per-worker write-fence counters, so it must be at
    /// least the number of workers that will call `begin_write`.
    pub fn with_config_workers(shards: usize, max_keys: usize, workers: usize) -> Self {
-      Self::with_shard_capacity(shards, max_keys, workers, None)
+      Self::with_shard_capacity(shards, max_keys, workers, None, 0)
    }
 
-   /// `shard_capacity`: slots of a shard's first table, `None` for the default.
+   /// `shard_capacity`: slots of a shard's first table, `None` for the default, or with
+   /// `maxmemory` (bytes, 0 for none) as many as take 1/64 of it in all shards together.
    pub fn with_shard_capacity(
       shards: usize,
       max_keys: usize,
       workers: usize,
       shard_capacity: Option<usize>,
+      maxmemory: usize,
    ) -> Self {
       rust_zmalloc::configure_allocator();
       let (cluster, persisted) = crate::cluster::ClusterConfig::from_env_with_state()
-         .unwrap_or_else(|error| panic!("invalid cluster configuration: {error}"));
+         .unwrap_or_else(|error| {
+            eprintln!("fyrodb: invalid cluster configuration: {error}");
+            std::process::exit(1);
+         });
       // An all-primary topology has no replication destination. Avoid
       // allocating and maintaining a mutation log that no peer can consume.
       let replication_enabled = cluster.local_node().is_some_and(|local| {
@@ -126,7 +154,7 @@ impl Store {
       let failure_quorum = cluster.failure_quorum;
       let cluster_state = crate::cluster::ClusterState::with_topology(
          failure_quorum,
-         std::time::Duration::from_secs(30),
+         crate::cluster::lease::report_lasts(cluster.heartbeat_interval, cluster.suspect_timeout),
          initial_topology,
       )
       .with_meet_timeout(cluster.pending_meet_timeout)
@@ -141,7 +169,24 @@ impl Store {
          );
          cluster_state.restore_admission_window_events(&loaded.tombstone_window_event_age_ms);
       }
-      let data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
+      let fitting = maxmemory / 64 / size_of::<usize>() / shards.max(1);
+      let small = maxmemory != 0 && shard_capacity.is_none() && fitting < 8192;
+      let shard_capacity = small.then_some(fitting).or(shard_capacity).or_else(|| {
+         if !cluster.enabled || max_keys != usize::MAX {
+            return None;
+         }
+         let primaries = cluster
+            .topology
+            .nodes
+            .iter()
+            .filter(|node| node.role == crate::cluster::NodeRole::Primary && !node.slots.is_empty())
+            .count();
+         (primaries > 1).then(|| 8192_usize.div_ceil(primaries).max(1024))
+      });
+      let mut data = CustomMap::with_initial_capacity(shards, max_keys, shard_capacity);
+      if small {
+         data.grow_gradually();
+      }
       let search = crate::search::SearchState::new();
       // Enable the existing write hook only for active indexes or watches.
       let watches = Arc::new(watch::WatchRegistry::new(data.observing_handle()));
@@ -154,13 +199,12 @@ impl Store {
          data,
          cluster: Box::new(cluster),
          replication: if replication_enabled {
-            Some(crate::cluster::ReplicationCoordinator::new(
-               replication_log_capacity,
-            ))
+            crate::cluster::ReplicationCoordinator::new(replication_log_capacity).into()
          } else {
-            None
+            OnceLock::new()
          },
          connected_clients: AtomicUsize::new(0),
+         seats: Default::default(),
          ttl: TtlCounters::new(),
          replica_applied_offset: AtomicU64::new(0),
          replica_meta_path: ArcSwapOption::const_empty(),
@@ -168,6 +212,13 @@ impl Store {
          cluster_meta_path: ArcSwapOption::const_empty(),
          cluster_state,
          replica_installing: std::sync::atomic::AtomicBool::new(false),
+         replica_installs: AtomicU64::new(0),
+         replica_in_sync: std::sync::atomic::AtomicBool::new(false),
+         replica_fed_at_ms: AtomicU64::new(0),
+         write_lease_until: AtomicU64::new(0),
+         replicas_until: AtomicU64::new(0),
+         own_data: std::sync::atomic::AtomicBool::new(false),
+         moving: Default::default(),
          search,
          cluster_write_fence: WriteFence::new(workers),
          metrics: Box::new(ClusterMetrics::new()),
@@ -175,6 +226,7 @@ impl Store {
          peer_manager: OnceLock::new(),
          dbcache_manager: OnceLock::new(),
          store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+         eviction: Default::default(),
          script_cache: Default::default(),
          script_clock: AtomicU64::new(0),
          #[cfg(test)]
@@ -454,10 +506,35 @@ impl Store {
          .probe_and_prefetch_entries_write(tables, hashes, entries);
    }
 
-   /// Single relaxed load, constant-false with no limit configured.
+   /// Whether some writes are refused: too many keys, too much memory even after
+   /// evicting, or an append-only file that cannot take more.
    #[inline(always)]
    pub fn at_key_capacity(&self) -> bool {
       self.data.is_full()
+         || crate::storage::persistence::aof::is_full()
+         || (self.limits_memory() && !self.has_room())
+   }
+
+   /// The answer to `cmd` when it cannot run now. A transaction was checked as
+   /// a whole when it `began`, for a full disk and for memory.
+   #[inline(always)]
+   pub(crate) fn refusal(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
+      let aof_full = crate::storage::persistence::aof::is_full();
+      if !self.data.is_full() && !aof_full && !self.limits_memory() {
+         return None;
+      }
+      self.refusal_of(cmd, began)
+   }
+
+   #[cold]
+   fn refusal_of(&self, cmd: &[u8], began: bool) -> Option<&'static [u8]> {
+      use crate::storage::{capacity, persistence::aof};
+      if !began && aof::is_full() && crate::cluster::is_write_command(cmd) {
+         return Some(aof::full_reply());
+      }
+      let no_room = || self.limits_memory() && !self.has_room() && !began;
+      (capacity::is_denyoom_command(cmd) && (self.data.is_full() || no_room()))
+         .then_some(capacity::OOM_REPLY)
    }
 
    pub fn map_shard_slot_count(&self, shard: usize) -> usize {
@@ -612,7 +689,10 @@ mod tests {
          store.write_get_pipeline(&keys[..0], &mut out);
          store.write_get_pipeline(&keys, &mut out);
          let mut expected = b"+OK\r\n".to_vec();
-         expected.extend(b"$1\r\nv\r\n$-1\r\n$-1\r\n$-1\r\n$2\r\n\x00\xff\r\n".repeat(15));
+         let mut round = b"$1\r\nv\r\n$-1\r\n$-1\r\n".to_vec();
+         crate::utils::resp::write_wrong_type(&mut round);
+         round.extend(b"$2\r\n\x00\xff\r\n");
+         expected.extend(round.repeat(15));
          assert_eq!(out, expected);
       }
    }
@@ -633,10 +713,12 @@ mod tests {
          assert_eq!(out, [b"+OK\r\n".as_slice(), &expected.repeat(65)].concat());
       }
       store.set("list", StoreValue::list(Default::default()));
-      for key in ["absent", "list"] {
+      let mut wrong_type = Vec::new();
+      crate::utils::resp::write_wrong_type(&mut wrong_type);
+      for (key, reply) in [("absent", b"$-1\r\n".to_vec()), ("list", wrong_type)] {
          let mut out = Vec::new();
          store.write_get_pipeline(&[key; 64], &mut out);
-         assert_eq!(out, b"$-1\r\n".repeat(64));
+         assert_eq!(out, reply.repeat(64));
       }
    }
 
@@ -646,7 +728,7 @@ mod tests {
       use std::sync::Arc;
       let mut base = Store::with_config(2, usize::MAX);
       if logging {
-         base.replication = Some(crate::cluster::ReplicationCoordinator::new(128));
+         base.replication = crate::cluster::ReplicationCoordinator::new(128).into();
       }
       let store = Arc::new(base);
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -713,7 +795,7 @@ mod tests {
             );
          }
       }
-      if let Some(log) = &store.replication {
+      if let Some(log) = store.replication.get() {
          let records = log.replay_from(0).unwrap();
          assert_eq!(records.len(), 18);
          let replica = Store::with_config(2, usize::MAX);
@@ -769,7 +851,7 @@ mod tests {
       };
       store.apply_replica_mutation(&record).unwrap();
       assert_eq!(store.get("key").as_deref(), Some("value"));
-      assert!(store.replication.as_ref().is_none_or(|log| log.is_empty()));
+      assert!(store.replication.get().is_none_or(|log| log.is_empty()));
 
       record.slot = crate::cluster::Slot(0);
       if record.slot == crate::cluster::hash_slot(b"key") {
@@ -889,7 +971,7 @@ mod tests {
       use std::sync::Arc;
       const KEYS: usize = 32;
       let mut base = Store::with_config(2, usize::MAX);
-      base.replication = Some(crate::cluster::ReplicationCoordinator::new(1 << 20));
+      base.replication = crate::cluster::ReplicationCoordinator::new(1 << 20).into();
       let store = Arc::new(base);
       std::thread::scope(|scope| {
          for thread in 0..4 {
@@ -908,7 +990,7 @@ mod tests {
          }
       });
       let replica = Store::with_config(2, usize::MAX);
-      for record in store.replication.as_ref().unwrap().replay_from(0).unwrap() {
+      for record in store.replication.get().unwrap().replay_from(0).unwrap() {
          replica.apply_replica_mutation(&record).unwrap();
       }
       for i in 0..KEYS {

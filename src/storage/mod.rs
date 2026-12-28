@@ -30,5 +30,13 @@ pub mod value;
 pub mod vset;
 pub mod zset;
 
+/// A key, member, field or element as the `str` the storage is typed by. Clients may use any bytes, so it may be compared,
+/// hashed, copied, parsed as a number and sent, but never decoded into characters or sliced as a `str`.
+#[inline(always)]
+pub(crate) fn key_str(key: &[u8]) -> &str {
+   // SAFETY: a `str` that is not UTF-8 is only a hazard to code that decodes it.
+   unsafe { std::str::from_utf8_unchecked(key) }
+}
+
 #[cfg(test)]
 mod mget_test;

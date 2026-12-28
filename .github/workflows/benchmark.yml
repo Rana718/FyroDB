@@ -22,6 +22,10 @@ jobs:
       (github.event_name == 'pull_request' &&
        contains(fromJSON('["benchmark", "bench", "perf", "benchmark-validation"]'), github.event.label.name))
     runs-on: ubuntu-latest
+    env:
+      # The build step reads cargo's output, where color codes are in the way.
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_BENCH_DEBUG: "0"
     steps:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,23 +45,49 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           workspaces: |
-            base -> target
-            pr -> target
+            base -> ../target-base
+            pr -> ../target-pr
 
-      - name: Run Baseline Benchmark
-        working-directory: base
-        run: cargo bench --bench without_tcp --locked -- -m bench --json ../base_results.json
+      - name: Identify Base Build
+        id: base
+        run: echo "key=$(git -C base rev-parse HEAD)-$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
 
-      - name: Run PR Benchmark
-        working-directory: pr
-        run: cargo bench --bench without_tcp --locked -- -m bench --json ../pr_results.json
+      - name: Cache Base Benchmark
+        uses: actions/cache@v4
+        with:
+          path: bench-base
+          key: bench-base-${{ steps.base.outputs.key }}
+
+      # Linking runs on one core, so both build at the same time.
+      - name: Build Both Benchmarks
+        run: |
+          build() {
+            (cd "$1" && cargo bench --bench without_tcp --locked --no-run --target-dir "../target-$1" 2>&1) | tee "build-$1.log"
+            cp "$(sed -nE 's/.*Executable .*\((.*)\)$/\1/p' "build-$1.log" | sed 's|^\.\./||')" "bench-$1"
+          }
+          pids=()
+          if [ ! -x bench-base ]; then build base & pids+=($!); fi
+          build pr & pids+=($!)
+          for pid in "${pids[@]}"; do wait "$pid"; done
+
+      # Rates of one build differ by up to half between runs, so take turns.
+      - name: Run Benchmarks
+        run: |
+          for round in $(seq 10); do
+            order="base pr"
+            if [ $((round % 2)) -eq 0 ]; then order="pr base"; fi
+            for side in $order; do
+              "./bench-$side" -m bench --json "${side}_results_$round.json" > /dev/null
+            done
+          done
 
       - name: Generate Comparison Table
         run: |
           BASE_NAME="${{ github.event.pull_request.base.ref || 'base' }}"
           PR_NAME="PR #${{ github.event.pull_request.number || github.event.inputs.pr_number || 'current' }}"
-          python3 pr/scripts/compare_benchmarks.py base_results.json pr_results.json "$BASE_NAME" "$PR_NAME" > benchmark_report.md
+          python3 pr/scripts/compare_benchmarks.py 'base_results_*.json' 'pr_results_*.json' "$BASE_NAME" "$PR_NAME" > benchmark_report.md
           cat benchmark_report.md
 
       - name: Post or Update PR Comment

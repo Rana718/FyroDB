@@ -39,6 +39,14 @@ pub trait BlockingOp: Send {
    fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt;
    /// Keys whose writes can satisfy this command.
    fn keys(&self) -> Vec<String>;
+   /// Whether it is about keys, which another node may own by now.
+   fn is_routed(&self) -> bool {
+      true
+   }
+   /// Whether serving it changes a key.
+   fn writes(&self) -> bool {
+      true
+   }
    fn timeout_reply(&self, out: &mut Vec<u8>);
 }
 
@@ -142,7 +150,7 @@ impl<'a> Conn<'a> {
    }
 
    /// Like `submit` for a job that waits on the network. It holds no command
-   /// guard, so it must not touch the keyspace.
+   /// guard, so it has to take one to touch the keyspace.
    pub(crate) fn submit_remote(&mut self, job: impl FnOnce(&mut Vec<u8>) + Send + 'static) {
       let guard = self.park_for_job();
       crate::handler::blocking_pool::spawn(move || {
@@ -189,29 +197,42 @@ impl<'a> Conn<'a> {
             if uid != self.uid || !matches!(self.park, Some(Parked::Job)) {
                return true;
             }
+            self.resume_replies();
             self.parser.wbuf.extend_from_slice(&bytes);
             self.park = None;
-            self.process_buffered()
+            self.finish_replies()
          }
          Completion::Retry { uid, .. } => {
             if uid != self.uid {
                return true;
             }
+            if !matches!(self.park, Some(Parked::Blocking(_))) {
+               return true;
+            }
+            let Some(Parked::Blocking(mut blocked)) = self.park.take() else {
+               return true;
+            };
             let store = self.store;
+            self.resume_replies();
             let served = {
                let _guard = store.command_guard(self.worker);
-               match &mut self.park {
-                  Some(Parked::Blocking(b)) => {
-                     matches!(b.op.attempt(store, &mut self.parser.wbuf), Attempt::Served)
-                  }
-                  _ => return true,
-               }
+               let _multi_key = store.multi_key_guard(self.worker);
+               let clustered = store.cluster.enabled && blocked.op.is_routed();
+               let _ticket = clustered.then(|| store.begin_write(self.worker));
+               let writes = blocked.op.writes();
+               (clustered && !fast_path::admits_blocked(self, &blocked.keys, writes))
+                  || matches!(
+                     blocked.op.attempt(store, &mut self.parser.wbuf),
+                     Attempt::Served
+                  )
             };
+            self.park = Some(Parked::Blocking(blocked));
             if !served {
+               self.reply_from = usize::MAX;
                return true;
             }
             self.unblock();
-            self.process_buffered()
+            self.finish_replies()
          }
       }
    }
@@ -228,11 +249,26 @@ impl<'a> Conn<'a> {
       if !expired {
          return true;
       }
+      self.resume_replies();
       if let Some(Parked::Blocking(b)) = &self.park {
          b.op.timeout_reply(&mut self.parser.wbuf);
       }
       self.unblock();
-      self.process_buffered()
+      self.finish_replies()
+   }
+
+   /// The reply of a parked command comes next.
+   fn resume_replies(&mut self) {
+      if self.resp3 {
+         self.reply_from = self.parser.wbuf.len();
+      }
+   }
+
+   fn finish_replies(&mut self) -> bool {
+      if self.resp3 {
+         self.settle_resp3();
+      }
+      self.run_buffered::<false>()
    }
 
    /// Leave the blocking state and drop this connection's key waiters.
@@ -286,6 +322,84 @@ fn pop_any<K: AsRef<str>>(store: &Store, keys: &[K], right: bool, out: &mut Vec<
       }
    }
    Attempt::Wait
+}
+
+/// What clients in `WAIT` wait on; any client may use a key of that name.
+pub(crate) const WAIT_KEY: &str = "\0wait";
+
+/// `WAIT`: serves once `needed` replicas have everything up to `offset`.
+struct Replicated {
+   store: Arc<Store>,
+   /// The `log_term` that `offset` belongs to.
+   term: u64,
+   offset: u64,
+   needed: usize,
+}
+
+impl BlockingOp for Replicated {
+   fn attempt(&mut self, store: &Arc<Store>, out: &mut Vec<u8>) -> Attempt {
+      if store.log_term() != self.term || !store.is_primary() {
+         // Another node has the say now, and may not have these writes.
+         out.extend_from_slice(
+            b"-UNBLOCKED force unblock from blocking operation, instance state changed\r\n",
+         );
+         return Attempt::Served;
+      }
+      let replicas = store.replicas_with(self.offset);
+      if replicas < self.needed {
+         return Attempt::Wait;
+      }
+      resp::write_integer(out, replicas as i64);
+      Attempt::Served
+   }
+   fn keys(&self) -> Vec<String> {
+      vec![WAIT_KEY.to_owned()]
+   }
+   fn is_routed(&self) -> bool {
+      false
+   }
+   fn timeout_reply(&self, out: &mut Vec<u8>) {
+      resp::write_integer(out, self.store.replicas_with(self.offset) as i64);
+   }
+}
+
+/// `WAIT numreplicas timeout`: how many replicas have all writes made so far.
+pub(super) fn dispatch_wait(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
+   let store = conn.store;
+   let out = &mut conn.parser.wbuf;
+   let &[_, needed, timeout] = raw else {
+      return resp::write_wrong_args(out, "wait");
+   };
+   let Ok(needed) = part_key(needed).parse::<i64>() else {
+      return resp::write_err(out, "value is not an integer or out of range");
+   };
+   let Ok(timeout) = part_key(timeout).parse::<i64>() else {
+      return resp::write_err(out, "timeout is not an integer or out of range");
+   };
+   if timeout < 0 {
+      return resp::write_err(out, "timeout is negative");
+   }
+   if store.cluster.enabled {
+      conn.refresh_topology();
+      if !conn.local_primary {
+         let out = &mut conn.parser.wbuf;
+         return resp::write_err(out, "WAIT cannot be used with replica instances.");
+      }
+   }
+   let term = store.log_term();
+   let Some(offset) = store.last_write_offset() else {
+      // No replica can come: waiting for one would only take time.
+      return resp::write_integer(&mut conn.parser.wbuf, 0);
+   };
+   let op = Replicated {
+      store: Arc::clone(store),
+      term,
+      offset,
+      needed: usize::try_from(needed).unwrap_or(0),
+   };
+   store.hurry_replicas();
+   let timeout = (timeout != 0).then(|| Duration::from_millis(timeout as u64));
+   conn.start_blocking(Box::new(op), timeout);
 }
 
 struct Pop {
@@ -418,7 +532,7 @@ impl BlockingOp for ZPop {
 }
 
 struct XRead {
-   req: crate::commands::stream::XReadReq,
+   req: crate::commands::stream::XReadReq<String>,
 }
 
 impl BlockingOp for XRead {
@@ -433,8 +547,11 @@ impl BlockingOp for XRead {
       }
       Attempt::Served
    }
+   fn writes(&self) -> bool {
+      self.req.group.is_some()
+   }
    fn keys(&self) -> Vec<String> {
-      self.req.keys.clone()
+      self.req.keys.to_vec()
    }
    fn timeout_reply(&self, out: &mut Vec<u8>) {
       out.extend_from_slice(b"*-1\r\n");
@@ -458,13 +575,8 @@ pub(super) fn is_blocking_stream_read(cmd: &[u8], raw: &[(*const u8, usize)]) ->
 }
 
 pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut args: Vec<&str> = Vec::with_capacity(raw.len());
-   for &p in raw {
-      match std::str::from_utf8(unsafe { part_bytes(p) }) {
-         Ok(s) => args.push(s),
-         Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
-      }
-   }
+   let args: SmallVec<[&str; 16]> = raw.iter().map(|&part| part_key(part)).collect();
+   use crate::commands::stream::ReadFrom;
    let grouped = args[0].eq_ignore_ascii_case("XREADGROUP");
    let mut req = match crate::commands::stream::parse_xread(&args, grouped) {
       Ok(r) => r,
@@ -472,7 +584,7 @@ pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize
    };
    req.resolve_dollar(conn.store);
    let timeout = req.block.filter(|ms| *ms > 0).map(Duration::from_millis);
-   let history = grouped && req.ids.iter().any(|id| id != ">");
+   let history = grouped && req.from.iter().any(|from| *from != ReadFrom::New);
    if history {
       req.serve(conn.store, &mut conn.parser.wbuf, true);
       if conn.store.has_replication() {
@@ -482,7 +594,12 @@ pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize
       }
       return;
    }
-   conn.start_blocking(Box::new(XRead { req }), timeout);
+   conn.start_blocking(
+      Box::new(XRead {
+         req: req.into_owned(),
+      }),
+      timeout,
+   );
 }
 
 /// Commands this module blocks for; everything else dispatches normally.
@@ -499,13 +616,7 @@ pub(super) fn is_blocking_cmd(cmd: &[u8]) -> bool {
 
 /// Parse and start one blocking list/zset command from raw parts.
 pub(super) fn dispatch_blocking(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let mut args: SmallVec<[&str; 8]> = SmallVec::with_capacity(raw.len());
-   for &p in raw {
-      match std::str::from_utf8(unsafe { part_bytes(p) }) {
-         Ok(s) => args.push(s),
-         Err(_) => return resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request"),
-      }
-   }
+   let args: SmallVec<[&str; 8]> = raw.iter().map(|&part| part_key(part)).collect();
    let is = |name: &str| args[0].eq_ignore_ascii_case(name);
    let store = conn.store;
    let out = &mut conn.parser.wbuf;

@@ -344,6 +344,9 @@ func readCmd(r *bufio.Reader) (id int, name, a2, a3 []byte, err error) {
 		return
 	}
 	id = cmdID(name)
+	if id == cmdOther {
+		name = append([]byte(nil), name...)
+	}
 	rest := n - 1
 	if id == cmdSubscribe && rest >= 1 {
 		if a2, err = readBulkArg(r); err != nil {
@@ -355,10 +358,10 @@ func readCmd(r *bufio.Reader) (id int, name, a2, a3 []byte, err error) {
 		if a2, err = readBulkArg(r); err != nil {
 			return
 		}
+		a2 = append([]byte(nil), a2...)
 		if a3, err = readBulkArg(r); err != nil {
 			return
 		}
-		a2 = append([]byte(nil), a2...)
 		a3 = append([]byte(nil), a3...)
 		rest -= 2
 	}
@@ -737,5 +740,15 @@ func TestTimedHotKeyCountsCompletedRequests(t *testing.T) {
 	actual := srv.count("SET") + srv.count("GET")
 	if len(mixResults) != 1 || mixResults[0].ops != actual || actual <= 2 {
 		t.Fatalf("reported work does not match completed wire requests: %v vs %d", mixResults, actual)
+	}
+}
+
+func TestPublishChannelSurvivesBufferRefill(t *testing.T) {
+	const payload = "abcdefghijklmnopqrstuvwx"
+	wire := buildPubCmd("chan", payload)
+	r := bufio.NewReaderSize(strings.NewReader(string(wire)), 32)
+	id, _, channel, body, err := readCmd(r)
+	if err != nil || id != cmdPublish || string(channel) != "chan" || string(body) != payload {
+		t.Fatalf("PUBLISH channel=%q body=%q err=%v", channel, body, err)
 	}
 }

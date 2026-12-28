@@ -91,7 +91,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
       }
 
       let ttl_ms = read_u64(&mut r)?;
-      let key = read_string_bounded(&mut r)?;
+      let key = read_bytes_bounded(&mut r)?;
 
       if ttl_ms != 0 && ttl_ms <= now {
          match type_byte {
@@ -150,12 +150,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
             let n = read_u32(&mut r)? as usize;
             let mut h = HashInner::with_capacity(n.min(1024));
             for _ in 0..n {
-               let field = read_string_bounded(&mut r)?;
-               let val = read_bytes_bounded(&mut r)?;
-               h.insert_small(
-                  SmallStr::from_bytes(field.into_bytes()),
-                  SmallStr::from_bytes(val),
-               );
+               h.insert_small(read_member(&mut r)?, read_member(&mut r)?);
             }
             StoreValue {
                value: FyroDB::Hash(Box::new(h)),
@@ -166,7 +161,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
             let n = read_u32(&mut r)? as usize;
             let mut l = ListInner::new();
             for _ in 0..n {
-               l.push_back(&read_string_bounded(&mut r)?);
+               l.push_back(&read_member(&mut r)?);
             }
             StoreValue {
                value: FyroDB::List(Box::new(l)),
@@ -184,7 +179,7 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
             let n = read_u32(&mut r)? as usize;
             let mut z = crate::storage::value::ZSetData::new();
             for _ in 0..n {
-               let member = read_string_bounded(&mut r)?;
+               let member = read_member(&mut r)?;
                z.insert(read_score(&mut r)?, member.as_str());
             }
             StoreValue {
@@ -230,12 +225,12 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
 }
 
 /// Puts a persisted value into the keyspace.
-pub fn restore(store: &Store, key: &str, value: StoreValue) {
+pub fn restore(store: &Store, key: &[u8], value: StoreValue) {
    if value.expires_ms != 0 {
       store.add_ttl();
    }
-   after_load(store, key, &value.value);
-   store.data.insert_str(key, value);
+   after_load(store, crate::storage::key_str(key), &value.value);
+   store.data.insert_bytes(key, value);
 }
 
 /// A member without an order cannot be found again.
@@ -249,7 +244,7 @@ fn read_score(r: &mut impl Read) -> io::Result<f64> {
 
 fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner> {
    let mut numbers = Vec::new();
-   let mut members = (0..count).map(|_| read_string_bounded(reader));
+   let mut members = (0..count).map(|_| read_member(reader));
    let mut first_text = None;
    for member in members.by_ref() {
       let member = member?;
@@ -264,9 +259,9 @@ fn read_set_members(reader: &mut impl Read, count: usize) -> io::Result<SetInner
    numbers.dedup();
    if let Some(text) = first_text {
       let mut set = SetInner::Integers(numbers);
-      set.insert(text);
+      set.insert_str(&text);
       for member in members {
-         set.insert(member?);
+         set.insert_str(&member?);
       }
       return Ok(set);
    }
@@ -283,10 +278,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
          let count = read_count_bounded(&mut reader)? as usize;
          let mut map = HashInner::with_capacity(count.min(1024));
          for _ in 0..count {
-            map.insert_small(
-               SmallStr::from_string(read_string_bounded(&mut reader)?),
-               SmallStr::from_bytes(read_bytes_bounded(&mut reader)?),
-            );
+            map.insert_small(read_member(&mut reader)?, read_member(&mut reader)?);
          }
          FyroDB::Hash(Box::new(map))
       }
@@ -294,7 +286,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
          let count = read_count_bounded(&mut reader)? as usize;
          let mut list = ListInner::new();
          for _ in 0..count {
-            list.push_back(&read_string_bounded(&mut reader)?);
+            list.push_back(&read_member(&mut reader)?);
          }
          FyroDB::List(Box::new(list))
       }
@@ -306,7 +298,7 @@ pub fn decode_single_value(bytes: &[u8]) -> io::Result<StoreValue> {
          let count = read_count_bounded(&mut reader)? as usize;
          let mut zset = crate::storage::value::ZSetData::new();
          for _ in 0..count {
-            let member = read_string_bounded(&mut reader)?;
+            let member = read_member(&mut reader)?;
             zset.insert(read_score(&mut reader)?, &member);
          }
          FyroDB::ZSet(Box::new(zset))

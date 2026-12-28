@@ -123,15 +123,13 @@ mod tests {
    fn topology_round_trip_and_validation() {
       let topology = Topology::new(
          9,
-         vec![NodeInfo {
-            id: "a".into(),
-            address: "10.0.0.1:8000".into(),
-            cluster_address: "10.0.0.1:18000".into(),
-            role: NodeRole::Primary,
-            replica_of: None,
-            epoch: 8,
-            slots: vec![SlotRange::new(Slot(0), Slot(100)).unwrap()],
-         }],
+         vec![NodeInfo::primary(
+            "a",
+            "10.0.0.1:8000",
+            "10.0.0.1:18000",
+            8,
+            vec![SlotRange::new(Slot(0), Slot(100)).unwrap()],
+         )],
       );
       let encoded = encode_topology(&topology).unwrap();
       let decoded = decode_topology(&encoded).unwrap();

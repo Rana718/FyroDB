@@ -284,7 +284,6 @@ func writeJSON(path string) {
 	fmt.Printf("results written to %s\n", path)
 }
 
-// infoField returns one `field:value` from INFO <section>, or "".
 func infoField(addr, section, field string) string {
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {

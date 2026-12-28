@@ -1,24 +1,10 @@
-// Verified model of the semantic-cache proxy event loop
-// (crates/fyro-semcache/src/proxy/evented/):
-//   1. slot generations: worker replies carry (slot, generation); closing a
-//      slot bumps its generation before reuse, so a late reply can never be
-//      delivered to a different connection
-//   2. one request in flight per connection: responses leave in request
-//      order even with pipelined input
-//   3. io_uring send buffers: a buffer the kernel owns (in flight, or
-//      orphaned by a close) is never mutated or freed before its completion
-//
-// Faithfulness: slots are independent (each event touches one slot), so one
-// slot's machine covers the table. The loop is single-threaded; worker
-// threads only enqueue messages, which the loop applies one at a time, so
-// every transition below is one loop step.
+// Verified model of the semantic-cache proxy's event loop (crates/fyro-semcache/src/proxy/evented/): slot generations,
+// response order, io_uring buffer ownership. One slot stands for all, and each transition is one step of its one thread.
 
 use vstd::prelude::*;
 verus! {
 
-// ------------------------------------------------------------------
 // 1. Slot generations
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Slot {
@@ -71,9 +57,7 @@ pub proof fn past_generations_stay_dead(s: Slot, g: nat)
 {
 }
 
-// ------------------------------------------------------------------
 // 2. Response ordering
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Conn {
@@ -112,9 +96,8 @@ pub proof fn ordering_preserved(c: Conn)
 {
 }
 
-/// The k-th response belongs to the k-th request: when a response
-/// completes, it is for request number `completed + 1`, the only one
-/// outstanding.
+/// The k-th response belongs to the k-th request: a completed response is for request `completed + 1`, the only
+/// one outstanding.
 pub proof fn responses_in_request_order(c: Conn)
     requires
         order_inv(c),
@@ -124,9 +107,7 @@ pub proof fn responses_in_request_order(c: Conn)
 {
 }
 
-// ------------------------------------------------------------------
 // 3. io_uring buffer ownership
-// ------------------------------------------------------------------
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Buf {

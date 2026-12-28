@@ -1,15 +1,11 @@
-// Formal Verus specification and proof for the storage engine:
-// 1. Shard slot partitioning & hash boundary invariants.
-// 2. TTL deadline evaluation & monotonicity under advancing clock.
-// 3. Optimistic Concurrency Control (OCC) for WATCH/MULTI/EXEC transactions.
+// Verified model of the storage engine: shard slot partitioning, TTL deadlines under an advancing clock, and
+// optimistic concurrency control for WATCH/MULTI/EXEC.
 
 use vstd::prelude::*;
 
 verus! {
 
-// -------------------------------------------------------------
-// Part 1: Storage Shard & Slot Invariants
-// -------------------------------------------------------------
+// Part 1: storage shard and slot invariants
 
 pub open spec fn shard_of(hash: nat, num_shards: nat) -> nat
     recommends num_shards > 0nat
@@ -25,9 +21,7 @@ pub proof fn shard_in_bounds(hash: nat, num_shards: nat)
 {
 }
 
-// -------------------------------------------------------------
-// Part 2: TTL Expiration Semantics & Monotonicity
-// -------------------------------------------------------------
+// Part 2: TTL expiration semantics and monotonicity
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ValueTTL {
@@ -59,9 +53,7 @@ pub proof fn persistent_value_never_expires(ttl: ValueTTL, t: nat)
 {
 }
 
-// -------------------------------------------------------------
-// Part 3: WATCH / Optimistic Concurrency Control (OCC) Invariants
-// -------------------------------------------------------------
+// Part 3: WATCH / optimistic concurrency control invariants
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct WatchedState {

@@ -35,6 +35,11 @@ permissions:
   pull-requests: write
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+  # Smaller builds and caches; panics still say where they happened.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   lint:
     name: Lint & Format
@@ -54,12 +59,20 @@ jobs:
       - name: Check Formatting
         run: cargo fmt --all -- --check
 
+      # All errors at once, not only those of the first crate.
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+
+      - name: Run Clippy (optional features)
+        run: cargo clippy --workspace --all-targets --features io-uring,unix-sockets --locked --keep-going -- -D warnings
 
   test:
-    name: Test & Protocol Verification
+    name: Rust Tests (${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [crates, server, integration 1, integration 2, integration 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,13 +80,140 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # The crates need fewer dependencies, so their cache would not do for the others.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part == 'crates' && 'crates' || 'server' }}
+
+      - name: Run Tests
+        run: scripts/test_part.sh ${{ matrix.part }}
+
+  # The servers that the suites below share, so that none of them compiles.
+  build:
+    name: Build Servers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Tests
-        run: cargo test --workspace --locked
-        env:
-          CARGO_INCREMENTAL: "0"
+      - name: Cache Released Server
+        id: released
+        uses: actions/cache@v4
+        with:
+          path: servers/released
+          key: released-server-${{ env.RELEASED }}-${{ runner.os }}
+
+      - name: Build
+        run: |
+          mkdir -p servers
+          cargo build --locked --bin fyro_db
+          cp target/debug/fyro_db servers/default
+          cargo build --locked --bin fyro_db --features io-uring
+          cp target/debug/fyro_db servers/io-uring
+
+      - name: Build Released Server
+        if: steps.released.outputs.cache-hit != 'true'
+        run: |
+          git worktree add ../released "$RELEASED"
+          cargo build --locked --bin fyro_db --manifest-path ../released/Cargo.toml --target-dir target
+          cp target/debug/fyro_db servers/released
+
+      - name: Upload Servers
+        uses: actions/upload-artifact@v4
+        with:
+          name: servers
+          path: servers
+          retention-days: 1
+          compression-level: 1
+    env:
+      RELEASED: v0.7.0
+
+  protocol:
+    name: Protocol (${{ matrix.server }}, ${{ matrix.part.name }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [default, io-uring]
+        # Parts that take about as long as each other. The last has every suite not named here.
+        part:
+          - { name: cluster 1, suites: "cluster:1" }
+          - { name: cluster 2, suites: "cluster:2" }
+          - { name: isolation, suites: isolation integrity }
+          - { name: other suites, suites: -cluster -isolation -integrity }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Servers
+        uses: actions/download-artifact@v4
+        with:
+          name: servers
+          path: servers
+
+      - name: Prepare Server
+        run: chmod +x servers/*
+
+      # The suites start servers without inherited FYRODB_* variables.
+      - name: Turn On io_uring
+        if: matrix.server == 'io-uring'
+        run: |
+          mv servers/io-uring servers/uring-binary
+          printf '#!/bin/sh\nFYRODB_IO_URING=true exec "%s" "$@"\n' "$PWD/servers/uring-binary" > servers/io-uring
+          chmod +x servers/io-uring
+          # Without a ring the server falls back to plain writes and only says so.
+          FYRODB_RDB_PATH="$(mktemp -d)/d.rdb" timeout -s TERM 3 servers/io-uring > uring.log 2>&1 || true
+          cat uring.log
+          grep -q "running on" uring.log && ! grep -q "io_uring unavailable" uring.log
+
+      # The full-disk test mounts a small filesystem in a user namespace.
+      - name: Allow User Namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Run Protocol Regression Suites
-        run: python3 tests/e2e/python/run.py target/debug/fyro_db
+        run: python3 tests/e2e/python/run.py servers/${{ matrix.server }} ${{ matrix.part.suites }}
+
+  upgrade:
+    name: Upgrade From The Last Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Servers
+        uses: actions/download-artifact@v4
+        with:
+          name: servers
+          path: servers
+
+      - name: Run Upgrade Suite
+        run: |
+          chmod +x servers/*
+          python3 tests/e2e/python/upgrade_e2e.py servers/released servers/default
+
+  # `main` requires a check with this name.
+  verified:
+    name: Test & Protocol Verification
+    if: always()
+    needs: [test, build, protocol, upgrade]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Every Job
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            test "$result" = success
+          done

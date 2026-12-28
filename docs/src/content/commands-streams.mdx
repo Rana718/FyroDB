@@ -80,7 +80,7 @@ XINFO CONSUMERS events mygroup
 ## Compatibility notes
 
 - Emptied streams remain in the keyspace (unlike hashes, sets, sorted sets, and lists).
-- Stream field names and values must be valid UTF-8 (`ERR invalid UTF-8 in request`).
+- Stream field names, values, groups and consumers can be any bytes.
 - Missing commands: `XSETID`, `XINFO HELP`.
 
 ## Use cases

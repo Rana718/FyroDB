@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/public/lon_i.png" alt="FyroDB Banner" width="100%" />
+  <img src="docs/public/brand/banner.png" alt="FyroDB Banner" width="100%" />
 </p>
 
 <h1 align="center">⚡ FyroDB</h1>
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <i>Redis®-compatible (RESP2) &bull; Native Vector Search (HNSW) &bull; Native JSON &bull; PostgreSQL Cache Proxy &bull; Thread-per-core</i>
+  <i>Redis®-compatible (RESP2 &amp; RESP3) &bull; Native Vector Search (HNSW) &bull; Native JSON &bull; PostgreSQL Cache Proxy &bull; Thread-per-core</i>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 ## 🌟 Overview
 
-**FyroDB** is a high-performance in-memory database and caching layer built in Rust. It speaks the Redis® RESP2 wire protocol (`HELLO 3` replies with a RESP3 map; all other commands reply in RESP2) and works with existing Redis clients for the supported command set while offering multi-threaded concurrency and multi-model data structures.
+**FyroDB** is a high-performance in-memory database and caching layer built in Rust. It speaks the Redis® RESP2 and RESP3 wire protocols and works with existing Redis clients for the supported command set while offering multi-threaded concurrency and multi-model data structures.
 
 Unlike traditional single-threaded architectures, FyroDB uses a **thread-per-core** model with sharded lock-free hash tables (`customhash`), optimistic zero-copy seqlock reads (`SmallStr`), and epoch-based memory reclamation (EBR).
 
@@ -56,7 +56,7 @@ In addition to standard Key-Value operations, FyroDB natively integrates:
 ## ⚡ Key Features
 
 - **🚀 High-Concurrency Pipelined Engine**: Thread-per-core `mio` event loops with sub-microsecond pipelined read dispatch on multi-core hosts (see [Performance & Benchmarks](#-performance--benchmarks) and the [Documentation Benchmarks Page](https://fyrodb.vercel.app/docs/benchmarks)).
-- **🔌 Redis® Wire-Compatible (RESP2)**: Speaks RESP2 (`HELLO 3` returns a RESP3 map; other replies remain RESP2). Works with standard clients (`redis-cli`, `redis-py`, `ioredis`, `go-redis`, `redis-rs`) for the supported commands.
+- **🔌 Redis® Wire-Compatible**: Speaks RESP2, and RESP3 after `HELLO 3`. Works with standard clients (`redis-cli`, `redis-py`, `ioredis`, `go-redis`, `redis-rs`) for the supported commands.
 - **🧠 Native Vector Search & Sets (HNSW)**: Approximate Nearest Neighbor (ANN) search (`FT.*`, `VADD`/`VSIM`/`VQUERY`) with cosine, L2, and IP distance kernels, SIMD acceleration (AVX-512, AVX2, NEON), and scalar quantization.
 - **📄 Native JSON, Probabilistic & AI Primitives**: RFC-8259 JSON documents (`JSON.*`), Bloom/Cuckoo/CMS/Top-K sketches, and AI rate limiting, memory, task boards, and an HTTP semantic cache proxy (`AI.*`).
 - **🛡️ Formal Invariant Verification**: Memory safety invariants, non-tearing seqlock reads, CRC routing, and buffer framing are formally proved with **Verus**.
@@ -132,6 +132,16 @@ docker compose up -d
 
 ---
 
+### Local Docker benchmarks
+
+For clients and servers on the same Linux host, the optional [local bridge override](docker-compose.local-mtu.yml) sets the Docker bridge MTU to 65,535 bytes. Large pipelines can require fewer TCP segments. Measure latency, throughput and CPU on your workload before adopting it. Keep the default network for traffic that crosses hosts, tunnels or external links.
+
+```bash
+docker compose -f docker-compose.cluster.yml -f docker-compose.local-mtu.yml up -d
+```
+
+For a standalone server, use the same override with the Compose file above. For a disposable benchmark network created directly with Docker, use `docker network create --internal --opt com.docker.network.driver.mtu=65535 fyro-local-bench` and attach the server with `--network fyro-local-bench`.
+
 ## 🛠️ Quick Start from Source
 
 ### Prerequisites
@@ -157,7 +167,7 @@ cargo build --release
 
 ## 💻 Connecting with Existing Redis Clients
 
-Because FyroDB speaks the Redis RESP2 protocol for the supported commands, you can use your existing client libraries:
+Because FyroDB speaks the Redis RESP2 and RESP3 protocols for the supported commands, you can use your existing client libraries:
 
 ### Python (`redis-py`)
 
@@ -270,18 +280,20 @@ FyroDB can run as an intelligent caching proxy in front of PostgreSQL:
 ```
 
 1. **Zero Code Changes**: Connect with any standard PostgreSQL driver (`psycopg2`, `node-postgres`, `asyncpg`, GORM, Diesel).
-2. **Table-Aware Invalidation**: Whenever a transaction commits writes (`INSERT`, `UPDATE`, `DELETE`, `DDL`) to a table (e.g., `orders`), all cached queries that touch `orders` are automatically invalidated in real-time.
+2. **Table-Aware Invalidation**: Whenever a transaction commits writes (`INSERT`, `UPDATE`, `DELETE`, `DDL`) through the proxy to a table (e.g., `orders`), all cached queries that touch `orders` are invalidated at once. Writes made directly to PostgreSQL are found by polling its table counters every 5 s (`FYRODB_PROXY_SYNC_MS`), so they show after a delay that has no hard upper bound short of the cache TTL.
 3. **Prepared Statements**: Parameterized queries and statement fingerprints are fully cached across connections.
 
-To enable the proxy, configure upstream PostgreSQL settings via CLI flags or `FYRODB_PROXY_*` environment variables:
+The proxy is off by default. `FYRODB_PROXY_UPSTREAM_URL`, `--db-upstream` or `FYRODB_PROXY_ENABLED=true` turns it on, and it listens on port `5433` unless `FYRODB_PROXY_PORT` is set:
 
 ```bash
-FYRODB_PROXY_ENABLED=true \
 FYRODB_PROXY_PORT=6432 \
   ./target/release/fyro_db \
-  --db-upstream postgres://user:pass@127.0.0.1:5432/mydb \
-  --db-trust
+  --db-upstream postgres://user:pass@127.0.0.1:5432/mydb
+
+psql postgres://user:pass@127.0.0.1:6432/mydb
 ```
+
+Clients log in with the user and password from the upstream URL; other names are refused unless listed in `FYRODB_PROXY_USERS` or `FYRODB_PROXY_USERS_FILE`. `FYRODB_PROXY_TRUST_AUTH=true` or `--db-trust` **disables that password check**; do not use it on a port others can reach.
 
 ---
 
@@ -318,18 +330,22 @@ All configuration options can be passed via command-line arguments or environmen
 | Environment Variable | CLI Option | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `FYRODB_PORT` | `-p`, `--port` | `8000` | Listening port for client connections |
-| `FYRODB_BIND` | `-b`, `--bind` | `0.0.0.0` | IP address or interface to bind |
+| `FYRODB_BIND` | `-b`, `--bind` | `0.0.0.0` | IP address or interface to bind; set but empty stops the server |
 | `FYRODB_UNIX_SOCKET` | `--unix-socket`, `--unixsocket` | *None* | Unix domain socket path for local IPC |
 | `FYRODB_WORKERS` | `-w`, `--workers` | Auto (allowed CPUs) | Number of worker event-loop threads |
 | `FYRODB_SHARDS` | *N/A* | `max(512, workers × 32)` | Hash map shards (rounded up to power of 2) |
-| `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (`8192`) | Initial slots per shard's first table (`1024` saves RSS on small keyspaces) |
-| `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`) |
+| `FYRODB_SHARD_CAPACITY` | *N/A* | `0` (automatic) | Initial slots per shard. With unlimited keys the default is 8,192 on a standalone server and 1,024–8,192 in a cluster, based on the number of primaries owning slots. |
+| `FYRODB_AUTH` | `-a`, `--auth`, `--requirepass` | *None* | Require authentication password (`AUTH <pwd>`); a flag overrides the variable, and an empty password in effect stops the server |
+| `FYRODB_MAXMEMORY` | `--maxmemory` | `0` (unlimited) | Memory ceiling, e.g. `100mb` |
+| `FYRODB_MAXMEMORY_POLICY` | `--maxmemory-policy` | `noeviction` | At the ceiling: `noeviction`, `volatile-lru`, `allkeys-lru`, `volatile-ttl` |
 | `FYRODB_MAX_CLIENTS` | *N/A* | `10000` | Maximum simultaneous client connections |
+| `FYRODB_CLIENT_OUTPUT_LIMIT_MB` | *N/A* | a quarter of the memory | Disconnect a client with more than this many MiB of unread replies (`0` = no limit) |
 | `FYRODB_RDB_PATH` | *N/A* | `fyrodb.rdb` | Target destination file for point-in-time snapshots |
 | `FYRODB_RDB_INTERVAL` | *N/A* | `300` | Seconds between background RDB snapshots (`0` = disabled) |
 | `FYRODB_AOF` | *N/A* | `false` | Enable Append-Only File durability (`1`/`yes`/`true`) |
 | `FYRODB_AOF_DIR` | *N/A* | `aof` (next to RDB) | Directory for AOF segment files |
 | `FYRODB_AOF_FSYNC` | *N/A* | `everysec` | AOF fsync policy (`always`, `everysec`, `no`) |
+| `FYRODB_AOF_REWRITE_MB` | *N/A* | `64` | Take a snapshot and start the AOF over once it has grown by the last snapshot's size and at least this many MiB (`0` = off) |
 | `FYRODB_RECOVER` | *N/A* | `false` | Copy damaged RDB/AOF (`<file>.damaged-<ms>`) and load readable data |
 | `FYRODB_SCRIPT_TIME_LIMIT_MS` | *N/A* | `10000` | Lua script execution limit in ms (`0` = unlimited) |
 | `FYRODB_IO_URING` | *N/A* | `false` | Enable Linux `io_uring` batched socket sends |

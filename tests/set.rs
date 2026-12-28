@@ -419,3 +419,16 @@ fn spop_integer_and_small_text_sets_are_random() {
    }
    assert!(first_batches.len() > 1);
 }
+
+#[test]
+fn union_store_reads_all_sources_before_replacing_destination() {
+   let s = store();
+   s.sadd("a", &["1", "2", "x"]).unwrap();
+   s.sadd("b", &["2", "3", "x"]).unwrap();
+   set_str(&s, "str", "text");
+   assert_eq!(s.sunionstore("a", &["a", "str"]), Err("WRONGTYPE"));
+   assert_eq!(s.scard("a"), Ok(3));
+   assert_eq!(s.sunionstore("a", &["a", "b", "a"]), Ok(4));
+   assert_eq!(s.sunionstore("a", &["missing"]), Ok(0));
+   assert!(!s.exists("a"));
+}

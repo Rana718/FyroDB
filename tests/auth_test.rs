@@ -35,7 +35,7 @@ fn read_value(reader: &mut BufReader<TcpStream>) -> String {
    let header = line.trim_end().to_string();
    let count = |header: &str| header[1..].parse::<usize>().unwrap_or(0);
    match header.as_bytes().first() {
-      Some(b'*') | Some(b'~') | Some(b'>') => {
+      Some(b'*' | b'~' | b'>') => {
          for _ in 0..count(&header) {
             read_value(reader);
          }

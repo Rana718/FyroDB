@@ -68,17 +68,17 @@ pub(super) fn read_stream(r: &mut impl Read) -> io::Result<StreamData> {
    s.last_id = last;
    let groups = read_count_bounded(r)?;
    for _ in 0..groups {
-      let name = read_string_bounded(r)?;
+      let name = read_member(r)?;
       let mut g = ConsumerGroup::new(read_id(r)?);
       let er = read_u64(r)?;
       g.entries_read = (er != u64::MAX).then_some(er);
       let consumers = read_count_bounded(r)?;
       for _ in 0..consumers {
-         let cname = read_string_bounded(r)?;
+         let cname = read_member(r)?;
          let seen_time = read_u64(r)?;
          let active_time = read_u64(r)?;
          g.consumers.insert(
-            SmallStr::from_string(cname),
+            cname,
             ConsumerData {
                pel: Default::default(),
                seen_time,
@@ -89,7 +89,7 @@ pub(super) fn read_stream(r: &mut impl Read) -> io::Result<StreamData> {
       let pel = read_count_bounded(r)?;
       for _ in 0..pel {
          let id = read_id(r)?;
-         let consumer = read_string_bounded(r)?;
+         let consumer = read_member(r)?;
          let delivery_time = read_u64(r)?;
          let delivery_count = read_u64(r)?;
          let c = g
@@ -100,13 +100,13 @@ pub(super) fn read_stream(r: &mut impl Read) -> io::Result<StreamData> {
          g.pel.insert(
             id,
             PelEntry {
-               consumer: SmallStr::from_string(consumer),
+               consumer,
                delivery_time,
                delivery_count,
             },
          );
       }
-      s.groups.insert(SmallStr::from_string(name), g);
+      s.groups.insert(name, g);
    }
    Ok(s)
 }
@@ -127,7 +127,7 @@ pub(super) fn read_stream_v1(r: &mut impl Read, bounded: bool) -> io::Result<Str
       } as usize;
       let mut fields = Vec::with_capacity(n.min(1024));
       for _ in 0..n {
-         fields.push((read_string_bounded(r)?, read_string_bounded(r)?));
+         fields.push((read_member(r)?, read_member(r)?));
       }
       if id <= s.last_id && !s.is_empty() {
          return Err(bad("stream ids out of order"));

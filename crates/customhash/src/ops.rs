@@ -19,6 +19,8 @@ fn prefetch(ptr: *const u8) {
 
 /// Buckets a scan takes at once: one cache line of slots.
 const GROUP_BITS: u32 = 3;
+/// Groups a scan fetches at once, before it needs them.
+const AHEAD: u64 = 8;
 /// Position of a scan that has finished its shard.
 pub const SCAN_END: u64 = 1 << 32;
 
@@ -33,11 +35,29 @@ fn scan_position(hash: u32) -> u32 {
 #[inline(always)]
 fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl FnMut(&str, &V)) {
    const LOOKAHEAD: usize = 128;
+   const GROUP: usize = 1 << GROUP_BITS;
+   /// Slots per key from which most groups are empty.
+   const SPARSE: usize = 16;
+   // Counts every slot in use before its insert returns, unlike `live`.
+   let used = shard.len.load(Ordering::Relaxed);
+   if used == 0 {
+      return;
+   }
    let _guard = ebr::pin();
    let slots = shard.table().slots();
+   let sparse = used.saturating_mul(SPARSE) < slots.len();
    let mut index = 0;
+   // One loop for both, so that `f` is inlined.
    while index < slots.len() {
-      if let Some(ahead) = slots.get(index + LOOKAHEAD) {
+      if sparse {
+         if index.is_multiple_of(GROUP)
+            && let Some(group) = slots.get(index..index + GROUP)
+            && TaggedSlot::all_empty(group)
+         {
+            index += GROUP;
+            continue;
+         }
+      } else if let Some(ahead) = slots.get(index + LOOKAHEAD) {
          let entry = ahead.load(Ordering::Relaxed);
          if !entry.is_null() {
             prefetch(entry.cast::<u8>());
@@ -61,7 +81,7 @@ fn walk_shard<V: Clone + Send + Sync + 'static>(shard: &Shard<V>, f: &mut impl F
 
 impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn for_each(&self, mut f: impl FnMut(&str, &V)) {
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          walk_shard(shard, &mut f);
       }
    }
@@ -125,10 +145,10 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn retain(&self, mut f: impl FnMut(&str, &V) -> bool) {
       let _write_epoch = self.write_epoch();
       let mut removed = false;
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          let _guard = ebr::pin();
          let t = shard.table();
-         for slot in t.slots().iter() {
+         for slot in t.slots() {
             let p = slot.load(Ordering::Acquire);
             if p.is_null() {
                continue;
@@ -282,6 +302,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    }
 
    pub fn compact_shard(&self, shard_idx: usize) {
+      self.compact_shard_with(shard_idx, usize::MAX);
+   }
+
+   /// `compact_shard`, which `least_dead` removed entries are reason enough for.
+   pub fn compact_shard_with(&self, shard_idx: usize, least_dead: usize) {
       let Some(shard) = self.shards.get(shard_idx) else {
          return;
       };
@@ -293,7 +318,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if live_hint == 0 && dead_hint == 0 {
          return;
       }
-      if capacity_for(live_hint) >= capacity_hint && dead_hint < (capacity_hint / 4).max(16) {
+      if capacity_for(live_hint) >= capacity_hint
+         && dead_hint < (capacity_hint / 4).max(16).min(least_dead)
+      {
          return;
       }
 
@@ -315,7 +342,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
       let mut live_count: usize = 0;
       let mut dead_count: usize = 0;
-      for slot in old_table.slots().iter() {
+      for slot in old_table.slots() {
          let p = slot.load(Ordering::Acquire);
          if p.is_null() {
             continue;
@@ -328,7 +355,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       }
 
       let target = capacity_for(live_count);
-      if target >= old_table.capacity() && dead_count < (old_table.capacity() / 4).max(16) {
+      if target >= old_table.capacity()
+         && dead_count < (old_table.capacity() / 4).max(16).min(least_dead)
+      {
          shard.insert_gate.fetch_and(!GROWING, Ordering::Release);
          return;
       }
@@ -344,7 +373,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       let _write_epoch = self.write_epoch();
       let mut retired = Vec::new();
       let mut entries = 0usize;
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          let _lock = shard.grow_lock.lock();
          shard.insert_gate.fetch_or(GROWING, Ordering::AcqRel);
          while (shard.insert_gate.load(Ordering::Acquire) & !GROWING) != 0 {
@@ -382,7 +411,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
             ebr::retire_with(move || reclaim_cleared(retired, entries));
          }
       }
-      for shard in self.shards.iter() {
+      for shard in &self.shards {
          shard.live.store(0, Ordering::Release);
       }
       self.approx.store(0, Ordering::Release);
@@ -403,6 +432,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn shard_slot_count(&self, shard: usize) -> usize {
       let _guard = ebr::pin();
       self.shards[shard].table().capacity()
+   }
+
+   /// Live keys of one shard, expired ones included.
+   pub fn shard_live(&self, shard: usize) -> usize {
+      self.shards[shard].live.load(Ordering::Relaxed)
    }
 
    pub fn shard_layout_matches(&self, capacities: &[usize]) -> bool {
@@ -476,13 +510,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Some((entry.key.as_str().to_owned(), read.clone()))
    }
 
-   /// Visits entries from `position` on, at most one group and `limit` that `visit` counts.
-   /// Returns the next position and the slots the group has; `found` is scratch space.
+   /// Visits entries of the first group in use from `position` on, `limit` that `visit` counts.
+   /// Returns the next position and the slots passed, about `max_slots`; `found` is scratch space.
    pub fn scan_group(
       &self,
       shard: usize,
       position: u64,
       limit: usize,
+      max_slots: usize,
       found: &mut Vec<(u32, usize)>,
       mut visit: impl FnMut(&str, &V) -> bool,
    ) -> (u64, usize) {
@@ -494,16 +529,44 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          .saturating_sub(GROUP_BITS)
          .min(32 - GROUP_BITS);
       let width = 32 - bits;
-      let nth = (position >> width) as u32;
-      let end = (u64::from(nth) + 1) << width;
-      let group = if bits == 0 {
-         0
-      } else {
-         nth.reverse_bits() >> width
+      let groups = t.slots().as_chunks::<{ 1 << GROUP_BITS }>().0;
+      let group_at = |nth: u64| match bits {
+         0 => 0,
+         _ => (nth as u32).reverse_bits() as usize >> width,
       };
-      let start = (group as usize) << GROUP_BITS;
+      let mut nth = position >> width;
+      let mut group = group_at(nth);
+      let mut passed = 0;
+      // The order jumps through the table, so the processor cannot see what comes next.
+      let line = loop {
+         if nth.is_multiple_of(AHEAD) && nth + AHEAD < groups.len() as u64 {
+            let first = group_at(nth + AHEAD);
+            for i in 0..AHEAD as usize {
+               prefetch(
+                  groups[first + i * (groups.len() / AHEAD as usize)]
+                     .as_ptr()
+                     .cast(),
+               );
+            }
+         }
+         let line = &groups[group];
+         passed += group_slots;
+         if !TaggedSlot::all_empty(line) {
+            break line;
+         }
+         // A probe that starts here takes the first empty slot, so nothing did.
+         nth += 1;
+         if nth == groups.len() as u64 || passed >= max_slots {
+            return (nth << width, passed);
+         }
+         // Counts up in the reversed number: its leading ones carry into the next bit.
+         let high = (group as u32) << width;
+         let ones = high.leading_ones();
+         group = ((high << ones >> ones | 1 << 31 >> ones) >> width) as usize;
+      };
+      let start = group << GROUP_BITS;
       let slots = t.slots();
-      let line = &slots[start..(start + group_slots).min(slots.len())];
+      let end = (nth + 1) << width;
       for slot in line {
          let entry = slot.load(Ordering::Relaxed);
          if !entry.is_null() {
@@ -527,9 +590,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          let hash = stored_hash(state) as u32;
          let at = scan_position(hash);
          let home = hash as usize & t.mask;
-         if home >> GROUP_BITS == group as usize
-            && state & STATE_OCCUPIED != 0
-            && u64::from(at) >= position
+         if home >> GROUP_BITS == group && state & STATE_OCCUPIED != 0 && u64::from(at) >= position
          {
             found.push((at, p as usize));
          }
@@ -542,14 +603,77 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       for (i, &(at, p)) in found.iter().enumerate() {
          // Entries of one position go out together.
          if !all && counted >= limit && found[i - 1].0 != at {
-            return (u64::from(at), line.len());
+            return (u64::from(at), passed);
          }
          let entry = unsafe { &*(p as *const Entry<V>) };
          if let Some(read) = entry.read() {
             counted += usize::from(visit(entry.key.as_str(), &read));
          }
       }
-      (end, line.len())
+      (end, passed)
+   }
+
+   /// Shows `f` the slot, hash and value of the entries in up to `max_slots` slots from
+   /// `start` on, until it returns `false`. Returns the next slot, `None` past the last.
+   pub fn visit_slots(
+      &self,
+      shard: usize,
+      start: usize,
+      max_slots: usize,
+      mut f: impl FnMut(usize, u32, &V) -> bool,
+   ) -> Option<usize> {
+      let _guard = ebr::pin();
+      let slots = self.shards[shard].table().slots();
+      let end = start.saturating_add(max_slots).min(slots.len());
+      for slot in start..end {
+         let p = slots[slot].load(Ordering::Acquire);
+         if p.is_null() {
+            continue;
+         }
+         let entry = unsafe { &*p };
+         let hash = stored_hash(entry.state.load(Ordering::Relaxed)) as u32;
+         if entry.read().is_some_and(|value| !f(slot, hash, &value)) {
+            return Some(slot + 1).filter(|&next| next < slots.len());
+         }
+      }
+      Some(end).filter(|&next| next < slots.len())
+   }
+
+   /// Removes the entry in `slot` if `f` agrees, then calls `removed` with its key.
+   pub fn take_slot_if<R>(
+      &self,
+      shard: usize,
+      slot: usize,
+      f: impl FnOnce(u32, &V) -> Option<R>,
+      removed: impl FnOnce(&str),
+   ) -> Option<R> {
+      let _guard = ebr::pin();
+      let p = (self.shards[shard].table().slots().get(slot)?).load(Ordering::Acquire);
+      if p.is_null() {
+         return None;
+      }
+      let entry = unsafe { &*p };
+      let write_epoch = self.write_epoch();
+      state_lock(&entry.state);
+      let taken = if state_occupied(&entry.state, Ordering::Relaxed) {
+         let hash = stored_hash(entry.state.load(Ordering::Relaxed)) as u32;
+         f(hash, unsafe { (*entry.value.get()).assume_init_ref() })
+      } else {
+         None
+      };
+      if taken.is_none() {
+         state_unlock(&entry.state);
+         return None;
+      }
+      self.snap_before_write(entry);
+      write_begin(&entry.state);
+      unsafe { (*entry.value.get()).assume_init_drop() };
+      write_end(&entry.state, false);
+      self.bump(shard, false);
+      drop(write_epoch);
+      self.touched(entry.key.as_str());
+      removed(entry.key.as_str());
+      taken
    }
 
    pub fn peek_slot_with<R>(
@@ -581,6 +705,38 @@ mod tests {
    /// Regression: cursor defrag must visit each slot at most once per pass
    /// and honour the budget exactly.
    #[test]
+   fn a_walk_visits_every_key_however_full_the_table_is() {
+      for (shards, slots) in [(1, 1_024), (1, 4), (64, 1_024)] {
+         let map = CustomMap::<usize>::with_initial_capacity(shards, usize::MAX, Some(slots));
+         let mut expected = std::collections::BTreeSet::new();
+         let check = |expected: &std::collections::BTreeSet<String>| {
+            let mut seen = map.keys();
+            seen.sort_unstable();
+            assert!(seen.iter().eq(expected.iter()), "{} keys", expected.len());
+         };
+         check(&expected);
+         for i in 0..3_000 {
+            map.insert(format!("k{i}"), i);
+            expected.insert(format!("k{i}"));
+            if i < 100 || i % 97 == 0 {
+               check(&expected);
+            }
+         }
+         for i in 0..2_990 {
+            map.remove(&format!("k{i}"));
+            expected.remove(&format!("k{i}"));
+         }
+         check(&expected);
+         (0..shards).for_each(|shard| map.compact_shard(shard));
+         check(&expected);
+         map.clear();
+         check(&std::collections::BTreeSet::new());
+         map.insert("again".to_owned(), 1);
+         assert_eq!(map.keys(), ["again"]);
+      }
+   }
+
+   #[test]
    fn cursor_defrag_covers_every_value_within_budget() {
       let map = CustomMap::with_capacity(1, 512);
       for i in 0..200 {
@@ -592,7 +748,7 @@ mod tests {
       let mut passes = 0usize;
       loop {
          let (next, capacity, rebuilt) = map
-            .defragment_shard_range(0, cursor, 16, |value| value.shrink_to_fit())
+            .defragment_shard_range(0, cursor, 16, std::vec::Vec::shrink_to_fit)
             .unwrap();
          total_rebuilt += rebuilt;
          assert!(rebuilt <= 16, "budget exceeded: {rebuilt}");
@@ -608,6 +764,31 @@ mod tests {
       assert_eq!(total_rebuilt, 200);
       for i in 0..200 {
          assert_eq!(map.get(&format!("key-{i}")), Some(vec![i; 4]));
+      }
+   }
+
+   #[test]
+   fn a_scan_in_steps_of_any_size_visits_every_key_once() {
+      for (slots, keys) in [(8, 3), (16, 9), (64, 2), (1_024, 700), (8_192, 40)] {
+         let map = CustomMap::with_initial_capacity(1, usize::MAX, Some(slots));
+         for i in 0..keys {
+            map.insert(format!("key-{i}"), i);
+         }
+         for (limit, max_slots) in [(1, 1), (3, 100), (10, usize::MAX)] {
+            let (mut position, mut seen, mut found) = (0, Vec::new(), Vec::new());
+            while position < super::SCAN_END {
+               let (next, passed) =
+                  map.scan_group(0, position, limit, max_slots, &mut found, |_, &i| {
+                     seen.push(i);
+                     true
+                  });
+               assert!(next > position && passed <= max_slots.max(8).saturating_add(7));
+               position = next;
+            }
+            assert_eq!(position, super::SCAN_END);
+            seen.sort_unstable();
+            assert_eq!(seen, (0..keys).collect::<Vec<_>>(), "{slots} {limit}");
+         }
       }
    }
 

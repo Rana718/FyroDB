@@ -16,18 +16,31 @@ three masters covering all 16384 slots.
 ```yaml
 services:
   cluster-config:
-    image: busybox
+    image: rana718/fyrodb:latest
+    user: "0:0"
     restart: "no"
     entrypoint:
       - /bin/sh
-      - -c
+      - -ec
       - |
-        cat > /config/nodes.conf <<'EOF'
+        chown fyrodb:fyrodb /config
+        seed=$$(cat <<'EOF'
         node-1 127.0.0.1:8000@node-1:18000 master - 1 0 0 connected 0-5461
         node-2 127.0.0.1:8001@node-2:18000 master - 1 0 0 connected 5462-10922
         node-3 127.0.0.1:8002@node-3:18000 master - 1 0 0 connected 10923-16383
         EOF
-        for i in 1 2 3; do cp /config/nodes.conf /config/nodes-$i.conf; done
+        )
+        for i in 1 2 3; do
+          path=/config/nodes-$$i.conf
+          if [ -e "$$path" ]; then continue; fi
+          tmp=$$(mktemp /config/.nodes.XXXXXX)
+          trap 'rm -f "$$tmp"' EXIT
+          printf '%s\n' "$$seed" > "$$tmp"
+          chown fyrodb:fyrodb "$$tmp"
+          mv -n "$$tmp" "$$path"
+          rm -f "$$tmp"
+          trap - EXIT
+        done
     volumes:
       - cluster-config:/config
 
@@ -166,15 +179,17 @@ done
 | `FYRODB_CLUSTER_PORT`           | `18000`              | Cluster bus port (clients never use it)                |
 | `FYRODB_ADVERTISE_ADDR`         | `FYRODB_BIND`        | Address used when there is no `nodes.conf`             |
 | `FYRODB_CLUSTER_CONFIG_FILE`    | `fyrodb-nodes.conf`  | Topology file, Redis `nodes.conf` format               |
-| `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Ping interval on the bus                               |
-| `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | Continuous peer outage before a failure vote, including at startup. Must exceed the heartbeat interval. |
+| `FYRODB_CLUSTER_HEARTBEAT_MS`   | `2000`               | Failure check interval, and the longest time between two pings (they are sent at least six times per suspect timeout). Use the same value on every node. |
+| `FYRODB_CLUSTER_SUSPECT_MS`     | `6000`               | How long a peer has to be disconnected or silent before a failure vote, including at startup. Must exceed the heartbeat interval. Use the same value on every node. |
 | `FYRODB_CLUSTER_MEET_TIMEOUT_MS`| `30000`              | Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff) |
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_LIMIT` | `1024`      | Max MEET/FORGET tombstone changes per window (cap `100000`); excess returns an error; reload without window history exhausts one window |
 | `FYRODB_CLUSTER_TOMBSTONE_WINDOW_MS` | `60000`        | Sliding window in ms; `4096` retained FORGET exclusions maximum, never evicted (oversized files refuse startup) |
-| `FYRODB_CLUSTER_FAILURE_QUORUM` | `2`                  | Reports needed to confirm a failure                    |
+| `FYRODB_CLUSTER_FAILURE_QUORUM` | `0` (majority)       | Nodes that have to report a primary before it is replaced. `0` is more than half of all nodes. A lower number lets a smaller group replace a primary, but one that is cut off then keeps accepting writes that are lost afterwards. |
+| `FYRODB_CLUSTER_MIN_REPLICAS`   | `0` (off)            | A primary accepts writes only while this many of its replicas have received everything lately; otherwise writes get `NOREPLICAS`. |
+| `FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS` | `1000`      | How long ago that may be                               |
 | `FYRODB_CLUSTER_QUEUE_CAPACITY` | `1024`              | Bounded outbound frames per peer                       |
 | `FYRODB_CLUSTER_MAX_INBOUND`    | `1024`              | Max inbound bus connections                            |
-| `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake                    |
+| `FYRODB_CLUSTER_AUTH`           | (none)               | Shared secret for the bus handshake; set but empty stops the node |
 | `FYRODB_REPLICATION_LOG_CAPACITY` | `100000`           | Mutation log entries retained for replicas             |
 
 ## nodes.conf
@@ -261,13 +276,16 @@ $ redis-cli -p 8000 mget a b
 (error) CROSSSLOT Keys in request don't hash to the same slot
 ```
 
-> **Compatibility warning:** Commands like `MSET` and `DEL` return `CROSSSLOT` across two slots, **but `SUNION` and `EVAL` with keys in different slots execute locally without raising `CROSSSLOT`** (other multi-key commands behave similarly). Always use `{...}` hash tags on multi-key commands and Lua scripts.
+> **Compatibility warning:** Commands like `MSET` and `DEL` return `CROSSSLOT` across two slots, **but `SUNION`, `EVAL`, `BLPOP`, `BITOP`, `XREAD` and similar commands accept keys in different slots as long as the node that receives them owns every one of those slots**. When it does not, they return `MOVED` or `CROSSSLOT`. Always use `{...}` hash tags on multi-key commands and Lua scripts.
 
 ## Compatibility notes & limitations
 
-- **No replica reads**: Replicas do not serve reads — `GET` on a replica returns `MOVED`, and `READONLY` is an unknown command.
+- **Replica reads**: After `READONLY`, a replica answers reads of its primary's slots; `READWRITE` or `RESET` ends that. A replica that does not have all of its primary's data yet, and `XREAD BLOCK`, still get `MOVED`. Replication is asynchronous, so such a read can miss the latest writes.
+- **Transactions**: A queued command whose key is on another node is answered with `MOVED` and `EXEC` then returns `EXECABORT`. If a slot moves before `EXEC`, `EXEC` itself returns the redirect. Either way, none of the commands has run.
+- **Blocked clients**: A client blocked on a key (`BLPOP`, `XREADGROUP BLOCK`) gets `MOVED` when the key's slot moves away.
 - **Writes and scripts on replicas**: All writes and all Lua scripts (`EVAL`/`EVALSHA`, even `return 1`) return `READONLY` on a replica.
-- **Missing cluster commands**: `WAIT`, `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
+- **`WAIT`**: Not available inside `MULTI` or scripts. It counts connected replicas only, and returns `UNBLOCKED` when the node stops being a primary meanwhile.
+- **Missing cluster commands**: `REPLICAOF`, `FAILOVER`, `ROLE`, and sharded Pub/Sub (`SPUBLISH`, `SSUBSCRIBE`) are not supported.
 - **No TLS**: Client connections and the cluster bus are unencrypted; `FYRODB_CLUSTER_AUTH` travels in clear text.
 
 ## Upgrading a cluster
@@ -276,6 +294,55 @@ Primaries ship replication entries in batches (one frame and one
 acknowledgement per batch instead of per write) to replicas that advertise
 support for them, and single entries to older replicas. Nodes can therefore be
 upgraded in any order.
+
+Older nodes cannot tell that a primary is frozen or unplugged, so until most nodes
+are upgraded only a primary that crashed is replaced.
+
+## When a replica gets a full snapshot
+
+A replica continues from the primary's log if the log still holds everything
+after the replica's offset. It gets a full snapshot, while the primary keeps
+accepting writes, when it is new, when it restarted without a saved RDB file,
+when it fell too far behind, after `FLUSHALL`, when it keeps rejecting a record,
+and when the primary lost its replication journal. A restarted replica continues from the offset its last RDB
+save covers.
+
+## Failover
+
+When more than half of all nodes have not heard from a primary for
+`FYRODB_CLUSTER_SUSPECT_MS`, one of its replicas takes over its slots. It makes no
+difference whether the primary crashed, froze or lost its network. The lost node and its other replicas become
+replicas of the promoted one, so the data has a second copy again as soon as the
+lost node returns.
+
+- **Only an up-to-date replica is promoted**: one that the primary told it has
+  everything, and that has stopped hearing from the primary. If there is none, the
+  slots stay with the lost primary until it returns.
+- **A primary that is cut off stops accepting writes**: when it has heard from
+  neither enough nodes to outvote a takeover nor all of its replicas for half the
+  suspect timeout, writes get `CLUSTERDOWN` and `cluster_state` is `fail`. Reads
+  go on, and can be outdated. Writes resume when the contact is back. The same
+  applies for a moment after a start. A primary without a replica never stops,
+  because nothing can replace it.
+- **What can still be lost**: writes that the primary confirmed between the cut
+  and that moment, at most half the suspect timeout.
+- **To lose less**, set `FYRODB_CLUSTER_MIN_REPLICAS=1`: a primary that is alone
+  then stops accepting writes after `FYRODB_CLUSTER_MIN_REPLICAS_MAX_LAG_MS`. The
+  price is that a primary whose replicas are all down accepts no writes.
+- **To know that a write is safe**, send `WAIT <replicas> <timeout-ms>` after it on
+  the same connection. It returns how many replicas have every write made on this
+  node so far. Only a write that all replicas have is sure to survive a failover.
+- **Nodes that are gone for good still count** toward the majority. Remove them
+  with `CLUSTER FORGET`. Two nodes alone cannot
+  fail over, except when the primary is back and tells its replica that it lost
+  writes; use at least three.
+- **Replication is asynchronous**: writes a primary accepted but did not send
+  before it was lost are not on the promoted replica. Before a returning primary
+  takes over the new primary's data, it saves its own to
+  `<FYRODB_RDB_PATH>.replaced` (the last one is kept). It does not follow the new
+  primary until that file is written.
+- **Any node can be a replica**: `CLUSTER REPLICATE <node-id>` takes effect at
+  once. A primary has to be empty and without slots for it.
 
 ## Slot migration
 
@@ -293,23 +360,38 @@ SLOT=$(redis-cli -p 8000 cluster keyslot user:1 | tr -dc 0-9)
 redis-cli -p 8001 cluster setslot $SLOT importing node-1   # on the target
 redis-cli -p 8000 cluster setslot $SLOT migrating node-2   # on the source
 
-# writes to the slot now ASK-redirect to the target
-redis-cli -p 8000 set user:1 v
+# keys that are still on the source are served there; other keys of the slot
+# ASK-redirect to the target (a multi-key command that finds only some: TRYAGAIN)
+redis-cli -p 8000 set user:1 v      # user:1 is not on the source
 # (error) ASK 8676 127.0.0.1:8001
 
-for p in 8000 8001 8002; do
+# hand the keys over, until GETKEYSINSLOT returns none
+redis-cli -p 8000 cluster getkeysinslot $SLOT 100
+redis-cli -p 8000 migrate 127.0.0.1 8001 "" 0 5000 keys user:1 user:2
+
+for p in 8001 8000 8002; do
   redis-cli -p $p cluster setslot $SLOT node node-2
 done
-redis-cli -p 8001 cluster setslot $SLOT stable
 ```
 
-This moves *ownership*. Key data moves separately.
+`redis-cli --cluster reshard` does all of this.
+
+- `MIGRATE host port key|"" 0 timeout [COPY] [REPLACE] [KEYS key ...]` moves keys
+  of a slot that is `MIGRATING` here and `IMPORTING` there. It uses the cluster
+  bus, so `AUTH` is accepted and ignored, and it always replaces the target's value.
+- Other clients are served while keys are on the wire. Writes to exactly those
+  keys get `TRYAGAIN`, which cluster clients retry.
+- A key is deleted from the source only once the target has it. After an `IOERR`
+  the keys are still on the source: run the command again.
+- A value over 16 MiB cannot be moved.
+- The source refuses `SETSLOT <slot> NODE <other>` while it still holds keys of
+  the slot.
 
 ## Cluster commands
 
 `CLUSTER INFO`, `MYID`, `SLOTS`, `SHARDS`, `NODES`, `KEYSLOT`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `MEET`, `FORGET`, `ADDSLOTS`, `DELSLOTS`,
-`SETSLOT`, `REPLICATE`, `RESET`, `SAVECONFIG`, plus `ASKING`.
+`SETSLOT`, `REPLICATE`, `RESET`, `SAVECONFIG`, plus `ASKING`, `READONLY`, `READWRITE` and `MIGRATE`.
 
 `nodes.conf` is rewritten whenever the topology changes, so a restarted node
 comes back with the slot map it last agreed on.

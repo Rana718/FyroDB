@@ -45,7 +45,7 @@ impl Pool {
    fn spawn(self: &Arc<Self>, job: Job) -> io::Result<()> {
       let job = match self.tx.try_send(job) {
          Ok(()) => return Ok(()),
-         Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => job,
+         Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => job,
       };
       self.spawned.fetch_add(1, Ordering::Relaxed);
       let pool = Arc::clone(self);

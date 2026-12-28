@@ -1,8 +1,11 @@
+mod wire;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use wire::reserve_port;
 
 struct Server {
    child: Child,
@@ -13,28 +16,7 @@ struct Server {
 
 impl Server {
    fn start(directory: PathBuf, cleanup: bool) -> Self {
-      let reservation = socket2::Socket::new(
-         socket2::Domain::IPV4,
-         socket2::Type::STREAM,
-         Some(socket2::Protocol::TCP),
-      )
-      .unwrap();
-      reservation.set_reuse_address(true).unwrap();
-      reservation.set_reuse_port(true).unwrap();
-      reservation
-         .bind(
-            &"127.0.0.1:0"
-               .parse::<std::net::SocketAddr>()
-               .unwrap()
-               .into(),
-         )
-         .unwrap();
-      let port = reservation
-         .local_addr()
-         .unwrap()
-         .as_socket()
-         .unwrap()
-         .port();
+      let (reservation, port) = reserve_port();
       std::fs::create_dir_all(&directory).unwrap();
       let mut cmd = Command::new(env!("CARGO_BIN_EXE_fyro_db"));
       for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("FYRODB_")) {

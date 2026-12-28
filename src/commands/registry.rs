@@ -1,7 +1,7 @@
 //! Single registry for extension commands driving dispatch, cluster routing,
 //! replica write protection, replication capture, and exclusive guards.
 
-use super::{ai, batch, counter, hash_ttl, probabilistic as prob, vset, xnack};
+use super::{ai, batch, counter, hash, hash_ttl, probabilistic as prob, string, vset, xnack, zset};
 use crate::storage::store::Store;
 use foldhash::HashMap;
 use std::sync::OnceLock;
@@ -62,6 +62,11 @@ use Keys::{DestNumKeys, First, FirstTwo, NumKeys};
 use Kind::{R, W, Wa, Ws};
 
 static TABLE: &[Spec] = &[
+   spec("HSTRLEN", hash::hstrlen, First, R),
+   spec("ZREMRANGEBYRANK", zset::zremrangebyrank, First, W),
+   spec("ZREMRANGEBYSCORE", zset::zremrangebyscore, First, W),
+   spec("ZREMRANGEBYLEX", zset::zremrangebylex, First, W),
+   spec("ZREVRANGEBYLEX", zset::zrevrangebylex, First, R),
    // Hash field expiration (Redis 7.4 / 8)
    spec("HEXPIRE", hash_ttl::hexpire, First, W),
    spec("HPEXPIRE", hash_ttl::hpexpire, First, W),
@@ -75,6 +80,7 @@ static TABLE: &[Spec] = &[
    spec("HGETDEL", hash_ttl::hgetdel, First, W),
    spec("HGETEX", hash_ttl::hgetex, First, W),
    spec("HSETEX", hash_ttl::hsetex, First, W),
+   spec("DELIFEQ", string::delifeq, First, W),
    spec("XNACK", xnack::xnack, First, W),
    spec("INCREX", counter::increx, First, W),
    spec("LMOVEM", batch::lmovem, FirstTwo, Wa),
@@ -178,22 +184,41 @@ pub const fn command_count() -> usize {
    TABLE.len()
 }
 
-fn map() -> &'static HashMap<&'static str, Spec> {
-   static MAP: OnceLock<HashMap<&'static str, Spec>> = OnceLock::new();
-   MAP.get_or_init(|| TABLE.iter().map(|s| (s.name, *s)).collect())
+struct Names {
+   map: HashMap<&'static [u8], Spec>,
+   /// Per first letter, a bit for each length its names have.
+   lengths: [u64; 26],
+}
+
+fn names() -> &'static Names {
+   static NAMES: OnceLock<Names> = OnceLock::new();
+   NAMES.get_or_init(|| {
+      let mut lengths = [0; 26];
+      for spec in TABLE {
+         lengths[usize::from(spec.name.as_bytes()[0] - b'A')] |= 1 << spec.name.len();
+      }
+      Names {
+         map: TABLE.iter().map(|s| (s.name.as_bytes(), *s)).collect(),
+         lengths,
+      }
+   })
 }
 
 /// Case-insensitive lookup without allocating.
 pub fn lookup(cmd: &[u8]) -> Option<&'static Spec> {
-   if cmd.is_empty() || cmd.len() > 32 {
+   if cmd.len() > 32 {
+      return None;
+   }
+   let names = names();
+   let letter = cmd.first()?.to_ascii_uppercase().wrapping_sub(b'A');
+   // Most commands are no extension, and few of those get past this.
+   if names.lengths.get(usize::from(letter))? & 1 << cmd.len() == 0 {
       return None;
    }
    let mut buf = [0u8; 32];
-   for (d, s) in buf.iter_mut().zip(cmd) {
-      *d = s.to_ascii_uppercase();
-   }
-   let name = std::str::from_utf8(&buf[..cmd.len()]).ok()?;
-   map().get(name)
+   buf[..cmd.len()].copy_from_slice(cmd);
+   buf.make_ascii_uppercase();
+   names.map.get(&buf[..cmd.len()])
 }
 
 #[inline]
@@ -250,7 +275,7 @@ mod tests {
 
    #[test]
    fn table_is_consistent_and_lookups_ignore_case() {
-      assert_eq!(map().len(), TABLE.len(), "duplicate command names");
+      assert_eq!(names().map.len(), TABLE.len(), "duplicate command names");
       assert!(
          TABLE
             .iter()
@@ -259,6 +284,10 @@ mod tests {
       assert!(lookup(b"hexpire").is_some());
       assert!(lookup(b"Bf.Add").is_some());
       assert!(lookup(b"GET").is_none());
+      assert!(TABLE.iter().all(|s| lookup(s.name.as_bytes()).is_some()));
+      assert!(
+         lookup(b"").is_none() && lookup(b"\xffADD").is_none() && lookup(&[b'V'; 33]).is_none()
+      );
       assert!(is_write(b"vadd") && !is_write(b"vsim"));
    }
 

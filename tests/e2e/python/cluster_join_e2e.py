@@ -3,20 +3,13 @@
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client import Client, check
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from client import Client, check, free_port
 
 
 @contextmanager

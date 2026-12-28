@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Training workload for PGO/BOLT: run the instrumented server under the
-# representative bench mix (KV, pipelined runs, data types, vector search).
-#   scripts/pgo_train.sh [bolt]
+# Training workload for PGO/BOLT: the instrumented server under the usual bench mix: scripts/pgo_train.sh [bolt]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 triple="$(rustc -vV | sed -n 's/^host: //p')"

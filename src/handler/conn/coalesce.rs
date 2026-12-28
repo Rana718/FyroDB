@@ -176,11 +176,7 @@ pub(super) fn is_publish_run(raw: &[(*const u8, usize)]) -> bool {
 }
 
 pub(super) fn dispatch_publish_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
-   // Validate the channel the same way the single-command path would.
-   let out = &mut conn.parser.wbuf;
-   let Some(channel) = part_str(out, first[1]) else {
-      return;
-   };
+   let channel = part_key(first[1]);
    let channel_bytes = channel.as_bytes();
 
    // first aliases parts_raw (overwritten by each parse_one): copy the
@@ -305,7 +301,7 @@ pub(super) fn is_write_run(raw: &[(*const u8, usize)]) -> bool {
    WriteOp::parse(cmd).is_some_and(|op| raw.len() == op.arity())
 }
 
-use crate::utils::resp::format_usize_digits;
+use crate::utils::resp::write_bulk_raw;
 
 #[inline(always)]
 fn try_fast_tail(
@@ -347,10 +343,7 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op = WriteOp::parse(first_cmd).expect("is_write_run checked the first command");
 
-   let out = &mut conn.parser.wbuf;
-   let Some(key) = part_str(out, first[1]) else {
-      return;
-   };
+   let key = part_key(first[1]);
    let key_bytes = key.as_bytes();
 
    let tail_len = op.arity() - 2;
@@ -362,44 +355,12 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let mut cmds = 1usize;
 
    let mut prefix_buf = [0u8; 192];
-   let mut prefix_len = 0;
    let can_fast = key_bytes.len() + first_cmd.len() + 32 <= prefix_buf.len() && tail_len <= 3;
-   if can_fast {
-      let arity_bytes: &[u8] = match op.arity() {
-         2 => b"*2\r\n",
-         3 => b"*3\r\n",
-         4 => b"*4\r\n",
-         5 => b"*5\r\n",
-         _ => b"",
-      };
-      prefix_buf[..4].copy_from_slice(arity_bytes);
-      prefix_len = 4;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let mut num_buf = [0u8; 20];
-      let num_str = format_usize_digits(first_cmd.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + first_cmd.len()].copy_from_slice(first_cmd);
-      prefix_len += first_cmd.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let num_str = format_usize_digits(key_bytes.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + key_bytes.len()].copy_from_slice(key_bytes);
-      prefix_len += key_bytes.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-   }
+   let prefix_len = if can_fast {
+      write_prefix(&mut prefix_buf, op.arity(), first_cmd, key_bytes)
+   } else {
+      0
+   };
 
    let prefix = &prefix_buf[..prefix_len];
    while cmds < QUEUE_RUN_MAX {
@@ -455,6 +416,18 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    execute_write_run(conn, key, op, cmds, tail);
 }
 
+/// The start of a command of `arity` parts, up to where the arguments after the key begin.
+fn write_prefix(out: &mut [u8; 192], arity: usize, cmd: &[u8], key: &[u8]) -> usize {
+   assert!(cmd.len() + key.len() + 32 <= out.len());
+   out[..4].copy_from_slice(&[b'*', b'0' + arity as u8, b'\r', b'\n']);
+   let start = out.as_mut_ptr();
+   // SAFETY: the headers and line ends take less than 32 bytes.
+   unsafe {
+      let end = 4 + write_bulk_raw(start.add(4), cmd);
+      end + write_bulk_raw(start.add(end), key)
+   }
+}
+
 /// Runs a batch command by command, for batches one storage call can't express.
 fn run_individually(
    conn: &mut Conn<'_>,
@@ -471,11 +444,6 @@ fn run_individually(
       raw[2..2 + args].copy_from_slice(chunk);
       dispatch_raw(conn, &raw[..2 + args]);
    }
-}
-
-fn text(part: (*const u8, usize)) -> Option<&'static str> {
-   // The slice points into the read buffer, which outlives the run.
-   std::str::from_utf8(unsafe { part_bytes(part) }).ok()
 }
 
 pub(super) fn execute_write_run(
@@ -518,7 +486,7 @@ pub(super) fn execute_write_run(
                for _ in 0..cmds {
                   match conn.store.incr(key) {
                      Ok(n) => crate::utils::resp::write_integer(&mut conn.parser.wbuf, n),
-                     Err(e) => crate::utils::resp::write_err(&mut conn.parser.wbuf, e),
+                     Err(e) => crate::utils::resp::write_store_err(&mut conn.parser.wbuf, e),
                   }
                }
             }
@@ -526,7 +494,7 @@ pub(super) fn execute_write_run(
                let out = &mut conn.parser.wbuf;
                out.reserve(cmds * 32);
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -534,9 +502,7 @@ pub(super) fn execute_write_run(
       WriteOp::Hset => {
          let mut fields: [(&str, &[u8]); QUEUE_RUN_MAX] = [("", &[]); QUEUE_RUN_MAX];
          for (i, pair) in parts.chunks_exact(2).enumerate() {
-            let Some(f) = text(pair[0]) else {
-               return run_individually(conn, b"HSET", key, cmds, parts);
-            };
+            let f = part_key(pair[0]);
             fields[i] = (f, unsafe { part_bytes(pair[1]) });
          }
          match conn.store.hset_bytes_added_flags(key, &fields[..cmds]) {
@@ -551,7 +517,7 @@ pub(super) fn execute_write_run(
                let out = &mut conn.parser.wbuf;
                out.reserve(cmds * 32);
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -559,25 +525,21 @@ pub(super) fn execute_write_run(
       WriteOp::Sadd => {
          let mut members: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = text(part) else {
-               return run_individually(conn, b"SADD", key, cmds, parts);
-            };
+            let m = part_key(part);
             members[i] = m;
          }
          let out = &mut conn.parser.wbuf;
          if let Err(e) = conn.store.sadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }
       WriteOp::Pfadd => {
          let mut elements: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
-            let Some(m) = text(part) else {
-               return run_individually(conn, b"PFADD", key, cmds, parts);
-            };
+            let m = part_key(part);
             elements[i] = m;
          }
          match conn.store.pfadd_run(key, &elements[..cmds]) {
@@ -591,7 +553,7 @@ pub(super) fn execute_write_run(
             Err(e) => {
                let out = &mut conn.parser.wbuf;
                for _ in 0..cmds {
-                  crate::utils::resp::write_err(out, e);
+                  crate::utils::resp::write_store_err(out, e);
                }
             }
          }
@@ -601,16 +563,16 @@ pub(super) fn execute_write_run(
          for (i, pair) in parts.chunks_exact(2).enumerate() {
             let score = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(pair[0]) })
                .filter(|s| !s.is_nan());
-            let (Some(score), Some(member)) = (score, text(pair[1])) else {
+            let Some(score) = score else {
                return run_individually(conn, b"ZADD", key, cmds, parts);
             };
-            members[i] = (score, member);
+            members[i] = (score, part_key(pair[1]));
          }
          let out = &mut conn.parser.wbuf;
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
             out.reserve(cmds * 32);
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }
@@ -621,28 +583,24 @@ pub(super) fn execute_write_run(
                .filter(|lon| (-180.0..=180.0).contains(lon));
             let lat = crate::utils::resp::fast_parse_f64_bytes(unsafe { part_bytes(chunk[1]) })
                .filter(|lat| (-85.05112878..=85.05112878).contains(lat));
-            let (Some(lon), Some(lat), Some(member)) = (lon, lat, text(chunk[2])) else {
+            let (Some(lon), Some(lat)) = (lon, lat) else {
                return run_individually(conn, b"GEOADD", key, cmds, parts);
             };
             let hash = crate::storage::geo::geohash_encode(lon, lat);
-            members[i] = (f64::from_bits(hash), member);
+            members[i] = (f64::from_bits(hash), part_key(chunk[2]));
          }
          let out = &mut conn.parser.wbuf;
          out.reserve(cmds * 4);
          if let Err(e) = conn.store.zadd_added_flags_into(key, &members[..cmds], out) {
             for _ in 0..cmds {
-               crate::utils::resp::write_err(out, e);
+               crate::utils::resp::write_store_err(out, e);
             }
          }
       }
       WriteOp::Xadd => {
          let mut entries: [(&str, &str, &str); QUEUE_RUN_MAX] = [("", "", ""); QUEUE_RUN_MAX];
          for (i, chunk) in parts.chunks_exact(3).enumerate() {
-            let (Some(id), Some(f), Some(v)) = (text(chunk[0]), text(chunk[1]), text(chunk[2]))
-            else {
-               return run_individually(conn, b"XADD", key, cmds, parts);
-            };
-            entries[i] = (id, f, v);
+            entries[i] = (part_key(chunk[0]), part_key(chunk[1]), part_key(chunk[2]));
          }
          let out = &mut conn.parser.wbuf;
          out.reserve(cmds * 24);
@@ -750,10 +708,7 @@ pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
       QueueOp::from_id(cmd_id(first_cmd)).expect("is_coalescible_queue checked the first command");
 
    let key_bytes: &[u8] = unsafe { part_bytes(first[1]) };
-   let Some(key) = std::str::from_utf8(key_bytes).ok() else {
-      crate::utils::resp::write_err(&mut conn.parser.wbuf, "invalid UTF-8 in request");
-      return;
-   };
+   let key = crate::storage::key_str(key_bytes);
 
    // first aliases parts_raw (overwritten per parse_one): copy the value
    // now; allocate only once a real run forms. Pops read no value.
@@ -768,38 +723,17 @@ pub(super) fn dispatch_queue_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let tail_len = if op.is_pop() { 0 } else { 1 };
 
    let mut prefix_buf = [0u8; 192];
-   let mut prefix_len = 0;
    let can_fast = key_bytes.len() + first_cmd.len() + 32 <= prefix_buf.len();
-   if can_fast {
-      let arity_bytes: &[u8] = if op.is_pop() { b"*2\r\n" } else { b"*3\r\n" };
-      prefix_buf[..4].copy_from_slice(arity_bytes);
-      prefix_len = 4;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let mut num_buf = [0u8; 20];
-      let num_str = format_usize_digits(first_cmd.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + first_cmd.len()].copy_from_slice(first_cmd);
-      prefix_len += first_cmd.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-
-      prefix_buf[prefix_len] = b'$';
-      prefix_len += 1;
-      let num_str = format_usize_digits(key_bytes.len(), &mut num_buf);
-      prefix_buf[prefix_len..prefix_len + num_str.len()].copy_from_slice(num_str);
-      prefix_len += num_str.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-      prefix_buf[prefix_len..prefix_len + key_bytes.len()].copy_from_slice(key_bytes);
-      prefix_len += key_bytes.len();
-      prefix_buf[prefix_len..prefix_len + 2].copy_from_slice(b"\r\n");
-      prefix_len += 2;
-   }
+   let prefix_len = if can_fast {
+      write_prefix(
+         &mut prefix_buf,
+         if op.is_pop() { 2 } else { 3 },
+         first_cmd,
+         key_bytes,
+      )
+   } else {
+      0
+   };
 
    let prefix = &prefix_buf[..prefix_len];
    while cmds < QUEUE_RUN_MAX {
@@ -876,10 +810,7 @@ pub(super) fn execute_queue_run(
          let front = op == QueueOp::PushFront;
          let mut values: smallvec::SmallVec<[&str; 64]> = smallvec::SmallVec::new();
          for &part in parts {
-            let Some(v) = text(part) else {
-               let name: &[u8] = if front { b"LPUSH" } else { b"RPUSH" };
-               return run_individually(conn, name, key, cmds, parts);
-            };
+            let v = part_key(part);
             values.push(v);
          }
          let out = &mut conn.parser.wbuf;

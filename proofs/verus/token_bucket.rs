@@ -1,15 +1,5 @@
-// Verified model of the AI.THROTTLE token bucket (src/ai/throttle.rs), one
-// dimension (the RPM and TPM buckets are two independent instances; a
-// request is admitted only when both admit, so both bounds hold at once).
-//
-// Faithfulness: the real bucket refills continuously in f64; here a refill
-// adds `gain` units (rate × elapsed, any non-negative amount) and caps at
-// `cap`, which is exactly `(balance + ms * rate / 60000).min(cap)`.
-// `granted` accumulates every gain ever offered (capped or not), so it is
-// the budget the provider limit allows over the same period. Transitions
-// run under the tenant shard mutex: one atomic step each. A positive
-// AI.THROTTLE.ADJUST (overcharge) only lowers the balance, which can only
-// tighten the bound; it is not needed for the safety theorem.
+// Verified model of one AI.THROTTLE token bucket (src/ai/throttle.rs). A refill adds any `gain` >= 0, capped at `cap`;
+// `granted` sums every gain, so it is the budget. ADJUST only lowers the balance, so it is left out.
 
 use vstd::prelude::*;
 verus! {
@@ -90,9 +80,7 @@ pub proof fn refund_preserves_inv(b: Bucket, r: nat)
 {
 }
 
-/// Rate-limit theorem: in any execution, total admitted cost is at most the
-/// burst capacity plus the refill accrued — i.e. never more than
-/// `cap + rate × elapsed`, the provider's RPM/TPM envelope.
+/// Rate limit: total admitted cost is at most the burst capacity plus the refill accrued, `cap + rate × elapsed`.
 pub proof fn rate_limit_theorem(b: Bucket)
     requires inv(b),
     ensures b.admitted <= b.cap + b.granted,

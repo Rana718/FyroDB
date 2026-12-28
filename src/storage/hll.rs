@@ -86,10 +86,10 @@ fn target(element: &[u8]) -> (usize, u8) {
    ((hash & 0x3FFF) as usize, zeros as u8 + 1)
 }
 
-/// `(Σ 2^-rho over nonzero registers, zero registers)`, summed exactly as integers.
+/// `(2^51 * Σ 2^-rho over nonzero registers, zero registers)`.
 #[inline(always)]
-fn harmonic(registers: &[u8]) -> (f64, usize) {
-   let mut sum = 0.0;
+fn harmonic(registers: &[u8]) -> (u128, usize) {
+   let mut sum = 0u128;
    let mut zeros = 0usize;
    // 4096 terms of at most 2^50 fit a u64.
    for block in registers.chunks(4096) {
@@ -99,16 +99,55 @@ fn harmonic(registers: &[u8]) -> (f64, usize) {
          scaled += (set << MAX_RHO) >> u32::from(rho).min(63);
          empty += 1 - set;
       }
-      sum += scaled as f64;
+      sum += u128::from(scaled);
       zeros += empty as usize;
    }
-   (sum / (1u64 << MAX_RHO) as f64, zeros)
+   (sum, zeros)
 }
 
+/// `harmonic` with 32 registers at a time: a table lookup turns each rho up to 15 into its share of 2^15, in two
+/// bytes, which are summed. A block with a larger rho, which few have, goes through `harmonic`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn harmonic_avx2(registers: &[u8]) -> (f64, usize) {
-   harmonic(registers)
+fn harmonic_avx2(registers: &[u8]) -> (u128, usize) {
+   use std::arch::x86_64::*;
+   const HIGH: [i8; 16] = [0, 64, 32, 16, 8, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+   const LOW: [i8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, -128, 64, 32, 16, 8, 4, 2, 1];
+   // SAFETY: both tables are 16 readable bytes.
+   let table =
+      |t: &[i8; 16]| _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(t.as_ptr().cast()) });
+   let (high, low) = (table(&HIGH), table(&LOW));
+   let zero = _mm256_setzero_si256();
+   let (mut highs, mut lows, mut set) = (zero, zero, zero);
+   let (blocks, tail) = registers.as_chunks::<32>();
+   let (mut sum, mut zeros) = harmonic(tail);
+   for block in blocks {
+      // SAFETY: a block is 32 readable bytes.
+      let rho = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+      let large = _mm256_subs_epu8(rho, _mm256_set1_epi8(15));
+      if _mm256_testz_si256(large, large) == 0 {
+         let (s, z) = harmonic(block);
+         sum += s;
+         zeros += z;
+         continue;
+      }
+      let one = _mm256_min_epu8(rho, _mm256_set1_epi8(1));
+      set = _mm256_add_epi64(set, _mm256_sad_epu8(one, zero));
+      highs = _mm256_add_epi64(highs, _mm256_sad_epu8(_mm256_shuffle_epi8(high, rho), zero));
+      lows = _mm256_add_epi64(lows, _mm256_sad_epu8(_mm256_shuffle_epi8(low, rho), zero));
+      zeros += 32;
+   }
+   let total = |v: __m256i| {
+      let mut lanes = [0u64; 4];
+      // SAFETY: the array is 32 writable bytes.
+      unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), v) };
+      lanes.iter().sum::<u64>()
+   };
+   let scaled = u128::from((total(highs) << 8) + total(lows));
+   (
+      sum + (scaled << (MAX_RHO - 15)),
+      zeros - total(set) as usize,
+   )
 }
 
 fn estimate(sum: f64, zeros: usize) -> u64 {
@@ -128,10 +167,14 @@ fn count_dense(registers: &[u8]) -> u64 {
    if std::is_x86_feature_detected!("avx2") {
       // SAFETY: the feature was just detected.
       let (sum, zeros) = unsafe { harmonic_avx2(registers) };
-      return estimate(sum, zeros);
+      return estimate(unscaled(sum), zeros);
    }
    let (sum, zeros) = harmonic(registers);
-   estimate(sum, zeros)
+   estimate(unscaled(sum), zeros)
+}
+
+fn unscaled(sum: u128) -> f64 {
+   sum as f64 / (1u64 << MAX_RHO) as f64
 }
 
 fn triplets(sparse: &[u8]) -> impl Iterator<Item = (usize, u8)> {
@@ -262,9 +305,8 @@ fn add_to(value: &mut SmallStr, element: &[u8]) -> bool {
 /// sorted insert per element.
 const SPARSE_RUN_MIN: usize = 8;
 
-/// Adds a run of elements to a sparse value in one merge pass. The result is
-/// byte for byte what `add_to` gives one element at a time: the same sorted
-/// triplets, or the dense form once more than the sparse limit is in use.
+/// Adds a run of elements to a sparse value in one merge pass, byte for byte what `add_to` gives one at a time: the
+/// same sorted triplets, or the dense form past the sparse limit.
 fn add_sparse_run(value: &mut SmallStr, elements: &[&str]) -> bool {
    let mut adds: Vec<(u16, u8)> = elements
       .iter()
@@ -530,13 +572,33 @@ mod tests {
    }
 
    #[test]
+   fn the_vector_sum_equals_the_plain_one() {
+      let mut x = 9u32;
+      for top in [1u32, 2, 8, 9, 15, 16, 17, 40, 51] {
+         let registers: Vec<u8> = (0..REGISTERS)
+            .map(|_| {
+               x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+               (((x >> 8) % (top + 1)).min((x >> 24).trailing_ones() * top)) as u8
+            })
+            .collect();
+         assert_eq!(count_dense(&registers), reference(&registers), "{top}");
+         #[cfg(target_arch = "x86_64")]
+         if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature was just detected.
+            let fast = unsafe { harmonic_avx2(&registers) };
+            assert_eq!(fast, harmonic(&registers), "{top}");
+         }
+      }
+   }
+
+   #[test]
    fn extreme_registers_do_not_overflow_the_sum() {
       for rho in [1u8, 51, 63, 255] {
          let registers = vec![rho; REGISTERS];
          let (sum, zeros) = harmonic(&registers);
          assert_eq!(zeros, 0);
          if rho <= 51 {
-            assert_eq!(sum, REGISTERS as f64 * 0.5f64.powi(rho as i32));
+            assert_eq!(unscaled(sum), REGISTERS as f64 * 0.5f64.powi(rho as i32));
          }
          count_dense(&registers);
       }

@@ -27,7 +27,7 @@ fn bench_worker_network_throughput_and_slot_latency() {
       let store_w = Arc::clone(&store);
       let pubsub_w = Arc::clone(&pubsub);
       std::thread::Builder::new()
-         .name(format!("worker-{}", idx))
+         .name(format!("worker-{idx}"))
          .spawn(move || {
             run_worker(&store_w, &pubsub_w, port, "127.0.0.1", None, idx);
          })
@@ -41,8 +41,7 @@ fn bench_worker_network_throughput_and_slot_latency() {
    println!("\n==========================================================================");
    println!("        TARGET: 10,000,000+ QPS MULTI-WORKER BENCHMARK");
    println!(
-      "   Workers: {} | Clients: {} | Req/Client: {} | Total Ops: {} | Pipeline: {}",
-      NUM_WORKERS, NUM_CLIENTS, REQUESTS_PER_CLIENT, total_ops, PIPELINE_DEPTH
+      "   Workers: {NUM_WORKERS} | Clients: {NUM_CLIENTS} | Req/Client: {REQUESTS_PER_CLIENT} | Total Ops: {total_ops} | Pipeline: {PIPELINE_DEPTH}"
    );
    println!("==========================================================================\n");
 
@@ -50,10 +49,7 @@ fn bench_worker_network_throughput_and_slot_latency() {
    warmup.set_nodelay(true).unwrap();
    let mut warmup_r = BufReader::new(warmup.try_clone().unwrap());
    for i in 0..1000 {
-      let cmd = format!(
-         "*3\r\n$3\r\nSET\r\n$9\r\nperf:{:04}\r\n$16\r\n0123456789abcdef\r\n",
-         i
-      );
+      let cmd = format!("*3\r\n$3\r\nSET\r\n$9\r\nperf:{i:04}\r\n$16\r\n0123456789abcdef\r\n");
       warmup.write_all(cmd.as_bytes()).unwrap();
       let mut line = String::new();
       warmup_r.read_line(&mut line).unwrap();
@@ -78,7 +74,7 @@ fn bench_worker_network_throughput_and_slot_latency() {
             batch_buf.clear();
             for i in 0..PIPELINE_DEPTH {
                let k = (client_id * 50 + (b * PIPELINE_DEPTH + i)) % 1000;
-               let cmd = format!("*2\r\n$3\r\nGET\r\n$9\r\nperf:{:04}\r\n", k);
+               let cmd = format!("*2\r\n$3\r\nGET\r\n$9\r\nperf:{k:04}\r\n");
                batch_buf.extend_from_slice(cmd.as_bytes());
             }
             stream.write_all(&batch_buf).unwrap();
@@ -118,10 +114,7 @@ fn bench_worker_network_throughput_and_slot_latency() {
             batch_buf.clear();
             for i in 0..PIPELINE_DEPTH {
                let k = (client_id * 50 + (b * PIPELINE_DEPTH + i)) % 1000;
-               let cmd = format!(
-                  "*3\r\n$3\r\nSET\r\n$9\r\nperf:{:04}\r\n$8\r\nnewvalue\r\n",
-                  k
-               );
+               let cmd = format!("*3\r\n$3\r\nSET\r\n$9\r\nperf:{k:04}\r\n$8\r\nnewvalue\r\n");
                batch_buf.extend_from_slice(cmd.as_bytes());
             }
             stream.write_all(&batch_buf).unwrap();
@@ -146,19 +139,14 @@ fn bench_worker_network_throughput_and_slot_latency() {
    println!("Operation        | Total Time  | Throughput (QPS / RPS) | Latency per Req");
    println!("--------------------------------------------------------------------------");
    println!(
-      "Pipelined GET    | {:>9.2?}   | {:>15.2} req/sec | {:>10.3} µs",
-      get_elapsed, get_qps, get_us_per_req
+      "Pipelined GET    | {get_elapsed:>9.2?}   | {get_qps:>15.2} req/sec | {get_us_per_req:>10.3} µs"
    );
    println!(
-      "Pipelined SET    | {:>9.2?}   | {:>15.2} req/sec | {:>10.3} µs",
-      set_elapsed, set_qps, set_us_per_req
+      "Pipelined SET    | {set_elapsed:>9.2?}   | {set_qps:>15.2} req/sec | {set_us_per_req:>10.3} µs"
    );
    println!("==========================================================================\n");
 
    let m_get = get_qps / 1_000_000.0;
    let m_set = set_qps / 1_000_000.0;
-   println!(
-      "🔥 FINAL SCORE: GET: {:.2} Million QPS | SET: {:.2} Million QPS\n",
-      m_get, m_set
-   );
+   println!("🔥 FINAL SCORE: GET: {m_get:.2} Million QPS | SET: {m_set:.2} Million QPS\n");
 }

@@ -1,18 +1,5 @@
-// Verified model of the copy-on-write vector-set payload
-// (src/storage/vset/mod.rs: `VectorSet { core: Arc<VsetCore> }`):
-//   - `clone` (snapshot sink, COPY, GET-style clones) shares the payload and
-//     bumps the Arc strong count
-//   - `core_mut` mutates in place only when the count is 1; otherwise it
-//     rebuilds a private payload (`deep_clone`) and mutates that
-//
-// The HNSW graph uses interior mutability (insert takes &self), so the
-// safety argument cannot come from the borrow checker alone: it is this
-// protocol that guarantees a snapshot never observes a later write.
-//
-// Faithfulness: one live handle (the keyspace value) and one snapshot
-// handle are modelled; additional clones only raise `refs` further, which
-// strengthens the "refs > 1 ⇒ copy" branch. `version` counts mutations of
-// a payload; payload ids are allocation identities.
+// Verified model of the copy-on-write VectorSet (src/storage/vset/mod.rs): `core_mut` copies unless the Arc count is 1, so
+// a snapshot never sees a later write, despite the graph's interior mutability. One snapshot handle stands for more.
 
 use vstd::prelude::*;
 verus! {

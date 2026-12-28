@@ -84,7 +84,7 @@ fn node(
       address: format!("{id}:8000"),
       cluster_address: format!("{id}:18000"),
       role,
-      replica_of: replica_of.map(|s| s.to_string()),
+      replica_of: replica_of.map(std::string::ToString::to_string),
       epoch,
       slots: ranges,
    }
@@ -225,7 +225,7 @@ proptest! {
    #[test]
    fn disabled_cluster_always_routes_local(keys in proptest::collection::vec(key_strategy(), 0..=4)) {
       let cluster = ClusterConfig::disabled();
-      let args: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+      let args: Vec<&[u8]> = keys.iter().map(std::vec::Vec::as_slice).collect();
       prop_assert!(matches!(route_command(&cluster, b"MSET", &args), RouteDecision::Local));
    }
 
@@ -750,7 +750,6 @@ fn strict_all_redis_write_commands_are_classified_as_writes() {
       .collect();
    assert!(
       misclassified.is_empty(),
-      "write commands misclassified as reads: {:?}",
-      misclassified
+      "write commands misclassified as reads: {misclassified:?}"
    );
 }

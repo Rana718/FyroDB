@@ -176,7 +176,12 @@ fn send_frames<'a, W: Write>(
       *offset += written;
       0
    };
-   buffered.reserve(body_bytes.saturating_sub(remaining));
+   let left = body_bytes.saturating_sub(remaining);
+   if buffered.capacity() - buffered.len() < left
+      && !crate::utils::resp::reserve_resp(buffered, left)
+   {
+      return;
+   }
    for i in 0..count {
       let (header, value) = frame(i);
       for part in [header, value, b"\r\n".as_slice()] {
@@ -208,7 +213,12 @@ pub(super) unsafe fn try_stream_get_run(
       return false;
    }
    conn.store.settle_records();
-   if epoch.is_some() && count <= 32 {
+   if crate::storage::persistence::aof::withholds_replies() {
+      return false;
+   }
+   if count <= 32
+      && let Some(guard) = epoch.as_ref()
+   {
       let mut headers = [[0u8; 24]; 32];
       let mut values: [&[u8]; 32] = [&[]; 32];
       let mut lengths = [0u16; 32];
@@ -240,7 +250,7 @@ pub(super) unsafe fn try_stream_get_run(
          values[i] = value.as_bytes();
          lengths[i] = header(values[i].len(), &mut headers[i]) as u16;
       }
-      if valid {
+      if valid && !guard.writer_waiting() {
          send_batch(
             &mut conn.stream,
             &mut conn.parser.wbuf,

@@ -35,7 +35,7 @@ const nextConfig: NextConfig = {
             ],
          },
          {
-            source: "/logo.png",
+            source: "/brand/:file*",
             headers: [
                {
                   key: "Cache-Control",

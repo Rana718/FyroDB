@@ -149,7 +149,7 @@ pub fn sintercard(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       return resp::write_wrong_args(out, "sintercard");
    };
    let numkeys = parse_int!(out, numkeys_str, usize);
-   if rest.len() < numkeys {
+   if numkeys == 0 || rest.len() < numkeys {
       return resp::write_wrong_args(out, "sintercard");
    }
    let keys = &rest[..numkeys];

@@ -1,8 +1,11 @@
 //! Paged collection scans, random members and index-backed result pages.
 
+mod wire;
+
 use fyro_db::storage::store::Store;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use wire::page;
 
 fn run(store: &Arc<Store>, parts: &[&str]) -> String {
    let mut out = Vec::new();
@@ -12,22 +15,6 @@ fn run(store: &Arc<Store>, parts: &[&str]) -> String {
 
 fn store() -> Arc<Store> {
    Arc::new(Store::with_config(4, usize::MAX))
-}
-
-/// Cursor and bulk strings of a scan reply.
-fn page(reply: &str) -> (String, Vec<String>) {
-   let mut bulks = reply
-      .split("\r\n")
-      .skip(1)
-      .filter(|l| !l.starts_with(['$', '*']));
-   let cursor = bulks.next().unwrap().to_string();
-   (
-      cursor,
-      bulks
-         .filter(|l| !l.is_empty())
-         .map(str::to_string)
-         .collect(),
-   )
 }
 
 fn scan_all(store: &Arc<Store>, command: &str, key: &str, extra: &[&str]) -> (Vec<String>, usize) {

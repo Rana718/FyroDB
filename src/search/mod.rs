@@ -100,8 +100,9 @@ pub struct SearchState {
    filters: Mutex<FxHashMap<String, Arc<parking_lot::RwLock<FilterIndex>>>>,
    /// Serializes filter-index rebuilds (one scan per generation change).
    filter_build: Mutex<()>,
-   /// (index, field) keys with a background builder in flight.
-   building: Mutex<FxHashMap<(String, String), ()>>,
+   /// (index, field) keys with a background builder in flight, and the
+   /// definition it builds for. Locked after `graphs` when both are held.
+   building: Mutex<FxHashMap<(String, String), Arc<IndexDef>>>,
    /// Serializes delta applies across concurrent queries on stale entries.
    pub cursor_seq: AtomicU64,
    /// Dirty-key tracking fed by the keyspace write observer.

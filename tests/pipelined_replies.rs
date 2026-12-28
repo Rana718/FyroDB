@@ -122,17 +122,13 @@ fn runs_match_single_commands_even_when_one_fails() {
    ]);
    assert_eq!(s.pipeline(&[&[b"EXISTS", b"e"]]), ":0|");
 
-   let err = "-ERR invalid UTF-8 in request|";
    for (name, replies) in [
-      (&b"LPUSH"[..], [":1|", ":2|"]),
-      (b"RPUSH", [":1|", ":2|"]),
-      (b"SADD", [":1|", ":1|"]),
+      (&b"LPUSH"[..], ":1|:2|:3|"),
+      (b"RPUSH", ":1|:2|:3|"),
+      (b"SADD", ":1|:1|:1|"),
    ] {
       let run: &[&[&[u8]]] = &[&[name, name, b"a"], &[name, name, BAD], &[name, name, b"b"]];
-      assert_eq!(
-         s.pipeline(run),
-         format!("{}{err}{}", replies[0], replies[1])
-      );
+      assert_eq!(s.pipeline(run), replies);
    }
    let zadds: &[&[&[u8]]] = &[
       &[b"ZADD", b"z", b"1", b"a"],
@@ -142,7 +138,7 @@ fn runs_match_single_commands_even_when_one_fails() {
    ];
    assert_eq!(
       s.pipeline(zadds),
-      format!(":1|-ERR value is not a valid float|{err}:1|")
+      ":1|-ERR value is not a valid float|:1|:1|"
    );
    for name in [&b"LPUSH"[..], b"SADD", b"INCR", b"PUBLISH"] {
       let one: &[&[u8]] = if name == b"INCR" {
@@ -244,4 +240,96 @@ fn json_get_multi_path_matches_inside_and_outside_multi() {
       s.pipeline(&[&[b"JSON.GET"]]),
       "-ERR wrong number of arguments for 'json.get' command|"
    );
+}
+
+#[test]
+fn members_may_be_any_bytes_and_survive_a_script() {
+   const LATER: &[u8] = b"\xff\xff";
+   let s = Server::start();
+   let binary = "$2|\u{fffd}\u{fffd}|";
+   let checks: &[(&[&[u8]], String)] = &[
+      (&[b"RPUSH", b"l", LATER, BAD, b"t"], ":3|".into()),
+      (&[b"LPOS", b"l", BAD], ":1|".into()),
+      (&[b"LREM", b"l", b"0", LATER], ":1|".into()),
+      (&[b"LRANGE", b"l", b"0", b"-1"], format!("*2|{binary}$1|t|")),
+      (&[b"HSET", b"h", BAD, LATER], ":1|".into()),
+      (&[b"HGET", b"h", BAD], binary.into()),
+      (&[b"HGET", b"h", LATER], "$-1|".into()),
+      (&[b"SADD", b"s", BAD, LATER, BAD], ":2|".into()),
+      (&[b"SMISMEMBER", b"s", BAD, b"t"], "*2|:1|:0|".into()),
+      (&[b"ZADD", b"z", b"1", LATER, b"1", BAD], ":2|".into()),
+      (&[b"ZRANK", b"z", LATER], ":1|".into()),
+      (&[b"ZLEXCOUNT", b"z", b"[\x80", b"(\xff\xff"], ":1|".into()),
+      (&[b"XADD", b"x", b"1-1", BAD, LATER], "$3|1-1|".into()),
+      (
+         &[
+            b"EVAL",
+            b"return redis.call('SREM', KEYS[1], ARGV[1])",
+            b"1",
+            b"s",
+            BAD,
+         ],
+         ":1|".into(),
+      ),
+      (
+         &[
+            b"EVAL",
+            b"return redis.call('LINDEX', KEYS[1], 0)",
+            b"1",
+            b"l",
+         ],
+         binary.into(),
+      ),
+      (
+         &[b"JSON.SET", b"j", b"$", BAD],
+         "-ERR invalid UTF-8 in request|".into(),
+      ),
+   ];
+   for (i, (parts, reply)) in checks.iter().enumerate() {
+      assert_eq!(&s.pipeline(&[parts]), reply, "check {i}");
+   }
+}
+
+#[test]
+fn range_and_sort_options_are_applied_or_refused() {
+   let s = Server::start();
+   let run = |line: &str| {
+      let parts: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+      s.pipeline(&[&parts])
+   };
+   run("ZADD z 1 a 2 b 3 c 4 d");
+   run("ZADD x 0 a 0 b 0 c");
+   for (line, reply) in [
+      ("ZRANGE z (1 3 BYSCORE", "*2|$1|b|$1|c|"),
+      ("ZRANGE z +inf 2 BYSCORE REV LIMIT 1 1", "*1|$1|c|"),
+      ("ZRANGE z 0 1 REV WITHSCORES", "*4|$1|d|$1|4|$1|c|$1|3|"),
+      ("ZRANGE x [b + BYLEX", "*2|$1|b|$1|c|"),
+      ("ZRANGE x + - BYLEX REV LIMIT 1 5", "*2|$1|b|$1|a|"),
+      ("ZREVRANGEBYLEX x [b -", "*2|$1|b|$1|a|"),
+      ("ZRANGESTORE d z 2 3 BYSCORE", ":2|"),
+      ("ZRANGE d 0 -1", "*2|$1|b|$1|c|"),
+      ("ZRANGESTORE d z 9 10 BYSCORE", ":0|"),
+      ("EXISTS d", ":0|"),
+      ("RPUSH l 1 2 3", ":3|"),
+      ("MSET w1 30 w2 20 w3 10", "+OK|"),
+      ("SORT l BY w*", "*3|$1|3|$1|2|$1|1|"),
+      (
+         "SORT l BY nosort DESC GET # GET w*",
+         "*6|$1|1|$2|30|$1|2|$2|20|$1|3|$2|10|",
+      ),
+      ("HSET h1 f 5", ":1|"),
+      ("SORT l GET h*->f", "*3|$1|5|$-1|$-1|"),
+   ] {
+      assert_eq!(run(line), reply, "{line}");
+   }
+   for line in [
+      "ZRANGE z 0 1 LIMIT 0 1",
+      "ZRANGE x - + BYLEX WITHSCORES",
+      "ZRANGE z 0 1 OTHER",
+      "ZRANGESTORE d z 0 1 WITHSCORES",
+      "ZRANGEBYSCORE z 0 1 OTHER",
+      "SORT l OTHER",
+   ] {
+      assert!(run(line).starts_with("-ERR"), "{line}");
+   }
 }

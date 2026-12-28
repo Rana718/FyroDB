@@ -144,6 +144,16 @@ impl PeerConnection {
       Ok(self.stream.set_write_timeout(timeout)?)
    }
 
+   /// Breaks the connection once the other machine, not just its process, has
+   /// left data unacknowledged for this long.
+   pub fn set_unanswered_limit(&self, limit: Duration) -> io::Result<()> {
+      #[cfg(target_os = "linux")]
+      socket2::SockRef::from(&self.stream).set_tcp_user_timeout(Some(limit))?;
+      #[cfg(not(target_os = "linux"))]
+      let _ = limit;
+      Ok(())
+   }
+
    pub fn shutdown(&self) {
       let _ = self.stream.shutdown(std::net::Shutdown::Both);
    }

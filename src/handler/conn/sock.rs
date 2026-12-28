@@ -1,8 +1,15 @@
 use super::*;
+use crate::utils::resp::ReplyCap;
 
 impl<'a> Conn<'a> {
    /// Dispatch buffered pipelines at this size. Incomplete frames can grow past it.
    const MAX_READ_AHEAD: usize = 128 * 1024;
+   /// Bytes taken from one connection before the worker's others get a turn.
+   const READ_TURN: usize = 512 * 1024;
+   /// Milliseconds of commands from one connection before the others get a turn.
+   const RUN_TURN_MS: u64 = 10;
+   /// Dispatches between two looks at the clock.
+   const CLOCK_DISPATCHES: u32 = 8;
    /// Dispatches per hold of the shared command guard.
    const GUARD_DISPATCHES: u32 = 64;
 
@@ -21,6 +28,41 @@ impl<'a> Conn<'a> {
       }
    }
 
+   const READ_EARLY_MAX: usize = 256;
+
+   /// One read into the parser: the bytes taken and the room there was.
+   #[inline]
+   fn receive(&mut self) -> io::Result<(usize, usize)> {
+      let (ptr, cap) = self.parser.read_spare();
+      let n = self.recv_raw(ptr, cap)?;
+      self.parser.did_fill(n);
+      self.last_read = n;
+      Ok((n, cap))
+   }
+
+   /// Reads before the connection's turn, so that the keys of all that are ready can be
+   /// loaded together. The next `do_read_with` goes on from here. A client that sends more
+   /// at once is left out: its pipeline loads its own keys.
+   #[inline]
+   pub(crate) fn read_early(&mut self) {
+      if self.early.is_none()
+         && self.last_read <= Self::READ_EARLY_MAX
+         && self.parser.pending() == 0
+         && self.park.is_none()
+      {
+         self.early = Some(self.receive());
+      }
+   }
+
+   /// The key of the first command that waits in the buffer.
+   #[inline]
+   pub(crate) fn next_key(&self) -> Option<&[u8]> {
+      let waiting = &self.parser.rbuf[self.parser.pos..self.parser.filled];
+      prefetch::peek_cmd_key(waiting)
+         .filter(|(cmd, _)| prefetch::names_key(cmd))
+         .map(|(_, key)| key)
+   }
+
    pub fn do_read(&mut self) -> bool {
       self.do_read_with::<false>()
    }
@@ -31,31 +73,47 @@ impl<'a> Conn<'a> {
       #[cfg(not(feature = "bench-tools"))]
       let raw_only = false;
 
+      let mut taken = 0;
+      // Commands left from the last turn come before anything new is read, or
+      // a slow pipeline would pile up in memory instead of in the socket.
+      if std::mem::take(&mut self.read_again) && self.parser.pending() != 0 {
+         if !self.run_buffered::<true>() {
+            return false;
+         }
+         if self.read_again {
+            return BATCH_SEND || self.store.has_unsettled_records() || self.do_write();
+         }
+      }
       loop {
-         let (ptr, cap) = self.parser.read_spare();
-         let n = match self.recv_raw(ptr, cap) {
-            Ok(0) => return false,
-            Ok(n) => n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+         let got = self.early.take().unwrap_or_else(|| self.receive());
+         let (n, cap) = match got {
+            // What came before the close is still to be answered.
+            Ok((0, _)) => {
+               self.peer_closed = true;
+               break;
+            }
+            Ok(got) => got,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(_) => return false,
          };
-         self.parser.did_fill(n);
          if !raw_only
             && self.parser.pending() >= Self::MAX_READ_AHEAD
             && self.parser.filled >= self.parser.min_needed
-            && !self.process_buffered_inner::<true>()
+            && !self.run_buffered::<true>()
          {
             return false;
+         }
+         if self.read_again {
+            return BATCH_SEND || self.store.has_unsettled_records() || self.do_write();
          }
          if n < cap {
             break;
          }
-         // For large frames or full-buffer bursts, continue draining non-blockingly.
-         if (self.parser.min_needed > 0 && self.parser.filled < self.parser.min_needed)
-            || (n >= 8192 && self.parser.pending() < Self::MAX_READ_AHEAD)
-         {
-            continue;
+         taken += n;
+         if taken >= Self::READ_TURN {
+            // Readiness is edge-triggered: the worker has to come back by itself.
+            self.read_again = true;
+            break;
          }
       }
 
@@ -67,7 +125,7 @@ impl<'a> Conn<'a> {
          return true;
       }
 
-      if !self.process_buffered_inner::<true>() {
+      if !self.run_buffered::<true>() {
          return false;
       }
       // Records owed to the AOF are settled once per loop pass, then replies go out.
@@ -77,21 +135,83 @@ impl<'a> Conn<'a> {
    /// Parse and execute commands in read buffer, pausing if parked and
    /// preserving unparsed bytes. Returns false on protocol error.
    pub fn process_buffered(&mut self) -> bool {
-      self.process_buffered_inner::<false>()
+      let open = self.process_buffered_inner::<false, false>();
+      self.reply_from = usize::MAX;
+      open
    }
 
-   fn process_buffered_inner<const STREAM_IO: bool>(&mut self) -> bool {
+   pub(crate) fn set_resp3(&mut self, on: bool) {
+      self.resp3 = on;
+      self.reply_from = usize::MAX;
+   }
+
+   /// Turns the replies of the last command into RESP3.
+   #[cold]
+   pub(super) fn settle_resp3(&mut self) {
+      if self.reply_from < self.parser.wbuf.len() {
+         crate::utils::resp3::convert(&mut self.parser.wbuf, self.reply_from, self.reply_shape);
+      }
+      self.reply_from = self.parser.wbuf.len();
+   }
+
+   #[cold]
+   pub(super) fn expect_reply_to(&mut self, raw: &[(*const u8, usize)]) {
+      let args: smallvec::SmallVec<[&[u8]; 16]> = raw
+         .iter()
+         .map(|&part| unsafe { part_bytes(part) })
+         .collect();
+      self.reply_shape = crate::utils::resp3::shape_of(&args);
+   }
+
+   /// `process_buffered` for a live socket: after a bad frame, replies to the commands before it go out before the close.
+   /// Sets `read_again` when it stopped early to let other connections go on.
+   pub(super) fn run_buffered<const STREAM_IO: bool>(&mut self) -> bool {
+      let open = if self.resp3 {
+         self.process_buffered_inner::<false, true>()
+      } else {
+         self.process_buffered_inner::<STREAM_IO, true>()
+      };
+      self.reply_from = usize::MAX;
+      if open {
+         return true;
+      }
+      if !self.over_limit {
+         let error = b"-ERR Protocol error\r\n";
+         self.parser.wbuf.extend_from_slice(error);
+         self.do_write();
+      }
+      false
+   }
+
+   fn process_buffered_inner<const STREAM_IO: bool, const TURNS: bool>(&mut self) -> bool {
+      let _cap = (self.output_limit != usize::MAX).then(ReplyCap::new);
       let pin = customhash::pin();
       let store = self.store;
+      let mut turn_ends = None;
       let mut batch_guard = Some(store.command_guard(self.worker));
+      // Kept over a run of multi-key commands, so a pipeline of them pays once.
+      let mut multi_key: Option<crate::storage::store::MultiKeyGuard<'_>> = None;
       let mut prefetched = 0usize;
       let mut read_only = true;
       let mut dispatches = 0u32;
       loop {
+         if self.resp3 {
+            self.settle_resp3();
+         }
          // Re-take the shared guard every few dispatches so exclusive EVAL/EXEC/WATCH waits stay bounded.
          dispatches += 1;
          if dispatches.is_multiple_of(Self::GUARD_DISPATCHES) {
+            drop(multi_key.take());
             drop(batch_guard.take());
+         }
+         if TURNS && dispatches.is_multiple_of(Self::CLOCK_DISPATCHES) {
+            let now = crate::cluster::lease::mono_ms();
+            if now >= *turn_ends.get_or_insert(now + Self::RUN_TURN_MS)
+               && self.parser.pending() != 0
+            {
+               self.read_again = true;
+               return true;
+            }
          }
          if batch_guard.is_none() {
             batch_guard = Some(store.command_guard(self.worker));
@@ -99,6 +219,17 @@ impl<'a> Conn<'a> {
          if self.park.is_some() {
             drop(batch_guard.take());
             return true;
+         }
+         if self.output_limit != usize::MAX {
+            if self.over_limit || self.unsent() > self.output_limit || ReplyCap::overflowed() {
+               drop(multi_key.take());
+               drop(batch_guard.take());
+               if !self.do_write() {
+                  return false;
+               }
+               continue;
+            }
+            self.cap_replies();
          }
          if self.parser.pos >= prefetched && !self.parser.in_partial() {
             prefetched = self.prefetch_ahead();
@@ -114,38 +245,77 @@ impl<'a> Conn<'a> {
                   unsafe { part_bytes(raw[0]) }
                };
                let id = cmd_id(cmd);
-               read_only &= matches!(id, CmdId::Get | CmdId::JsonGet | CmdId::Hget | CmdId::Ping);
+               if self.resp3 {
+                  self.expect_reply_to(raw);
+               }
+               let after = self.parser.pos;
+               read_only &= matches!(id, CmdId::Get | CmdId::JsonGet | CmdId::Ping)
+                  || id.fits_read_run(raw.len());
                if self.authenticated
-                  && (id == CmdId::Other || id == CmdId::Quit || self.mode.in_transaction())
-                  && !matches!(self.mode, ConnMode::Subscribed { .. })
+                  && (matches!(id, CmdId::Other | CmdId::Quit | CmdId::Mset)
+                     || self.mode.in_transaction())
+                  && (self.resp3 || !matches!(self.mode, ConnMode::Subscribed { .. }))
                   && !raw.is_empty()
                {
                   if cmd.eq_ignore_ascii_case(b"RESET") || cmd.eq_ignore_ascii_case(b"QUIT") {
                      self.mode.clear_transaction();
+                  }
+                  // An MSET would find its own worker's guard in the way.
+                  if multi_key.is_some() && transaction::is_atomic(cmd) {
+                     drop(multi_key.take());
+                  }
+                  if matches!(self.mode, ConnMode::Normal)
+                     && (id == CmdId::Mset && try_mset_shared(self, raw)
+                        || cmd.eq_ignore_ascii_case(b"MSETNX") && msetnx_refused(self, raw))
+                  {
+                     continue;
                   }
                   if self.mode.in_transaction() || transaction::is_control(cmd) {
                      if transaction::is_atomic(cmd) {
                         drop(batch_guard.take());
                      }
                      transaction::handle(self, raw);
-                     prefetched = self.parser.pos;
+                     self.forget_hints();
                      continue;
                   }
                   if transaction::is_atomic(cmd) {
                      drop(batch_guard.take());
                      dispatch_raw(self, raw);
-                     prefetched = self.parser.pos;
+                     self.forget_hints();
                      continue;
                   }
+               }
+               if !is_multi_key(id, cmd, raw.len()) {
+                  drop(multi_key.take());
+               } else if multi_key.is_none() {
+                  multi_key = Some(store.multi_key_guard(self.worker));
+               }
+               // It frees memory, so that only a full disk can refuse it.
+               if id == CmdId::Del
+                  && raw.len() == 2
+                  && self.authenticated
+                  && !matches!(self.mode, ConnMode::Subscribed { .. })
+                  && !self.store.cluster.enabled
+                  && !crate::storage::persistence::aof::is_full()
+                  && !is_null_store()
+               {
+                  dispatch_del_run::<false>(self, raw[1], &pin);
+                  if self.parser.pos != after {
+                     prefetched = self.parser.pos;
+                  }
+                  continue;
                }
                if self.authenticated
                   && !matches!(self.mode, ConnMode::Subscribed { .. })
                   && !self.store.cluster.enabled
-                  && !self.store.at_key_capacity()
+                  && (id == CmdId::Get || !self.store.at_key_capacity())
                {
                   if id == CmdId::Get && raw.len() == 2 {
-                     dispatch_get_run::<STREAM_IO>(self, raw[1], read_only, &pin);
-                     prefetched = self.parser.pos;
+                     dispatch_get_run::<STREAM_IO, false>(self, raw[1], read_only, &pin);
+                     // What was read ahead still helps after a run of one.
+                     if self.parser.pos != after {
+                        prefetched = self.parser.pos;
+                     }
                      continue;
                   }
                   if id == CmdId::Set && raw.len() == 3 {
@@ -156,20 +326,36 @@ impl<'a> Conn<'a> {
                            PairOutcome::ConnError => return false,
                         }
                      }
-                     dispatch_set_run(self, raw[1], raw[2], &pin);
-                     prefetched = self.parser.pos;
+                     dispatch_set_run::<false>(self, raw[1], raw[2], &pin);
+                     if self.parser.pos != after {
+                        prefetched = self.parser.pos;
+                     }
+                     continue;
+                  }
+                  // All replies of a run have one RESP3 shape: that of its first command.
+                  let tracks_use = self.store.tracks_use();
+                  if id.is_string_op()
+                     && !(id == CmdId::Incr && self.next_is_same_write(raw))
+                     && !is_null_store()
+                     && dispatch_string_run(self, id, raw, &pin)
+                  {
+                     continue;
+                  }
+                  // The other runs do not note the use of keys.
+                  if tracks_use && !id.is_noted_run(raw.len()) {
+                     dispatch_raw_id(self, raw, id);
                      continue;
                   }
                   if id == CmdId::JsonSet && dispatch_json_set_run(self, raw, &pin) {
                      prefetched = self.parser.pos;
                      continue;
                   }
-                  if id.read_run_arity() == raw.len() && !is_null_store() {
-                     dispatch_read_run(self, id, raw, &pin);
-                     continue;
-                  }
                   if id == CmdId::JsonGet && dispatch_json_get_run(self, raw, read_only) {
                      prefetched = self.parser.pos;
+                     continue;
+                  }
+                  if id.fits_read_run(raw.len()) && !is_null_store() {
+                     dispatch_read_run(self, id, raw, read_only, &pin);
                      continue;
                   }
 
@@ -185,7 +371,9 @@ impl<'a> Conn<'a> {
                      continue;
                   }
 
-                  if id.is_queue() && is_coalescible_queue(raw, id) {
+                  if id.is_queue() && is_coalescible_queue(raw, id) && self.next_is_same_write(raw)
+                  {
+                     note_run_key(self, raw);
                      dispatch_queue_run(self, raw);
                      continue;
                   }
@@ -197,7 +385,12 @@ impl<'a> Conn<'a> {
                      && is_write_run(raw)
                      && self.next_is_same_write(raw)
                   {
+                     note_run_key(self, raw);
                      dispatch_write_run(self, raw);
+                     continue;
+                  }
+                  if id.is_collection_write(raw.len()) && !is_null_store() {
+                     dispatch_collection_run(self, id, raw);
                      continue;
                   }
                }
@@ -207,12 +400,17 @@ impl<'a> Conn<'a> {
                   && !is_null_store()
                {
                   if id == CmdId::Get && raw.len() == 2 {
-                     dispatch_cluster_strings::<false, STREAM_IO>(self, raw, &pin);
+                     dispatch_cluster_strings::<false, STREAM_IO>(self, raw, read_only, &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }
                   if id == CmdId::Set && raw.len() == 3 {
-                     dispatch_cluster_strings::<true, STREAM_IO>(self, raw, &pin);
+                     dispatch_cluster_strings::<true, STREAM_IO>(self, raw, read_only, &pin);
+                     prefetched = self.parser.pos;
+                     continue;
+                  }
+                  if id == CmdId::Del && raw.len() == 2 {
+                     dispatch_cluster_del(self, raw, &pin);
                      prefetched = self.parser.pos;
                      continue;
                   }
@@ -220,9 +418,13 @@ impl<'a> Conn<'a> {
                dispatch_raw_id(self, raw, id);
             }
             ParseResult::Incomplete => break,
-            ParseResult::Error => return false,
+            ParseResult::Error => {
+               drop(batch_guard.take());
+               return false;
+            }
          }
       }
+      drop(batch_guard.take());
 
       self.parser.release_read_buffer();
 
@@ -237,16 +439,46 @@ impl<'a> Conn<'a> {
       }
    }
 
+   #[inline]
+   fn unsent(&self) -> usize {
+      self.parser.wbuf.len() - self.write_offset
+   }
+
+   /// Holds the replies of the next command to the output limit.
+   fn cap_replies(&self) {
+      let most = self.write_offset.saturating_add(self.output_limit);
+      ReplyCap::set(&self.parser.wbuf, most);
+   }
+
    pub fn do_write(&mut self) -> bool {
+      if self.reply_from == usize::MAX {
+         return self.write_replies();
+      }
+      self.settle_resp3();
+      let open = self.write_replies();
+      self.reply_from = self.parser.wbuf.len();
+      open
+   }
+
+   /// Takes published messages from the queue of a subscriber.
+   fn take_messages(&mut self) {
+      if let ConnMode::Subscribed { slot, .. } = &self.mode {
+         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES, self.resp3);
+      }
+   }
+
+   fn write_replies(&mut self) -> bool {
+      self.over_limit |= ReplyCap::overflowed();
+      if self.over_limit {
+         return false;
+      }
       if let ConnMode::Subscribed { slot, .. } = &self.mode
          && slot.limit_exceeded(self.parser.wbuf.len().saturating_sub(self.write_offset))
       {
          return false;
       }
-      if let ConnMode::Subscribed { ref slot, .. } = self.mode
-         && self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES
-      {
-         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+      if self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES {
+         self.take_messages();
       }
 
       if self.write_offset >= self.parser.wbuf.len() {
@@ -256,6 +488,9 @@ impl<'a> Conn<'a> {
       }
 
       self.store.settle_records();
+      if crate::storage::persistence::aof::withholds_replies() {
+         return false;
+      }
       loop {
          match self.stream.write(&self.parser.wbuf[self.write_offset..]) {
             Ok(0) => return false,
@@ -267,7 +502,7 @@ impl<'a> Conn<'a> {
                   if let ConnMode::Subscribed { ref slot, .. } = self.mode
                      && slot.has_pending()
                   {
-                     slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+                     self.take_messages();
                      continue;
                   }
                   let retained = match self.mode {
@@ -291,7 +526,11 @@ impl<'a> Conn<'a> {
                   self.parser.wbuf.drain(..self.write_offset);
                   self.write_offset = 0;
                }
-               return true;
+               self.over_limit = self.unsent() > self.output_limit;
+               if ReplyCap::is_set() {
+                  self.cap_replies();
+               }
+               return !self.over_limit;
             }
             Err(_) => return false,
          }
@@ -306,10 +545,8 @@ impl<'a> Conn<'a> {
          return None;
       }
       use std::os::fd::AsRawFd;
-      if let ConnMode::Subscribed { ref slot, .. } = self.mode
-         && self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES
-      {
-         slot.drain_into_limit(&mut self.parser.wbuf, SUB_WRITE_BATCH_BYTES);
+      if self.parser.wbuf.len() < SUB_WRITE_BATCH_BYTES {
+         self.take_messages();
       }
       let pending = &self.parser.wbuf[self.write_offset..];
       if pending.is_empty() {
@@ -341,12 +578,14 @@ impl<'a> Conn<'a> {
          self.parser.wbuf.drain(..self.write_offset);
          self.write_offset = 0;
       }
-      true
+      self.over_limit = self.unsent() > self.output_limit;
+      !self.over_limit
    }
 
    /// False once the client has closed its side and has no reply coming.
    pub fn in_use(&self) -> bool {
       !self.peer_closed
+         || self.read_again
          || matches!(self.park, Some(park::Parked::Job))
          || self.write_offset < self.parser.wbuf.len()
    }
@@ -358,13 +597,16 @@ impl<'a> Conn<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
    use super::*;
 
-   fn process(store: &Arc<Store>, wire: Vec<u8>) -> bool {
+   fn with_conn<T>(
+      store: &Arc<Store>,
+      f: impl FnOnce(&mut Conn<'_>, std::net::TcpStream) -> T,
+   ) -> T {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-      let (_peer, _) = listener.accept().unwrap();
+      let (peer, _) = listener.accept().unwrap();
       client.set_nonblocking(true).unwrap();
       let poll = mio::Poll::new().unwrap();
       let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
@@ -379,9 +621,11 @@ mod tests {
          None,
          0,
       );
-      conn.parser.filled = wire.len();
-      conn.parser.rbuf = wire;
-      conn.process_buffered()
+      f(&mut conn, peer)
+   }
+
+   fn process(store: &Arc<Store>, wire: Vec<u8>) -> bool {
+      run(store, wire).0
    }
 
    fn deep_writes() -> Vec<u8> {
@@ -414,7 +658,7 @@ mod tests {
       assert!(store.data.try_read_epoch().is_some());
    }
 
-   fn frame(parts: &[&[u8]]) -> Vec<u8> {
+   pub(in crate::handler::conn) fn frame(parts: &[&[u8]]) -> Vec<u8> {
       let mut out = format!("*{}\r\n", parts.len()).into_bytes();
       for part in parts {
          out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
@@ -424,28 +668,75 @@ mod tests {
       out
    }
 
-   fn run(store: &Arc<Store>, wire: Vec<u8>) -> (bool, Vec<u8>) {
-      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-      let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-      let (_peer, _) = listener.accept().unwrap();
-      client.set_nonblocking(true).unwrap();
-      let poll = mio::Poll::new().unwrap();
-      let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
-      let notifier = WorkerNotifier::new(waker, 0);
-      let pubsub = PubSub::new();
-      let mut conn = Conn::new(
-         Stream::Tcp(mio::net::TcpStream::from_std(client)),
-         store,
-         &pubsub,
-         1,
-         &notifier,
-         None,
-         0,
-      );
-      conn.parser.filled = wire.len();
-      conn.parser.rbuf = wire;
-      let ok = conn.process_buffered();
-      (ok, std::mem::take(&mut conn.parser.wbuf))
+   pub(in crate::handler::conn) fn run(store: &Arc<Store>, wire: Vec<u8>) -> (bool, Vec<u8>) {
+      with_conn(store, |conn, _peer| {
+         conn.parser.filled = wire.len();
+         conn.parser.rbuf = wire;
+         let ok = conn.process_buffered();
+         (ok, std::mem::take(&mut conn.parser.wbuf))
+      })
+   }
+
+   #[test]
+   fn a_second_write_to_the_same_key_is_seen_for_every_key_length() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      for len in [1, 2, 9, 10, 11, 42, 99, 100, 130] {
+         let key = vec![b'k'; len];
+         let other = [&key[1..], b"x"].concat();
+         let same = frame(&[b"SADD", &key, b"m"]);
+         let raw: Vec<_> = [&b"SADD"[..], &key, b"m"]
+            .iter()
+            .map(|part| (part.as_ptr(), part.len()))
+            .collect();
+         let sees = |wire: &[u8]| {
+            with_conn(&store, |conn, _peer| {
+               conn.parser.filled = wire.len();
+               conn.parser.rbuf = wire.to_vec();
+               conn.next_is_same_write(&raw)
+            })
+         };
+         assert!(sees(&same), "{len}");
+         assert!(!sees(&frame(&[b"SADD", &other, b"m"])), "{len}");
+         let key_ends = same.len() - b"$1\r\nm\r\n".len();
+         assert!(!sees(&same[..key_ends - 1]), "{len}");
+      }
+   }
+
+   #[test]
+   fn streamed_get_releases_epoch_for_an_unrelated_writer() {
+      use std::io::Read;
+      use std::time::{Duration, Instant};
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.set_string("a", "one", 0);
+      store.set_string("b", "two", 0);
+      with_conn(&store, |conn, mut peer| {
+         let _pin = customhash::pin();
+         let keys: [&[u8]; 3] = [b"a", b"b", b"a"];
+         let mut hashes = [0; 3];
+         let mut tables = [std::ptr::null(); 3];
+         let mut entries = [std::ptr::null(); 3];
+         store.prefetch_slots(&keys, &mut hashes, &mut tables);
+         store.probe_and_prefetch_entries(&tables, &hashes, &mut entries);
+         std::thread::scope(|scope| {
+            let mut epoch = Some(store.data.read_epoch());
+            scope.spawn(|| store.set_string("other", "written", 0));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !epoch.as_ref().unwrap().writer_waiting() {
+               assert!(Instant::now() < deadline);
+               std::thread::yield_now();
+            }
+            assert!(unsafe {
+               super::super::bulk::try_stream_get_run(conn, &keys, &hashes, &entries, &mut epoch)
+            });
+            assert!(epoch.is_none());
+         });
+         assert_eq!(store.get("other").as_deref(), Some("written"));
+         let expected = b"$3\r\none\r\n$3\r\ntwo\r\n$3\r\none\r\n";
+         let mut reply = [0; 27];
+         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply, expected);
+      });
    }
 
    /// SET+EXPIRE pairs are binary-safe: a non-UTF-8 key or value used to
@@ -500,6 +791,348 @@ mod tests {
       assert_eq!(store.get("a").as_deref(), Some("1"));
       assert_eq!(store.get("b").as_deref(), Some("2"));
       assert!(store.pttl("b").is_some());
+   }
+
+   #[test]
+   fn an_early_read_loses_no_input_and_no_close() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let big = vec![b'v'; 100_000];
+      let last = frame(&[b"INCR", b"n"]);
+      let wire = [frame(&[b"SET", b"k", &big]), last.clone()].concat();
+      with_conn(&store, |conn, mut peer| {
+         conn.read_early();
+         assert!(conn.next_key().is_none());
+         assert!(conn.do_read() && !conn.peer_closed, "nothing to read yet");
+
+         peer.write_all(&wire[..30]).unwrap();
+         conn.read_early();
+         conn.read_early();
+         assert_eq!(conn.parser.pending(), 30);
+         assert_eq!(
+            conn.next_key(),
+            Some(&b"k"[..]),
+            "its value is not here yet"
+         );
+         assert!(conn.do_read());
+
+         // More than one read's worth, and then the close.
+         peer.write_all(&wire[30..]).unwrap();
+         assert!(conn.do_read());
+
+         peer.write_all(&last.repeat(20)).unwrap();
+         assert!(conn.do_read());
+         peer.write_all(&last).unwrap();
+         conn.read_early();
+         assert!(conn.next_key().is_none(), "it sent a pipeline before");
+         assert!(conn.do_read());
+         peer.write_all(&last).unwrap();
+         conn.read_early();
+         assert_eq!(conn.next_key(), Some(&b"n"[..]));
+         peer.shutdown(std::net::Shutdown::Write).unwrap();
+         assert!(conn.do_read());
+         conn.read_early();
+         assert!(conn.do_read() && conn.peer_closed && !conn.in_use());
+      });
+      assert_eq!(store.get("k").unwrap().len(), big.len());
+      assert_eq!(store.get("n").as_deref(), Some("23"));
+   }
+
+   #[test]
+   fn a_client_that_never_stops_sending_leaves_turns_for_the_others() {
+      const COMMANDS: usize = 200_000;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let one = frame(&[b"INCR", b"n"]);
+      with_conn(&store, |conn, mut peer| {
+         let mut writer = peer.try_clone().unwrap();
+         let wire = one.repeat(COMMANDS);
+         std::thread::scope(|scope| {
+            scope.spawn(move || {
+               writer.write_all(&wire).unwrap();
+               writer.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            scope.spawn(move || std::io::copy(&mut peer, &mut io::sink()).unwrap());
+            let done = |store: &Store| store.get("n").map_or(0, |n| n.parse::<usize>().unwrap());
+            // One buffer may still be filled when the budget runs out.
+            let most = (Conn::MAX_READ_AHEAD * 2 + Conn::READ_TURN) / one.len();
+            while done(&store) < COMMANDS {
+               let before = done(&store);
+               assert!(conn.do_read() && conn.do_write());
+               assert!(done(&store) - before <= most);
+               assert!(!conn.read_again || conn.in_use());
+            }
+            while conn.has_pending_write() {
+               assert!(conn.do_write());
+            }
+            #[allow(irrefutable_let_patterns)]
+            let Stream::Tcp(stream) = &conn.stream else {
+               unreachable!()
+            };
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+         });
+      });
+   }
+
+   #[test]
+   fn commands_that_exactly_fill_the_buffer_before_a_close_are_answered() {
+      use std::io::Read;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      with_conn(&store, |conn, mut peer| {
+         let room = conn.parser.read_spare().1;
+         let head = frame(&[b"SET", b"k", &vec![b'v'; room - 100]]).len();
+         let wire = frame(&[b"SET", b"k", &vec![b'v'; room - 100 + room - head]]);
+         assert_eq!(wire.len(), room);
+         peer.write_all(&wire).unwrap();
+         peer.shutdown(std::net::Shutdown::Write).unwrap();
+         std::thread::sleep(std::time::Duration::from_millis(50));
+         assert!(conn.do_read());
+         assert!(!conn.in_use(), "closed once everything is answered");
+         let mut reply = [0; 5];
+         peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply, b"+OK\r\n");
+      });
+   }
+
+   #[test]
+   fn commands_before_a_bad_frame_are_answered_before_the_close() {
+      use std::io::Read;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      with_conn(&store, |conn, mut peer| {
+         let mut wire = frame(&[b"SET", b"k", b"v"]).repeat(3);
+         wire.extend_from_slice(b"*2\r\n$-2\r\n");
+         conn.parser.filled = wire.len();
+         conn.parser.rbuf = wire;
+         assert!(!conn.run_buffered::<false>());
+         let expected = b"+OK\r\n+OK\r\n+OK\r\n-ERR Protocol error\r\n";
+         let mut reply = [0; 36];
+         peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+         peer.read_exact(&mut reply).unwrap();
+         assert_eq!(&reply[..], &expected[..]);
+      });
+   }
+
+   #[test]
+   fn every_route_reports_a_key_of_another_type() {
+      const WRONG: &[u8] =
+         b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.rpush("list", &["x"]).unwrap();
+      store.set_string("text", "abc", 0);
+      store.set_string("large", &"v".repeat(3000), 0);
+      let get = |key: &str| frame(&[b"GET", key.as_bytes()]);
+      let large = [b"$3000\r\n".as_slice(), &[b'v'; 3000], b"\r\n"].concat();
+      let text = b"$3\r\nabc\r\n".as_slice();
+      let script = frame(&[b"EVAL", b"return redis.pcall('GET','list')", b"0"]);
+      let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+         (get("list"), WRONG.to_vec()),
+         (get("list").repeat(300), WRONG.repeat(300)),
+         ([get("list"), get("text")].concat(), [WRONG, text].concat()),
+         (
+            [get("text"), get("list"), get("none")].concat().repeat(20),
+            [text, WRONG, b"$-1\r\n"].concat().repeat(20),
+         ),
+         (
+            [get("large"), get("list")].concat().repeat(3),
+            [&large, WRONG].concat().repeat(3),
+         ),
+         (frame(&[b"INCR", b"list"]), WRONG.to_vec()),
+         (frame(&[b"INCR", b"list"]).repeat(8), WRONG.repeat(8)),
+         (frame(&[b"SADD", b"text", b"m"]).repeat(8), WRONG.repeat(8)),
+         (
+            frame(&[b"HSET", b"text", b"f", b"v"]).repeat(8),
+            WRONG.repeat(8),
+         ),
+         (script, WRONG.to_vec()),
+      ];
+      for (wire, expected) in cases {
+         let name = String::from_utf8_lossy(&wire[..wire.len().min(40)]).into_owned();
+         let (ok, out) = run(&store, wire);
+         assert!(ok);
+         assert!(
+            out == expected,
+            "{name:?}: {}",
+            String::from_utf8_lossy(&out)
+         );
+      }
+   }
+
+   #[test]
+   fn the_output_limit_drops_only_a_client_that_does_not_read() {
+      use std::io::Read;
+      const LIMIT: usize = 1024 * 1024;
+      const VALUE: usize = 100_000;
+      const GETS: usize = 1000;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.set_string("a", &"a".repeat(VALUE), 0);
+      store.set_string("b", &"b".repeat(VALUE), 0);
+      let reply = |v: u8| [b"$100000\r\n".as_slice(), &[v; VALUE], b"\r\n"].concat();
+      let same = (
+         frame(&[b"GET", b"a"]).repeat(GETS),
+         reply(b'a').repeat(GETS),
+      );
+      let mixed = (
+         [frame(&[b"GET", b"a"]), frame(&[b"GET", b"b"])]
+            .concat()
+            .repeat(GETS / 2),
+         [reply(b'a'), reply(b'b')].concat().repeat(GETS / 2),
+      );
+      for (wire, expected) in [same, mixed] {
+         with_conn(&store, |conn, mut peer| {
+            conn.output_limit = LIMIT;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire.clone();
+            assert!(!conn.run_buffered::<true>());
+            assert!(conn.unsent() <= LIMIT, "{}", conn.unsent());
+            assert!(!conn.do_write(), "it stays refused");
+            let mut got = vec![0; 1 << 20];
+            peer
+               .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+               .unwrap();
+            peer.read_exact(&mut got).unwrap();
+            assert!(got == expected[..got.len()], "what was sent is intact");
+         });
+         with_conn(&store, |conn, mut peer| {
+            conn.output_limit = expected.len();
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            std::thread::scope(|scope| {
+               let reader = scope.spawn(|| {
+                  let mut got = vec![0; expected.len()];
+                  peer.read_exact(&mut got).unwrap();
+                  got
+               });
+               assert!(conn.run_buffered::<true>());
+               while conn.has_pending_write() {
+                  assert!(conn.do_write());
+               }
+               assert!(reader.join().unwrap() == expected);
+            });
+         });
+      }
+   }
+
+   #[test]
+   fn slow_commands_are_answered_in_turns() {
+      const COMMANDS: usize = 400;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      for i in 0..3000 {
+         store.set_string(&format!("key:{i}"), "v", 0);
+      }
+      let mut wire = Vec::new();
+      for i in 0..COMMANDS {
+         wire.extend_from_slice(&frame(&[b"KEYS", b"none*"]));
+         wire.extend_from_slice(&frame(&[b"ECHO", format!("{i:04}").as_bytes()]));
+      }
+      for leaves in [false, true] {
+         with_conn(&store, |conn, mut peer| {
+            peer.write_all(&wire).unwrap();
+            if leaves {
+               peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
+            loop {
+               let start = std::time::Instant::now();
+               assert!(conn.do_read());
+               longest = longest.max(start.elapsed());
+               turns += 1;
+               if !conn.read_again {
+                  break;
+               }
+               assert!(conn.in_use(), "left with commands unanswered");
+            }
+            assert!(turns > 1, "all in one turn of {longest:?}");
+            let mut expected = Vec::new();
+            for i in 0..COMMANDS {
+               expected.extend_from_slice(format!("*0\r\n$4\r\n{i:04}\r\n").as_bytes());
+            }
+            let mut got = vec![0; expected.len()];
+            std::io::Read::read_exact(&mut peer, &mut got).unwrap();
+            assert!(got == expected, "replies lost or out of order");
+         });
+      }
+   }
+
+   #[test]
+   fn one_command_cannot_answer_past_the_output_limit() {
+      const LIMIT: usize = 1024 * 1024;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let value = "x".repeat(100_000);
+      store.set_string("big", &value, 0);
+      store.set_string("big2", &value, 0);
+      store.set_string("tiny", "t", 0);
+      store.hset("hash", &[("f", value.as_str())]).unwrap();
+      store.sadd("set", &[value.as_str()]).unwrap();
+      store.sadd("small", &["member"]).unwrap();
+      store.rpush("list", &["g"]).unwrap();
+      let many = |head: &[&[u8]], item: &[&[u8]], tail: &[&[u8]]| {
+         frame(&[head, &item.repeat(200), tail].concat())
+      };
+      let script: &[u8] = b"redis.call('INCR','n') local v=redis.call('GET','big') \
+         assert(#v==100000) local t={} for i=1,200 do t[i]=v end return t";
+      let transaction = [
+         frame(&[b"MULTI"]),
+         frame(&[b"GET", b"big"]).repeat(200),
+         frame(&[b"INCR", b"n"]),
+         frame(&[b"EXEC"]),
+      ];
+      let cases = [
+         many(&[b"MGET"], &[b"big"], &[]),
+         many(&[b"MGET"], &[b"big", b"big2"], &[]),
+         many(&[b"HMGET", b"hash"], &[b"f"], &[]),
+         many(
+            &[b"SORT", b"list", b"BY", b"nosort"],
+            &[b"GET", b"bi*"],
+            &[],
+         ),
+         frame(&[b"SRANDMEMBER", b"set", b"-200"]),
+         frame(&[b"SRANDMEMBER", b"small", b"-1000000"]),
+         frame(&[b"HRANDFIELD", b"hash", b"-200", b"WITHVALUES"]),
+         transaction.concat(),
+         frame(&[b"EVAL", script, b"0"]),
+      ];
+      let count = cases.len();
+      for (i, wire) in cases.into_iter().enumerate() {
+         with_conn(&store, |conn, _peer| {
+            conn.output_limit = LIMIT;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(!conn.run_buffered::<true>(), "case {i}");
+            assert!(!conn.do_write(), "case {i}");
+            let held = conn.parser.wbuf.capacity();
+            assert!(held <= LIMIT + 4096, "case {i} of {count}: {held}");
+         });
+         // Other clients of this thread are not affected.
+         let get = [b"tiny".as_slice(), b"big"].map(|key| frame(&[b"GET", key]));
+         let mut expected = b"$1\r\nt\r\n$100000\r\n".to_vec();
+         expected.extend_from_slice(value.as_bytes());
+         expected.extend_from_slice(b"\r\n");
+         assert!(run(&store, get.concat()) == (true, expected), "case {i}");
+      }
+      assert_eq!(store.get("n").as_deref(), Some("2"), "both ran in full");
+
+      // The last small reply that does not fit is not remembered as the answer.
+      with_conn(&store, |conn, _peer| {
+         conn.output_limit = 16;
+         for _ in 0..4 {
+            let wire = frame(&[b"GET", b"tiny"]);
+            conn.parser.wbuf = Vec::new();
+            conn.parser.wbuf.extend_from_slice(&[b'.'; 12]);
+            conn.parser.wbuf.shrink_to_fit();
+            conn.write_offset = 0;
+            conn.over_limit = false;
+            conn.parser.pos = 0;
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(!conn.run_buffered::<true>());
+         }
+      });
+      let (_, out) = run(&store, frame(&[b"GET", b"tiny"]));
+      assert_eq!(out, b"$1\r\nt\r\n");
    }
 
    #[test]

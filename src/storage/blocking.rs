@@ -99,6 +99,19 @@ impl BlockRegistry {
       }
    }
 
+   /// Has every blocked client try again, for when more than a key changed.
+   pub fn wake_all(&self) {
+      if self.queued.load(Ordering::Relaxed) == 0 {
+         return;
+      }
+      for shard in self.keys.get().into_iter().flatten() {
+         let waiters: Vec<Waiter> = shard.lock().values().flatten().cloned().collect();
+         for w in waiters {
+            w.wake.wake_retry(w.token, w.uid);
+         }
+      }
+   }
+
    pub fn signal(&self, key: &str) {
       self.signal_many(key, usize::MAX);
    }
@@ -106,10 +119,10 @@ impl BlockRegistry {
    /// Must run after the push is published; either sees a waiter under lock
    /// or the waiter's post-`register` re-attempt sees the push.
    pub(super) fn signal_many(&self, key: &str, count: usize) {
+      fence(Ordering::SeqCst);
       if self.queued.load(Ordering::Relaxed) == 0 {
          return;
       }
-      fence(Ordering::SeqCst);
       let Some(shards) = self.keys.get() else {
          return;
       };
@@ -125,6 +138,14 @@ impl BlockRegistry {
       };
       for w in waiters {
          w.wake.wake_retry(w.token, w.uid);
+      }
+   }
+
+   /// `signal_many` for the pushes of a batch, all of them published, with one fence.
+   pub(crate) fn signal_each<'k>(&self, pushes: impl Iterator<Item = (&'k str, usize)>) {
+      fence(Ordering::SeqCst);
+      if self.queued.load(Ordering::Relaxed) != 0 {
+         pushes.for_each(|(key, count)| self.signal_many(key, count));
       }
    }
 

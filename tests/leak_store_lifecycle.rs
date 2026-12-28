@@ -21,24 +21,19 @@ fn mixed_types_set_delete_cycles() {
       for i in 0..1024u32 {
          let k = format!("mix:{i}");
 
-         // string
          set_str(&store, &k, &format!("v{}", i % 100));
 
-         // hash
          let mut h = HashMap::default();
          h.insert("a".to_string(), i.to_string());
          h.insert("b".to_string(), "long-field-value-".repeat(4));
          store.set(&format!("{k}:h"), StoreValue::hash(h));
 
-         // list
          let l: std::collections::VecDeque<String> =
-            (0..8).map(|j| format!("item-{j}-{}", i)).collect();
+            (0..8).map(|j| format!("item-{j}-{i}")).collect();
          store.set(&format!("{k}:l"), StoreValue::list(l));
 
-         // zset
          store.set(&format!("{k}:z"), StoreValue::zset(Default::default()));
 
-         // set
          let s: HashSet<String> = (0..4).map(|j| format!("m{j}")).collect();
          store.set(&format!("{k}:s"), StoreValue::set(s));
       }

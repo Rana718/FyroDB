@@ -5,7 +5,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use super::{
    ClusterConfig, ClusterState, Frame, FrameCodec, MessageType, PeerConnection, ReplicaApplier,
@@ -68,7 +67,8 @@ pub fn start_listener(
                   let peer_timeout = peer_timeout;
                   let _ = thread::Builder::new()
                      .name("fyrodb-cluster-peer".into())
-                     .stack_size(64 * 1024)
+                     // It writes whole records; 64 KiB overflows in debug builds.
+                     .stack_size(512 * 1024)
                      .spawn(move || {
                         let _permit = permit;
                         let ctx = PeerContext {
@@ -99,10 +99,6 @@ struct PeerContext<'a> {
    auth_token: Option<&'a str>,
    peer_timeout: std::time::Duration,
 }
-
-/// Applied-offset checkpoints are rare: the offset is replayed idempotently
-/// from the primary's log, so losing the last second costs a re-apply, not data.
-const REPLICA_OFFSET_CHECKPOINT: Duration = Duration::from_secs(1);
 
 fn is_replication_source(topology: &super::Topology, local_id: &str, remote_id: &str) -> bool {
    topology
@@ -169,18 +165,17 @@ fn handle_peer(
       return;
    }
    let mut replica_applier = ReplicaApplier::new(store.replica_applied_offset());
-   let snapshot_path =
-      std::env::temp_dir().join(format!("fyrodb-replica-{}-{remote_id}.rdb", ctx.local_id));
+   let snapshot_path = store.snapshot_transfer_path("from", remote_id);
    let mut snapshot_file: Option<std::fs::File> = None;
    let mut snapshot_header: Option<(u64, u64)> = None;
+   let mut tells_up_to_date = false;
+   let mut old_primary = false;
    // One Arc + version per connection; a topology clone only happens when the
    // generation actually changes, not on every inbound frame.
    let Some((mut topology_version, mut current_topology, _)) = state.topology_if_newer(0) else {
       return;
    };
    let mut source_allowed = is_replication_source(&current_topology, ctx.local_id, remote_id);
-   let mut offset_dirty = false;
-   let mut last_offset_checkpoint = Instant::now();
    while let Ok(frame) = peer.receive() {
       if let Some((version, topology, _)) = state.topology_if_newer(topology_version) {
          topology_version = version;
@@ -192,9 +187,16 @@ fn handle_peer(
       let current_epoch = state.epoch();
       match frame.message_type {
          MessageType::Ping => {
+            if source_allowed {
+               store.note_replica_fed();
+            }
             let _ = peer.send(&Frame {
                message_type: MessageType::Pong,
-               flags: 0,
+               flags: if store.can_take_over() {
+                  0
+               } else {
+                  super::FLAG_CANNOT_TAKE_OVER
+               },
                request_id: frame.request_id,
                source_id: stable_id(ctx.local_id),
                target_id: frame.source_id,
@@ -220,10 +222,13 @@ fn handle_peer(
                   let confirmed = state.record_failure(report.clone());
                   if confirmed
                      && state
-                        .promote_replica(&report.target_id, report.epoch)
+                        .take_over(ctx.local_id, &report.target_id, report.epoch, |id| {
+                           store.can_be_promoted(id)
+                        })
                         .is_some()
                   {
                      store.persist_cluster_topology();
+                     store.share_cluster_topology();
                   }
                }
             }
@@ -234,13 +239,13 @@ fn handle_peer(
             }
          }
          MessageType::ReplicationEntry => {
-            if !source_allowed {
+            if !source_allowed || !store.may_follow() {
                continue;
             }
             let before = replica_applier.applied_offset();
             // A single entry (older primaries) or a batch: applied in order,
             // stopping at the first failure, then acknowledged once.
-            match decode_replication_message(&frame.payload) {
+            let last = match decode_replication_message(&frame.payload) {
                Ok(super::ReplicationMessage::Entry(record)) => {
                   if replica_applier
                      .try_apply(&record, |record| store.apply_replica_mutation(record))
@@ -250,6 +255,7 @@ fn handle_peer(
                      // primary retries after its timeout.
                      continue;
                   }
+                  Some(record.offset)
                }
                Ok(super::ReplicationMessage::Entries(records)) => {
                   for record in &records {
@@ -260,17 +266,19 @@ fn handle_peer(
                         break;
                      }
                   }
+                  records.last().map(|record| record.offset)
                }
                _ => continue,
-            }
+            };
+            store.note_replica_fed();
             if replica_applier.applied_offset() != before {
                store.set_replica_applied_offset(replica_applier.applied_offset());
-               offset_dirty = true;
-               if last_offset_checkpoint.elapsed() >= REPLICA_OFFSET_CHECKPOINT {
-                  store.persist_replica_offset();
-                  offset_dirty = false;
-                  last_offset_checkpoint = Instant::now();
-               }
+            }
+            if last.is_some_and(|last| replica_applier.applied_offset() >= last)
+               // With an older one, having applied what it sent has to do.
+               && (old_primary || frame.flags & super::FLAG_UP_TO_DATE != 0)
+            {
+               store.set_replica_in_sync(true);
             }
             // Always ack a batch, even at a gap, so the primary rewinds at once instead of waiting for a timeout.
             if let Ok(payload) = encode_replication_message(&super::ReplicationMessage::Ack {
@@ -318,11 +326,19 @@ fn handle_peer(
                let source_ok = state
                   .import_source(record.slot)
                   .is_some_and(|source| stable_id(&source) == frame.source_id);
-               if !source_ok || store.apply_replica_mutation(record).is_err() {
+               if !source_ok
+                  || store.at_key_capacity()
+                  || store.apply_replica_mutation(record).is_err()
+               {
                   applied = false;
                   break;
                }
+               store.record_current_value_bytes(&record.key);
             }
+            // The sender deletes them once told they are here.
+            store.settle_records();
+            applied &= !crate::storage::persistence::aof::withholds_replies();
+            crate::storage::persistence::aof::replies_dropped();
             if applied {
                let _ = peer.send(&Frame {
                   message_type: MessageType::ReplicationAck,
@@ -355,7 +371,7 @@ fn handle_peer(
             });
          }
          MessageType::ReplicationSnapshot => {
-            if !source_allowed {
+            if !source_allowed || !store.may_follow() {
                continue;
             }
             let Ok(super::ReplicationMessage::Snapshot {
@@ -374,12 +390,15 @@ fn handle_peer(
                continue;
             }
             if frame.flags & 1 != 0 {
+               // An earlier connection may still have the file open.
+               let _ = std::fs::remove_file(&snapshot_path);
                snapshot_file = OpenOptions::new()
-                  .create(true)
-                  .truncate(true)
+                  .create_new(true)
                   .write(true)
                   .open(&snapshot_path)
                   .ok();
+               store.note_replica_fed();
+               store.set_replica_in_sync(false);
                store.set_replica_installing(true);
             }
             let Some(file) = snapshot_file.as_mut() else {
@@ -396,6 +415,9 @@ fn handle_peer(
                let _ = file.sync_all();
                snapshot_file = None;
                snapshot_header = None;
+               // What it had is gone, also if the snapshot cannot be loaded.
+               replica_applier.reset(0);
+               store.set_replica_applied_offset(0);
                store.flush();
                let result =
                   crate::storage::rdb::load_strict(store, snapshot_path.to_str().unwrap_or(""));
@@ -403,10 +425,10 @@ fn handle_peer(
                if result.is_ok() {
                   replica_applier.reset(offset);
                   store.set_replica_applied_offset(offset);
-                  store.persist_replica_offset();
-                  offset_dirty = false;
-                  last_offset_checkpoint = Instant::now();
                   store.set_replica_installing(false);
+                  if !tells_up_to_date {
+                     store.set_replica_in_sync(true);
+                  }
                   ack_offset = offset;
                } else {
                   continue;
@@ -427,13 +449,39 @@ fn handle_peer(
             }
          }
          MessageType::ReplicationBegin => {
-            if let Ok(super::ReplicationMessage::Begin { identity, .. }) =
-               decode_replication_message(&frame.payload)
+            if let Ok(super::ReplicationMessage::Begin {
+               identity,
+               from_offset,
+               ..
+            }) = decode_replication_message(&frame.payload)
             {
+               if !source_allowed || !store.may_follow() {
+                  let _ = peer.send(&Frame {
+                     message_type: MessageType::ReplicationAck,
+                     flags: super::FLAG_REPLICA_NOT_READY,
+                     request_id: frame.request_id,
+                     source_id: stable_id(ctx.local_id),
+                     target_id: frame.source_id,
+                     epoch: state.epoch(),
+                     payload: Vec::new(),
+                  });
+                  continue;
+               }
                let accepted = store
                   .replica_identity()
                   .is_some_and(|current| current == identity);
                store.set_replica_identity(identity);
+               replica_applier.reset(store.replica_applied_offset());
+               store.note_replica_fed();
+               // An older primary does not tell when all has been sent.
+               tells_up_to_date = frame.flags & super::FLAG_TELLS_UP_TO_DATE != 0;
+               old_primary = !tells_up_to_date;
+               let up_to_date = !tells_up_to_date
+                  || (frame.flags & super::FLAG_UP_TO_DATE != 0
+                     && store.replica_applied_offset() >= from_offset);
+               if accepted && up_to_date && store.replica_applied_offset() != 0 {
+                  store.set_replica_in_sync(true);
+               }
                let mut payload = Vec::with_capacity(24);
                payload.extend_from_slice(&identity);
                payload.extend_from_slice(
@@ -462,9 +510,6 @@ fn handle_peer(
    if snapshot_file.is_some() {
       store.set_replica_installing(false);
       let _ = std::fs::remove_file(snapshot_path);
-   }
-   if offset_dirty {
-      store.persist_replica_offset();
    }
 }
 
@@ -500,6 +545,7 @@ fn auth_matches(expected: Option<&str>, received: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
    use std::net::{TcpListener, TcpStream};
+   use std::sync::Arc;
    use std::thread;
 
    use super::{
@@ -524,8 +570,38 @@ mod tests {
 
    #[test]
    fn hello_handshake_and_ping_pong_work() {
+      let (reply, _) = begin_reply(Some("node-b".into()), 0);
+      assert_ne!(reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES, 0);
+      assert_eq!(
+         reply.payload.len(),
+         24,
+         "payload layout unchanged for older primaries"
+      );
+   }
+
+   #[test]
+   fn only_its_own_primary_can_feed_a_node() {
+      let (reply, _) = begin_reply(None, 0);
+      assert_ne!(reply.flags & crate::cluster::FLAG_REPLICA_NOT_READY, 0);
+      assert!(reply.payload.is_empty());
+   }
+
+   #[test]
+   fn a_replica_of_an_older_primary_is_in_sync_once_it_has_applied_its_writes() {
+      // Newer ones tell when they have sent everything, v0.7.0 does not.
+      let source = || Some("node-b".to_owned());
+      assert!(begin_reply(source(), 0).1);
+      assert!(!begin_reply(source(), crate::cluster::FLAG_TELLS_UP_TO_DATE).1);
+   }
+
+   /// What node-a, a replica of `source`, answers to a stream from node-b, and
+   /// whether it is in sync after a first write.
+   fn begin_reply(source: Option<String>, flags: u16) -> (Frame, bool) {
+      let fed = source.is_some();
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
+      let store = Arc::new(Store::with_config(1, 16));
+      let replica = Arc::clone(&store);
       let server = thread::spawn(move || {
          let (stream, _) = listener.accept().unwrap();
          let ctx = PeerContext {
@@ -533,14 +609,29 @@ mod tests {
             auth_token: None,
             peer_timeout: std::time::Duration::from_secs(6),
          };
-         let live = super::super::Topology::new(7, Vec::new());
+         let node = |id: &str, replica_of: Option<&str>| super::super::NodeInfo {
+            id: id.into(),
+            address: format!("{id}:8000"),
+            cluster_address: format!("{id}:18000"),
+            role: match replica_of {
+               Some(_) => super::super::NodeRole::Replica,
+               None => super::super::NodeRole::Primary,
+            },
+            replica_of: replica_of.map(Into::into),
+            epoch: 7,
+            slots: Vec::new(),
+         };
+         let live = super::super::Topology::new(
+            7,
+            vec![node("node-a", source.as_deref()), node("node-b", None)],
+         );
          handle_peer(
             stream,
             FrameCodec::default(),
             &ctx,
             &live,
             &ClusterState::with_topology(2, std::time::Duration::from_secs(30), live.clone()),
-            &Store::with_config(1, 16),
+            &replica,
          );
       });
 
@@ -595,7 +686,7 @@ mod tests {
       peer
          .send(&Frame {
             message_type: MessageType::ReplicationBegin,
-            flags: 0,
+            flags,
             request_id: 14,
             source_id: stable_id("node-b"),
             target_id: stable_id("node-a"),
@@ -606,13 +697,35 @@ mod tests {
       let reply = peer.receive().unwrap();
       assert_eq!(reply.message_type, MessageType::ReplicationAck);
       assert_eq!(reply.request_id, 14);
-      assert_ne!(reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES, 0);
-      assert_eq!(
-         reply.payload.len(),
-         24,
-         "payload layout unchanged for older primaries"
-      );
+      if fed {
+         let key = b"k".to_vec();
+         let value = crate::storage::rdb::encode_string_value(b"v", 0);
+         let mut record = crate::cluster::MutationRecord::replace(
+            crate::cluster::hash_slot(&key),
+            key,
+            value,
+            None,
+         );
+         record.offset = 1;
+         let payload = crate::cluster::encode_replication_message(
+            &crate::cluster::ReplicationMessage::Entry(Arc::new(record)),
+         )
+         .unwrap();
+         peer
+            .send(&Frame {
+               message_type: MessageType::ReplicationEntry,
+               flags: 0,
+               request_id: 15,
+               source_id: stable_id("node-b"),
+               target_id: stable_id("node-a"),
+               epoch: 7,
+               payload,
+            })
+            .unwrap();
+         assert_eq!(peer.receive().unwrap().request_id, 15, "not applied");
+      }
       drop(peer);
       server.join().unwrap();
+      (reply, store.is_replica_in_sync())
    }
 }

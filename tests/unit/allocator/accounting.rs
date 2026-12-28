@@ -261,7 +261,9 @@ fn allocator_keeps_user_page_candidate_policy() {
 
 #[test]
 fn raw_alloc_preserves_alignment_and_contents() {
-   let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _g = TEST_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for &(size, align) in &[(1, 1), (17, 8), (129, 64), (4096, 4096)] {
       let layout = Layout::from_size_align(size, align).unwrap();
       let ptr = unsafe { alloc_raw(layout) };
@@ -280,7 +282,9 @@ fn raw_alloc_preserves_alignment_and_contents() {
 /// fragmentation ratio (rss/rss == 1) and for the purge/defrag triggers.
 #[test]
 fn used_memory_tracks_live_requested_bytes() {
-   let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _g = TEST_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    const SIZE: usize = 4 * 1024 * 1024;
    let layout = Layout::from_size_align(SIZE, 64).unwrap();
 
@@ -310,7 +314,9 @@ fn rss_reading_is_plausible() {
 
 #[test]
 fn stress_concurrent_alloc_free_and_thread_exits() {
-   let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+   let _g = TEST_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    const THREADS: usize = 8;
    const WAVES: usize = 80;
    const LOOP_ITERS: usize = 200;
@@ -388,25 +394,47 @@ fn stress_concurrent_alloc_free_and_thread_exits() {
    assert_eq!(used_memory(), baseline);
 }
 
+/// Runs `test` alone in a process of its own; false in that process, which has `marker` set.
+fn ran_in_child(marker: &str, test: &str) -> bool {
+   if std::env::var_os(marker).is_some() {
+      return false;
+   }
+   let result = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", test, "--nocapture"])
+      .env(marker, "1")
+      .output()
+      .unwrap();
+   assert!(
+      result.status.success(),
+      "{}\n{}",
+      String::from_utf8_lossy(&result.stdout),
+      String::from_utf8_lossy(&result.stderr)
+   );
+   true
+}
+
+/// The number of thread slots, and how many are in use.
+fn count_slots() -> (usize, usize) {
+   let mut total_slots = 0usize;
+   let mut in_use_slots = 0usize;
+   let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
+   while !cur.is_null() {
+      let slot = unsafe { &*cur };
+      total_slots += 1;
+      if slot.in_use.load(Ordering::Acquire) {
+         in_use_slots += 1;
+      }
+      cur = slot.next.load(Ordering::Relaxed);
+   }
+   (total_slots, in_use_slots)
+}
+
 #[test]
 fn exiting_threads_with_live_allocations_counted_once() {
-   const CHILD: &str = "FYRODB_EXIT_HANDOFF_TEST_CHILD";
-   if std::env::var_os(CHILD).is_none() {
-      let result = std::process::Command::new(std::env::current_exe().unwrap())
-         .args([
-            "--exact",
-            "tests::exiting_threads_with_live_allocations_counted_once",
-            "--nocapture",
-         ])
-         .env(CHILD, "1")
-         .output()
-         .unwrap();
-      assert!(
-         result.status.success(),
-         "{}\n{}",
-         String::from_utf8_lossy(&result.stdout),
-         String::from_utf8_lossy(&result.stderr)
-      );
+   if ran_in_child(
+      "FYRODB_EXIT_HANDOFF_TEST_CHILD",
+      "tests::exiting_threads_with_live_allocations_counted_once",
+   ) {
       return;
    }
 
@@ -555,23 +583,10 @@ fn exiting_threads_with_live_allocations_counted_once() {
 
 #[test]
 fn negative_slot_total_persists_across_exit_and_is_inherited_on_reuse() {
-   const CHILD: &str = "FYRODB_NEG_SLOT_TEST_CHILD";
-   if std::env::var_os(CHILD).is_none() {
-      let result = std::process::Command::new(std::env::current_exe().unwrap())
-         .args([
-            "--exact",
-            "tests::negative_slot_total_persists_across_exit_and_is_inherited_on_reuse",
-            "--nocapture",
-         ])
-         .env(CHILD, "1")
-         .output()
-         .unwrap();
-      assert!(
-         result.status.success(),
-         "{}\n{}",
-         String::from_utf8_lossy(&result.stdout),
-         String::from_utf8_lossy(&result.stderr)
-      );
+   if ran_in_child(
+      "FYRODB_NEG_SLOT_TEST_CHILD",
+      "tests::negative_slot_total_persists_across_exit_and_is_inherited_on_reuse",
+   ) {
       return;
    }
 
@@ -737,39 +752,11 @@ fn negative_slot_total_persists_across_exit_and_is_inherited_on_reuse() {
 #[cfg(unix)]
 #[test]
 fn pthread_key_exhaustion_does_not_leak_slot_and_counts_in_exited_total() {
-   const CHILD: &str = "FYRODB_PTHREAD_EXHAUST_TEST_CHILD";
-   if std::env::var_os(CHILD).is_none() {
-      let result = std::process::Command::new(std::env::current_exe().unwrap())
-         .args([
-            "--exact",
-            "tests::pthread_key_exhaustion_does_not_leak_slot_and_counts_in_exited_total",
-            "--nocapture",
-         ])
-         .env(CHILD, "1")
-         .output()
-         .unwrap();
-      assert!(
-         result.status.success(),
-         "{}\n{}",
-         String::from_utf8_lossy(&result.stdout),
-         String::from_utf8_lossy(&result.stderr)
-      );
+   if ran_in_child(
+      "FYRODB_PTHREAD_EXHAUST_TEST_CHILD",
+      "tests::pthread_key_exhaustion_does_not_leak_slot_and_counts_in_exited_total",
+   ) {
       return;
-   }
-
-   fn count_slots() -> (usize, usize) {
-      let mut total_slots = 0usize;
-      let mut in_use_slots = 0usize;
-      let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
-      while !cur.is_null() {
-         let slot = unsafe { &*cur };
-         total_slots += 1;
-         if slot.in_use.load(Ordering::Acquire) {
-            in_use_slots += 1;
-         }
-         cur = slot.next.load(Ordering::Relaxed);
-      }
-      (total_slots, in_use_slots)
    }
 
    // Exhaust pthread keys BEFORE calling `alloc_raw` so `tls_key()` returns `None`.
@@ -822,39 +809,11 @@ fn pthread_key_exhaustion_does_not_leak_slot_and_counts_in_exited_total() {
 #[cfg(unix)]
 #[test]
 fn new_code_only_pthread_key_or_setspecific_failure_releases_slot_and_counts_in_exited_total() {
-   const CHILD: &str = "FYRODB_PTHREAD_FAIL_TEST_CHILD";
-   if std::env::var_os(CHILD).is_none() {
-      let result = std::process::Command::new(std::env::current_exe().unwrap())
-         .args([
-            "--exact",
-            "tests::new_code_only_pthread_key_or_setspecific_failure_releases_slot_and_counts_in_exited_total",
-            "--nocapture",
-         ])
-         .env(CHILD, "1")
-         .output()
-         .unwrap();
-      assert!(
-         result.status.success(),
-         "{}\n{}",
-         String::from_utf8_lossy(&result.stdout),
-         String::from_utf8_lossy(&result.stderr)
-      );
+   if ran_in_child(
+      "FYRODB_PTHREAD_FAIL_TEST_CHILD",
+      "tests::new_code_only_pthread_key_or_setspecific_failure_releases_slot_and_counts_in_exited_total",
+   ) {
       return;
-   }
-
-   fn count_slots() -> (usize, usize) {
-      let mut total_slots = 0usize;
-      let mut in_use_slots = 0usize;
-      let mut cur = SLOTS_HEAD.load(Ordering::Acquire);
-      while !cur.is_null() {
-         let slot = unsafe { &*cur };
-         total_slots += 1;
-         if slot.in_use.load(Ordering::Acquire) {
-            in_use_slots += 1;
-         }
-         cur = slot.next.load(Ordering::Relaxed);
-      }
-      (total_slots, in_use_slots)
    }
 
    fn missing_key() -> Option<libc::pthread_key_t> {

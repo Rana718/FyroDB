@@ -1,6 +1,8 @@
+use super::tracker::canonical_table;
 use crate::row::{DbRow, DbValue};
 use foldhash::fast::FixedState;
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -31,21 +33,28 @@ impl CatalogSnapshot {
          let (Some(schema), Some(name)) = (row_text(row, 0), row_text(row, 1)) else {
             continue;
          };
-         snapshot.volatile.insert(name.to_string());
-         snapshot.volatile.insert(format!("{schema}.{name}"));
+         // Parsed queries carry lowercase names.
+         let name = name.to_ascii_lowercase();
+         snapshot
+            .volatile
+            .insert(format!("{}.{name}", schema.to_ascii_lowercase()));
+         snapshot.volatile.insert(name);
       }
 
-      let mut definitions: HashMap<String, String, FixedState> =
-         HashMap::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
+      // Every distinct definition: views in two schemas may share a name.
+      let mut definitions: HashSet<(String, String), FixedState> =
+         HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed()));
       for row in view_rows {
          let Some(view) = row_text(row, 0) else {
             continue;
          };
          let view = view.to_ascii_lowercase();
          if let Some(definition) = row_text(row, 1) {
-            definitions
-               .entry(view.clone())
-               .or_insert_with(|| definition.to_ascii_lowercase());
+            // Unquoted, so a needle also finds `"MyFn"(`.
+            definitions.insert((
+               view.clone(),
+               definition.to_ascii_lowercase().replace('"', ""),
+            ));
          }
          let Some(base) = row_text(row, 2) else {
             continue;
@@ -101,6 +110,53 @@ impl CatalogSnapshot {
             .contains(name.rsplit('.').next().unwrap_or(name))
    }
 
+   /// Whether `tables` already holds every base of every view in it, as a
+   /// list expanded under this snapshot does.
+   pub(super) fn covers(&self, tables: &[String]) -> bool {
+      let mut listed = HashSet::with_capacity_and_hasher(
+         tables.len(),
+         FixedState::with_seed(crate::keyed::table_seed()),
+      );
+      listed.extend(tables.iter().map(|table| canonical_table(table)));
+      tables.iter().all(|table| {
+         let bare = table.rsplit('.').next().unwrap_or(table);
+         let bases = self
+            .view_tables
+            .get(table)
+            .or_else(|| self.view_tables.get(bare));
+         bases.is_none_or(|bases| {
+            bases
+               .iter()
+               .all(|base| listed.contains(&canonical_table(base)))
+         })
+      })
+   }
+
+   /// Whether results cached under `previous` are registered against the same
+   /// tables they would be under this snapshot. Row order does not matter.
+   pub(super) fn same_dependencies(&self, previous: Option<&CatalogSnapshot>) -> bool {
+      // Sorted, so that a view over thousands of tables stays cheap to compare.
+      fn names(bases: &[String]) -> Vec<Cow<'_, str>> {
+         let mut names: Vec<_> = bases.iter().map(|base| canonical_table(base)).collect();
+         names.sort_unstable();
+         names.dedup();
+         names
+      }
+      match previous {
+         Some(previous) => {
+            self.volatile_views == previous.volatile_views
+               && self.view_tables.len() == previous.view_tables.len()
+               && self.view_tables.iter().all(|(view, bases)| {
+                  previous
+                     .view_tables
+                     .get(view)
+                     .is_some_and(|old| names(bases) == names(old))
+               })
+         }
+         None => self.view_tables.is_empty() && self.volatile_views.is_empty(),
+      }
+   }
+
    pub fn has_volatile_views(&self) -> bool {
       !self.volatile_views.is_empty()
    }
@@ -150,6 +206,10 @@ pub(super) struct CatalogState {
    pub(super) generation: AtomicU64,
    pub(super) stale: AtomicBool,
    pub(super) refreshing: AtomicBool,
+   // Counts `mark_catalog_stale` calls; a refresh that was overtaken by one
+   // may have read the old definitions, so it leaves the catalog stale.
+   pub(super) marks: AtomicU64,
+   pub(super) marks_at_refresh: AtomicU64,
    pub(super) last_attempt_ms: AtomicU64,
    pub(super) last_refresh_ms: AtomicU64,
    // Set to true once any snapshot contains volatile views.  Used by
@@ -164,6 +224,8 @@ impl Default for CatalogState {
          generation: AtomicU64::new(0),
          stale: AtomicBool::new(false),
          refreshing: AtomicBool::new(false),
+         marks: AtomicU64::new(0),
+         marks_at_refresh: AtomicU64::new(0),
          last_attempt_ms: AtomicU64::new(0),
          last_refresh_ms: AtomicU64::new(0),
          has_volatile_views: AtomicBool::new(false),

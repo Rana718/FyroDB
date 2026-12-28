@@ -24,25 +24,20 @@ macro_rules! string_enum {
 
             pub fn from_bytes(value: &[u8]) -> Self {
                 use std::sync::OnceLock;
-                use foldhash::{HashMap, HashMapExt};
+                use foldhash::HashMap;
+                use $crate::utils::util::upper_word;
 
-                static MAP: OnceLock<HashMap<&'static str, $name>> = OnceLock::new();
+                /// By the name as one word; the length tells a name from one with zeros after it.
+                static MAP: OnceLock<HashMap<u128, (usize, $name)>> = OnceLock::new();
                 let map = MAP.get_or_init(|| {
-                    let mut m = HashMap::new();
-                    $(m.insert($value, $name::$variant);)*
-                    m
+                    let names: &[(&str, $name)] = &[$(($value, $name::$variant)),*];
+                    let word = |name: &str| upper_word(name.as_bytes()).expect("a short name");
+                    names.iter().map(|&(name, id)| (word(name), (name.len(), id))).collect()
                 });
-
-                if value.len() > 32 {
-                    return Self::$default;
-                }
-                let mut buf = [0u8; 32];
-                let len = value.len();
-                for (i, &b) in value.iter().enumerate() {
-                    buf[i] = b.to_ascii_uppercase();
-                }
-                let upper = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
-                map.get(upper).copied().unwrap_or(Self::$default)
+                upper_word(value)
+                    .and_then(|word| map.get(&word))
+                    .filter(|(len, _)| *len == value.len())
+                    .map_or(Self::$default, |(_, id)| *id)
             }
         }
 

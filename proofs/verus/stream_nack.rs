@@ -1,14 +1,5 @@
-// Verified model of XNACK and consumer-group delivery for one stream entry
-// (src/storage/stream.rs `ConsumerGroup`, src/storage/stream/nack.rs):
-//   - group PEL entry + the owner consumer's PEL set (`owner_pel`)
-//   - the group's redelivery queue `nacked` (id -> delivery count)
-//   - read_group_new delivers nacked entries before new ones
-//
-// Faithfulness: entries are independent in every transition below (each
-// RMW touches one id), so one entry's state machine is the whole protocol
-// per id. All transitions run under the key's write lock in the real code,
-// so each is one atomic step here. A transition whose guard fails is a
-// no-op, matching the code (e.g. XNACK by a non-owner releases nothing).
+// Verified model of XNACK and consumer-group delivery (src/storage/stream.rs, src/storage/stream/nack.rs). One entry
+// stands for all; each transition is atomic, as it runs under the key's write lock, and a failed guard is a no-op.
 
 use vstd::prelude::*;
 verus! {

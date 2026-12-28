@@ -1,18 +1,14 @@
-use fyro_db::cluster::{
-   ClusterConfig, ClusterState, MeetHandshakeOutcome, NodeInfo, NodeRole, Topology,
-};
+use fyro_db::cluster::{ClusterConfig, ClusterState, MeetHandshakeOutcome, NodeInfo, Topology};
 use std::time::{Duration, Instant};
 
 fn node(id: &str, port: u16) -> NodeInfo {
-   NodeInfo {
-      id: id.into(),
-      address: format!("127.0.0.1:{port}"),
-      cluster_address: format!("127.0.0.1:{}", port + 10000),
-      role: NodeRole::Primary,
-      replica_of: None,
-      epoch: 1,
-      slots: vec![],
-   }
+   NodeInfo::primary(
+      id,
+      format!("127.0.0.1:{port}"),
+      format!("127.0.0.1:{}", port + 10000),
+      1,
+      vec![],
+   )
 }
 
 // Deliberately uses only APIs present at 0836e90, so this exact test can run there.

@@ -45,114 +45,89 @@ const MAX_PREALLOC_PARTS: usize = 1024;
 /// instead of re-parsing from the start on every read.
 const RESUME_THRESHOLD: usize = 64;
 
+/// The length of up to eight digits at `p`, and the bytes it takes with its CRLF.
+///
 /// # Safety
 /// `p` must point to at least `avail` readable bytes.
 #[inline(always)]
 pub unsafe fn parse_len_le4(p: *const u8, avail: usize) -> Option<(usize, usize)> {
-   if avail < 3 {
-      return None;
+   macro_rules! digits {
+      ($len:expr, $at:literal $($rest:literal)*) => {
+         if avail < $at + 2 {
+            return None;
+         }
+         let byte = unsafe { *p.add($at) };
+         if byte == b'\r' && $at != 0 {
+            return (unsafe { *p.add($at + 1) } == b'\n').then_some(($len, $at + 2));
+         }
+         if !byte.is_ascii_digit() {
+            return None;
+         }
+         let len = $len * 10 + (byte - b'0') as usize;
+         digits!(len, $($rest)*);
+      };
+      ($len:expr,) => { let _ = $len; };
    }
-   let d1 = unsafe { *p };
-   if !d1.is_ascii_digit() {
-      return None;
-   }
-   let d2 = unsafe { *p.add(1) };
-   if d2 == b'\r' {
-      return (unsafe { *p.add(2) } == b'\n').then_some(((d1 - b'0') as usize, 3));
-   }
-   if !d2.is_ascii_digit() || avail < 4 {
-      return None;
-   }
-   let d3 = unsafe { *p.add(2) };
-   if d3 == b'\r' {
-      return (unsafe { *p.add(3) } == b'\n')
-         .then_some((((d1 - b'0') as usize) * 10 + (d2 - b'0') as usize, 4));
-   }
-   if !d3.is_ascii_digit() || avail < 5 {
-      return None;
-   }
-   let d4 = unsafe { *p.add(3) };
-   if d4 == b'\r' {
-      return (unsafe { *p.add(4) } == b'\n').then_some((
-         ((d1 - b'0') as usize) * 100 + ((d2 - b'0') as usize) * 10 + (d3 - b'0') as usize,
-         5,
-      ));
-   }
-   if !d4.is_ascii_digit() || avail < 6 {
-      return None;
-   }
-   let d5 = unsafe { *p.add(4) };
-   if d5 == b'\r' {
-      return (unsafe { *p.add(5) } == b'\n').then_some((
-         ((d1 - b'0') as usize) * 1000
-            + ((d2 - b'0') as usize) * 100
-            + ((d3 - b'0') as usize) * 10
-            + (d4 - b'0') as usize,
-         6,
-      ));
-   }
-   if !d5.is_ascii_digit() || avail < 7 {
-      return None;
-   }
-   let d6 = unsafe { *p.add(5) };
-   if d6 == b'\r' {
-      return (unsafe { *p.add(6) } == b'\n').then_some((
-         ((d1 - b'0') as usize) * 10000
-            + ((d2 - b'0') as usize) * 1000
-            + ((d3 - b'0') as usize) * 100
-            + ((d4 - b'0') as usize) * 10
-            + (d5 - b'0') as usize,
-         7,
-      ));
-   }
-   if !d6.is_ascii_digit() || avail < 8 {
-      return None;
-   }
-   let d7 = unsafe { *p.add(6) };
-   if d7 == b'\r' {
-      return (unsafe { *p.add(7) } == b'\n').then_some((
-         ((d1 - b'0') as usize) * 100000
-            + ((d2 - b'0') as usize) * 10000
-            + ((d3 - b'0') as usize) * 1000
-            + ((d4 - b'0') as usize) * 100
-            + ((d5 - b'0') as usize) * 10
-            + (d6 - b'0') as usize,
-         8,
-      ));
-   }
-   if !d7.is_ascii_digit() || avail < 9 {
-      return None;
-   }
-   let d8 = unsafe { *p.add(7) };
-   if d8 == b'\r' {
-      return (unsafe { *p.add(8) } == b'\n').then_some((
-         ((d1 - b'0') as usize) * 1000000
-            + ((d2 - b'0') as usize) * 100000
-            + ((d3 - b'0') as usize) * 10000
-            + ((d4 - b'0') as usize) * 1000
-            + ((d5 - b'0') as usize) * 100
-            + ((d6 - b'0') as usize) * 10
-            + (d7 - b'0') as usize,
-         9,
-      ));
-   }
-   if !d8.is_ascii_digit() || avail < 10 {
-      return None;
-   }
-   if unsafe { *p.add(8) } == b'\r' && unsafe { *p.add(9) } == b'\n' {
-      return Some((
-         ((d1 - b'0') as usize) * 10000000
-            + ((d2 - b'0') as usize) * 1000000
-            + ((d3 - b'0') as usize) * 100000
-            + ((d4 - b'0') as usize) * 10000
-            + ((d5 - b'0') as usize) * 1000
-            + ((d6 - b'0') as usize) * 100
-            + ((d7 - b'0') as usize) * 10
-            + (d8 - b'0') as usize,
-         10,
-      ));
-   }
+   digits!(0, 0 1 2 3 4 5 6 7 8);
    None
+}
+
+const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
+const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
+/// Makes the letters of a name behind its `$n\r\n` lowercase.
+const LOWER_3: u64 = u64::from_ne_bytes(*b"\0\0\0\0   \0");
+const LOWER_4: u64 = u64::from_ne_bytes(*b"\0\0\0\0    ");
+
+// SAFETY, for the helpers below: the caller has checked that `buf` has the bytes they
+// read, up to and including the CRLF or `$` at the offset they are given.
+#[inline(always)]
+unsafe fn load<T: Copy>(buf: *const u8, at: usize) -> T {
+   unsafe { buf.add(at).cast::<T>().read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn ends_line(buf: *const u8, end: usize) -> bool {
+   unsafe { load::<u16>(buf, end - 2) == CRLF }
+}
+
+/// The length and the offset of the argument whose `$` is at `at`.
+#[inline(always)]
+unsafe fn bulk_at(buf: *const u8, at: usize, avail: usize) -> Option<(usize, usize)> {
+   if unsafe { *buf.add(at) } != b'$' {
+      return None;
+   }
+   let (len, header) = unsafe { parse_len_le4(buf.add(at + 1), avail - (at + 1)) }?;
+   Some((len, at + 1 + header))
+}
+
+/// The length and the offset of the key behind the three-letter command `name`.
+#[inline(always)]
+unsafe fn key_behind(buf: *const u8, avail: usize, name: &[u8; 8]) -> Option<(usize, usize)> {
+   if unsafe { load::<u64>(buf, 4) } | LOWER_3 != u64::from_ne_bytes(*name)
+      || unsafe { load::<u16>(buf, 12) } != LF_DOLLAR
+   {
+      return None;
+   }
+   unsafe { bulk_at(buf, 13, avail) }
+}
+
+/// The key of the two-part command `name` and the length of the whole command, or just
+/// that length if it has not fully arrived.
+#[inline(always)]
+fn one_key(
+   buf: *const u8,
+   avail: usize,
+   name: &[u8; 8],
+) -> Option<Result<(RawSlice, usize), usize>> {
+   if avail < 20 {
+      return None;
+   }
+   let (key_len, key_at) = unsafe { key_behind(buf, avail, name) }?;
+   let total = key_at + key_len + 2;
+   if avail < total {
+      return Some(Err(total));
+   }
+   unsafe { ends_line(buf, total) }.then(|| Ok(((unsafe { buf.add(key_at) }, key_len), total)))
 }
 
 impl Default for RespParser {
@@ -244,6 +219,13 @@ impl RespParser {
       self.filled - self.pos
    }
 
+   /// Goes back to the frame at `pos`, which was parsed in this same buffer.
+   pub(crate) fn rewind(&mut self, pos: usize) {
+      self.partial = None;
+      self.min_needed = 0;
+      self.pos = pos;
+   }
+
    #[inline]
    pub fn peek_remaining(&self, max: usize) -> &[u8] {
       let avail = self.filled - self.pos;
@@ -251,143 +233,109 @@ impl RespParser {
       &self.rbuf[self.pos..self.pos + n]
    }
 
+   /// Takes over the arguments of a whole command of `total` bytes.
    #[inline(always)]
-   pub(crate) fn try_fast_get_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H_GET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nget\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-      if avail < 20 {
-         return None;
+   fn store<const N: usize>(&mut self, parts: [RawSlice; N], total: usize) -> Option<ParseResult> {
+      if self.parts_raw.capacity() < N {
+         self.parts_raw.reserve(N);
       }
-      let w8 = unsafe { std::ptr::read_unaligned(buf.add(4) as *const u64) };
-      if (w8 | 0x0020_2020_0000_0000) != H_GET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let total_len = key_offset + key_len + 2;
-      if avail < total_len {
-         self.min_needed = self.pos + total_len;
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
+      // SAFETY: there is room for `N` now, and a slice needs no drop.
       unsafe {
-         if self.parts_raw.capacity() < 2 {
-            self.parts_raw.reserve(2);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 3));
-         std::ptr::write(ptr.add(1), (buf.add(key_offset), key_len));
-         self.parts_raw.set_len(2);
+         self
+            .parts_raw
+            .as_mut_ptr()
+            .cast::<[RawSlice; N]>()
+            .write(parts);
+         self.parts_raw.set_len(N);
       }
-      self.pos += total_len;
+      self.pos += total;
       self.min_needed = 0;
       Some(ParseResult::Complete)
+   }
+
+   #[inline(always)]
+   pub(crate) fn try_fast_get_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
+      self.try_fast_one_key_at(buf, avail, b"$3\r\nget\r")
+   }
+
+   #[inline(always)]
+   fn try_fast_one_key_at(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+      name: &[u8; 8],
+   ) -> Option<ParseResult> {
+      match one_key(buf, avail, name)? {
+         Ok((key, total)) => self.store([(unsafe { buf.add(8) }, 3), key], total),
+         Err(total) => {
+            self.min_needed = self.pos + total;
+            Some(ParseResult::Incomplete)
+         }
+      }
    }
 
    #[inline(always)]
    pub(crate) fn try_fast_get_key_at(&mut self, buf: *const u8, avail: usize) -> Option<RawSlice> {
-      const H_GET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nget\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
+      self.try_fast_key_at(buf, avail, b"$3\r\nget\r")
+   }
 
-      if avail < 20 {
-         return None;
-      }
-      let w8 = unsafe { std::ptr::read_unaligned(buf.add(4) as *const u64) };
-      if (w8 | 0x0020_2020_0000_0000) != H_GET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let total_len = key_offset + key_len + 2;
-      if avail < total_len {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      self.pos += total_len;
-      Some(unsafe { (buf.add(key_offset), key_len) })
+   /// The key of a whole two-part command `name` at `buf`, which is then consumed.
+   #[inline(always)]
+   pub(crate) fn try_fast_key_at(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+      name: &[u8; 8],
+   ) -> Option<RawSlice> {
+      let (key, total) = one_key(buf, avail, name)?.ok()?;
+      self.pos += total;
+      Some(key)
    }
 
    #[inline(always)]
    pub(crate) fn try_fast_set_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H_SET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nset\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
+      match self.set_parts(buf, avail) {
+         Ok((key, value, total)) => self.store([(unsafe { buf.add(8) }, 3), key, value], total),
+         Err(result) => result,
+      }
+   }
 
+   /// The key, the value and the length of a whole three-part `SET`.
+   #[inline(always)]
+   fn set_parts(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+   ) -> Result<(RawSlice, RawSlice, usize), Option<ParseResult>> {
       if avail < 24 {
-         return None;
+         return Err(None);
       }
-      let w8 = unsafe { std::ptr::read_unaligned(buf.add(4) as *const u64) };
-      if (w8 | 0x0020_2020_0000_0000) != H_SET_LOWER {
-         return None;
+      let (key_len, key_at) = unsafe { key_behind(buf, avail, b"$3\r\nset\r") }.ok_or(None)?;
+      let end = key_at + key_len + 2;
+      if avail < end + 4 {
+         return Err(Some(ParseResult::Incomplete));
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
+      if !unsafe { ends_line(buf, end) } || unsafe { *buf.add(end) } != b'$' {
+         return Err(None);
       }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let p_val_header = key_offset + key_len + 2;
-      if avail < p_val_header + 4 {
-         return Some(ParseResult::Incomplete);
+      let Some((val_len, val_at)) = (unsafe { bulk_at(buf, end, avail) }) else {
+         return Err((avail < end + 12).then_some(ParseResult::Incomplete));
+      };
+      let total = val_at + val_len + 2;
+      if avail < total {
+         self.min_needed = self.pos + total;
+         return Err(Some(ParseResult::Incomplete));
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_val_header - 2) as *const u16) } != CRLF {
-         return None;
+      if !unsafe { ends_line(buf, total) } {
+         return Err(None);
       }
-      if unsafe { *buf.add(p_val_header) } != b'$' {
-         return None;
-      }
-      let (val_len, val_hdr) =
-         match unsafe { parse_len_le4(buf.add(p_val_header + 1), avail - (p_val_header + 1)) } {
-            Some(r) => r,
-            None => {
-               return if avail < p_val_header + 12 {
-                  Some(ParseResult::Incomplete)
-               } else {
-                  None
-               };
-            }
-         };
-      let val_offset = p_val_header + 1 + val_hdr;
-
-      let total_len = val_offset + val_len + 2;
-      if avail < total_len {
-         self.min_needed = self.pos + total_len;
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      unsafe {
-         if self.parts_raw.capacity() < 3 {
-            self.parts_raw.reserve(3);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 3));
-         std::ptr::write(ptr.add(1), (buf.add(key_offset), key_len));
-         std::ptr::write(ptr.add(2), (buf.add(val_offset), val_len));
-         self.parts_raw.set_len(3);
-      }
-      self.pos += total_len;
-      self.min_needed = 0;
-      Some(ParseResult::Complete)
+      Ok(unsafe {
+         (
+            (buf.add(key_at), key_len),
+            (buf.add(val_at), val_len),
+            total,
+         )
+      })
    }
 
    #[inline(always)]
@@ -396,54 +344,10 @@ impl RespParser {
       buf: *const u8,
       avail: usize,
    ) -> Option<(RawSlice, RawSlice)> {
-      const H_SET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nset\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-      if avail < 24 {
-         return None;
-      }
-      let w8 = unsafe { std::ptr::read_unaligned(buf.add(4) as *const u64) };
-      if (w8 | 0x0020_2020_0000_0000) != H_SET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let p_val_header = key_offset + key_len + 2;
-      if avail < p_val_header + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_val_header - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_val_header) } != b'$' {
-         return None;
-      }
-      let (val_len, val_hdr) =
-         unsafe { parse_len_le4(buf.add(p_val_header + 1), avail - (p_val_header + 1)) }?;
-      let val_offset = p_val_header + 1 + val_hdr;
-
-      let total_len = val_offset + val_len + 2;
-      if avail < total_len {
-         self.min_needed = self.pos + total_len;
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      self.pos += total_len;
+      let (key, value, total) = self.set_parts(buf, avail).ok()?;
+      self.pos += total;
       self.min_needed = 0;
-      Some(unsafe {
-         (
-            (buf.add(key_offset), key_len),
-            (buf.add(val_offset), val_len),
-         )
-      })
+      Some((key, value))
    }
 
    #[inline(always)]
@@ -452,106 +356,57 @@ impl RespParser {
       buf: *const u8,
       avail: usize,
    ) -> Option<(RawSlice, RawSlice, u64)> {
-      const H_SET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nset\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      const T3_DOLLAR6: u64 = u64::from_ne_bytes(*b"*3\r\n$6\r\n");
-      const EXP_UPPER: u64 = u64::from_ne_bytes(*b"EXPIRE\r\n");
-      const EXP_LOWER: u64 = u64::from_ne_bytes(*b"expire\r\n");
-
-      if avail < 48 {
+      if avail < 48 || unsafe { load::<[u8; 4]>(buf, 0) } != *b"*3\r\n" {
          return None;
       }
-      if unsafe { std::ptr::read_unaligned(buf as *const u32) } != u32::from_ne_bytes(*b"*3\r\n") {
+      let (key_len, key_at) = unsafe { key_behind(buf, avail, b"$3\r\nset\r") }?;
+      let end = key_at + key_len + 2;
+      if avail < end + 7 || !unsafe { ends_line(buf, end) } {
          return None;
       }
-      let w8 = unsafe { std::ptr::read_unaligned(buf.add(4) as *const u64) };
-      if (w8 | 0x0020_2020_0000_0000) != H_SET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let p_val_header = key_offset + key_len + 2;
-      if avail < p_val_header + 7 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_val_header - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_val_header) } != b'$' {
-         return None;
-      }
-      let (val_len, val_hdr) =
-         unsafe { parse_len_le4(buf.add(p_val_header + 1), avail - (p_val_header + 1)) }?;
-      let val_offset = p_val_header + 1 + val_hdr;
-
-      let set_len = val_offset + val_len + 2;
-      if avail < set_len + 16 + 4 + key_len + 2 + 5 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(set_len - 2) as *const u16) } != CRLF {
+      let (val_len, val_at) = unsafe { bulk_at(buf, end, avail) }?;
+      let set_len = val_at + val_len + 2;
+      if avail < set_len + 16 + 4 + key_len + 2 + 5 || !unsafe { ends_line(buf, set_len) } {
          return None;
       }
 
-      let exp_buf = unsafe { buf.add(set_len) };
-      let w0 = unsafe { std::ptr::read_unaligned(exp_buf as *const u64) };
-      if w0 != T3_DOLLAR6 {
-         return None;
-      }
-      let w1 = unsafe { std::ptr::read_unaligned(exp_buf.add(8) as *const u64) };
-      if w1 != EXP_UPPER && w1 != EXP_LOWER {
-         return None;
-      }
-      if unsafe { *exp_buf.add(16) } != b'$' {
-         return None;
-      }
-      let (exp_klen, exp_khdr) = unsafe { parse_len_le4(exp_buf.add(17), avail - set_len - 17) }?;
-      if exp_klen != key_len {
-         return None;
-      }
-      let exp_kstart = 17 + exp_khdr;
-      let k_bytes = unsafe { std::slice::from_raw_parts(buf.add(key_offset), key_len) };
-      if unsafe { std::slice::from_raw_parts(exp_buf.add(exp_kstart), key_len) } != k_bytes {
-         return None;
-      }
-      let post_k = exp_kstart + key_len;
-      if unsafe { std::ptr::read_unaligned(exp_buf.add(post_k) as *const u16) } != CRLF {
-         return None;
-      }
-      let ttl_start = post_k + 2;
-      let exp_rem = avail - set_len - ttl_start;
-      if exp_rem < 4 || unsafe { *exp_buf.add(ttl_start) } != b'$' {
-         return None;
-      }
-      let (ttl_len, ttl_hdr) = unsafe { parse_len_le4(exp_buf.add(ttl_start + 1), exp_rem - 1) }?;
-      let ttl_val_offset = ttl_start + 1 + ttl_hdr;
-      if exp_rem < 1 + ttl_hdr + ttl_len + 2 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(exp_buf.add(ttl_val_offset + ttl_len) as *const u16) }
-         != CRLF
+      if unsafe { load::<[u8; 8]>(buf, set_len) } != *b"*3\r\n$6\r\n"
+         || !matches!(
+            &unsafe { load::<[u8; 8]>(buf, set_len + 8) },
+            b"EXPIRE\r\n" | b"expire\r\n"
+         )
       {
          return None;
       }
-      let ttl_bytes = unsafe { std::slice::from_raw_parts(exp_buf.add(ttl_val_offset), ttl_len) };
+      let (again_len, again_at) = unsafe { bulk_at(buf, set_len + 16, avail) }?;
+      if again_len != key_len {
+         return None;
+      }
+      let key = unsafe { std::slice::from_raw_parts(buf.add(key_at), key_len) };
+      let end = again_at + key_len + 2;
+      if unsafe { std::slice::from_raw_parts(buf.add(again_at), key_len) } != key
+         || !unsafe { ends_line(buf, end) }
+         || avail < end + 4
+      {
+         return None;
+      }
+      let (ttl_len, ttl_at) = unsafe { bulk_at(buf, end, avail) }?;
+      let total = ttl_at + ttl_len + 2;
+      if avail < total || !unsafe { ends_line(buf, total) } {
+         return None;
+      }
       let mut ttl_secs: u64 = 0;
-      for &b in ttl_bytes {
+      for &b in unsafe { std::slice::from_raw_parts(buf.add(ttl_at), ttl_len) } {
          if !b.is_ascii_digit() {
             return None;
          }
          ttl_secs = ttl_secs.checked_mul(10)?.checked_add((b - b'0') as u64)?;
       }
-      let exp_len = ttl_val_offset + ttl_len + 2;
-      self.pos += set_len + exp_len;
-
+      self.pos += total;
       Some(unsafe {
          (
-            (buf.add(key_offset), key_len),
-            (buf.add(val_offset), val_len),
+            (buf.add(key_at), key_len),
+            (buf.add(val_at), val_len),
             ttl_secs,
          )
       })
@@ -564,57 +419,49 @@ impl RespParser {
       avail: usize,
       channel: &[u8],
    ) -> Option<RawSlice> {
-      const T3_DOLLAR7: u64 = u64::from_ne_bytes(*b"*3\r\n$7\r\n");
-      const PUB_LOWER: u64 = u64::from_ne_bytes(*b"publish\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
+      const LOWER: u64 = u64::from_ne_bytes(*b"       \0");
+      if avail < 17 + 4 + channel.len() + 4
+         || unsafe { load::<[u8; 8]>(buf, 0) } != *b"*3\r\n$7\r\n"
+         || unsafe { load::<u64>(buf, 8) } | LOWER != u64::from_ne_bytes(*b"publish\r")
+         || unsafe { load::<u16>(buf, 16) } != LF_DOLLAR
+      {
+         return None;
+      }
+      let (channel_len, channel_at) = unsafe { bulk_at(buf, 17, avail) }?;
+      let end = channel_at + channel_len + 2;
+      if channel_len != channel.len()
+         || avail < end + 3
+         || unsafe { std::slice::from_raw_parts(buf.add(channel_at), channel_len) } != channel
+         || !unsafe { ends_line(buf, end) }
+      {
+         return None;
+      }
+      let (len, at) = unsafe { bulk_at(buf, end, avail) }?;
+      let total = at + len + 2;
+      if avail < total || !unsafe { ends_line(buf, total) } {
+         return None;
+      }
+      self.pos += total;
+      Some(unsafe { (buf.add(at), len) })
+   }
 
-      if avail < 17 + 4 + channel.len() + 4 {
+   /// The key of a `JSON.SET` or `JSON.GET` with `count` parts: its length and offset.
+   #[inline(always)]
+   fn json_key(
+      buf: *const u8,
+      avail: usize,
+      count: &[u8; 4],
+      names: [&[u8; 8]; 2],
+   ) -> Option<(usize, usize)> {
+      if avail < 29
+         || unsafe { load::<[u8; 4]>(buf, 0) } != *count
+         || unsafe { load::<[u8; 4]>(buf, 4) } != *b"$8\r\n"
+         || !names.contains(&&unsafe { load::<[u8; 8]>(buf, 8) })
+         || !unsafe { ends_line(buf, 18) }
+      {
          return None;
       }
-      let w0 = unsafe { std::ptr::read_unaligned(buf as *const u64) };
-      if w0 != T3_DOLLAR7 {
-         return None;
-      }
-      let w1 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u64) };
-      if (w1 | 0x0020_2020_2020_2020) != PUB_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(16) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (ch_len, ch_hdr) = unsafe { parse_len_le4(buf.add(18), avail - 18) }?;
-      if ch_len != channel.len() {
-         return None;
-      }
-      let ch_offset = 18 + ch_hdr;
-      if avail < ch_offset + ch_len + 5 {
-         return None;
-      }
-      let ch_in_buf = unsafe { std::slice::from_raw_parts(buf.add(ch_offset), ch_len) };
-      if ch_in_buf != channel {
-         return None;
-      }
-      let p_msg_hdr = ch_offset + ch_len;
-      if unsafe { std::ptr::read_unaligned(buf.add(p_msg_hdr) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_msg_hdr + 2) } != b'$' {
-         return None;
-      }
-      let (msg_len, msg_hdr) =
-         unsafe { parse_len_le4(buf.add(p_msg_hdr + 3), avail - (p_msg_hdr + 3)) }?;
-      let msg_offset = p_msg_hdr + 3 + msg_hdr;
-      let total_len = msg_offset + msg_len + 2;
-      if avail < total_len {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      self.pos += total_len;
-      Some(unsafe { (buf.add(msg_offset), msg_len) })
+      unsafe { bulk_at(buf, 18, avail) }
    }
 
    #[inline(always)]
@@ -623,64 +470,23 @@ impl RespParser {
       buf: *const u8,
       avail: usize,
    ) -> Option<(RawSlice, RawSlice)> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      const MIN_HDR: usize = 19;
-      if avail < MIN_HDR + 10 {
+      let (key_len, key_at) = Self::json_key(buf, avail, b"*4\r\n", [b"JSON.SET", b"json.set"])?;
+      let path = key_at + key_len;
+      const ROOTS: [[u8; 9]; 2] = [*b"\r\n$1\r\n.\r\n", *b"\r\n$1\r\n$\r\n"];
+      if avail < path + 16 || !ROOTS.contains(&unsafe { load(buf, path) }) {
          return None;
       }
-      if unsafe { std::ptr::read_unaligned(buf as *const u32) } != u32::from_ne_bytes(*b"*4\r\n") {
+      let (val_len, val_at) = unsafe { bulk_at(buf, path + 9, avail) }?;
+      let total = val_at + val_len + 2;
+      if avail < total {
+         self.min_needed = self.pos + total;
          return None;
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) }
-         != u32::from_ne_bytes(*b"$8\r\n")
-      {
+      if !unsafe { ends_line(buf, total) } {
          return None;
       }
-      let w0 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u64) };
-      const JSON_SET_UPPER: u64 = u64::from_ne_bytes(*b"JSON.SET");
-      const JSON_SET_LOWER: u64 = u64::from_ne_bytes(*b"json.set");
-      if w0 != JSON_SET_UPPER && w0 != JSON_SET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(16) as *const u16) } != CRLF
-         || unsafe { *buf.add(18) } != b'$'
-      {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(19), avail - 19) }?;
-      let key_offset = 19 + key_hdr;
-
-      let path_start = key_offset + key_len;
-      if avail < path_start + 16 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(path_start) as *const u16) } != CRLF {
-         return None;
-      }
-      let p_check = unsafe { std::slice::from_raw_parts(buf.add(path_start + 2), 8) };
-      if p_check != b"$1\r\n.\r\n$" {
-         return None;
-      }
-      let val_hdr = path_start + 10;
-      let (val_len, val_hdr_len) = unsafe { parse_len_le4(buf.add(val_hdr), avail - val_hdr) }?;
-      let val_offset = val_hdr + val_hdr_len;
-
-      let total_len = val_offset + val_len + 2;
-      if avail < total_len {
-         self.min_needed = self.pos + total_len;
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      self.pos += total_len;
-      Some(unsafe {
-         (
-            (buf.add(key_offset), key_len),
-            (buf.add(val_offset), val_len),
-         )
-      })
+      self.pos += total;
+      Some(unsafe { ((buf.add(key_at), key_len), (buf.add(val_at), val_len)) })
    }
 
    #[inline(always)]
@@ -689,782 +495,100 @@ impl RespParser {
       buf: *const u8,
       avail: usize,
    ) -> Option<RawSlice> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      const MIN_HDR: usize = 19;
-      if avail < MIN_HDR + 10 {
+      let (key_len, key_at) = Self::json_key(buf, avail, b"*3\r\n", [b"JSON.GET", b"json.get"])?;
+      let path = key_at + key_len;
+      if avail < path + 9 || unsafe { load::<[u8; 9]>(buf, path) } != *b"\r\n$1\r\n.\r\n" {
          return None;
       }
-      if unsafe { std::ptr::read_unaligned(buf as *const u32) } != u32::from_ne_bytes(*b"*3\r\n") {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) }
-         != u32::from_ne_bytes(*b"$8\r\n")
-      {
-         return None;
-      }
-      let w0 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u64) };
-      const JSON_GET_UPPER: u64 = u64::from_ne_bytes(*b"JSON.GET");
-      const JSON_GET_LOWER: u64 = u64::from_ne_bytes(*b"json.get");
-      if w0 != JSON_GET_UPPER && w0 != JSON_GET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(16) as *const u16) } != CRLF
-         || unsafe { *buf.add(18) } != b'$'
-      {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(19), avail - 19) }?;
-      let key_offset = 19 + key_hdr;
-
-      let path_start = key_offset + key_len;
-      const ROOT_TAIL: &[u8; 9] = b"\r\n$1\r\n.\r\n";
-      if avail < path_start + 9 {
-         return None;
-      }
-      let tail = unsafe { std::slice::from_raw_parts(buf.add(path_start), 9) };
-      if tail != ROOT_TAIL {
-         return None;
-      }
-
-      let total_len = path_start + 9;
-      self.pos += total_len;
-      Some(unsafe { (buf.add(key_offset), key_len) })
+      self.pos += path + 9;
+      Some(unsafe { (buf.add(key_at), key_len) })
    }
 
    #[inline(always)]
    fn try_fast_ping_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H4: u32 = u32::from_ne_bytes(*b"$4\r\n");
-      const PING_LOWER: u32 = u32::from_ne_bytes(*b"ping");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
       if avail < 14 {
          return Some(ParseResult::Incomplete);
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) } != H4 {
+      if unsafe { load::<u64>(buf, 4) } | LOWER_4 != u64::from_ne_bytes(*b"$4\r\nping")
+         || !unsafe { ends_line(buf, 14) }
+      {
          return None;
       }
-      let w4 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u32) };
-      if (w4 | 0x2020_2020) != PING_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != CRLF {
-         return None;
-      }
-
-      unsafe {
-         if self.parts_raw.capacity() < 1 {
-            self.parts_raw.reserve(2);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 4));
-         self.parts_raw.set_len(1);
-      }
-      self.pos += 14;
-      Some(ParseResult::Complete)
+      self.store([(unsafe { buf.add(8) }, 4)], 14)
    }
 
+   /// A hash command of `N` parts whose name is `name`.
    #[inline(always)]
-   fn try_fast_del_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H2: u32 = u32::from_ne_bytes(*b"$3\r\n");
-      const DEL_LOWER: u32 = u32::from_ne_bytes(*b"del\r");
-      const LF_DOLLAR: u16 = u16::from_ne_bytes(*b"\n$");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-      if avail < 20 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) } != H2 {
-         return None;
-      }
-      let w4 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u32) };
-      if (w4 | 0x0020_2020) != DEL_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != LF_DOLLAR {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(14), avail - 14) }?;
-      let key_offset = 14 + key_hdr;
-
-      let total_len = key_offset + key_len + 2;
-      if avail < total_len {
-         self.min_needed = self.pos + total_len;
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      unsafe {
-         if self.parts_raw.capacity() < 2 {
-            self.parts_raw.reserve(2);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 3));
-         std::ptr::write(ptr.add(1), (buf.add(key_offset), key_len));
-         self.parts_raw.set_len(2);
-      }
-      self.pos += total_len;
-      self.min_needed = 0;
-      Some(ParseResult::Complete)
-   }
-
-   #[inline(always)]
-   fn try_fast_hget_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H4: u32 = u32::from_ne_bytes(*b"$4\r\n");
-      const HGET_LOWER: u32 = u32::from_ne_bytes(*b"hget");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-      if avail < 26 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) } != H4 {
-         return None;
-      }
-      let w4 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u32) };
-      if (w4 | 0x2020_2020) != HGET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(14) } != b'$' {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(15), avail - 15) }?;
-      let key_offset = 15 + key_hdr;
-
-      let p_field_header = key_offset + key_len + 2;
-      if avail < p_field_header + 7 {
-         return if avail < p_field_header {
-            Some(ParseResult::Incomplete)
-         } else {
-            None
-         };
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_field_header - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_field_header) } != b'$' {
-         return None;
-      }
-      let (field_len, field_hdr) =
-         unsafe { parse_len_le4(buf.add(p_field_header + 1), avail - (p_field_header + 1)) }?;
-      let field_offset = p_field_header + 1 + field_hdr;
-
-      let total_len = field_offset + field_len + 2;
-      if avail < total_len {
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      unsafe {
-         if self.parts_raw.capacity() < 3 {
-            self.parts_raw.reserve(4);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 4));
-         std::ptr::write(ptr.add(1), (buf.add(key_offset), key_len));
-         std::ptr::write(ptr.add(2), (buf.add(field_offset), field_len));
-         self.parts_raw.set_len(3);
-      }
-      self.pos += total_len;
-      Some(ParseResult::Complete)
-   }
-
-   #[inline(always)]
-   fn try_fast_hset_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const H4: u32 = u32::from_ne_bytes(*b"$4\r\n");
-      const HSET_LOWER: u32 = u32::from_ne_bytes(*b"hset");
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-      if avail < 32 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(4) as *const u32) } != H4 {
-         return None;
-      }
-      let w4 = unsafe { std::ptr::read_unaligned(buf.add(8) as *const u32) };
-      if (w4 | 0x2020_2020) != HSET_LOWER {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(12) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(14) } != b'$' {
-         return None;
-      }
-      let (key_len, key_hdr) = unsafe { parse_len_le4(buf.add(15), avail - 15) }?;
-      let key_offset = 15 + key_hdr;
-
-      let p_field_header = key_offset + key_len + 2;
-      if avail < p_field_header + 7 {
-         return if avail < p_field_header {
-            Some(ParseResult::Incomplete)
-         } else {
-            None
-         };
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_field_header - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_field_header) } != b'$' {
-         return None;
-      }
-      let (field_len, field_hdr) =
-         unsafe { parse_len_le4(buf.add(p_field_header + 1), avail - (p_field_header + 1)) }?;
-      let field_offset = p_field_header + 1 + field_hdr;
-
-      let p_val_header = field_offset + field_len + 2;
-      if avail < p_val_header + 7 {
-         return if avail < p_val_header {
-            Some(ParseResult::Incomplete)
-         } else {
-            None
-         };
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(p_val_header - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      if unsafe { *buf.add(p_val_header) } != b'$' {
-         return None;
-      }
-      let (val_len, val_hdr) =
-         unsafe { parse_len_le4(buf.add(p_val_header + 1), avail - (p_val_header + 1)) }?;
-      let val_offset = p_val_header + 1 + val_hdr;
-
-      let total_len = val_offset + val_len + 2;
-      if avail < total_len {
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-
-      unsafe {
-         if self.parts_raw.capacity() < 4 {
-            self.parts_raw.reserve(4);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (buf.add(8), 4));
-         std::ptr::write(ptr.add(1), (buf.add(key_offset), key_len));
-         std::ptr::write(ptr.add(2), (buf.add(field_offset), field_len));
-         std::ptr::write(ptr.add(3), (buf.add(val_offset), val_len));
-         self.parts_raw.set_len(4);
-      }
-      self.pos += total_len;
-      Some(ParseResult::Complete)
-   }
-
-   #[inline(always)]
-   fn try_fast_parse_4_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      if avail < 24 {
-         return None;
-      }
-      if unsafe { *buf.add(4) } != b'$' {
-         return None;
-      }
-      let c1_digit = unsafe { *buf.add(5) };
-      if !c1_digit.is_ascii_digit()
-         || unsafe { std::ptr::read_unaligned(buf.add(6) as *const u16) } != CRLF
+   fn try_fast_hash_at<const N: usize>(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+      name: &[u8; 8],
+   ) -> Option<ParseResult> {
+      if avail < 8 + 6 * N
+         || unsafe { load::<u64>(buf, 4) } | LOWER_4 != u64::from_ne_bytes(*name)
+         || !unsafe { ends_line(buf, 14) }
       {
          return None;
       }
-      let c1_len = (c1_digit - b'0') as usize;
-      let c1_total = 4 + 4 + c1_len + 2;
-      if avail < c1_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(c1_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let cmd_ptr = unsafe { buf.add(8) };
-
-      let p2 = unsafe { buf.add(c1_total) };
-      if unsafe { *p2 } != b'$' {
-         return None;
-      }
-      let mut idx = 1;
-      let mut e2_len = 0usize;
-      while idx < 6 && (c1_total + idx) < avail {
-         let b = unsafe { *p2.add(idx) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e2_len = e2_len * 10 + (b - b'0') as usize;
-         idx += 1;
-      }
-      if idx == 1
-         || (c1_total + idx + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p2.add(idx) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e2_data_offset = c1_total + idx + 2;
-      let e2_total = e2_data_offset + e2_len + 2;
-      if avail < e2_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e2_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e2_ptr = unsafe { buf.add(e2_data_offset) };
-
-      let p3 = unsafe { buf.add(e2_total) };
-      if unsafe { *p3 } != b'$' {
-         return None;
-      }
-      let mut idx3 = 1;
-      let mut e3_len = 0usize;
-      while idx3 < 7 && (e2_total + idx3) < avail {
-         let b = unsafe { *p3.add(idx3) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e3_len = e3_len * 10 + (b - b'0') as usize;
-         idx3 += 1;
-      }
-      if idx3 == 1
-         || (e2_total + idx3 + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p3.add(idx3) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e3_data_offset = e2_total + idx3 + 2;
-      let e3_total = e3_data_offset + e3_len + 2;
-      if avail < e3_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e3_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e3_ptr = unsafe { buf.add(e3_data_offset) };
-
-      let p4 = unsafe { buf.add(e3_total) };
-      if unsafe { *p4 } != b'$' {
-         return None;
-      }
-      let mut idx4 = 1;
-      let mut e4_len = 0usize;
-      while idx4 < 7 && (e3_total + idx4) < avail {
-         let b = unsafe { *p4.add(idx4) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e4_len = e4_len * 10 + (b - b'0') as usize;
-         idx4 += 1;
-      }
-      if idx4 == 1
-         || (e3_total + idx4 + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p4.add(idx4) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e4_data_offset = e3_total + idx4 + 2;
-      let total_cmd_len = e4_data_offset + e4_len + 2;
-      if avail < total_cmd_len {
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_cmd_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e4_ptr = unsafe { buf.add(e4_data_offset) };
-
-      unsafe {
-         if self.parts_raw.capacity() < 4 {
-            self.parts_raw.reserve(4);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (cmd_ptr, c1_len));
-         std::ptr::write(ptr.add(1), (e2_ptr, e2_len));
-         std::ptr::write(ptr.add(2), (e3_ptr, e3_len));
-         std::ptr::write(ptr.add(3), (e4_ptr, e4_len));
-         self.parts_raw.set_len(4);
-      }
-      self.pos += total_cmd_len;
-      Some(ParseResult::Complete)
-   }
-
-   #[inline(always)]
-   fn try_fast_parse_5_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      if avail < 30 {
-         return None;
-      }
-      if unsafe { *buf.add(4) } != b'$' {
-         return None;
-      }
-      let c1_digit = unsafe { *buf.add(5) };
-      if !c1_digit.is_ascii_digit()
-         || unsafe { std::ptr::read_unaligned(buf.add(6) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let c1_len = (c1_digit - b'0') as usize;
-      let c1_total = 4 + 4 + c1_len + 2;
-      if avail < c1_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(c1_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let cmd_ptr = unsafe { buf.add(8) };
-
-      let p2 = unsafe { buf.add(c1_total) };
-      if unsafe { *p2 } != b'$' {
-         return None;
-      }
-      let mut idx = 1;
-      let mut e2_len = 0usize;
-      while idx < 6 && (c1_total + idx) < avail {
-         let b = unsafe { *p2.add(idx) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e2_len = e2_len * 10 + (b - b'0') as usize;
-         idx += 1;
-      }
-      if idx == 1
-         || (c1_total + idx + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p2.add(idx) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e2_data_offset = c1_total + idx + 2;
-      let e2_total = e2_data_offset + e2_len + 2;
-      if avail < e2_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e2_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e2_ptr = unsafe { buf.add(e2_data_offset) };
-
-      let p3 = unsafe { buf.add(e2_total) };
-      if unsafe { *p3 } != b'$' {
-         return None;
-      }
-      let mut idx3 = 1;
-      let mut e3_len = 0usize;
-      while idx3 < 7 && (e2_total + idx3) < avail {
-         let b = unsafe { *p3.add(idx3) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e3_len = e3_len * 10 + (b - b'0') as usize;
-         idx3 += 1;
-      }
-      if idx3 == 1
-         || (e2_total + idx3 + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p3.add(idx3) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e3_data_offset = e2_total + idx3 + 2;
-      let e3_total = e3_data_offset + e3_len + 2;
-      if avail < e3_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e3_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e3_ptr = unsafe { buf.add(e3_data_offset) };
-
-      let p4 = unsafe { buf.add(e3_total) };
-      if unsafe { *p4 } != b'$' {
-         return None;
-      }
-      let mut idx4 = 1;
-      let mut e4_len = 0usize;
-      while idx4 < 7 && (e3_total + idx4) < avail {
-         let b = unsafe { *p4.add(idx4) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e4_len = e4_len * 10 + (b - b'0') as usize;
-         idx4 += 1;
-      }
-      if idx4 == 1
-         || (e3_total + idx4 + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p4.add(idx4) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e4_data_offset = e3_total + idx4 + 2;
-      let e4_total = e4_data_offset + e4_len + 2;
-      if avail < e4_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e4_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e4_ptr = unsafe { buf.add(e4_data_offset) };
-
-      let p5 = unsafe { buf.add(e4_total) };
-      if unsafe { *p5 } != b'$' {
-         return None;
-      }
-      let mut idx5 = 1;
-      let mut e5_len = 0usize;
-      while idx5 < 7 && (e4_total + idx5) < avail {
-         let b = unsafe { *p5.add(idx5) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         e5_len = e5_len * 10 + (b - b'0') as usize;
-         idx5 += 1;
-      }
-      if idx5 == 1
-         || (e4_total + idx5 + 1) >= avail
-         || unsafe { std::ptr::read_unaligned(p5.add(idx5) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let e5_data_offset = e4_total + idx5 + 2;
-      let total_cmd_len = e5_data_offset + e5_len + 2;
-      if avail < total_cmd_len {
-         return Some(ParseResult::Incomplete);
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_cmd_len - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let e5_ptr = unsafe { buf.add(e5_data_offset) };
-
-      unsafe {
-         if self.parts_raw.capacity() < 5 {
-            self.parts_raw.reserve(5);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (cmd_ptr, c1_len));
-         std::ptr::write(ptr.add(1), (e2_ptr, e2_len));
-         std::ptr::write(ptr.add(2), (e3_ptr, e3_len));
-         std::ptr::write(ptr.add(3), (e4_ptr, e4_len));
-         std::ptr::write(ptr.add(4), (e5_ptr, e5_len));
-         self.parts_raw.set_len(5);
-      }
-      self.pos += total_cmd_len;
-      Some(ParseResult::Complete)
-   }
-
-   #[inline(always)]
-   fn try_fast_parse_2_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      if avail < 16 {
-         return None;
-      }
-      if unsafe { *buf.add(4) } != b'$' {
-         return None;
-      }
-      let c1_digit = unsafe { *buf.add(5) };
-      if !c1_digit.is_ascii_digit()
-         || unsafe { std::ptr::read_unaligned(buf.add(6) as *const u16) } != CRLF
-      {
-         return None;
-      }
-      let c1_len = (c1_digit - b'0') as usize;
-      let c1_total = 4 + 4 + c1_len + 2;
-      if avail < c1_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(c1_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let cmd_ptr = unsafe { buf.add(8) };
-
-      let p2 = unsafe { buf.add(c1_total) };
-      if unsafe { *p2 } != b'$' {
-         return None;
-      }
-      let k1 = unsafe { *p2.add(1) };
-      if !k1.is_ascii_digit() {
-         return None;
-      }
-      let (key_len, idx) = if unsafe { std::ptr::read_unaligned(p2.add(2) as *const u16) } == CRLF {
-         ((k1 - b'0') as usize, 2)
-      } else {
-         let k2 = unsafe { *p2.add(2) };
-         if k2.is_ascii_digit()
-            && c1_total + 4 < avail
-            && unsafe { std::ptr::read_unaligned(p2.add(3) as *const u16) } == CRLF
-         {
-            (((k1 - b'0') as usize) * 10 + (k2 - b'0') as usize, 3)
-         } else {
-            let mut i = 1;
-            let mut kl = 0usize;
-            while i < 6 && (c1_total + i) < avail {
-               let b = unsafe { *p2.add(i) };
-               if b == b'\r' {
-                  break;
-               }
-               if !b.is_ascii_digit() {
-                  return None;
-               }
-               kl = kl * 10 + (b - b'0') as usize;
-               i += 1;
+      let mut parts = [(unsafe { buf.add(8) }, 4); N];
+      let mut end = 14;
+      for (i, part) in parts.iter_mut().enumerate().skip(1) {
+         if i > 1 {
+            if avail < end + 7 {
+               return (avail < end).then_some(ParseResult::Incomplete);
             }
-            if i == 1
-               || (c1_total + i + 1) >= avail
-               || unsafe { *p2.add(i) } != b'\r'
-               || unsafe { *p2.add(i + 1) } != b'\n'
-            {
+            if !unsafe { ends_line(buf, end) } {
                return None;
             }
-            (kl, i)
          }
-      };
-
-      let key_data_offset = c1_total + idx + 2;
-      let total_cmd_len = key_data_offset + key_len + 2;
-      if avail < total_cmd_len {
+         let (len, at) = unsafe { bulk_at(buf, end, avail) }?;
+         *part = (unsafe { buf.add(at) }, len);
+         end = at + len + 2;
+      }
+      if avail < end {
          return Some(ParseResult::Incomplete);
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_cmd_len - 2) as *const u16) } != CRLF {
+      if !unsafe { ends_line(buf, end) } {
          return None;
       }
-      let key_ptr = unsafe { buf.add(key_data_offset) };
-
-      unsafe {
-         if self.parts_raw.capacity() < 2 {
-            self.parts_raw.reserve(2);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (cmd_ptr, c1_len));
-         std::ptr::write(ptr.add(1), (key_ptr, key_len));
-         self.parts_raw.set_len(2);
-      }
-      self.pos += total_cmd_len;
-      Some(ParseResult::Complete)
+      self.store(parts, end)
    }
 
+   /// Any command of `N` parts whose name has one digit of length.
    #[inline(always)]
-   fn try_fast_parse_3_at(&mut self, buf: *const u8, avail: usize) -> Option<ParseResult> {
-      const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-      if avail < 20 {
+   fn try_fast_parse_at<const N: usize>(
+      &mut self,
+      buf: *const u8,
+      avail: usize,
+   ) -> Option<ParseResult> {
+      if avail < [16, 20, 24, 30, 36][N - 2] {
          return None;
       }
-      if unsafe { *buf.add(4) } != b'$' {
-         return None;
-      }
-      let c1_digit = unsafe { *buf.add(5) };
-      if !c1_digit.is_ascii_digit()
-         || unsafe { std::ptr::read_unaligned(buf.add(6) as *const u16) } != CRLF
+      let digit = unsafe { *buf.add(5) };
+      if unsafe { *buf.add(4) } != b'$' || !digit.is_ascii_digit() || !unsafe { ends_line(buf, 8) }
       {
          return None;
       }
-      let c1_len = (c1_digit - b'0') as usize;
-      let c1_total = 4 + 4 + c1_len + 2;
-      if avail < c1_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(c1_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let cmd_ptr = unsafe { buf.add(8) };
-
-      let p2 = unsafe { buf.add(c1_total) };
-      if unsafe { *p2 } != b'$' {
-         return None;
-      }
-      let mut idx = 1;
-      let mut key_len = 0usize;
-      while idx < 6 && (c1_total + idx) < avail {
-         let b = unsafe { *p2.add(idx) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
+      let name_len = (digit - b'0') as usize;
+      let mut parts = [(unsafe { buf.add(8) }, name_len); N];
+      let mut end = 10 + name_len;
+      for part in &mut parts[1..] {
+         if avail < end + 4 || !unsafe { ends_line(buf, end) } {
             return None;
          }
-         key_len = key_len * 10 + (b - b'0') as usize;
-         idx += 1;
+         let (len, at) = unsafe { bulk_at(buf, end, avail) }?;
+         *part = (unsafe { buf.add(at) }, len);
+         end = at + len + 2;
       }
-      if idx == 1
-         || (c1_total + idx + 1) >= avail
-         || unsafe { *p2.add(idx) } != b'\r'
-         || unsafe { *p2.add(idx + 1) } != b'\n'
-      {
-         return None;
-      }
-      let key_data_offset = c1_total + idx + 2;
-      let e2_total = key_data_offset + key_len + 2;
-      if avail < e2_total + 4 {
-         return None;
-      }
-      if unsafe { std::ptr::read_unaligned(buf.add(e2_total - 2) as *const u16) } != CRLF {
-         return None;
-      }
-      let key_ptr = unsafe { buf.add(key_data_offset) };
-
-      let p3 = unsafe { buf.add(e2_total) };
-      if unsafe { *p3 } != b'$' {
-         return None;
-      }
-      let mut idx3 = 1;
-      let mut val_len = 0usize;
-      while idx3 < 7 && (e2_total + idx3) < avail {
-         let b = unsafe { *p3.add(idx3) };
-         if b == b'\r' {
-            break;
-         }
-         if !b.is_ascii_digit() {
-            return None;
-         }
-         val_len = val_len * 10 + (b - b'0') as usize;
-         idx3 += 1;
-      }
-      if idx3 == 1
-         || (e2_total + idx3 + 1) >= avail
-         || unsafe { *p3.add(idx3) } != b'\r'
-         || unsafe { *p3.add(idx3 + 1) } != b'\n'
-      {
-         return None;
-      }
-      let val_data_offset = e2_total + idx3 + 2;
-      let total_cmd_len = val_data_offset + val_len + 2;
-      if avail < total_cmd_len {
+      if avail < end {
+         self.min_needed = self.pos + end;
          return Some(ParseResult::Incomplete);
       }
-      if unsafe { std::ptr::read_unaligned(buf.add(total_cmd_len - 2) as *const u16) } != CRLF {
+      if !unsafe { ends_line(buf, end) } {
          return None;
       }
-      let val_ptr = unsafe { buf.add(val_data_offset) };
-
-      unsafe {
-         if self.parts_raw.capacity() < 3 {
-            self.parts_raw.reserve(4);
-         }
-         let ptr = self.parts_raw.as_mut_ptr();
-         std::ptr::write(ptr, (cmd_ptr, c1_len));
-         std::ptr::write(ptr.add(1), (key_ptr, key_len));
-         std::ptr::write(ptr.add(2), (val_ptr, val_len));
-         self.parts_raw.set_len(3);
-      }
-      self.pos += total_cmd_len;
-      Some(ParseResult::Complete)
+      self.store(parts, end)
    }
 
    pub fn parse_one(&mut self) -> ParseResult {
@@ -1503,55 +627,23 @@ impl RespParser {
       let avail = self.filled - self.pos;
       if avail >= 14 {
          let buf = unsafe { self.rbuf.as_ptr().add(self.pos) };
-         let tag = unsafe { std::ptr::read_unaligned(buf as *const u32) };
-         const T1: u32 = u32::from_ne_bytes(*b"*1\r\n");
-         const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
-         const T3: u32 = u32::from_ne_bytes(*b"*3\r\n");
-         const T4: u32 = u32::from_ne_bytes(*b"*4\r\n");
-         const T5: u32 = u32::from_ne_bytes(*b"*5\r\n");
-
-         match tag {
-            T2 => {
-               if let Some(res) = self.try_fast_get_at(buf, avail) {
-                  return res;
-               }
-               if let Some(res) = self.try_fast_del_at(buf, avail) {
-                  return res;
-               }
-               if let Some(res) = self.try_fast_parse_2_at(buf, avail) {
-                  return res;
-               }
-            }
-            T3 => {
-               if let Some(res) = self.try_fast_set_at(buf, avail) {
-                  return res;
-               }
-               if let Some(res) = self.try_fast_hget_at(buf, avail) {
-                  return res;
-               }
-               if let Some(res) = self.try_fast_parse_3_at(buf, avail) {
-                  return res;
-               }
-            }
-            T4 => {
-               if let Some(res) = self.try_fast_hset_at(buf, avail) {
-                  return res;
-               }
-               if let Some(res) = self.try_fast_parse_4_at(buf, avail) {
-                  return res;
-               }
-            }
-            T5 => {
-               if let Some(res) = self.try_fast_parse_5_at(buf, avail) {
-                  return res;
-               }
-            }
-            T1 => {
-               if let Some(res) = self.try_fast_ping_at(buf, avail) {
-                  return res;
-               }
-            }
-            _ => {}
+         let tag = unsafe { load::<[u8; 4]>(buf, 0) };
+         let fast = match &tag {
+            b"*1\r\n" => self.try_fast_ping_at(buf, avail),
+            b"*2\r\n" => (self.try_fast_get_at(buf, avail))
+               .or_else(|| self.try_fast_one_key_at(buf, avail, b"$3\r\ndel\r"))
+               .or_else(|| self.try_fast_parse_at::<2>(buf, avail)),
+            b"*3\r\n" => (self.try_fast_set_at(buf, avail))
+               .or_else(|| self.try_fast_hash_at::<3>(buf, avail, b"$4\r\nhget"))
+               .or_else(|| self.try_fast_parse_at::<3>(buf, avail)),
+            b"*4\r\n" => (self.try_fast_hash_at::<4>(buf, avail, b"$4\r\nhset"))
+               .or_else(|| self.try_fast_parse_at::<4>(buf, avail)),
+            b"*5\r\n" => self.try_fast_parse_at::<5>(buf, avail),
+            b"*6\r\n" => self.try_fast_parse_at::<6>(buf, avail),
+            _ => None,
+         };
+         if let Some(result) = fast {
+            return result;
          }
       }
 
@@ -1634,7 +726,7 @@ impl RespParser {
          self.parts_raw.reserve(count.min(MAX_PREALLOC_PARTS));
       }
 
-      for i in 0..count {
+      for i in self.parse_whole_bulks(count)..count {
          let elem_start = self.pos;
          match self.parse_bulk() {
             Ok(Some(part)) => self.parts_raw.push(part),
@@ -1650,6 +742,29 @@ impl RespParser {
       }
 
       ParseResult::Complete
+   }
+
+   /// Takes over the elements that are whole and sound, up to `count`, and says how many.
+   #[inline]
+   fn parse_whole_bulks(&mut self, count: usize) -> usize {
+      let avail = self.filled - self.pos;
+      let buf = unsafe { self.rbuf.as_ptr().add(self.pos) };
+      let mut at = 0;
+      let mut taken = 0;
+      while taken < count && at + 4 <= avail {
+         let Some((len, body)) = (unsafe { bulk_at(buf, at, avail) }) else {
+            break;
+         };
+         let end = body + len + 2;
+         if avail < end || !unsafe { ends_line(buf, end) } {
+            break;
+         }
+         self.parts_raw.push((unsafe { buf.add(body) }, len));
+         at = end;
+         taken += 1;
+      }
+      self.pos += at;
+      taken
    }
 
    /// One `$len\r\n<bytes>\r\n` element at `self.pos`; `Ok(None)` when it
@@ -2078,6 +1193,30 @@ mod tests {
          parsed += 1;
       }
       assert_eq!(parsed, 64);
+   }
+
+   #[test]
+   fn a_command_of_any_size_parses_wherever_it_is_cut() {
+      for count in [1, 2, 5, 6, 7, 21, 70] {
+         let args: Vec<String> = (0..count).map(|i| "x".repeat(i * 7 % 120)).collect();
+         let mut wire = format!("*{count}\r\n").into_bytes();
+         for arg in &args {
+            wire.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+         }
+         for cut in 1..wire.len() {
+            let mut parser = RespParser::new();
+            feed(&mut parser, &wire[..cut]);
+            assert!(matches!(parser.parse_one(), ParseResult::Incomplete));
+            feed(&mut parser, &wire[cut..]);
+            assert!(matches!(parser.parse_one(), ParseResult::Complete));
+            assert_eq!(parts_of(&parser), args, "{count} arguments cut at {cut}");
+         }
+         // The last argument is a byte longer than it says.
+         wire.insert(wire.len() - 2, b'x');
+         let mut parser = RespParser::new();
+         feed(&mut parser, &wire);
+         assert!(matches!(parser.parse_one(), ParseResult::Error));
+      }
    }
 
    #[test]

@@ -31,8 +31,11 @@ impl Store {
       // Largest set runs first with zero earlier-set probes.
       sets.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
       let cap = if limit == 0 { usize::MAX } else { limit };
-      let mut count = 0usize;
-      for (i, set) in sets.iter().enumerate() {
+      let mut count = sets.first().map_or(0, |set| set.len());
+      if count >= cap {
+         return Ok(cap);
+      }
+      for (i, set) in sets.iter().enumerate().skip(1) {
          for m in set.iter() {
             if !sets[..i].iter().any(|earlier| earlier.contains_member(m)) {
                count += 1;
@@ -59,6 +62,9 @@ impl Store {
          .filter_map(|r| r.value.as_set())
          .collect();
       let cap = if limit == 0 { usize::MAX } else { limit };
+      if others.is_empty() {
+         return Ok(base.len().min(cap));
+      }
       let mut count = 0usize;
       for m in base.iter() {
          if !others.iter().any(|o| o.contains_member(m)) {
@@ -86,7 +92,11 @@ mod tests {
       assert_eq!(store.sunioncard(&["a", "b"], 2).unwrap(), 2);
       assert_eq!(store.sdiffcard(&["a", "b"], 0).unwrap(), 1);
       assert_eq!(store.sdiffcard(&["missing", "a"], 0).unwrap(), 0);
+      assert_eq!(store.sunioncard(&["a", "missing"], 2).unwrap(), 2);
+      assert_eq!(store.sdiffcard(&["a", "missing"], 2).unwrap(), 2);
+      assert_eq!(store.sintercard(&["a"], 2).unwrap(), 2);
       store.set_string("str", "v", 0);
       assert!(store.sunioncard(&["a", "str"], 0).is_err());
+      assert!(store.sunioncard(&["a", "str"], 1).is_err());
    }
 }

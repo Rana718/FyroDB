@@ -200,6 +200,65 @@ fn calculate_percentiles(mut samples: Vec<u64>) -> (u64, u64, u64, u64, u64, u64
    (min, p50, p90, p99, p999, max)
 }
 
+/// How the latencies of a report are known: sampled, or from the time all threads took.
+enum Timing {
+   Samples(Vec<u64>),
+   Threads(usize),
+}
+
+/// Ends a measurement that began at `start_time` and prints it.
+fn report(
+   name: String,
+   operations: usize,
+   start_time: Instant,
+   start_mem: MemoryInfo,
+   timing: Timing,
+   per_key: bool,
+) {
+   let elapsed = start_time.elapsed();
+   force_collect();
+   let end_mem = MemoryInfo::snapshot();
+   let (average, (min, p50, p90, p99, p999, max)) = match timing {
+      Timing::Samples(samples) => (
+         samples.iter().sum::<u64>() as f64 / samples.len() as f64,
+         calculate_percentiles(samples),
+      ),
+      Timing::Threads(threads) => (
+         (elapsed.as_nanos() as f64 / operations as f64) * threads as f64,
+         (0, 0, 0, 0, 0, 0),
+      ),
+   };
+   let delta_heap_bytes = end_mem.heap_bytes as isize - start_mem.heap_bytes as isize;
+   let delta_rss_bytes = end_mem.rss_bytes as isize - start_mem.rss_bytes as isize;
+   let per_key = |delta: isize| {
+      if per_key {
+         delta as f64 / operations as f64
+      } else {
+         0.0
+      }
+   };
+   BenchResult {
+      name,
+      operations,
+      elapsed,
+      ops_per_sec: operations as f64 / elapsed.as_secs_f64(),
+      min_latency_ns: min,
+      avg_latency_ns: average,
+      p50_latency_ns: p50,
+      p90_latency_ns: p90,
+      p99_latency_ns: p99,
+      p999_latency_ns: p999,
+      max_latency_ns: max,
+      start_mem,
+      end_mem,
+      delta_heap_bytes,
+      delta_rss_bytes,
+      heap_bytes_per_key: per_key(delta_heap_bytes),
+      rss_bytes_per_key: per_key(delta_rss_bytes),
+   }
+   .display_summary();
+}
+
 /// Run full sequential GET/SET benchmarks.
 fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
    println!(
@@ -266,43 +325,17 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       }
    }
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let total_lat_sum: u64 = latencies.iter().sum();
-   let avg_lat = total_lat_sum as f64 / latencies.len() as f64;
-   let (min_lat, p50_lat, p90_lat, p99_lat, p999_lat, max_lat) = calculate_percentiles(latencies);
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let heap_bytes_per_key = delta_heap as f64 / num_keys as f64;
-   let rss_bytes_per_key = delta_rss as f64 / num_keys as f64;
-   let ops_per_sec = num_keys as f64 / elapsed.as_secs_f64();
-
-   let set_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "SET (Insert {} unique keys: String -> String)",
          format_count(num_keys)
       ),
-      operations: num_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: min_lat,
-      avg_latency_ns: avg_lat,
-      p50_latency_ns: p50_lat,
-      p90_latency_ns: p90_lat,
-      p99_latency_ns: p99_lat,
-      p999_latency_ns: p999_lat,
-      max_latency_ns: max_lat,
+      num_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key,
-      rss_bytes_per_key,
-   };
-   set_bench.display_summary();
+      Timing::Samples(latencies),
+      true,
+   );
 
    assert_eq!(map.len(), num_keys);
 
@@ -325,42 +358,17 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       }
    }
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let total_lat_sum: u64 = get_latencies.iter().sum();
-   let avg_lat = total_lat_sum as f64 / get_latencies.len() as f64;
-   let (min_lat, p50_lat, p90_lat, p99_lat, p999_lat, max_lat) =
-      calculate_percentiles(get_latencies);
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = num_keys as f64 / elapsed.as_secs_f64();
-
-   let get_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "GET (Hit 100% lookup of {} keys - cloned String)",
          format_count(num_keys)
       ),
-      operations: num_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: min_lat,
-      avg_latency_ns: avg_lat,
-      p50_latency_ns: p50_lat,
-      p90_latency_ns: p90_lat,
-      p99_latency_ns: p99_lat,
-      p999_latency_ns: p999_lat,
-      max_latency_ns: max_lat,
+      num_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   get_bench.display_summary();
+      Timing::Samples(get_latencies),
+      false,
+   );
 
    let mut get_ref_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
@@ -381,42 +389,17 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       }
    }
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let total_lat_sum: u64 = get_ref_latencies.iter().sum();
-   let avg_lat = total_lat_sum as f64 / get_ref_latencies.len() as f64;
-   let (min_lat, p50_lat, p90_lat, p99_lat, p999_lat, max_lat) =
-      calculate_percentiles(get_ref_latencies);
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = num_keys as f64 / elapsed.as_secs_f64();
-
-   let get_ref_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "GET_REF (Zero-clone reference lookup of {} keys)",
          format_count(num_keys)
       ),
-      operations: num_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: min_lat,
-      avg_latency_ns: avg_lat,
-      p50_latency_ns: p50_lat,
-      p90_latency_ns: p90_lat,
-      p99_latency_ns: p99_lat,
-      p999_latency_ns: p999_lat,
-      max_latency_ns: max_lat,
+      num_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   get_ref_bench.display_summary();
+      Timing::Samples(get_ref_latencies),
+      false,
+   );
 
    let mut update_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
@@ -438,42 +421,17 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       }
    }
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let total_lat_sum: u64 = update_latencies.iter().sum();
-   let avg_lat = total_lat_sum as f64 / update_latencies.len() as f64;
-   let (min_lat, p50_lat, p90_lat, p99_lat, p999_lat, max_lat) =
-      calculate_percentiles(update_latencies);
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = num_keys as f64 / elapsed.as_secs_f64();
-
-   let update_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "SET Overwrite (Update {} existing keys in-place)",
          format_count(num_keys)
       ),
-      operations: num_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: min_lat,
-      avg_latency_ns: avg_lat,
-      p50_latency_ns: p50_lat,
-      p90_latency_ns: p90_lat,
-      p99_latency_ns: p99_lat,
-      p999_latency_ns: p999_lat,
-      max_latency_ns: max_lat,
+      num_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   update_bench.display_summary();
+      Timing::Samples(update_latencies),
+      false,
+   );
 
    let mut miss_latencies = Vec::with_capacity(num_keys / sample_rate + 1);
    let start_mem = MemoryInfo::snapshot();
@@ -494,42 +452,17 @@ fn bench_sequential_get_set(num_keys: usize, shard_count: usize) {
       }
    }
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let total_lat_sum: u64 = miss_latencies.iter().sum();
-   let avg_lat = total_lat_sum as f64 / miss_latencies.len() as f64;
-   let (min_lat, p50_lat, p90_lat, p99_lat, p999_lat, max_lat) =
-      calculate_percentiles(miss_latencies);
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = num_keys as f64 / elapsed.as_secs_f64();
-
-   let miss_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "GET (Miss 100% lookup of {} non-existent keys)",
          format_count(num_keys)
       ),
-      operations: num_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: min_lat,
-      avg_latency_ns: avg_lat,
-      p50_latency_ns: p50_lat,
-      p90_latency_ns: p90_lat,
-      p99_latency_ns: p99_lat,
-      p999_latency_ns: p999_lat,
-      max_latency_ns: max_lat,
+      num_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   miss_bench.display_summary();
+      Timing::Samples(miss_latencies),
+      false,
+   );
 }
 
 /// Run multi-threaded concurrent GET/SET benchmarks.
@@ -573,40 +506,18 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
       }
    });
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let heap_bytes_per_key = delta_heap as f64 / total_keys as f64;
-   let rss_bytes_per_key = delta_rss as f64 / total_keys as f64;
-   let ops_per_sec = total_keys as f64 / elapsed.as_secs_f64();
-
-   let concurrent_set_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "Concurrent SET ({} threads parallel insert of {} keys)",
          threads,
          format_count(total_keys)
       ),
-      operations: total_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: 0,
-      avg_latency_ns: (elapsed.as_nanos() as f64 / total_keys as f64) * threads as f64,
-      p50_latency_ns: 0,
-      p90_latency_ns: 0,
-      p99_latency_ns: 0,
-      p999_latency_ns: 0,
-      max_latency_ns: 0,
+      total_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key,
-      rss_bytes_per_key,
-   };
-   concurrent_set_bench.display_summary();
+      Timing::Threads(threads),
+      true,
+   );
 
    assert_eq!(map.len(), total_keys);
 
@@ -633,38 +544,18 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
       }
    });
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = total_keys as f64 / elapsed.as_secs_f64();
-
-   let concurrent_get_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "Concurrent GET ({} threads parallel read of {} keys)",
          threads,
          format_count(total_keys)
       ),
-      operations: total_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: 0,
-      avg_latency_ns: (elapsed.as_nanos() as f64 / total_keys as f64) * threads as f64,
-      p50_latency_ns: 0,
-      p90_latency_ns: 0,
-      p99_latency_ns: 0,
-      p999_latency_ns: 0,
-      max_latency_ns: 0,
+      total_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   concurrent_get_bench.display_summary();
+      Timing::Threads(threads),
+      false,
+   );
 
    force_collect();
    let start_mem = MemoryInfo::snapshot();
@@ -695,38 +586,18 @@ fn bench_concurrent_get_set(total_keys: usize, threads: usize, shard_count: usiz
       }
    });
 
-   let elapsed = start_time.elapsed();
-   force_collect();
-   let end_mem = MemoryInfo::snapshot();
-
-   let delta_heap = (end_mem.heap_bytes as isize) - (start_mem.heap_bytes as isize);
-   let delta_rss = (end_mem.rss_bytes as isize) - (start_mem.rss_bytes as isize);
-   let ops_per_sec = total_keys as f64 / elapsed.as_secs_f64();
-
-   let concurrent_mixed_bench = BenchResult {
-      name: format!(
+   report(
+      format!(
          "Concurrent Mixed 90% GET / 10% SET ({} threads, {} total ops)",
          threads,
          format_count(total_keys)
       ),
-      operations: total_keys,
-      elapsed,
-      ops_per_sec,
-      min_latency_ns: 0,
-      avg_latency_ns: (elapsed.as_nanos() as f64 / total_keys as f64) * threads as f64,
-      p50_latency_ns: 0,
-      p90_latency_ns: 0,
-      p99_latency_ns: 0,
-      p999_latency_ns: 0,
-      max_latency_ns: 0,
+      total_keys,
+      start_time,
       start_mem,
-      end_mem,
-      delta_heap_bytes: delta_heap,
-      delta_rss_bytes: delta_rss,
-      heap_bytes_per_key: 0.0,
-      rss_bytes_per_key: 0.0,
-   };
-   concurrent_mixed_bench.display_summary();
+      Timing::Threads(threads),
+      false,
+   );
 }
 
 /// Compare memory usage for Inline keys (≤ 15 bytes) vs Heap keys (> 15 bytes).
@@ -770,14 +641,8 @@ fn audit_key_size_memory_comparison(count: usize) {
       after_a.rss_mb(),
       delta_rss_a as f64 / (1024.0 * 1024.0)
    );
-   println!(
-      "    Exact Heap RAM per key: {:.1} bytes / key",
-      heap_per_key_a
-   );
-   println!(
-      "    Physical RSS per key:   {:.1} bytes / key",
-      rss_per_key_a
-   );
+   println!("    Exact Heap RAM per key: {heap_per_key_a:.1} bytes / key");
+   println!("    Physical RSS per key:   {rss_per_key_a:.1} bytes / key");
    println!();
 
    // Case B: Long keys (> 15 bytes, e.g. "long_prefix_namespace_user_id:00000001" is 39 chars)
@@ -808,14 +673,8 @@ fn audit_key_size_memory_comparison(count: usize) {
       after_b.rss_mb(),
       delta_rss_b as f64 / (1024.0 * 1024.0)
    );
-   println!(
-      "    Exact Heap RAM per key: {:.1} bytes / key",
-      heap_per_key_b
-   );
-   println!(
-      "    Physical RSS per key:   {:.1} bytes / key",
-      rss_per_key_b
-   );
+   println!("    Exact Heap RAM per key: {heap_per_key_b:.1} bytes / key");
+   println!("    Physical RSS per key:   {rss_per_key_b:.1} bytes / key");
    println!(
       "    Heap String Overhead:   {:+.1} bytes / key",
       heap_per_key_b - heap_per_key_a
@@ -827,9 +686,7 @@ fn audit_key_size_memory_comparison(count: usize) {
 fn test_get_set() {
    let num_keys = 500_000;
    let shards = 64;
-   let threads = std::thread::available_parallelism()
-      .map(|n| n.get())
-      .unwrap_or(4);
+   let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
 
    println!(
       "\n╔═══════════════════════════════════════════════════════════════════════════════════════════╗"
@@ -840,9 +697,9 @@ fn test_get_set() {
    println!(
       "╚═══════════════════════════════════════════════════════════════════════════════════════════╝"
    );
-   println!("  System CPUs: {}", threads);
+   println!("  System CPUs: {threads}");
    println!("  Test Keys:   {}", format_count(num_keys));
-   println!("  Shards:      {}", shards);
+   println!("  Shards:      {shards}");
 
    bench_sequential_get_set(num_keys, shards);
    bench_concurrent_get_set(num_keys, threads, shards);

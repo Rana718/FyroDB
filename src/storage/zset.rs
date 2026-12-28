@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, SmallStr, StoreValue, ZSetData};
+use crate::storage::value::{FyroDB, SmallStr, StoreValue, ZRun, ZSetData};
 
 /// ZADD modifiers, bundled so the flag set has one name at every call site.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,144 +19,49 @@ pub struct ZAddOptions {
 type ZSetRef<'a> = customhash::ValueRef<'a, StoreValue>;
 
 impl Store {
-   /// Executes ZADD writing per-command `:1\r\n` / `:0\r\n` directly into `out`.
+   fn write_zset<R>(
+      &self,
+      key: &str,
+      count: usize,
+      write: impl Fn(&mut ZSetData) -> Result<R, &'static str>,
+   ) -> Result<R, &'static str> {
+      let reply = self.upsert_collection(
+         key,
+         || FyroDB::ZSet(Box::new(ZSetData::with_capacity(count))),
+         |value| {
+            let z = value.as_zset_mut().ok_or("WRONGTYPE")?;
+            z.reserve(count);
+            write(z)
+         },
+      )?;
+      self.blocking.signal(key);
+      Ok(reply)
+   }
+
    pub fn zadd_added_flags_into(
       &self,
       key: &str,
       members: &[(f64, &str)],
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      let r = self.zadd_added_flags_into_impl(key, members, out);
-      if r.is_ok() {
-         self.blocking.signal(key);
+      let flags: smallvec::SmallVec<[bool; 32]> = self.write_zset(key, members.len(), |z| {
+         Ok(members.iter().map(|(s, m)| z.insert(*s, m)).collect())
+      })?;
+      out.reserve(flags.len() * 4);
+      for added in flags {
+         crate::utils::resp::write_boolean(out, added);
       }
-      r
+      Ok(())
    }
 
-   fn zadd_added_flags_into_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-      out: &mut Vec<u8>,
-   ) -> Result<(), &'static str> {
-      // Collect flags under lock and serialize after to shorten critical section.
-      let mut flags = smallvec::SmallVec::<[bool; 32]>::new();
-      flags.reserve(members.len());
-      out.reserve(members.len() * 4);
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            for (s, m) in members {
-               let added = z.insert(*s, m);
-               flags.push(added);
-            }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(());
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               for (s, m) in members {
-                  let added = z.insert(*s, m);
-                  flags.push(added);
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => {
-            if r.is_ok() {
-               for added in flags.iter() {
-                  out.extend_from_slice(if *added { b":1\r\n" } else { b":0\r\n" });
-               }
-            }
-            r
-         }
-         None => {
-            let mut z = ZSetData::with_capacity(members.len());
-            for (s, m) in members {
-               let added = z.insert(*s, m);
-               flags.push(added);
-            }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::ZSet(Box::new(z)),
-                  expires_ms: 0,
-               },
-            );
-            for added in flags.iter() {
-               out.extend_from_slice(if *added { b":1\r\n" } else { b":0\r\n" });
-            }
-            Ok(())
-         }
-      }
-   }
-
-   /// Executes ZADD returning per-command added flags, waking any blocked connections.
    pub fn zadd_added_flags(
       &self,
       key: &str,
       members: &[(f64, &str)],
    ) -> Result<Vec<bool>, &'static str> {
-      let r = self.zadd_added_flags_impl(key, members);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zadd_added_flags_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-   ) -> Result<Vec<bool>, &'static str> {
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut flags = Vec::with_capacity(members.len());
-            for (s, m) in members {
-               flags.push(z.insert(*s, m));
-            }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(flags);
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               let mut flags = Vec::with_capacity(members.len());
-               for (s, m) in members {
-                  flags.push(z.insert(*s, m));
-               }
-               Ok(flags)
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(r) => r,
-         None => {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut flags = Vec::with_capacity(members.len());
-            for (s, m) in members {
-               flags.push(z.insert(*s, m));
-            }
-            self.data.insert_str(
-               key,
-               StoreValue {
-                  value: FyroDB::ZSet(Box::new(z)),
-                  expires_ms: 0,
-               },
-            );
-            Ok(flags)
-         }
-      }
+      self.write_zset(key, members.len(), |z| {
+         Ok(members.iter().map(|(s, m)| z.insert(*s, m)).collect())
+      })
    }
 
    /// Wakes connections blocked on `key` after a successful write.
@@ -166,97 +71,26 @@ impl Store {
       members: &[(f64, &str)],
       opts: ZAddOptions,
    ) -> Result<usize, &'static str> {
-      let r = self.zadd_impl(key, members, opts);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zadd_impl(
-      &self,
-      key: &str,
-      members: &[(f64, &str)],
-      opts: ZAddOptions,
-   ) -> Result<usize, &'static str> {
       let ZAddOptions { nx, xx, gt, lt, ch } = opts;
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::with_capacity(members.len());
-            let mut added = 0;
-            for (score, member) in members {
-               added += (!xx && z.insert(*score, member)) as usize;
+      self.write_zset(key, members.len(), |z| {
+         let mut count = 0;
+         for &(score, member) in members {
+            if !(nx || xx || gt || lt || ch) {
+               count += z.insert(score, member) as usize;
+               continue;
             }
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(added);
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               z.reserve(members.len());
-               let mut added = 0usize;
-               let mut changed = 0usize;
-               for (score, member) in members {
-                  if nx || xx || gt || lt {
-                     let existing = z.get_score(member);
-                     match existing {
-                        Some(old) => {
-                           if nx {
-                              continue;
-                           }
-                           let should_update = if gt && lt {
-                              *score != old
-                           } else if gt {
-                              *score > old
-                           } else if lt {
-                              *score < old
-                           } else {
-                              true
-                           };
-                           if should_update {
-                              z.insert(*score, member);
-                              changed += (*score != old) as usize;
-                           }
-                        }
-                        None => {
-                           if xx {
-                              continue;
-                           }
-                           z.insert(*score, member);
-                           added += 1;
-                        }
-                     }
-                  } else {
-                     let old = if ch { z.get_score(member) } else { None };
-                     if z.insert(*score, member) {
-                        added += 1;
-                     } else if old != Some(*score) {
-                        changed += 1;
-                     }
-                  }
+            match z.get_score(member) {
+               Some(old) if nx || old == score || (gt && score <= old) || (lt && score >= old) => {
+                  continue;
                }
-               Ok(if ch { added + changed } else { added })
+               Some(_) => count += ch as usize,
+               None if xx => continue,
+               None => count += 1,
             }
-            None => Err("WRONGTYPE"),
+            z.insert(score, member);
          }
-      });
-
-      match result {
-         Some(Ok(v)) => Ok(v),
-         Some(Err(e)) => Err(e),
-         None => {
-            if xx {
-               return Ok(0);
-            }
-            let mut z = ZSetData::new();
-            let mut added = 0;
-            for (score, member) in members {
-               added += z.insert(*score, member) as usize;
-            }
-            self.data.insert_str(key, StoreValue::zset(z));
-            Ok(added)
-         }
-      }
+         Ok(count)
+      })
    }
 
    pub fn zrem(&self, key: &str, members: &[&str]) -> Result<usize, &'static str> {
@@ -275,6 +109,41 @@ impl Store {
          Some(Err(e)) => Err(e),
          None => Ok(0),
       }
+   }
+
+   fn remove_range(
+      &self,
+      key: &str,
+      remove: impl Fn(&mut ZSetData) -> usize,
+   ) -> Result<usize, &'static str> {
+      self
+         .update_collection(key, |val| {
+            if val.is_expired() {
+               return Ok(0);
+            }
+            val.value.as_zset_mut().map(&remove).ok_or("WRONGTYPE")
+         })
+         .unwrap_or(Ok(0))
+   }
+
+   pub fn zremrangebyrank(&self, key: &str, start: i64, stop: i64) -> Result<usize, &'static str> {
+      self.remove_range(key, |zset| {
+         zset_range_bounds(start, stop, zset.len()).map_or(0, |(first, last)| {
+            zset.remove_range_by_rank(first, last + 1)
+         })
+      })
+   }
+
+   /// Both bounds are inclusive.
+   pub fn zremrangebyscore(&self, key: &str, min: f64, max: f64) -> Result<usize, &'static str> {
+      self.remove_range(key, |zset| zset.remove_range_by_score(min, max))
+   }
+
+   pub fn zremrangebylex(&self, key: &str, min: &str, max: &str) -> Result<usize, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
+      self.remove_range(key, |zset| {
+         zset.remove_lex_range(min, max, min_exc, max_exc)
+      })
    }
 
    #[inline]
@@ -363,48 +232,10 @@ impl Store {
 
    /// Wakes connections blocked on `key` after a successful write.
    pub fn zincrby(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
-      let r = self.zincrby_impl(key, increment, member);
-      if r.is_ok() {
-         self.blocking.signal(key);
-      }
-      r
-   }
-
-   fn zincrby_impl(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
-      if increment.is_nan() {
-         return Err("resulting score is not a number (NaN)");
-      }
-      let result = self.update_collection(key, |val| {
-         if val.is_expired() {
-            let mut z = ZSetData::new();
-            z.insert(increment, member);
-            val.value = FyroDB::ZSet(Box::new(z));
-            val.expires_ms = 0;
-            return Ok(increment);
-         }
-         match val.value.as_zset_mut() {
-            Some(z) => {
-               if let Some(old) = z.get_score(member)
-                  && (old + increment).is_nan()
-               {
-                  return Err("resulting score is not a number (NaN)");
-               }
-               Ok(z.incr(member, increment))
-            }
-            None => Err("WRONGTYPE"),
-         }
-      });
-
-      match result {
-         Some(Ok(v)) => Ok(v),
-         Some(Err(e)) => Err(e),
-         None => {
-            let mut z = ZSetData::new();
-            z.insert(increment, member);
-            self.data.insert_str(key, StoreValue::zset(z));
-            Ok(increment)
-         }
-      }
+      self.write_zset(key, 1, |z| {
+         z.incr(member, increment)
+            .ok_or("resulting score is not a number (NaN)")
+      })
    }
 
    fn with_zset_or_empty(
@@ -456,20 +287,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
-            crate::utils::resp::write_array_header(out, 0);
-            return 0;
-         };
-         let n = e_idx - s + 1;
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         for entry in z.range_by_rank(s, e_idx + 1) {
-            entry.member.write_resp(out);
-            if withscores {
-               crate::utils::resp::write_float(out, entry.score);
-            }
-         }
-         n
+         let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
+         write_entries(out, withscores, z.rank_run(s, end - s, false))
       })
    }
 
@@ -482,20 +301,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
-            crate::utils::resp::write_array_header(out, 0);
-            return 0;
-         };
-         let n = e_idx - s + 1;
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         for entry in z.iter_rev().skip(s).take(n) {
-            entry.member.write_resp(out);
-            if withscores {
-               crate::utils::resp::write_float(out, entry.score);
-            }
-         }
-         n
+         let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
+         write_entries(out, withscores, z.rank_run(s, end - s, true))
       })
    }
 
@@ -509,9 +316,9 @@ impl Store {
          let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
             return vec![];
          };
-         z.iter_rev()
-            .skip(s)
-            .take(e_idx - s + 1)
+         let end = z.len() - s;
+         z.range_by_rank(end - (e_idx - s + 1), end)
+            .rev()
             .map(|entry| (entry.member.to_string(), entry.score))
             .collect()
       })
@@ -546,25 +353,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let (start, end) = z.score_ranks(min, max);
-         let total = end - start;
-         let n = if offset >= total {
-            0
-         } else {
-            let rem = total - offset;
-            if count == 0 { rem } else { rem.min(count) }
-         };
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         if n > 0 {
-            for entry in z.range_by_rank(start + offset, start + offset + n) {
-               entry.member.write_resp(out);
-               if withscores {
-                  crate::utils::resp::write_float(out, entry.score);
-               }
-            }
-         }
-         n
+         let run = z.score_run(min, max, offset, unlimited(count), false);
+         write_entries(out, withscores, run)
       })?;
       Ok(())
    }
@@ -599,25 +389,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let (start, end) = z.score_ranks(min, max);
-         let total = end - start;
-         let n = if offset >= total {
-            0
-         } else {
-            let rem = total - offset;
-            if count == 0 { rem } else { rem.min(count) }
-         };
-         out.reserve(n * if withscores { 32 } else { 20 });
-         crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-         if n > 0 {
-            for entry in z.range_by_rank(end - offset - n, end - offset).rev() {
-               entry.member.write_resp(out);
-               if withscores {
-                  crate::utils::resp::write_float(out, entry.score);
-               }
-            }
-         }
-         n
+         let run = z.score_run(min, max, offset, unlimited(count), true);
+         write_entries(out, withscores, run)
       })?;
       Ok(())
    }
@@ -995,18 +768,41 @@ impl ZAggregate {
 
 impl Store {
    pub fn zlexcount(&self, key: &str, min: &str, max: &str) -> Result<usize, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
       match self.data.get_ref(key) {
          None => Ok(0),
          Some(e) if e.is_expired() => Ok(0),
          Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
-               Ok(z.count_lex_range(min_val, max_val, min_exc, max_exc))
-            }
+            Some(z) => Ok(z.count_lex_range(min, max, min_exc, max_exc)),
             None => Err("WRONGTYPE"),
          },
       }
+   }
+
+   /// Calls `f` with the entries of a lex range, last first for `rev`.
+   #[allow(clippy::too_many_arguments)]
+   pub(crate) fn with_lex_range<R>(
+      &self,
+      key: &str,
+      min: &str,
+      max: &str,
+      rev: bool,
+      offset: usize,
+      count: usize,
+      absent: R,
+      f: impl FnOnce(&[&crate::storage::value::ZEntry]) -> R,
+   ) -> Result<R, &'static str> {
+      let ((min, min_exc), (max, max_exc)) = parse_lex_range(min, max)?;
+      self.with_zset_ref(key, absent, |z| {
+         if !rev {
+            return f(&z.lex_range(min, max, min_exc, max_exc, offset, unlimited(count)));
+         }
+         let mut entries = z.lex_range(min, max, min_exc, max_exc, 0, usize::MAX);
+         entries.reverse();
+         let from = offset.min(entries.len());
+         let n = unlimited(count).min(entries.len() - from);
+         f(&entries[from..from + n])
+      })
    }
 
    pub fn zrangebylex(
@@ -1017,58 +813,33 @@ impl Store {
       offset: usize,
       count: usize,
    ) -> Result<Vec<String>, &'static str> {
-      match self.data.get_ref(key) {
-         None => Ok(vec![]),
-         Some(e) if e.is_expired() => Ok(vec![]),
-         Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
-               let members: Vec<String> = z
-                  .lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count))
-                  .into_iter()
-                  .map(|entry| entry.member.to_string())
-                  .collect();
-               Ok(members)
-            }
-            None => Err("WRONGTYPE"),
-         },
-      }
+      self.with_lex_range(key, min, max, false, offset, count, vec![], |entries| {
+         entries.iter().map(|e| e.member.to_string()).collect()
+      })
    }
 
+   #[allow(clippy::too_many_arguments)]
    pub fn zrangebylex_to_buf(
       &self,
       key: &str,
       min: &str,
       max: &str,
+      rev: bool,
       offset: usize,
       count: usize,
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      match self.data.get_ref(key) {
-         None => {
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(())
+      let written = self.with_lex_range(key, min, max, rev, offset, count, false, |entries| {
+         crate::utils::resp::write_array_header(out, entries.len());
+         for entry in entries {
+            entry.member.write_resp(out);
          }
-         Some(e) if e.is_expired() => {
-            crate::utils::resp::write_array_header(out, 0);
-            Ok(())
-         }
-         Some(e) => match e.value.as_zset() {
-            Some(z) => {
-               let (min_val, min_exc) = parse_lex_bound_min(min);
-               let (max_val, max_exc) = parse_lex_bound_max(max);
-               let slice =
-                  z.lex_range(min_val, max_val, min_exc, max_exc, offset, unlimited(count));
-               crate::utils::resp::write_array_header(out, slice.len());
-               for entry in slice {
-                  entry.member.write_resp(out);
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         },
+         true
+      })?;
+      if !written {
+         crate::utils::resp::write_array_header(out, 0);
       }
+      Ok(())
    }
 
    /// Members of the first set that no other set holds, in order.
@@ -1133,31 +904,48 @@ fn unlimited(count: usize) -> usize {
    if count == 0 { usize::MAX } else { count }
 }
 
-fn parse_lex_bound_min(s: &str) -> (&str, bool) {
-   if s == "-" {
-      ("", false)
-   } else if let Some(m) = s.strip_prefix('(') {
-      (m, true)
-   } else if let Some(m) = s.strip_prefix('[') {
-      (m, false)
-   } else {
-      (s, false)
-   }
+type LexBound<'a> = (&'a str, bool);
+
+/// The bounds of a lex range, each with whether it is exclusive, in the form
+/// `ZSetData` takes: there an inclusive `"+"` as the maximum has no upper limit.
+fn parse_lex_range<'a>(
+   min: &'a str,
+   max: &'a str,
+) -> Result<(LexBound<'a>, LexBound<'a>), &'static str> {
+   use crate::storage::key_str;
+   const INVALID: &str = "min or max not valid string range item";
+   const NOTHING: LexBound<'static> = ("", true);
+   let parse = |s: &'a str| match s.as_bytes().first() {
+      Some(b'(') => Ok((key_str(&s.as_bytes()[1..]), true)),
+      Some(b'[') => Ok((key_str(&s.as_bytes()[1..]), false)),
+      _ if s == "-" || s == "+" => Ok(("", false)),
+      _ => Err(INVALID),
+   };
+   let (low, high) = (parse(min)?, parse(max)?);
+   Ok(match (min, max) {
+      ("+", _) | (_, "-") => (low, NOTHING),
+      (_, "+") => (low, ("+", false)),
+      // The member "+" itself, not the sentinel.
+      (_, "[+") => (low, ("+\0", true)),
+      _ => (low, high),
+   })
 }
 
-fn parse_lex_bound_max(s: &str) -> (&str, bool) {
-   if s == "+" {
-      ("+", false)
-   } else if let Some(m) = s.strip_prefix('(') {
-      (m, true)
-   } else if let Some(m) = s.strip_prefix('[') {
-      (m, false)
-   } else {
-      (s, false)
-   }
-}
-
+/// Writes the entries as one array and returns how many there are.
 #[inline]
+fn write_entries(out: &mut Vec<u8>, withscores: bool, entries: ZRun<'_>) -> usize {
+   let n = entries.len();
+   out.reserve(n * if withscores { 32 } else { 20 });
+   crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
+   entries.for_each(|entry| {
+      entry.member.write_resp(out);
+      if withscores {
+         crate::utils::resp::write_float(out, entry.score);
+      }
+   });
+   n
+}
+
 fn zset_range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
    if len == 0 {
       return None;

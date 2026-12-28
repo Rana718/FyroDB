@@ -180,9 +180,29 @@ const MAX_FIELD: usize = 16 * 1024 * 1024;
 /// Set in `ReplicationBegin` reply when replica accepts `Entries` batches;
 /// unknown flags are ignored by older nodes for mixed-version upgrades.
 pub const FLAG_REPLICATION_BATCHES: u16 = 1 << 8;
+/// Set in the reply of a node that cannot follow the sender yet: it has still
+/// to learn that it should, or to save the data it held as a primary.
+pub const FLAG_REPLICA_NOT_READY: u16 = 1 << 9;
+/// Set in a `Pong` of a node that must not take over from a primary.
+pub const FLAG_CANNOT_TAKE_OVER: u16 = 1 << 10;
+/// Set in every `ReplicationBegin` of a primary that uses `FLAG_UP_TO_DATE`.
+pub const FLAG_TELLS_UP_TO_DATE: u16 = 1 << 11;
+/// Set in the frame with which a replica has all that its primary had.
+pub const FLAG_UP_TO_DATE: u16 = 1 << 12;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the log may take: less than `MAX_LOG_BYTES` where memory is short.
+fn log_byte_limit() -> usize {
+   const LEAST: usize = 8 * 1024 * 1024;
+   static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+   *LIMIT.get_or_init(|| {
+      crate::storage::store::memory_limit_bytes().map_or(MAX_LOG_BYTES, |memory| {
+         (memory / 8).clamp(LEAST, MAX_LOG_BYTES)
+      })
+   })
+}
 
 pub fn encode_replication_message(
    message: &ReplicationMessage,
@@ -407,11 +427,50 @@ pub struct ReplicationCoordinator {
    /// Set when the journal buffer holds entries; lets the per-loop flush
    /// skip the lock when nothing was appended.
    journal_dirty: Arc<std::sync::atomic::AtomicBool>,
+   /// The journal cannot be written, and what is in its buffer waits.
+   journal_stuck: Arc<std::sync::atomic::AtomicBool>,
+}
+
+thread_local! {
+   /// This thread logged changes since it last made sure they are on file.
+   static OWES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct CoordinatorState {
    log: MutationLog,
    journal: Option<ReplicationJournal>,
+}
+
+/// How far the RDB file has the changes in the journal, which has to make up
+/// for the rest after a crash.
+#[derive(Default)]
+struct Saves {
+   through: u64,
+   snapshot_len: u64,
+   /// Journal bytes since.
+   logged: u64,
+   /// The last change that no record describes.
+   undescribed: u64,
+   /// No RDB file is known to have what was there before the log.
+   none_yet: bool,
+   failing: bool,
+   /// The last change that a replica has as well.
+   replicated: u64,
+}
+
+impl Saves {
+   /// The journal bytes that are worth a save.
+   fn due(&self) -> u64 {
+      self.snapshot_len.max(JOURNAL_SEGMENT_BYTES)
+   }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum SaveNeed {
+   None,
+   Due,
+   /// Not to be put off to spare the machine.
+   Urgent,
 }
 
 struct ReplicationJournal {
@@ -420,32 +479,160 @@ struct ReplicationJournal {
    /// Buffered entries written in bulk before replica send (avoids per-write
    /// syscall under log lock while keeping journal ahead of replicas).
    pending: Vec<u8>,
-   /// Highest offset whose entry is in `pending`.
+   /// Lowest and highest offset whose entry is in `pending`.
+   pending_from: u64,
    pending_through: u64,
+   path: std::path::PathBuf,
+   /// Bytes in `file`, for when it is replaced.
+   written: u64,
+   len: u64,
+   /// Whether `file` has bytes that may not be on disk yet.
+   unsynced: bool,
+   /// Whether the directory may not have `file` on disk yet.
+   is_new: bool,
+   /// The file before this one, until it is on disk.
+   replaced: Option<std::fs::File>,
+   stuck: bool,
+   /// The last record in the older file.
+   older_through: u64,
+   /// `None` if the journal need not make up for lost data.
+   saves: Option<Saves>,
 }
 
 /// Write the buffer out once it holds this much, regardless of readers.
 const JOURNAL_BUFFER_BYTES: usize = 1 << 20;
 
 impl ReplicationJournal {
-   fn new(file: std::fs::File, identity: [u8; 16]) -> Self {
-      Self {
+   /// Opens the journal at `path` for appending, with a header if it is new.
+   fn open(path: &std::path::Path, identity: [u8; 16]) -> std::io::Result<Self> {
+      let mut file = std::fs::OpenOptions::new()
+         .create(true)
+         .append(true)
+         .open(path)?;
+      let mut written = file.metadata()?.len();
+      if written == 0 {
+         let mut header = Vec::with_capacity(JOURNAL_HEADER_LEN as usize);
+         header.extend_from_slice(JOURNAL_MAGIC);
+         header.push(JOURNAL_VERSION);
+         header.extend_from_slice(&identity);
+         file.write_all(&header)?;
+         file.flush()?;
+         written = JOURNAL_HEADER_LEN;
+      }
+      Ok(Self {
          file,
          identity,
          pending: Vec::new(),
+         pending_from: 0,
          pending_through: 0,
+         path: path.to_owned(),
+         written,
+         len: written,
+         unsynced: true,
+         is_new: true,
+         replaced: None,
+         stuck: false,
+         older_through: 0,
+         saves: None,
+      })
+   }
+
+   /// Starts a new file once this one alone covers all the log retains. The
+   /// file before it is no longer needed then.
+   fn rotate_if_full(&mut self) {
+      if self.written < JOURNAL_SEGMENT_BYTES || self.must_keep_older() {
+         return;
+      }
+      let next = self.replace_file();
+      match next {
+         Ok(mut next) => {
+            std::mem::swap(&mut self.file, &mut next.file);
+            if std::mem::replace(&mut self.unsynced, true) {
+               self.replaced = next.file.try_clone().ok();
+            }
+            self.is_new = true;
+            self.written = next.written;
+            self.len = next.len;
+            self.older_through = self.pending_through;
+         }
+         // Goes on in the file that is open; tried again after as much more.
+         Err(error) => {
+            eprintln!("[cluster] cannot rotate the replication journal: {error}");
+            self.written = 0;
+         }
       }
    }
 
-   fn write_pending(&mut self) {
-      if self.pending.is_empty() {
-         return;
+   /// The new file is there before the full one moves away, which takes a while where
+   /// that frees the one before; see `finish_rotation`.
+   fn replace_file(&self) -> std::io::Result<Self> {
+      let prepared = next_journal(&self.path);
+      let _ = std::fs::remove_file(&prepared);
+      let next = Self::open(&prepared, self.identity)?;
+      let older = older_journal(&self.path);
+      let replaced = std::fs::rename(&self.path, &older).and_then(|()| {
+         std::fs::rename(&prepared, &self.path).inspect_err(|_| {
+            let _ = std::fs::rename(&older, &self.path);
+         })
+      });
+      if replaced.is_err() {
+         let _ = std::fs::remove_file(&prepared);
       }
-      let _ = self.file.write_all(&self.pending);
+      replaced.map(|()| next)
+   }
+
+   /// Whether the older file has changes that are nowhere else on disk.
+   fn must_keep_older(&self) -> bool {
+      self.saves.as_ref().is_some_and(|saves| {
+         // Up to a limit if saving fails, maybe for good, and a replica has it.
+         self.older_through > saves.through
+            && !(self.is_too_long() && saves.replicated >= self.older_through)
+      })
+   }
+
+   /// Whether saving fails and the file is far longer than what is worth a save.
+   fn is_too_long(&self) -> bool {
+      let saves = self.saves.as_ref();
+      saves.is_some_and(|saves| saves.failing && self.written >= 4 * saves.due())
+   }
+
+   /// Whether everything is on file now, as far as anybody relies on it.
+   fn write_pending(&mut self) -> bool {
+      if self.pending.is_empty() {
+         return true;
+      }
+      // A part of a record would make all after it unreadable.
+      let undone = !self.stuck || self.file.set_len(self.len).is_ok();
+      let written = undone && {
+         let result = self.file.write_all(&self.pending);
+         if let Err(error) = &result
+            && self.saves.is_some()
+            && !self.stuck
+         {
+            eprintln!(
+               "[cluster] cannot write {}: {error}; writes are refused until it can be",
+               self.path.display()
+            );
+            let _ = self.file.set_len(self.len);
+         }
+         result.is_ok()
+      };
+      if !written && self.saves.is_some() {
+         self.stuck = true;
+         return false;
+      }
+      if std::mem::take(&mut self.stuck) {
+         eprintln!("[cluster] {} can be written again", self.path.display());
+      }
+      self.unsynced = true;
+      self.written += self.pending.len() as u64;
+      self.len += self.pending.len() as u64;
       self.pending.clear();
+      self.rotate_if_full();
       if self.pending.capacity() > 4 * JOURNAL_BUFFER_BYTES {
          self.pending.shrink_to(JOURNAL_BUFFER_BYTES);
       }
+      true
    }
 }
 
@@ -458,16 +645,31 @@ impl Drop for ReplicationJournal {
 /// Wire length of [`encode_mutation`]'s fixed prefix.
 const MUTATION_HEADER_LEN: usize = 27;
 
-/// Expiry of a journaled delete that stands for a record too large to journal.
+/// Expiries of journaled deletes that delete nothing. Replicas get a snapshot
+/// in place of each. This one stands for a record too large to journal.
 const PLACEHOLDER: u64 = u64::MAX;
+/// All data was removed.
+const FLUSHED: u64 = u64::MAX - 1;
+/// Nothing changed.
+const SKIPPED: u64 = u64::MAX - 2;
+
+fn is_placeholder(record: &MutationRecord) -> bool {
+   record.kind == MutationKind::Delete && record.expire_at_ms >= Some(SKIPPED)
+}
+
+/// A change to bring data up to date with; see `replay_journal`.
+pub(crate) enum Change<'a> {
+   Record(&'a MutationRecord),
+   Flush,
+}
 
 /// A record no frame can carry; only a snapshot brings it to a replica.
 pub(crate) fn is_oversized(record: &MutationRecord) -> bool {
    1 + mutation_wire_len(record) > crate::cluster::transport::codec::DEFAULT_MAX_PAYLOAD
 }
 
-/// Appends journal record as `u32 length || mutation || key || value` to the
-/// journal's buffer.
+/// Appends journal record as `u32 length || u32 crc || mutation || key || value`
+/// to the journal's buffer; the length counts what the checksum covers.
 fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord) {
    let placeholder;
    let record = if is_oversized(record) {
@@ -485,9 +687,17 @@ fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord
       record
    };
    let encoded_len = MUTATION_HEADER_LEN + record.key.len() + record.value.len();
+   if let Some(saves) = &mut journal.saves {
+      saves.logged += 8 + encoded_len as u64;
+      if record.kind == MutationKind::Delete && record.expire_at_ms == Some(PLACEHOLDER) {
+         saves.undescribed = record.offset;
+      }
+   }
    let out = &mut journal.pending;
-   out.reserve(4 + encoded_len);
+   out.reserve(8 + encoded_len);
    out.extend_from_slice(&(encoded_len as u32).to_le_bytes());
+   out.extend_from_slice(&[0; 4]);
+   let start = out.len();
    out.extend_from_slice(&record.offset.to_be_bytes());
    out.extend_from_slice(&record.slot.value().to_be_bytes());
    out.push(record.kind as u8);
@@ -496,8 +706,14 @@ fn write_journal_entry(journal: &mut ReplicationJournal, record: &MutationRecord
    out.extend_from_slice(&record.expire_at_ms.unwrap_or(0).to_be_bytes());
    out.extend_from_slice(&record.key);
    out.extend_from_slice(&record.value);
+   let checksum = crc32fast::hash(&out[start..]);
+   out[start - 4..start].copy_from_slice(&checksum.to_le_bytes());
+   if start == 8 {
+      journal.pending_from = record.offset;
+   }
    journal.pending_through = record.offset;
-   if journal.pending.len() >= JOURNAL_BUFFER_BYTES {
+   OWES.set(true);
+   if journal.pending.len() >= JOURNAL_BUFFER_BYTES && !journal.stuck {
       journal.write_pending();
    }
 }
@@ -526,7 +742,8 @@ impl ReplicationCoordinator {
             log: MutationLog::new(capacity),
             journal: None,
          })),
-         journal_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+         journal_dirty: Arc::default(),
+         journal_stuck: Arc::default(),
       }
    }
 
@@ -541,6 +758,102 @@ impl ReplicationCoordinator {
          state: self.state.lock(),
          journal_dirty: &self.journal_dirty,
       }
+   }
+
+   /// From now on the journal keeps what the RDB file lacks. `saved` is the
+   /// last record it has and its length, if it is known.
+   pub(crate) fn follow_saves(&self, saved: Option<(u64, u64)>) {
+      let mut state = self.state.lock();
+      let next_offset = state.log.next_offset();
+      if let Some(journal) = state.journal.as_mut() {
+         let older = std::fs::metadata(older_journal(&journal.path));
+         let (through, snapshot_len) = saved.unwrap_or_default();
+         journal.saves = Some(Saves {
+            through,
+            snapshot_len,
+            logged: if through + 1 == next_offset {
+               0
+            } else {
+               journal.written + older.map_or(0, |file| file.len())
+            },
+            none_yet: saved.is_none(),
+            ..Saves::default()
+         });
+      }
+   }
+
+   /// An RDB file of `snapshot_len` bytes has the changes up to `through`.
+   pub(crate) fn note_save(&self, identity: [u8; 16], through: u64, snapshot_len: u64) {
+      if let Some(journal) = self.state.lock().journal.as_mut()
+         && journal.identity == identity
+         && let Some(saves) = &mut journal.saves
+      {
+         *saves = Saves {
+            through,
+            snapshot_len,
+            undescribed: saves.undescribed,
+            replicated: saves.replicated,
+            ..Saves::default()
+         };
+      }
+   }
+
+   fn with_saves<T>(&self, f: impl FnOnce(&mut Saves) -> T) -> Option<T> {
+      self.state.lock().journal.as_mut()?.saves.as_mut().map(f)
+   }
+
+   pub(crate) fn note_failed_save(&self) {
+      self.with_saves(|saves| saves.failing = true);
+   }
+
+   /// Whether to save now, so that a crash loses nothing, and so that the
+   /// journal does not get much longer than the data.
+   pub(crate) fn save_need(&self) -> SaveNeed {
+      let need = self.with_saves(|saves| {
+         let is_behind = saves.none_yet || saves.undescribed > saves.through;
+         match saves.logged {
+            logged if logged >= 4 * saves.due() => SaveNeed::Urgent,
+            logged if is_behind || logged >= saves.due() => SaveNeed::Due,
+            _ => SaveNeed::None,
+         }
+      });
+      need.unwrap_or(SaveNeed::None)
+   }
+
+   /// Forgets every record and the journal; offsets start over.
+   pub fn restart(&self) {
+      let mut state = self.state.lock();
+      state.log = MutationLog::new(state.log.capacity);
+      state.journal = None;
+   }
+
+   /// For `FLUSHALL`, which no record describes: replicas continue with a
+   /// snapshot. Called with the data gone.
+   pub fn note_flush(&self) {
+      self.skip_one(FLUSHED);
+   }
+
+   /// Uses up an offset; replicas before it need a snapshot.
+   pub(crate) fn skip_offset(&self) {
+      self.skip_one(SKIPPED);
+   }
+
+   fn skip_one(&self, reason: u64) {
+      let mut state = self.state.lock();
+      let offset = state.log.next_offset();
+      if let Some(journal) = state.journal.as_mut() {
+         let placeholder = MutationRecord {
+            offset,
+            slot: Slot(0),
+            kind: MutationKind::Delete,
+            key: Vec::new(),
+            value: Vec::new(),
+            expire_at_ms: Some(reason),
+         };
+         write_journal_entry(journal, &placeholder);
+         self.journal_dirty.store(true, Ordering::Release);
+      }
+      state.log.skip_one();
    }
 
    pub fn replay_from(&self, offset: u64) -> Result<Vec<MutationRecord>, LogError> {
@@ -566,10 +879,12 @@ impl ReplicationCoordinator {
       let mut state = self.state.lock();
       // Journal write precedes replica send; the first read past the written prefix flushes the whole buffer in one syscall.
       if let Some(journal) = state.journal.as_mut()
-         && offset <= journal.pending_through
+         && (journal.pending_from..=journal.pending_through).contains(&offset)
          && !journal.pending.is_empty()
+         && !journal.write_pending()
       {
-         journal.write_pending();
+         // Not before this node has it for good.
+         return Ok(None);
       }
       if offset != 0 && offset < state.log.first_offset() {
          return Err(LogError::OffsetGap);
@@ -598,26 +913,77 @@ impl ReplicationCoordinator {
       self.state.lock().log.bytes()
    }
    pub fn retained_byte_limit(&self) -> usize {
-      MAX_LOG_BYTES
+      log_byte_limit()
    }
 
-   /// Flushes buffered journal entries once per worker pass (before AOF writes)
-   /// so the journal never lags the AOF with one syscall per batch.
-   pub fn write_journal_buffer(&self) {
-      if self.journal_dirty.swap(false, Ordering::AcqRel)
-         && let Some(journal) = self.state.lock().journal.as_mut()
-      {
-         journal.write_pending();
-      }
+   #[inline]
+   pub fn has_journal_buffer(&self) -> bool {
+      self.journal_dirty.load(Ordering::Acquire)
+         && (OWES.get() || !self.journal_stuck.load(Ordering::Acquire))
    }
 
-   pub fn flush_journal(&self) {
-      use std::os::unix::io::AsRawFd;
-      if let Some(journal) = self.state.lock().journal.as_mut() {
-         journal.write_pending();
-         let _ = journal.file.flush();
-         unsafe { libc::fsync(journal.file.as_raw_fd()) };
+   /// Writes the buffered entries, once per worker pass and before its replies. `false`
+   /// if changes of this thread could not be written, and must not be confirmed.
+   pub fn write_journal_buffer(&self) -> bool {
+      if !self.has_journal_buffer() {
+         return true;
       }
+      let owes = OWES.replace(false);
+      self.write_buffer(&mut self.state.lock()) || !owes
+   }
+
+   fn write_buffer(&self, state: &mut CoordinatorState) -> bool {
+      let written = state.journal.as_mut().is_none_or(|j| j.write_pending());
+      self.journal_stuck.store(!written, Ordering::Release);
+      // Only now, and under the lock: another thread that finds nothing to write
+      // confirms its own entries, which this one may have been writing.
+      self.journal_dirty.store(!written, Ordering::Release);
+      written
+   }
+
+   /// Brings the journal to the disk, for a power failure, without making
+   /// writers wait for it. Returns the last record in the file.
+   pub fn flush_journal(&self) -> Option<u64> {
+      let (last, files, directory) = {
+         let mut state = self.state.lock();
+         if !self.write_buffer(&mut state) {
+            return None;
+         }
+         let last = state.log.next_offset() - 1;
+         let journal = state.journal.as_mut()?;
+         let mut files: Vec<_> = journal.replaced.take().into_iter().collect();
+         if std::mem::take(&mut journal.unsynced) {
+            files.extend(journal.file.try_clone());
+         }
+         let is_new = std::mem::take(&mut journal.is_new);
+         (last, files, is_new.then(|| journal.path.clone()))
+      };
+      let synced = files.iter().try_for_each(std::fs::File::sync_data);
+      let synced = synced.and_then(|()| directory.map_or(Ok(()), super::config::sync_parent_dir));
+      if let Err(error) = synced {
+         eprintln!("[cluster] cannot sync the replication journal: {error}; saving instead");
+         self.with_saves(|saves| saves.none_yet = true);
+      }
+      Some(last)
+   }
+
+   /// Whether the RDB file relies on the journal for the latest changes.
+   pub(crate) fn is_relied_on(&self) -> bool {
+      self.with_saves(|_| ()).is_some()
+   }
+
+   /// Whether writes have to be refused, because a crash would lose them.
+   /// `replicated` is the last change that a replica has.
+   pub(crate) fn cannot_keep_writes(&self, replicated: u64) -> bool {
+      let mut state = self.state.lock();
+      let Some(journal) = state.journal.as_mut() else {
+         return false;
+      };
+      if let Some(saves) = &mut journal.saves {
+         saves.replicated = replicated;
+      }
+      // Too long, with nothing in it that can be dropped: it would grow without end.
+      journal.stuck || (journal.is_too_long() && journal.must_keep_older())
    }
 
    pub fn identity(&self) -> Option<[u8; 16]> {
@@ -629,55 +995,52 @@ impl ReplicationCoordinator {
          .map(|journal| journal.identity)
    }
 
+   /// Restores the log from the journal at `path` and goes on writing there.
+   /// An existing journal keeps its own identity.
    pub fn open_journal(&self, path: &str, mut identity: [u8; 16]) -> std::io::Result<()> {
-      const MAGIC: &[u8; 4] = b"FLRJ";
-      // The existing file, once every record in it checked out, and whether offsets only rise.
-      let mut existing_file = None;
-      if std::path::Path::new(path).exists() {
+      let path = std::path::Path::new(path);
+      // Every existing file, once all its records checked out, and whether offsets only rise.
+      let mut existing_files = Vec::new();
+      let (mut ordered, mut last) = (true, 0u64);
+      let mut older_through = 0;
+      for path in [older_journal(path), path.to_owned()] {
+         older_through = last;
+         if !path.exists() {
+            continue;
+         }
          let mut file = std::fs::File::open(path)?;
-         let mut header = [0u8; 21];
+         let mut header = [0u8; JOURNAL_HEADER_LEN as usize];
          file.read_exact(&mut header)?;
-         if &header[..4] != MAGIC || header[4] != 1 {
+         let existing: [u8; 16] = header[5..].try_into().unwrap();
+         let known = identity == [0; 16]
+            || if existing_files.is_empty() {
+               same_journal_owner(&existing, &identity)
+            } else {
+               existing == identity
+            };
+         if &header[..4] != JOURNAL_MAGIC || header[4] != JOURNAL_VERSION || !known {
             return Err(std::io::Error::new(
                std::io::ErrorKind::InvalidData,
                "replication journal identity mismatch",
             ));
          }
-         let existing: [u8; 16] = header[5..21].try_into().unwrap();
-         identity = if identity == [0; 16] {
-            existing
-         } else if existing != identity {
-            return Err(std::io::Error::new(
-               std::io::ErrorKind::InvalidData,
-               "replication journal identity mismatch",
-            ));
-         } else {
-            identity
-         };
+         identity = existing;
          // Pass 1 checks every record and the offset order without keeping any.
-         let (mut ordered, mut last) = (true, 0u64);
          read_journal_records(&mut file, |record| {
             ordered &= record.offset >= last;
             last = record.offset;
          })?;
-         existing_file = Some((file, ordered));
+         existing_files.push(file);
       }
-      let exists = std::path::Path::new(path).exists();
-      let mut file = std::fs::OpenOptions::new()
-         .create(true)
-         .append(true)
-         .open(path)?;
-      if !exists {
-         file.write_all(MAGIC)?;
-         file.write_all(&[1])?;
-         file.write_all(&identity)?;
-         file.flush()?;
-      }
+      let mut journal = ReplicationJournal::open(path, identity)?;
+      journal.older_through = older_through;
       let mut state = self.state.lock();
       let mut restore = |mut record: MutationRecord| {
+         // The start of the log may be gone with an older file.
+         state.log.advance_to(record.offset);
          record.offset = 0;
-         if record.kind == MutationKind::Delete && record.expire_at_ms == Some(PLACEHOLDER) {
-            // Stands for a record too large to journal: older offsets need a snapshot.
+         if is_placeholder(&record) {
+            // Stands for a change no record carries: older offsets need a snapshot.
             state.log.skip_one();
             return;
          }
@@ -686,23 +1049,145 @@ impl ReplicationCoordinator {
             .append(record)
             .expect("restore assigns fresh offsets");
       };
-      if let Some((mut old, ordered)) = existing_file {
-         if ordered {
-            // Pass 2 feeds the log directly, so the file is never held whole.
-            read_journal_records(&mut old, &mut restore)?;
-         } else {
-            let mut restored = Vec::new();
-            read_journal_records(&mut old, |record| restored.push(record))?;
-            restored.sort_by_key(|record| record.offset);
-            restored.into_iter().for_each(&mut restore);
+      if ordered {
+         // Pass 2 feeds the log directly, so the files are never held whole.
+         for mut file in existing_files {
+            read_journal_records(&mut file, &mut restore)?;
          }
+      } else {
+         let mut restored = Vec::new();
+         for mut file in existing_files {
+            read_journal_records(&mut file, |record| restored.push(record))?;
+         }
+         restored.sort_by_key(|record| record.offset);
+         restored.into_iter().for_each(&mut restore);
       }
-      state.journal = Some(ReplicationJournal::new(file, identity));
+      state.journal = Some(journal);
       Ok(())
    }
 }
 
+/// What a journal turned out to hold.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Replayed {
+   /// Every change, up to this record.
+   All(u64),
+   /// The same, but the record after it is unfinished, as after a crash.
+   Unfinished(u64),
+   /// Changes are missing.
+   Part,
+}
+
+/// Gives `apply` each change in the journal at `path` since record `offset`, up to
+/// the first that is missing, damaged, or that no record describes.
+pub(crate) fn replay_journal(
+   path: &std::path::Path,
+   identity: [u8; 16],
+   offset: u64,
+   mut apply: impl FnMut(Change) -> bool,
+) -> Replayed {
+   let mut next = offset + 1;
+   let (mut last, mut whole, mut finished) = (0, true, true);
+   for (path, is_older) in [(older_journal(path), true), (path.to_owned(), false)] {
+      let mut file = match std::fs::File::open(path) {
+         Ok(file) => file,
+         Err(_) if is_older => continue,
+         // It is there from the start, even if nothing was written since.
+         Err(_) => return Replayed::Part,
+      };
+      let mut header = [0u8; JOURNAL_HEADER_LEN as usize];
+      whole &= file.read_exact(&mut header).is_ok()
+         && &header[..4] == JOURNAL_MAGIC
+         && header[4] == JOURNAL_VERSION
+         && header[5..] == identity;
+      if !whole {
+         return Replayed::Part;
+      }
+      let mut len = JOURNAL_HEADER_LEN;
+      let read = read_journal_records(&mut file, |record| {
+         last = record.offset;
+         len += (8 + MUTATION_HEADER_LEN + record.key.len() + record.value.len()) as u64;
+         if !whole || record.offset < next {
+            return;
+         }
+         whole = record.offset == next
+            && match record.expire_at_ms {
+               _ if !is_placeholder(&record) => apply(Change::Record(&record)),
+               Some(FLUSHED) => apply(Change::Flush),
+               Some(SKIPPED) => true,
+               _ => false,
+            };
+         next += 1;
+      });
+      finished = match read {
+         // A cut length at the end is no error, but there was a record.
+         Ok(()) => file.metadata().is_ok_and(|file| file.len() == len),
+         Err(error) => {
+            whole &= error.kind() == std::io::ErrorKind::UnexpectedEof;
+            false
+         }
+      };
+      if !whole || (is_older && !finished) {
+         return Replayed::Part;
+      }
+   }
+   match last >= offset {
+      true if finished => Replayed::All(last),
+      true => Replayed::Unfinished(last),
+      false => Replayed::Part,
+   }
+}
+
+/// Whether there is a journal at `path` that records with a checksum.
+pub(crate) fn is_journal(path: &std::path::Path) -> bool {
+   let mut start = [0; 5];
+   let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start));
+   read.is_ok() && &start[..4] == JOURNAL_MAGIC && start[4] == JOURNAL_VERSION
+}
+
 const JOURNAL_HEADER_LEN: u64 = 21;
+const JOURNAL_MAGIC: &[u8; 4] = b"FLRJ";
+/// Version 1 had no checksums; its journals are not continued.
+const JOURNAL_VERSION: u8 = 2;
+
+/// A record takes more memory than journal space, so a file this long holds
+/// everything the log retains.
+const JOURNAL_SEGMENT_BYTES: u64 = if cfg!(test) {
+   64 * 1024
+} else {
+   MAX_LOG_BYTES as u64
+};
+
+/// Where the journal file before the current one is kept.
+pub(crate) fn older_journal(path: &std::path::Path) -> std::path::PathBuf {
+   let mut name = path.as_os_str().to_owned();
+   name.push(".1");
+   name.into()
+}
+
+/// The file that is about to become the current one.
+fn next_journal(path: &std::path::Path) -> std::path::PathBuf {
+   let mut name = path.as_os_str().to_owned();
+   name.push(".next");
+   name.into()
+}
+
+/// Ends a rotation of the journal at `path` that a crash cut short. Only then is there
+/// a next file without a current one: a current one that got lost stays missing.
+pub(crate) fn finish_rotation(path: &std::path::Path) {
+   let next = next_journal(path);
+   let _ = if path.exists() {
+      std::fs::remove_file(next)
+   } else {
+      std::fs::rename(next, path)
+   };
+}
+
+/// Whether a journal is one of the same node and epoch. Bytes 4 to 8 tell
+/// apart journals the node started from nothing.
+fn same_journal_owner(a: &[u8; 16], b: &[u8; 16]) -> bool {
+   a[..4] == b[..4] && a[8..] == b[8..]
+}
 
 /// Largest record the journal reader accepts: a frame's payload bound, which every
 /// record the writer journals fits in (larger ones are written as placeholders).
@@ -731,6 +1216,8 @@ fn read_journal_records(
             "oversized replication journal record",
          ));
       }
+      let mut checksum = [0u8; 4];
+      reader.read_exact(&mut checksum)?;
       // The buffer grows with the bytes actually present, not with the declared size.
       payload.clear();
       payload.reserve(length.min(64 * 1024));
@@ -741,6 +1228,12 @@ fn read_journal_records(
          return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "failed to fill whole buffer",
+         ));
+      }
+      if crc32fast::hash(&payload).to_le_bytes() != checksum {
+         return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "damaged replication journal record",
          ));
       }
       each(decode_mutation(&payload).map_err(|_| {
@@ -776,7 +1269,7 @@ impl MutationLog {
       self.next_offset = self.next_offset.saturating_add(1);
       self.bytes = self.bytes.saturating_add(record_memory_bytes(&record));
       self.records.push_back(Arc::new(record));
-      while self.records.len() > self.capacity || self.bytes > MAX_LOG_BYTES {
+      while self.records.len() > self.capacity || self.bytes > log_byte_limit() {
          if let Some(old) = self.records.pop_front() {
             self.bytes = self.bytes.saturating_sub(record_memory_bytes(&old));
          } else {
@@ -784,6 +1277,14 @@ impl MutationLog {
          }
       }
       Ok(self.next_offset - 1)
+   }
+   /// Makes `offset` the next one, if it is ahead; older offsets are gone.
+   fn advance_to(&mut self, offset: u64) {
+      if offset > self.next_offset {
+         self.records.clear();
+         self.bytes = 0;
+         self.next_offset = offset;
+      }
    }
    /// Consumes one offset and drops everything up to it.
    fn skip_one(&mut self) {
@@ -808,7 +1309,11 @@ impl MutationLog {
    }
    pub fn record_at(&self, offset: u64) -> Result<Option<Arc<MutationRecord>>, LogError> {
       let Some(front) = self.records.front() else {
-         return Ok(None);
+         return if offset != 0 && offset < self.next_offset {
+            Err(LogError::OffsetGap)
+         } else {
+            Ok(None)
+         };
       };
       let first = front.offset;
       if offset != 0 && offset < first {
@@ -1044,9 +1549,9 @@ mod tests {
       let path =
          std::env::temp_dir().join(format!("fyrodb-journal-order-{}.log", std::process::id()));
       let path_str = path.to_str().unwrap().to_owned();
-      let mut bytes = b"FLRJ\x01".to_vec();
+      let mut bytes = b"FLRJ\x02".to_vec();
       bytes.extend_from_slice(&[4; 16]);
-      let mut journal = ReplicationJournal::new(std::fs::File::open("/dev/null").unwrap(), [4; 16]);
+      let mut journal = ReplicationJournal::open(&path, [4; 16]).unwrap();
       for offset in [3u64, 1, 2] {
          let mut record =
             MutationRecord::replace(Slot(1), vec![b'k', offset as u8], vec![offset as u8], None);
@@ -1062,6 +1567,243 @@ mod tests {
          .map(|i| restored.record_at(i).unwrap().unwrap().value[0])
          .collect();
       assert_eq!(values, [1, 2, 3]);
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn a_long_journal_is_split_and_the_older_part_replaced() {
+      let path =
+         std::env::temp_dir().join(format!("fyrodb-journal-split-{}.log", std::process::id()));
+      let older = older_journal(&path);
+      let path_str = path.to_str().unwrap();
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(&older);
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path_str, [2; 16]).unwrap();
+      let count = 10 * JOURNAL_SEGMENT_BYTES / 1000;
+      for i in 1..=count {
+         let key = i.to_be_bytes().to_vec();
+         log.append(MutationRecord::replace(Slot(1), key, vec![7; 1000], None))
+            .unwrap();
+         log.write_journal_buffer();
+      }
+      let size = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+      assert!(size(&path) + size(&older) < 3 * JOURNAL_SEGMENT_BYTES);
+      drop(log);
+
+      let restored = ReplicationCoordinator::new(16);
+      // The part that tells apart two journals of one node may differ.
+      let mut identity = [2; 16];
+      identity[4..8].fill(9);
+      restored.open_journal(path_str, identity).unwrap();
+      assert_eq!(restored.identity(), Some([2; 16]));
+      assert_eq!(restored.next_offset(), count + 1, "offsets go on");
+      let last = restored.record_at(count).unwrap().unwrap();
+      assert_eq!(last.key, count.to_be_bytes());
+      assert_eq!(restored.record_at(1), Err(LogError::OffsetGap));
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(&older);
+   }
+
+   fn test_journal(name: &str) -> std::path::PathBuf {
+      let name = format!("fyrodb-journal-{name}-{}.log", std::process::id());
+      let path = std::env::temp_dir().join(name);
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(older_journal(&path));
+      path
+   }
+
+   fn record() -> MutationRecord {
+      MutationRecord::replace(Slot(1), b"k".to_vec(), b"v".to_vec(), None)
+   }
+
+   #[test]
+   fn replay_tells_whether_the_journal_was_cut_anywhere() {
+      let path = test_journal("cut");
+      let path_str = path.to_str().unwrap();
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path_str, [2; 16]).unwrap();
+      log.skip_offset();
+      log.append(record()).unwrap();
+      log.note_flush();
+      log.append(record()).unwrap();
+      drop(log);
+      let replay = |offset| {
+         let mut changes = String::new();
+         let whole = replay_journal(&path, [2; 16], offset, |change| {
+            changes.push(match change {
+               Change::Record(_) => 'r',
+               Change::Flush => 'f',
+            });
+            true
+         });
+         (whole, changes)
+      };
+      assert_eq!(replay(0), (Replayed::All(4), "rfr".into()));
+      assert_eq!(replay(3), (Replayed::All(4), "r".into()));
+      assert_eq!(replay(5).0, Replayed::Part, "the journal ends before that");
+      let whole = std::fs::read(&path).unwrap();
+      let last = whole.len() - (8 + MUTATION_HEADER_LEN + 2);
+      for len in last + 1..whole.len() {
+         std::fs::write(&path, &whole[..len]).unwrap();
+         assert_eq!(
+            replay(0),
+            (Replayed::Unfinished(3), "rf".into()),
+            "{len} bytes"
+         );
+      }
+      let mut damaged = whole.clone();
+      damaged[last + 20] ^= 1;
+      std::fs::write(&path, damaged).unwrap();
+      assert_eq!(replay(0), (Replayed::Part, "rf".into()));
+      std::fs::remove_file(&path).unwrap();
+      assert_eq!(replay(0).0, Replayed::Part, "the journal is gone");
+   }
+
+   #[test]
+   fn a_crash_while_the_journal_rotates_loses_nothing() {
+      let path = test_journal("rotation");
+      let (older, next) = (older_journal(&path), next_journal(&path));
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path.to_str().unwrap(), [2; 16]).unwrap();
+      let mut last = 0;
+      while !older.exists() {
+         last = log.append(record()).unwrap();
+         log.write_journal_buffer();
+      }
+      drop(log);
+      assert!(!next.exists());
+      let replay = || {
+         let mut changes = 0;
+         let result = replay_journal(&path, [2; 16], 0, |_| {
+            changes += 1;
+            true
+         });
+         (result, changes)
+      };
+      let all = (Replayed::All(last), last);
+      finish_rotation(&path);
+      assert_eq!(replay(), all);
+      // The full file has moved away, and the new one did not take its place yet.
+      std::fs::rename(&path, &next).unwrap();
+      finish_rotation(&path);
+      assert_eq!(replay(), all);
+      // The full file did not move yet.
+      std::fs::copy(&path, &next).unwrap();
+      finish_rotation(&path);
+      assert!(!next.exists());
+      assert_eq!(replay(), all);
+      std::fs::remove_file(&path).unwrap();
+      finish_rotation(&path);
+      assert_eq!(replay().0, Replayed::Part, "a lost file is not a rotation");
+      let _ = std::fs::remove_file(&older);
+   }
+
+   #[test]
+   fn no_thread_goes_on_while_another_is_writing_its_entries() {
+      let path = test_journal("race");
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path.to_str().unwrap(), [2; 16]).unwrap();
+      log.append(record()).unwrap();
+      let writing = log.lock_append();
+      let done = std::sync::atomic::AtomicUsize::new(0);
+      std::thread::scope(|scope| {
+         for _ in 0..2 {
+            scope.spawn(|| {
+               log.write_journal_buffer();
+               done.fetch_add(1, Ordering::AcqRel);
+            });
+         }
+         std::thread::sleep(std::time::Duration::from_millis(200));
+         assert_eq!(done.load(Ordering::Acquire), 0, "nothing is written yet");
+         drop(writing);
+      });
+      let _ = std::fs::remove_file(&path);
+   }
+
+   #[test]
+   fn a_journal_keeps_what_is_not_saved() {
+      let path = test_journal("keep");
+      let older = older_journal(&path);
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path.to_str().unwrap(), [2; 16]).unwrap();
+      log.follow_saves(None);
+      assert_eq!(
+         log.save_need(),
+         SaveNeed::Due,
+         "what was there before the log"
+      );
+      log.note_save([3; 16], 0, 0);
+      assert_eq!(log.save_need(), SaveNeed::Due, "that was another log");
+      log.note_save([2; 16], 0, 0);
+      assert_eq!(log.save_need(), SaveNeed::None);
+      let write = |bytes: u64| {
+         for _ in 0..bytes / 1000 {
+            let record = MutationRecord::replace(Slot(1), b"k".to_vec(), vec![7; 1000], None);
+            log.append(record).unwrap();
+            log.write_journal_buffer();
+         }
+      };
+      let first_kept = || {
+         let mut first = 0;
+         let mut file = std::fs::File::open(&older).unwrap();
+         file
+            .read_exact(&mut [0; JOURNAL_HEADER_LEN as usize])
+            .unwrap();
+         read_journal_records(&mut file, |record| {
+            if first == 0 {
+               first = record.offset;
+            }
+         })
+         .unwrap();
+         first
+      };
+      write(3 * JOURNAL_SEGMENT_BYTES);
+      assert_eq!(log.save_need(), SaveNeed::Due);
+      write(20 * JOURNAL_SEGMENT_BYTES);
+      assert_eq!(log.save_need(), SaveNeed::Urgent);
+      assert_eq!(first_kept(), 1, "nothing was saved yet");
+      let saved = log.next_offset() - 1;
+      log.note_save([2; 16], saved, 0);
+      assert_eq!(log.save_need(), SaveNeed::None);
+      write(JOURNAL_SEGMENT_BYTES);
+      assert!(first_kept() > 1, "it was saved");
+      assert!(!log.cannot_keep_writes(0));
+      log.note_failed_save();
+      let first = first_kept();
+      write(20 * JOURNAL_SEGMENT_BYTES);
+      assert_eq!(first_kept(), first, "nobody else has these");
+      assert!(log.cannot_keep_writes(0), "or it grows without end");
+      assert!(!log.cannot_keep_writes(log.next_offset() - 1));
+      for _ in 0..20 {
+         write(JOURNAL_SEGMENT_BYTES);
+         assert!(!log.cannot_keep_writes(log.next_offset() - 1));
+      }
+      let size = std::fs::metadata(&path).unwrap().len();
+      assert!(
+         size < 5 * JOURNAL_SEGMENT_BYTES,
+         "a replica has the older ones"
+      );
+      let _ = std::fs::remove_file(&path);
+      let _ = std::fs::remove_file(&older);
+   }
+
+   #[test]
+   fn a_change_without_a_record_asks_every_replica_for_a_snapshot() {
+      let path = test_journal("flush");
+      let path_str = path.to_str().unwrap();
+      let log = ReplicationCoordinator::new(16);
+      log.open_journal(path_str, [2; 16]).unwrap();
+      log.append(record()).unwrap();
+      log.note_flush();
+      assert_eq!(log.record_at(2), Err(LogError::OffsetGap));
+      assert_eq!(log.record_at(3), Ok(None), "and is then up to date");
+      assert_eq!(log.append(record()), Ok(3));
+      drop(log);
+      let restored = ReplicationCoordinator::new(16);
+      restored.open_journal(path_str, [2; 16]).unwrap();
+      assert_eq!(restored.record_at(2), Err(LogError::OffsetGap));
+      assert_eq!(restored.record_at(3).unwrap().unwrap().key, b"k");
       let _ = std::fs::remove_file(&path);
    }
 
@@ -1143,7 +1885,7 @@ mod tests {
       );
       // The replication sender's first read writes every buffered entry.
       assert!(coordinator.record_at(1).unwrap().is_some());
-      let entry = 4 + MUTATION_HEADER_LEN + 2 + 8;
+      let entry = 8 + MUTATION_HEADER_LEN + 2 + 8;
       assert_eq!(
          std::fs::metadata(&path).unwrap().len(),
          header + 10 * entry as u64
@@ -1268,15 +2010,16 @@ mod tests {
          expected.offset = 1;
          encode_mutation(&expected).unwrap()
       };
-      // The journal is the 21-byte header followed by one length-prefixed
-      // mutation that must match the replication wire encoding byte for byte.
+      // The journal is the 21-byte header followed by the length and checksum
+      // of one mutation that must match the replication wire encoding byte for byte.
       let bytes = std::fs::read(&path).unwrap();
       let body = &bytes[21..];
       assert_eq!(
          u32::from_le_bytes(body[..4].try_into().unwrap()) as usize,
          expected.len()
       );
-      assert_eq!(&body[4..], &expected[..]);
+      assert_eq!(body[4..8], crc32fast::hash(&expected).to_le_bytes());
+      assert_eq!(&body[8..], &expected[..]);
 
       let reopened = ReplicationCoordinator::new(16);
       reopened.open_journal(&path_str, [9; 16]).unwrap();

@@ -2,9 +2,10 @@ use fyro_db::{
    pubsub::PubSub,
    storage::{
       rdb,
-      store::{self, Store},
+      store::{self, Policy, Store},
    },
-   worker::{initiate_shutdown, run_worker, set_max_clients},
+   utils::util::parse_memory_size,
+   worker::{check_address, claim_address, initiate_shutdown, run_worker, set_max_clients},
 };
 use rust_zmalloc::Zmalloc;
 use std::env;
@@ -77,6 +78,10 @@ fn main() {
       println!("  RAW_ARRIVAL=enabled (pure network-to-parser ingress benchmark mode)");
    }
    let config = Config::from_env();
+   let serves = config.dbcache.mode != fyro_dbcache::DbProxyMode::CacheOnly;
+   if serves {
+      check_address(config.port, &config.bind);
+   }
    rust_zmalloc::configure_allocator();
    #[cfg(feature = "profiling")]
    start_profiler();
@@ -98,10 +103,12 @@ fn main() {
       config.max_keys,
       config.workers,
       config.shard_capacity,
+      config.maxmemory.0,
    ));
    let pubsub = PubSub::new();
 
    set_max_clients(config.max_clients);
+   fyro_db::handler::conn::set_output_limit(config.output_limit);
    raise_file_limit(config.max_clients);
 
    load_snapshot(&store, &config.rdb_path);
@@ -111,6 +118,8 @@ fn main() {
    store.search_state().rebuild_missing(&store);
    store.load_replication_metadata(&config.rdb_path);
    store.load_cluster_metadata(&config.rdb_path);
+   let (maxmemory, policy, samples) = config.maxmemory;
+   store.set_maxmemory(maxmemory, policy, samples);
 
    let peer_manager = if store.cluster.enabled {
       let cluster_state = store.cluster_state();
@@ -146,12 +155,12 @@ fn main() {
       None
    };
 
-   if let (Some(manager), Some(log)) = (peer_manager.as_ref(), store.replication_coordinator()) {
-      fyro_db::cluster::start_replication_streams(
-         &store.cluster,
-         Arc::clone(manager),
+   if let Some(manager) = peer_manager {
+      fyro_db::cluster::start_replication(
+         store.cluster.local_id.clone(),
+         store.cluster.suspect_timeout,
+         manager,
          Arc::clone(&store),
-         log,
       );
    }
 
@@ -162,6 +171,10 @@ fn main() {
          "fyrodb running on {}:{} ({workers} workers)",
          config.bind, config.port
       );
+   }
+   match config.output_limit {
+      0 => println!("  client_output_limit=off"),
+      limit => println!("  client_output_limit={}MB", limit >> 20),
    }
    println!(
       "  max_keys={} shards={} max_clients={} rdb_path={} rdb_interval={}s",
@@ -175,6 +188,9 @@ fn main() {
       config.rdb_path,
       config.rdb_interval.as_secs()
    );
+   if maxmemory != 0 {
+      println!("  maxmemory={maxmemory} policy={}", policy.name());
+   }
    if config.auth.is_some() {
       println!("  auth=enabled");
    }
@@ -203,6 +219,9 @@ fn main() {
       }
       if let Err(e) = fyro_dbcache::start_proxy_listener(config.dbcache.clone(), cache_mgr) {
          eprintln!("fyrodb: failed to start dbcache proxy: {e}");
+         if config.dbcache.mode == fyro_dbcache::DbProxyMode::CacheOnly {
+            std::process::exit(1);
+         }
       } else {
          println!(
             "  dbcache=enabled listen={} mode={:?}",
@@ -221,6 +240,9 @@ fn main() {
    }
 
    start_semantic_cache(&store);
+   if serves {
+      claim_address(config.port, &config.bind);
+   }
 
    std::thread::scope(|scope| {
       let store_ref: &Arc<Store> = &store;
@@ -235,16 +257,24 @@ fn main() {
          .name("fyrodb-rdb-saver".into())
          .stack_size(64 * 1024)
          .spawn_scoped(scope, || {
-            rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval)
+            let aof_growth = env_u64("FYRODB_AOF_REWRITE_MB", 64).saturating_mul(1 << 20);
+            rdb::background_save_loop(store_ref, &config.rdb_path, config.rdb_interval, aof_growth)
          })
          .expect("failed to spawn RDB saver thread");
+      if store_ref.cluster.enabled {
+         std::thread::Builder::new()
+            .name("fyrodb-journal".into())
+            .stack_size(64 * 1024)
+            .spawn_scoped(scope, || store_ref.keep_journal())
+            .expect("failed to spawn journal thread");
+      }
       std::thread::Builder::new()
          .name("fyrodb-signal".into())
          .stack_size(64 * 1024)
          .spawn_scoped(scope, || signal_loop(store_ref, &config.rdb_path))
          .expect("failed to spawn signal thread");
 
-      if config.dbcache.mode == fyro_dbcache::DbProxyMode::CacheOnly {
+      if !serves {
          println!(
             "  cache_only=enabled (Redis port {} suspended)",
             config.port
@@ -268,12 +298,14 @@ fn main() {
          let stack_size = env::var("FYRODB_WORKER_STACK_KB")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .map(|kb| kb.saturating_mul(1024))
-            .unwrap_or(if cfg!(debug_assertions) {
-               1024 * 1024
-            } else {
-               128 * 1024
-            });
+            .map_or(
+               if cfg!(debug_assertions) {
+                  1024 * 1024
+               } else {
+                  128 * 1024
+               },
+               |kb| kb.saturating_mul(1024),
+            );
          std::thread::Builder::new()
             .name("fyrodb-worker".into())
             .stack_size(stack_size)
@@ -322,9 +354,13 @@ struct Config {
    shards: usize,
    shard_capacity: Option<usize>,
    max_keys: usize,
+   /// Bytes (0 for no limit), policy and samples.
+   maxmemory: (usize, Policy, usize),
    max_clients: usize,
+   output_limit: usize,
    rdb_path: String,
    rdb_interval: Duration,
+   /// `None` asks for no password. Never empty.
    auth: Option<String>,
    bind: String,
    dbcache: fyro_dbcache::DbCacheConfig,
@@ -334,22 +370,27 @@ impl Config {
    fn from_env() -> Self {
       let mut workers = env_usize("FYRODB_WORKERS", 0);
       let mut port = env_u16("FYRODB_PORT", 8000);
-      let mut bind = env::var("FYRODB_UNIX_SOCKET")
-         .map(|p| format!("unix:{p}"))
-         .or_else(|_| env::var("FYRODB_BIND"))
-         .unwrap_or_else(|_| "0.0.0.0".to_string());
-      let mut auth = env::var("FYRODB_AUTH").ok().filter(|s| !s.is_empty());
+      // Set but unusable must not pass for unset, which listens on every interface without a
+      // password: a value that is not UTF-8 reads as empty, and empty is refused below.
+      let set = |name| env::var_os(name).map(|v| v.into_string().unwrap_or_default());
+      let mut bind = set("FYRODB_UNIX_SOCKET")
+         .map(|path| format!("unix:{path}"))
+         .or_else(|| set("FYRODB_BIND"))
+         .unwrap_or_else(|| "0.0.0.0".to_string());
+      let mut auth = set("FYRODB_AUTH");
       let mut dbcache = fyro_dbcache::DbCacheConfig::from_env();
       let args: Vec<String> = env::args().collect();
       let mut i = 1;
       while i < args.len() {
+         // The address and password flags also count with no value after them,
+         // as an unquoted empty shell variable leaves them: it reads as empty.
          match args[i].as_str() {
-            "--bind" | "-b" if i + 1 < args.len() => {
-               bind = args[i + 1].clone();
+            "--bind" | "-b" => {
+               bind = args.get(i + 1).cloned().unwrap_or_default();
                i += 1;
             }
-            "--unix-socket" | "--unixsocket" if i + 1 < args.len() => {
-               bind = format!("unix:{}", args[i + 1]);
+            "--unix-socket" | "--unixsocket" => {
+               bind = format!("unix:{}", args.get(i + 1).map_or("", String::as_str));
                i += 1;
             }
             "--workers" | "-w" if i + 1 < args.len() => {
@@ -364,15 +405,12 @@ impl Config {
                }
                i += 1;
             }
-            "--requirepass" | "--auth" | "-a" if i + 1 < args.len() => {
-               auth = Some(args[i + 1].clone());
+            "--requirepass" | "--auth" | "-a" => {
+               auth = Some(args.get(i + 1).cloned().unwrap_or_default());
                i += 1;
             }
             "--db-upstream" if i + 1 < args.len() => {
-               let target = fyro_dbcache::UpstreamTarget::parse(&args[i + 1]);
-               if let (Some(u), Some(p)) = (&target.user, &target.password) {
-                  dbcache.auth_users.insert(u, p);
-               }
+               // Replaces the URL from the environment, and its user with it.
                dbcache.enabled = true;
                dbcache.upstream_addr = Some(args[i + 1].clone());
                i += 1;
@@ -386,8 +424,10 @@ impl Config {
             }
             "--db-port" if i + 1 < args.len() => {
                dbcache.enabled = true;
-               if let Ok(p) = args[i + 1].parse::<u16>() {
-                  let bind = env::var("FYRODB_DB_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+               // The port only: the address stays the configured one.
+               if let Ok(p) = args[i + 1].parse::<u16>()
+                  && let Some((bind, _)) = dbcache.listen_addr.rsplit_once(':')
+               {
                   dbcache.listen_addr = format!("{bind}:{p}");
                }
                i += 1;
@@ -401,6 +441,24 @@ impl Config {
             _ => {}
          }
          i += 1;
+      }
+      let address = bind
+         .strip_prefix("unix://")
+         .or_else(|| bind.strip_prefix("unix:"))
+         .unwrap_or(&bind);
+      if address.trim().is_empty() {
+         eprintln!(
+            "fyrodb: the address in FYRODB_BIND, FYRODB_UNIX_SOCKET, --bind or --unix-socket is \
+             empty or not UTF-8. Give it an address, or remove it to listen on 0.0.0.0."
+         );
+         std::process::exit(1);
+      }
+      if auth.as_deref() == Some("") {
+         eprintln!(
+            "fyrodb: the password in FYRODB_AUTH or --requirepass is empty or not UTF-8. Give it \
+             a value, or remove it to run without a password."
+         );
+         std::process::exit(1);
       }
       let workers = if workers == 0 {
          fyro_vector::pool::allowed_cores().len().max(1)
@@ -424,7 +482,12 @@ impl Config {
          shards,
          shard_capacity: Some(env_usize("FYRODB_SHARD_CAPACITY", 0)).filter(|&slots| slots != 0),
          max_keys,
+         maxmemory: maxmemory_settings(&args),
          max_clients: env_usize("FYRODB_MAX_CLIENTS", 10_000),
+         output_limit: env::var("FYRODB_CLIENT_OUTPUT_LIMIT_MB")
+            .ok()
+            .and_then(|mb| mb.parse::<usize>().ok())
+            .map_or_else(default_output_limit, |mb| mb.saturating_mul(1024 * 1024)),
          rdb_path: env::var("FYRODB_RDB_PATH").unwrap_or_else(|_| "fyrodb.rdb".to_string()),
          rdb_interval: Duration::from_secs(env_u64("FYRODB_RDB_INTERVAL", 300)),
          auth,
@@ -432,6 +495,58 @@ impl Config {
          dbcache,
       }
    }
+}
+
+/// The value of `flag`, or else of the environment variable `name`. A limit that is
+/// missing its value or that `parse` refuses must not be ignored.
+fn setting<T>(
+   args: &[String],
+   flag: &str,
+   name: &str,
+   parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+   let given = match args.iter().rposition(|arg| arg == flag) {
+      Some(at) => args.get(at + 1).cloned().unwrap_or_default(),
+      None => env::var_os(name)?.to_string_lossy().into_owned(),
+   };
+   let parsed = parse(&given);
+   if parsed.is_none() {
+      eprintln!("fyrodb: {given:?} is not a valid value for {flag} or {name}");
+      std::process::exit(1);
+   }
+   parsed
+}
+
+fn maxmemory_settings(args: &[String]) -> (usize, Policy, usize) {
+   let samples = |s: &str| s.parse().ok().filter(|n| (1..=64).contains(n));
+   (
+      setting(args, "--maxmemory", "FYRODB_MAXMEMORY", parse_memory_size).unwrap_or(0),
+      setting(
+         args,
+         "--maxmemory-policy",
+         "FYRODB_MAXMEMORY_POLICY",
+         Policy::parse,
+      )
+      .unwrap_or(Policy::NoEviction),
+      setting(
+         args,
+         "--maxmemory-samples",
+         "FYRODB_MAXMEMORY_SAMPLES",
+         samples,
+      )
+      .unwrap_or(5),
+   )
+}
+
+/// A quarter of the memory this server may use, so that one client that does
+/// not read its replies cannot take all of it; no limit when that is unknown.
+fn default_output_limit() -> usize {
+   output_limit_for(fyro_db::storage::store::memory_limit_bytes())
+}
+
+fn output_limit_for(memory: Option<usize>) -> usize {
+   const LEAST: usize = 32 * 1024 * 1024;
+   memory.map_or(0, |limit| (limit / 4).max(LEAST))
 }
 
 fn env_u16(key: &str, default: u16) -> u16 {
@@ -501,6 +616,9 @@ fn load_snapshot(store: &Store, path: &str) {
    }
    keep_copy("snapshot", path);
    store.flush();
+   // What is lost here, a primary has to send again.
+   let _ = std::fs::remove_file(format!("{path}.repl"));
+   let _ = std::fs::remove_file(format!("{path}.logpos"));
    let read = rdb::salvage(store, path);
    eprintln!(
       "fyrodb: snapshot {path} is damaged ({e}); {} keys recovered, {}",
@@ -518,15 +636,16 @@ fn open_aof(store: &Store, rdb_path: &str) {
    if !on {
       return;
    }
-   let dir = env::var("FYRODB_AOF_DIR")
-      .map(std::path::PathBuf::from)
-      .unwrap_or_else(|_| {
+   let dir = env::var("FYRODB_AOF_DIR").map_or_else(
+      |_| {
          std::path::Path::new(rdb_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .join("aof")
-      });
+      },
+      std::path::PathBuf::from,
+   );
    let fsync = match env::var("FYRODB_AOF_FSYNC").as_deref() {
       Ok("always") => aof::Fsync::Always,
       Ok("no") => aof::Fsync::No,
@@ -535,7 +654,7 @@ fn open_aof(store: &Store, rdb_path: &str) {
    let recover = recover_requested();
    if recover && let Ok(files) = std::fs::read_dir(&dir) {
       for path in files.flatten().map(|f| f.path()) {
-         if path.extension().is_some_and(|x| x == "log") {
+         if path.extension().is_some_and(|x| x == "log") || path.ends_with("aof-sizes") {
             keep_copy("aof", &path.to_string_lossy());
          }
       }
@@ -587,6 +706,7 @@ fn expiry_loop(store: &Arc<Store>) {
       tick += 1;
       rust_zmalloc::maybe_reserve_arenas();
       store.background_maintenance(tick);
+      store.eviction_tick();
       if tick.is_multiple_of(10) {
          customhash::force_collect();
          rust_zmalloc::purge();
@@ -709,8 +829,9 @@ fn signal_loop(store: &Arc<Store>, rdb_path: &str) {
       .map(|h| h.join());
    initiate_shutdown();
    std::thread::sleep(Duration::from_millis(100));
-   if let Err(e) = rdb::save(store, rdb_path) {
-      eprintln!("fyrodb: save failed: {e}");
+   match rdb::save(store, rdb_path) {
+      Ok(()) => store.note_clean_shutdown(),
+      Err(e) => eprintln!("fyrodb: save failed: {e}"),
    }
    eprintln!("fyrodb: shutdown complete");
    std::process::exit(0);
@@ -735,4 +856,21 @@ fn parse_ttl_duration(val: &str) -> Option<u64> {
 
 mod libc {
    pub use ::libc::*;
+}
+
+#[cfg(test)]
+mod tests {
+   use super::output_limit_for;
+
+   #[test]
+   fn unread_replies_may_take_a_quarter_of_the_memory() {
+      const MB: usize = 1024 * 1024;
+      assert_eq!(output_limit_for(Some(1024 * MB)), 256 * MB);
+      assert_eq!(output_limit_for(Some(64 * MB)), 32 * MB, "room for a reply");
+      assert_eq!(output_limit_for(None), 0, "no limit when unknown");
+      let memory = fyro_db::storage::store::memory_limit_bytes();
+      #[cfg(target_os = "linux")]
+      assert!(memory.is_some_and(|limit| limit > MB));
+      let _ = memory;
+   }
 }

@@ -60,8 +60,8 @@ fn test_hot_key_contention() {
    let reads_mops = (total_reads as f64 / 1_000_000.0) / elapsed.as_secs_f64();
 
    println!("\n=== HOT KEY CONTENTION TEST (16 Writers, 4 Readers on 'hot_key') ===");
-   println!("Elapsed: {:?}", elapsed);
-   println!("Writes: {} ({:.2} M/s)", total_writes, writes_mops);
-   println!("Reads:  {} ({:.2} M/s)", total_reads, reads_mops);
+   println!("Elapsed: {elapsed:?}");
+   println!("Writes: {total_writes} ({writes_mops:.2} M/s)");
+   println!("Reads:  {total_reads} ({reads_mops:.2} M/s)");
    println!("Total:  {:.2} M/s\n", writes_mops + reads_mops);
 }

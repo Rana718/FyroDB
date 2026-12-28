@@ -14,24 +14,20 @@ fn config() -> ClusterConfig {
       topology: Topology::new(
          1,
          vec![
-            NodeInfo {
-               id: "node-a".into(),
-               address: "127.0.0.1:8000".into(),
-               cluster_address: "127.0.0.1:18000".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-            },
-            NodeInfo {
-               id: "node-b".into(),
-               address: "127.0.0.1:8001".into(),
-               cluster_address: "127.0.0.1:18001".into(),
-               role: NodeRole::Primary,
-               replica_of: None,
-               epoch: 1,
-               slots: vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
-            },
+            NodeInfo::primary(
+               "node-a",
+               "127.0.0.1:8000",
+               "127.0.0.1:18000",
+               1,
+               vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+            ),
+            NodeInfo::primary(
+               "node-b",
+               "127.0.0.1:8001",
+               "127.0.0.1:18001",
+               1,
+               vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
+            ),
          ],
       ),
       peer_queue_capacity: 16,
@@ -41,6 +37,8 @@ fn config() -> ClusterConfig {
       tombstone_window_limit: fyro_db::cluster::DEFAULT_TOMBSTONE_WINDOW_LIMIT,
       tombstone_window: fyro_db::cluster::DEFAULT_TOMBSTONE_WINDOW,
       failure_quorum: 2,
+      min_replicas: 0,
+      min_replicas_max_lag: std::time::Duration::from_secs(1),
       max_inbound_peers: 16,
       auth_token: None,
       replication_log_capacity: 16,
@@ -226,6 +224,39 @@ fn routed_string_runs_recheck_each_slot_and_consume_asking_once() {
    assert_eq!(replies, expected.as_bytes());
    assert_eq!(store.dbsize(), 3);
 
+   let set = b"*3\r\n$3\r\nSET\r\n$7\r\n{bar}\xff\0\r\n$2\r\n\0\xfe\r\n";
+   let get = b"*2\r\n$3\r\nGET\r\n$7\r\n{bar}\xff\0\r\n";
+   let redirect = b"*2\r\n$3\r\nGET\r\n$7\r\n{foo}\xff\0\r\n";
+   let del = b"*2\r\n$3\r\nDEL\r\n$7\r\n{bar}\xff\0\r\n";
+   let writes = set.repeat(65);
+   let reads = get.repeat(65);
+   conn.parser.rbuf = [writes.as_slice(), &reads, redirect, del, get].concat();
+   conn.parser.pos = 0;
+   conn.parser.filled = conn.parser.rbuf.len();
+   assert!(conn.process_buffered());
+   let mut expected = b"+OK\r\n".repeat(65);
+   expected.extend(b"$2\r\n\0\xfe\r\n".repeat(65));
+   expected.extend_from_slice(moved.as_bytes());
+   expected.extend_from_slice(b":1\r\n$-1\r\n");
+   assert_eq!(std::mem::take(&mut conn.parser.wbuf), expected);
+   assert_eq!(store.dbsize(), 3);
+
+   // While its data is replaced, a replica still tells clients where the nodes are.
+   store.set_replica_installing(true);
+   conn.parser.rbuf = b"CLUSTER SLOTS\r\nCLUSTER KEYSLOT foo\r\nREADONLY\r\nGET big{bar}\r\nCLUSTER COUNTKEYSINSLOT 1\r\n".to_vec();
+   conn.parser.pos = 0;
+   conn.parser.filled = conn.parser.rbuf.len();
+   assert!(conn.process_buffered());
+   store.set_replica_installing(false);
+   conn.readonly = false;
+   let out = String::from_utf8(std::mem::take(&mut conn.parser.wbuf)).unwrap();
+   let refused = "-CLUSTERDOWN Replica snapshot is installing\r\n".repeat(2);
+   assert!(out.starts_with('*'), "{out}");
+   assert!(
+      out.ends_with(&format!(":12182\r\n+OK\r\n{refused}")),
+      "{out}"
+   );
+
    use std::io::{Read, Write};
    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
    let bulk_get = b"*2\r\n$3\r\nGET\r\n$8\r\nbig{bar}\r\n";
@@ -317,15 +348,13 @@ fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    remote_cfg.suspect_timeout = Duration::from_millis(500);
    remote_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "remote-peer".into(),
-         address: format!("127.0.0.2:{remote_client_port}"),
-         cluster_address: format!("127.0.0.2:{shared_bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "remote-peer",
+         format!("127.0.0.2:{remote_client_port}"),
+         format!("127.0.0.2:{shared_bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(8192), Slot(16383)).unwrap()],
+      )],
    );
    let mut remote_store = Store::with_config_workers(2, usize::MAX, 1);
    *remote_store.cluster = remote_cfg.clone();
@@ -349,15 +378,13 @@ fn dedicated_listener_connects_second_address_same_port_and_rejects_self() {
    local_cfg.suspect_timeout = Duration::from_millis(500);
    local_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "local-node".into(),
-         address: format!("127.0.0.1:{local_client_port}"),
-         cluster_address: format!("127.0.0.1:{shared_bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "local-node",
+         format!("127.0.0.1:{local_client_port}"),
+         format!("127.0.0.1:{shared_bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(0), Slot(8191)).unwrap()],
+      )],
    );
    let mut local_store = Store::with_config_workers(2, usize::MAX, 1);
    *local_store.cluster = local_cfg.clone();
@@ -443,15 +470,13 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    local_cfg.listen_address = format!("0.0.0.0:{bus_port}");
    local_cfg.topology = Topology::new(
       2,
-      vec![NodeInfo {
-         id: "wild-node".into(),
-         address: format!("0.0.0.0:{client_port}"),
-         cluster_address: format!("0.0.0.0:{bus_port}"),
-         role: NodeRole::Primary,
-         replica_of: None,
-         epoch: 2,
-         slots: vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
-      }],
+      vec![NodeInfo::primary(
+         "wild-node",
+         format!("0.0.0.0:{client_port}"),
+         format!("0.0.0.0:{bus_port}"),
+         2,
+         vec![SlotRange::new(Slot(0), Slot(16383)).unwrap()],
+      )],
    );
    let mut local_store = Store::with_config_workers(2, usize::MAX, 1);
    *local_store.cluster = local_cfg.clone();
@@ -514,4 +539,37 @@ fn wildcard_listener_rejects_loopback_alias_and_local_addresses_same_port() {
    assert_eq!(out, b"+OK\r\n");
    assert_eq!(local_store.cluster_topology().nodes.len(), 2);
    assert_eq!(local_store.cluster_state().pending_meet_count(), 1);
+}
+
+#[test]
+fn every_key_of_a_multi_key_command_is_found() {
+   let cases: &[(&str, &[usize])] = &[
+      ("SINTER k k k", &[0, 1, 2]),
+      ("SUNIONSTORE k k", &[0, 1]),
+      ("SINTERCARD 2 k k LIMIT 1", &[1, 2]),
+      ("ZUNIONSTORE k 2 k k WEIGHTS 1 2", &[0, 2, 3]),
+      ("BLPOP k k 0", &[0, 1]),
+      ("BLMOVE k k LEFT RIGHT 0", &[0, 1]),
+      ("BITOP AND k k k", &[1, 2, 3]),
+      ("EVAL script 2 k k arg", &[2, 3]),
+      ("EVAL script 0 arg", &[]),
+      ("EVAL script 9 k", &[2]),
+      ("XREAD COUNT 1 STREAMS k k 0 0", &[3, 4]),
+      ("XREADGROUP GROUP g c STREAMS k >", &[4]),
+      ("XREAD COUNT 1", &[]),
+      ("XGROUP CREATE k g $", &[1]),
+      ("OBJECT HELP", &[]),
+      ("SORT k LIMIT 0 1 STORE k", &[0, 5]),
+      ("SORT k STORE", &[0]),
+      ("JSON.MGET k k path", &[0, 1]),
+      ("sort_ro k", &[]),
+      ("GET k", &[0]),
+   ];
+   for (line, expected) in cases {
+      let mut words = line.split(' ').map(str::as_bytes);
+      let command = words.next().unwrap();
+      let args: Vec<&[u8]> = words.collect();
+      let found: Vec<usize> = fyro_db::cluster::key_indices(command, &args).collect();
+      assert_eq!(&found, expected, "{line}");
+   }
 }

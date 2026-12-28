@@ -34,7 +34,7 @@ fn fmt_rate(rate: f64) -> String {
    } else if rate >= 1e3 {
       format!("{:.1}k ops/sec", rate / 1e3)
    } else {
-      format!("{:.0} ops/sec", rate)
+      format!("{rate:.0} ops/sec")
    }
 }
 
@@ -393,10 +393,7 @@ fn main() {
          run_vector(&store, workers, &mut results);
       }
       other => {
-         eprintln!(
-            "unknown mode '{}' (want: all | bench | key | pub | mix | vec)",
-            other
-         );
+         eprintln!("unknown mode '{other}' (want: all | bench | key | pub | mix | vec)");
          std::process::exit(1);
       }
    }
@@ -429,7 +426,7 @@ fn run_kv(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>) {
    const BATCH: usize = 64;
 
    for i in 0..10_000 {
-      store.set_string(&format!("warmup:{}", i), "val", 0);
+      store.set_string(&format!("warmup:{i}"), "val", 0);
    }
    store.flush();
 
@@ -1437,7 +1434,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       elapsed: start.elapsed(),
    });
 
-   // Filter Tag+Num
    let filter_queries = 1_000usize;
    let start = Instant::now();
    let parts_tag_num = [
@@ -1481,7 +1477,6 @@ fn run_vector(store: &Arc<Store>, workers: usize, results: &mut Vec<BenchResult>
       elapsed: start.elapsed(),
    });
 
-   // Text + Tag
    let start = Instant::now();
    let parts_text_tag = [
       "FT.SEARCH",

@@ -1,6 +1,5 @@
-// Star count of the GitHub repository, fetched on the server and cached for an hour so
-// browsers never call the GitHub API (unauthenticated calls are limited to 60 per hour
-// per IP and the count used to disappear on a 403).
+// Star count of the GitHub repository, fetched on the server and cached for an hour, so that browsers never
+// call the GitHub API, which allows 60 unauthenticated calls per hour and IP.
 
 const REPO_API = "https://api.github.com/repos/Rana718/FyroDB";
 
@@ -17,14 +16,8 @@ export function formatStars(count: number): string {
    return new Intl.NumberFormat("en", { notation: "compact" }).format(count);
 }
 
-/**
- * Live star count of the repository; when it is unavailable, the last count this
- * process saw, else FALLBACK_STARS.
- * Only 200 responses are cached (revalidated every 3600 s), so a 403 or a network
- * error falls back for this render and the next one tries again.
- * GITHUB_TOKEN is optional; when set it raises the rate limit. It is read only here,
- * on the server, and never reaches client code.
- */
+/** Live star count, else the last one this process saw, else FALLBACK_STARS. Only 200 responses are cached.
+ *  GITHUB_TOKEN is optional, raises the rate limit, and never reaches client code. */
 export async function getGitHubStars(): Promise<number> {
    const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",

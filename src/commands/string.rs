@@ -1,74 +1,100 @@
 use crate::commands::args;
 use crate::storage::{
    store::Store,
-   value::{FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs},
+   string::SetCond,
+   value::{
+      FyroDB, SmallStr, StoreValue, expiry_from_ms, expiry_from_secs, expiry_from_unix_ms,
+      expiry_from_unix_secs,
+   },
 };
 use crate::utils::resp;
 use crate::{parse_float, parse_int, store_ok, wt};
 
+#[derive(PartialEq, Clone, Copy)]
+enum SetExpiry {
+   None,
+   Timed(args::TimeUnit),
+   KeepTtl,
+}
+
+/// `SET key value [NX | XX | IFEQ v | IFNE v] [GET] [EX s | PX ms | EXAT ts | PXAT ms | KEEPTTL]`.
+/// Of a repeated expiry option the last one counts.
 pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, value, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "set");
    };
 
-   let mut expires_ms: u64 = 0;
-   let mut nx = false;
-   let mut xx = false;
+   let mut expiry = SetExpiry::None;
+   let mut expiry_arg = "";
+   let mut cond = SetCond::Always;
    let mut get = false;
 
-   let mut i = 0;
-   while i < rest.len() {
-      let opt = rest[i].as_bytes();
-      if opt.eq_ignore_ascii_case(b"EX") {
-         i += 1;
-         let s = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if s == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         }
-         let Some(exp) = expiry_from_secs(s) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
+   let mut rest = rest.iter().copied();
+   while let Some(option) = rest.next() {
+      let is = |name: &str| option.eq_ignore_ascii_case(name);
+      if is("NX") && matches!(cond, SetCond::Always | SetCond::Nx) {
+         cond = SetCond::Nx;
+      } else if is("XX") && matches!(cond, SetCond::Always | SetCond::Xx) {
+         cond = SetCond::Xx;
+      } else if (is("IFEQ") || is("IFNE"))
+         && cond == SetCond::Always
+         && let Some(operand) = rest.next()
+      {
+         let operand = operand.as_bytes();
+         cond = if is("IFEQ") {
+            SetCond::IfEq(operand)
+         } else {
+            SetCond::IfNe(operand)
          };
-         expires_ms = exp;
-      } else if opt.eq_ignore_ascii_case(b"PX") {
-         i += 1;
-         let ms = parse_int!(out, rest.get(i).copied().unwrap_or(""), u64);
-         if ms == 0 {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         }
-         let Some(exp) = expiry_from_ms(ms) else {
-            return resp::write_err(out, "invalid expire time in 'set' command");
-         };
-         expires_ms = exp;
-      } else if opt.eq_ignore_ascii_case(b"NX") {
-         nx = true;
-      } else if opt.eq_ignore_ascii_case(b"XX") {
-         xx = true;
-      } else if opt.eq_ignore_ascii_case(b"GET") {
+      } else if is("GET") {
          get = true;
+      } else if is("KEEPTTL") && matches!(expiry, SetExpiry::None | SetExpiry::KeepTtl) {
+         expiry = SetExpiry::KeepTtl;
+      } else if let Some(unit) = args::TimeUnit::from_option(option)
+         && (expiry == SetExpiry::None || expiry == SetExpiry::Timed(unit))
+         && let Some(arg) = rest.next()
+      {
+         expiry = SetExpiry::Timed(unit);
+         expiry_arg = arg;
       } else {
-         resp::write_err(out, "syntax error");
-         return;
-      }
-      i += 1;
-   }
-
-   let value = args::bytes(value);
-   if nx || xx || get {
-      if nx && xx {
          return resp::write_err(out, "syntax error");
       }
-      let may_set = |exists| if exists { !nx } else { !xx };
-      let (stored, old) = wt!(out, store.set_if(key, value, expires_ms, get, may_set));
-      match (get, old) {
-         (true, Some(old)) => old.write_resp(out),
-         (false, _) if stored => resp::write_ok(out),
-         _ => resp::write_nil(out),
-      }
+   }
+
+   let mut expires_ms = 0;
+   if let SetExpiry::Timed(unit) = expiry {
+      let n = parse_int!(out, expiry_arg, i64);
+      let deadline = match u64::try_from(n) {
+         Err(_) | Ok(0) => None,
+         Ok(n) => match unit {
+            args::TimeUnit::Seconds => expiry_from_secs(n),
+            args::TimeUnit::Millis => expiry_from_ms(n),
+            args::TimeUnit::UnixSeconds => expiry_from_unix_secs(n),
+            args::TimeUnit::UnixMillis => expiry_from_unix_ms(n),
+         },
+      };
+      let Some(deadline) = deadline.filter(|&ms| ms <= i64::MAX as u64) else {
+         return resp::write_err(out, "invalid expire time in 'set' command");
+      };
+      expires_ms = deadline;
+   }
+
+   let keep_ttl = expiry == SetExpiry::KeepTtl;
+   if cond != SetCond::Always || get || keep_ttl {
+      let set = store.set_if(
+         key.as_bytes(),
+         value.as_bytes(),
+         expires_ms,
+         keep_ttl,
+         get,
+         cond,
+      );
+      write_set_if(out, get, set);
       return;
    }
 
    let fresh = StoreValue {
-      value: FyroDB::String(SmallStr::from_slice(value)),
+      value: FyroDB::String(SmallStr::new(value)),
       expires_ms,
    };
    match store.try_set_value(key, fresh) {
@@ -77,9 +103,36 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+/// Writes the reply to a `SET` with options: whether it was stored.
+pub(crate) fn write_set_if(
+   out: &mut Vec<u8>,
+   get: bool,
+   set: Result<(bool, Option<SmallStr>), &'static str>,
+) -> bool {
+   let Ok((stored, old)) = set else {
+      resp::write_wrong_type(out);
+      return false;
+   };
+   match (get, old) {
+      (true, Some(old)) => old.write_resp(out),
+      (false, _) if stored => resp::write_ok(out),
+      _ => resp::write_nil(out),
+   }
+   stored
+}
+
+/// `DELIFEQ key value` (Valkey 9): deletes the key if it holds exactly this string.
+pub fn delifeq(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let [_, key, expect] = parts else {
+      return resp::write_wrong_args(out, "delifeq");
+   };
+   let removed = wt!(out, store.delifeq(key.as_bytes(), expect.as_bytes()));
+   resp::write_boolean(out, removed);
+}
+
 pub fn setnx(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => resp::write_boolean(out, store.setnx(key, args::bytes(value))),
+      [_, key, value] => resp::write_boolean(out, store.setnx(key, value.as_bytes())),
       _ => resp::write_wrong_args(out, "setnx"),
    }
 }
@@ -105,7 +158,7 @@ fn set_with_expiry(
       return resp::write_err(out, err_msg);
    };
    let sv = StoreValue {
-      value: FyroDB::String(SmallStr::from_slice(args::bytes(value))),
+      value: FyroDB::String(SmallStr::from_slice(value.as_bytes())),
       expires_ms,
    };
    match store.try_set_value(key, sv) {
@@ -153,10 +206,14 @@ pub fn getdel(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn getset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => match wt!(out, store.try_getset(key, args::bytes(value))) {
-         Some(s) => s.write_resp(out),
-         None => resp::write_nil(out),
-      },
+      [_, key, value] => {
+         let hash = store.data.locate_key(key).0;
+         let (key, value) = (key.as_bytes(), value.as_bytes());
+         wt!(
+            out,
+            store.getset_to_buf(key, hash, std::ptr::null(), value, out)
+         );
+      }
       _ => resp::write_wrong_args(out, "getset"),
    }
 }
@@ -165,14 +222,9 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "getex");
    };
-   if rest.is_empty() {
-      if !store.get_to_buf(key, out) {
-         resp::write_nil(out);
-      }
-      return;
-   }
-   let expires_ms: u64 = match rest {
-      [opt] if opt.eq_ignore_ascii_case("PERSIST") => 0,
+   let expires_ms = match rest {
+      [] => None,
+      [opt] if opt.eq_ignore_ascii_case("PERSIST") => Some(0),
       [opt, secs] if opt.eq_ignore_ascii_case("EX") => {
          let s = parse_int!(out, secs, u64);
          if s == 0 {
@@ -181,7 +233,7 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          let Some(exp) = expiry_from_secs(s) else {
             return resp::write_err(out, "invalid expire time in 'getex' command");
          };
-         exp
+         Some(exp)
       }
       [opt, ms] if opt.eq_ignore_ascii_case("PX") => {
          let m = parse_int!(out, ms, u64);
@@ -191,28 +243,26 @@ pub fn getex(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          let Some(exp) = expiry_from_ms(m) else {
             return resp::write_err(out, "invalid expire time in 'getex' command");
          };
-         exp
+         Some(exp)
       }
       _ => {
          resp::write_err(out, "syntax error");
          return;
       }
    };
-   match store.getex_ms(key, expires_ms) {
-      Some(s) => s.write_resp(out),
-      None => resp::write_nil(out),
+   if wt!(
+      out,
+      store.getex_with(key, expires_ms, |s| s.write_resp(out))
+   )
+   .is_none()
+   {
+      resp::write_nil(out);
    }
 }
 
 fn set_pairs(pairs: &[[&str; 2]], store: &Store) {
    for &[key, value] in pairs {
-      store.set_string_auto_bytes(
-         key.as_bytes(),
-         None,
-         std::ptr::null(),
-         args::bytes(value),
-         0,
-      );
+      store.set_string_auto_bytes(key.as_bytes(), None, std::ptr::null(), value.as_bytes(), 0);
    }
 }
 
@@ -334,7 +384,7 @@ pub fn incrbyfloat(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 pub fn append(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, value] => {
-         resp::write_integer(out, wt!(out, store.append(key, args::bytes(value))) as i64)
+         resp::write_integer(out, wt!(out, store.append(key, value.as_bytes())) as i64)
       }
       _ => resp::write_wrong_args(out, "append"),
    }
@@ -364,7 +414,7 @@ pub fn setrange(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    if o < 0 {
       return resp::write_err(out, "offset is out of range");
    }
-   match store.setrange(key, o as usize, args::bytes(value)) {
+   match store.setrange(key, o as usize, value.as_bytes()) {
       Ok(n) => resp::write_integer(out, n as i64),
       Err(e) => resp::write_store_err(out, e),
    }
@@ -378,8 +428,10 @@ pub fn lcs(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    let [_, key1, key2, rest @ ..] = parts else {
       return resp::write_wrong_args(out, "lcs");
    };
-   let len_only = rest.iter().any(|r| r.eq_ignore_ascii_case("LEN"));
-   if len_only {
+   if !rest.iter().all(|r| r.eq_ignore_ascii_case("LEN")) {
+      return resp::write_err(out, "syntax error");
+   }
+   if !rest.is_empty() {
       match store.lcs_len(key1, key2) {
          Ok(n) => resp::write_integer(out, n as i64),
          Err(e) => resp::write_store_err(out, e),

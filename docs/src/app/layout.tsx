@@ -53,10 +53,10 @@ export const metadata: Metadata = {
       description,
       images: [
          {
-            url: `${BASE_URL}/logo.png`,
-            width: 512,
-            height: 512,
-            alt: "FyroDB Logo",
+            url: `${BASE_URL}/brand/social-preview.png`,
+            width: 2560,
+            height: 1280,
+            alt: "FyroDB",
          },
       ],
       locale: "en_US",
@@ -65,12 +65,12 @@ export const metadata: Metadata = {
       card: "summary_large_image",
       title: "FyroDB — Redis-compatible In-Memory Database in Rust",
       description,
-      images: [`${BASE_URL}/logo.png`],
+      images: [`${BASE_URL}/brand/social-preview.png`],
    },
    icons: {
-      icon: "/logo.png",
-      shortcut: "/logo.png",
-      apple: "/logo.png",
+      icon: "/brand/icon.svg",
+      shortcut: "/brand/icon.png",
+      apple: "/brand/icon.png",
    },
 };
 

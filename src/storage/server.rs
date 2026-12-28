@@ -85,27 +85,25 @@ impl Store {
             .flat_map(|node| node.slots.iter())
             .map(|range| usize::from(range.end.value() - range.start.value()) + 1)
             .sum();
-         let log_len = self.replication.as_ref().map_or(0, |log| log.len());
-         let log_bytes = self
-            .replication
-            .as_ref()
-            .map_or(0, |log| log.retained_bytes());
+         let log_len = self.replication.get().map_or(0, |log| log.len());
+         let log_bytes = self.replication.get().map_or(0, |log| log.retained_bytes());
          let log_byte_limit = self
             .replication
-            .as_ref()
+            .get()
             .map_or(0, |log| log.retained_byte_limit());
-         let next_offset = self.replication.as_ref().map_or(0, |log| log.next_offset());
-         let appended = self
-            .replication
-            .as_ref()
-            .map_or(0, |log| log.appended_count());
+         let next_offset = self.replication.get().map_or(0, |log| log.next_offset());
+         let appended = self.replication.get().map_or(0, |log| log.appended_count());
          let (peer_total, peer_healthy, peer_suspect) = self.cluster_health_counts();
          let (queue_full, reconnects) = self.cluster_transport_metrics();
          let snapshots = self.cluster_snapshot_attempts();
          let (lag_total, lag_max) = self.cluster_replication_lag();
          format!(
             "# Cluster\r\ncluster_enabled:1\r\ncluster_state:{}\r\ncluster_my_id:{}\r\ncluster_current_epoch:{}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\ncluster_slots_assigned:{}\r\ncluster_replication_log_len:{}\r\ncluster_replication_log_bytes:{}\r\ncluster_replication_log_byte_limit:{}\r\ncluster_replication_next_offset:{}\r\ncluster_replication_appended:{}\r\ncluster_peer_total:{}\r\ncluster_peer_healthy:{}\r\ncluster_peer_suspect:{}\r\ncluster_peer_queue_full_total:{}\r\ncluster_peer_reconnect_total:{}\r\ncluster_snapshot_attempts:{}\r\ncluster_replication_lag_total:{}\r\ncluster_replication_lag_max:{}\r\ncluster_replica_applied_offset:{}\r\n\r\n",
-            if topology.is_complete() { "ok" } else { "fail" },
+            if topology.is_complete() && !self.is_cut_off() {
+               "ok"
+            } else {
+               "fail"
+            },
             self.cluster.local_id,
             topology.epoch,
             topology.nodes.len(),
@@ -135,6 +133,11 @@ impl Store {
              aof_enabled:{}\r\n\
              aof_failed:{}\r\n\
              aof_fsync:{}\r\n\
+             aof_last_write_status:{}\r\n\
+             aof_logged_bytes:{}\r\n\
+             rdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{}\r\n\
+             rdb_last_bgsave_status:{}\r\n\
              isolation_exclusive_total:{}\r\n\
              \r\n",
          crate::storage::persistence::aof::enabled(),
@@ -144,6 +147,19 @@ impl Store {
             Some(crate::storage::persistence::aof::Fsync::EverySec) => "everysec",
             Some(crate::storage::persistence::aof::Fsync::No) => "no",
             None => "none",
+         },
+         if crate::storage::persistence::aof::is_full() {
+            "err"
+         } else {
+            "ok"
+         },
+         crate::storage::persistence::aof::get().map_or(0, |aof| aof.logged_bytes()),
+         u8::from(crate::commands::connection::bgsave_in_progress()),
+         crate::storage::rdb::last_save(),
+         if crate::storage::rdb::last_save_failed() {
+            "err"
+         } else {
+            "ok"
          },
          self.isolation_exclusive_total()
       );
@@ -170,11 +186,15 @@ impl Store {
              used_memory_rss_peak_human:{peak_human}\r\n\
              used_memory_cgroup:{cgroup}\r\n\
              used_memory_cgroup_human:{cgroup_human}\r\n\
+             maxmemory:{maxmemory}\r\n\
+             maxmemory_human:{maxmemory_human}\r\n\
+             maxmemory_policy:{maxmemory_policy}\r\n\
              mem_fragmentation_ratio:{frag_ratio:.2}\r\n\
              mem_allocator:mimalloc\r\n\
              \r\n\
              # Stats\r\n\
              total_keys:{total_keys}\r\n\
+             evicted_keys:{evicted}\r\n\
              {cluster_info}",
          os = std::env::consts::OS,
          arch = std::env::consts::ARCH,
@@ -184,21 +204,32 @@ impl Store {
          allocated_human = format_bytes(allocated),
          peak_allocated_human = format_bytes(peak_allocated),
          cgroup_human = format_bytes(cgroup),
+         maxmemory = self.maxmemory(),
+         maxmemory_human = format_bytes(self.maxmemory()),
+         maxmemory_policy = self.maxmemory_policy().name(),
+         evicted = self.evicted_keys(),
          cluster_info = cluster_info,
          persistence_info = persistence_info,
          blocked = self.blocking.blocked_clients(),
       )
    }
 
-   pub fn flush(&self) {
-      if let Some(aof) = crate::storage::persistence::aof::get() {
-         aof.record_flush();
-      }
+   pub(super) fn clear_data(&self) {
       self.data.clear();
       self.search.invalidate_graphs();
       self.reset_ttl_count();
       self.hash_field_index().clear();
       self.ai().clear();
+   }
+
+   pub fn flush(&self) {
+      if let Some(aof) = crate::storage::persistence::aof::get() {
+         aof.record_flush();
+      }
+      self.clear_data();
+      if let Some(log) = self.replication_coordinator() {
+         log.note_flush();
+      }
       // Give EBR multiple rounds to advance epochs and reclaim retired
       // entries before asking the allocator to return pages to the OS.
       for _ in 0..4 {

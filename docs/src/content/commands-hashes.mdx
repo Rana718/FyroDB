@@ -25,6 +25,7 @@ HGETALL user:1
 HDEL user:1 role
 HEXISTS user:1 email       # 1 or 0
 HLEN user:1
+HSTRLEN user:1 name         # length in bytes, or 0 when the field is missing
 ```
 
 ## HKEYS / HVALS
@@ -87,4 +88,4 @@ HSCAN key 0 MATCH "prefix:*" COUNT 100
 - `HSCAN ... NOVALUES` is not supported.
 - `HSCAN` on a missing or expired key validates the cursor and returns an empty `"0"` cursor without validating `COUNT` or other options (matching Valkey); on a non-hash key it returns `WRONGTYPE` before checking options.
 - `HSCAN ... MATCH` supports Valkey/Redis glob patterns (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, and `\` escapes).
-- Binary values work in hash values; a binary hash *field* returns a `WRONGTYPE` error.
+- Hash fields and values can be any bytes.

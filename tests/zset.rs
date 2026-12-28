@@ -501,3 +501,89 @@ fn zrange_bad_option_returns_syntax_error_before_wrongtype() {
       "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n"
    );
 }
+
+fn reply(s: &std::sync::Arc<fyro_db::storage::store::Store>, command: &str) -> String {
+   let parts: Vec<&str> = command.split(' ').collect();
+   let mut out = Vec::new();
+   fyro_db::commands::execute(&parts, s, &mut out);
+   String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn an_exclusive_score_bound_leaves_out_scores_of_any_size() {
+   let s = store();
+   reply(
+      &s,
+      "ZADD t 1766390000123 a 1766390000124 b 1766390000125 c -5 d 1e300 e inf f",
+   );
+   for (range, count) in [
+      ("(1766390000123 (1766390000125", 1),
+      ("1766390000123 (1766390000125", 2),
+      ("(1766390000123 1766390000125", 2),
+      ("(-5 (1e300", 3),
+      ("(1e300 +inf", 1),
+      ("(1e300 (inf", 0),
+      ("(inf +inf", 0),
+      ("-inf (-inf", 0),
+      ("-inf (-5", 0),
+   ] {
+      assert_eq!(
+         reply(&s, &format!("ZCOUNT t {range}")),
+         format!(":{count}\r\n"),
+         "{range}"
+      );
+   }
+   for bad in ["x 1", "1 x", "(x 1", "nan 1", "( 1"] {
+      for command in ["ZCOUNT", "ZRANGEBYSCORE", "ZREMRANGEBYSCORE"] {
+         let got = reply(&s, &format!("{command} t {bad}"));
+         assert_eq!(got, "-ERR min or max is not a float\r\n", "{command} {bad}");
+      }
+   }
+   assert_eq!(
+      reply(&s, "ZREMRANGEBYSCORE t -inf (1766390000124"),
+      ":2\r\n"
+   );
+   assert_eq!(reply(&s, "ZREMRANGEBYSCORE t (1766390000125 inf"), ":2\r\n");
+   assert_eq!(s.zcard("t").unwrap(), 2);
+   assert_eq!(reply(&s, "ZREMRANGEBYSCORE t 0 inf"), ":2\r\n");
+   assert_eq!(reply(&s, "EXISTS t"), ":0\r\n");
+}
+
+#[test]
+fn lex_bounds_tell_the_signs_from_members_of_the_same_name() {
+   let s = store();
+   let fill = "ZADD l 0 a 0 b 0 c 0 + 0 - 0 aa";
+   reply(&s, fill);
+   for (range, count) in [
+      ("- +", 6),
+      ("+ -", 0),
+      ("- -", 0),
+      ("+ +", 0),
+      ("- [+", 1),
+      ("- (+", 0),
+      ("(+ +", 5),
+      ("[a (b", 2),
+      ("(a [b", 2),
+   ] {
+      reply(&s, fill);
+      let want = format!(":{count}\r\n");
+      assert_eq!(reply(&s, &format!("ZLEXCOUNT l {range}")), want, "{range}");
+      assert_eq!(
+         reply(&s, &format!("ZREMRANGEBYLEX l {range}")),
+         want,
+         "{range}"
+      );
+   }
+   assert!(reply(&s, "ZREMRANGEBYLEX l a b").starts_with("-ERR min or max not valid"));
+}
+
+#[test]
+fn a_negative_limit_has_no_end_and_zero_gives_nothing() {
+   let s = store();
+   reply(&s, "ZADD z 1 a 2 b 3 c");
+   let all = "*2\r\n$1\r\nb\r\n$1\r\nc\r\n";
+   assert_eq!(reply(&s, "ZRANGEBYSCORE z 1 3 LIMIT 1 -1"), all);
+   assert_eq!(reply(&s, "ZRANGEBYSCORE z 1 3 LIMIT 0 0"), "*0\r\n");
+   assert_eq!(reply(&s, "ZRANGEBYSCORE z 1 3 LIMIT -1 2"), "*0\r\n");
+   assert_eq!(reply(&s, "ZRANGEBYLEX z - + LIMIT 0 0"), "*0\r\n");
+}

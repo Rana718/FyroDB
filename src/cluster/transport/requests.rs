@@ -122,6 +122,16 @@ impl RequestRegistry {
       wake.notify_all();
    }
 
+   /// Fails what waits for an answer, except to a request in `unsent`.
+   pub(crate) fn fail_sent(&self, unsent: &[Frame]) {
+      let (lock, wake) = &*self.state;
+      let mut state = lock.lock();
+      state.pending.retain(|id, answer| {
+         answer.is_some() || unsent.iter().any(|frame| frame.request_id == *id)
+      });
+      wake.notify_all();
+   }
+
    pub fn cancel(&self, request_id: u64) -> Result<(), RequestError> {
       let (lock, _) = &*self.state;
       let mut state = lock.lock();
@@ -200,5 +210,19 @@ mod tests {
       registry.register(1).unwrap();
       registry.cancel(1).unwrap();
       registry.register(2).unwrap();
+   }
+
+   #[test]
+   fn a_new_connection_fails_only_what_the_old_one_was_sent() {
+      let registry = RequestRegistry::new(3);
+      (1..=3).for_each(|id| registry.register(id).unwrap());
+      registry.complete(response(2)).unwrap();
+      let waiter = registry.clone();
+      let waits = std::thread::spawn(move || waiter.wait(1, Duration::from_secs(60)));
+      registry.fail_sent(&[response(3)]);
+      assert_eq!(waits.join().unwrap(), Err(RequestError::Unknown));
+      registry.wait(2, Duration::ZERO).unwrap();
+      registry.complete(response(3)).unwrap();
+      registry.wait(3, Duration::ZERO).unwrap();
    }
 }

@@ -290,7 +290,6 @@ fn verus_rule_stream_id_monotonicity_and_parsing() {
    assert!(id1 < id2);
    assert!(id2 < id3);
    assert!(id1 < id3);
-   assert_eq!(id1, id1);
 
    // Invariant 12: Formatting round-trips exactly without loss.
    assert_eq!(id1.to_string(), "1000-0");
@@ -517,7 +516,7 @@ fn verus_rule_quicklist_chunk_rotations_and_pop_invariance() {
 
    for i in 0..5_000 {
       let expected = format!("val_{i:06}");
-      let popped = q.pop_front_with(|val| val.to_string());
+      let popped = q.pop_front_with(std::string::ToString::to_string);
       assert_eq!(popped, Some(expected));
    }
    assert_eq!(q.len(), 5_000);

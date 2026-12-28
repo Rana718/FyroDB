@@ -4,8 +4,10 @@ use sqlparser::ast::{
    ContextModifier, CopySource, DiscardObject, Expr, ObjectName, ObjectNamePart, Query, Set,
    SetExpr, Statement, Visit, Visitor,
 };
-use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
+use sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::ops::ControlFlow;
@@ -20,6 +22,7 @@ pub enum QueryKind {
    Begin,
    Commit,
    Rollback,
+   Savepoint,
    Set,
    Ddl,
    Other,
@@ -35,6 +38,17 @@ pub enum SessionChange {
    Reset,
    // DISCARD ALL drops prepared statements and resets every setting.
    DiscardAll,
+   // May switch the role or session authorization, which PostgreSQL alone can
+   // say the outcome of, so the session is probed again.
+   Identity,
+   // Runs a prepared statement, which may be one that switches.
+   Execute,
+   // The session may now hold temporary relations, which hide permanent ones
+   // of their names from it alone.
+   Temporary,
+   // The query was nothing but `DISCARD ALL`, so it holds none. A `DiscardAll`
+   // found inside a longer text does not say that: it may never have run.
+   DiscardedTemporary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,13 +76,16 @@ pub struct ParsedQuery {
    pub catalog_independent: bool,
 }
 
-// AST visitor collecting table references, CTE definitions, and volatile functions.
+// AST visitor collecting table references, CTE scopes, and volatile functions.
 struct AstTableExtractor {
    tables: Vec<String>,
    functions: Vec<String>,
    seen_tables: HashSet<String, FixedState>,
    seen_functions: HashSet<String, FixedState>,
-   ctes: HashSet<String, FixedState>,
+   // CTE names visible in each enclosing query, innermost last.
+   cte_scopes: Vec<Vec<String>>,
+   // What a CTE body will see, by the address of its query.
+   cte_bodies: Vec<(usize, Vec<String>)>,
    has_volatile_functions: bool,
    has_writes: bool,
    schema_change: bool,
@@ -82,7 +99,8 @@ impl Default for AstTableExtractor {
          functions: Vec::new(),
          seen_tables: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
          seen_functions: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
-         ctes: HashSet::with_hasher(FixedState::with_seed(crate::keyed::table_seed())),
+         cte_scopes: Vec::new(),
+         cte_bodies: Vec::new(),
          has_volatile_functions: false,
          has_writes: false,
          schema_change: false,
@@ -105,11 +123,35 @@ impl Visitor for AstTableExtractor {
    }
 
    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+      let address = std::ptr::from_ref(query) as usize;
+      let mut visible = match self.cte_bodies.iter().position(|(at, _)| *at == address) {
+         Some(index) => self.cte_bodies.swap_remove(index).1,
+         None => self.cte_scopes.last().cloned().unwrap_or_default(),
+      };
       if let Some(with) = &query.with {
-         for cte in &with.cte_tables {
-            self.ctes.insert(cte.alias.name.value.to_lowercase());
+         let names: Vec<String> = with
+            .cte_tables
+            .iter()
+            .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+            .collect();
+         for (index, cte) in with.cte_tables.iter().enumerate() {
+            // A body sees the CTEs declared before it, and all of them only
+            // when recursive. Otherwise a name there is the real table.
+            let declared = if with.recursive { names.len() } else { index };
+            let mut body = visible.clone();
+            body.extend_from_slice(&names[..declared]);
+            let at = std::ptr::from_ref::<Query>(&cte.query) as usize;
+            self.cte_bodies.push((at, body));
          }
+         visible.extend(names);
       }
+      self.cte_scopes.push(visible);
+      self.table_commands(&query.body);
+      ControlFlow::Continue(())
+   }
+
+   fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+      self.cte_scopes.pop();
       ControlFlow::Continue(())
    }
 
@@ -122,13 +164,7 @@ impl Visitor for AstTableExtractor {
             other => other.to_string().to_ascii_lowercase(),
          })
          .collect();
-      let Some(bare) = parts.last() else {
-         return ControlFlow::Continue(());
-      };
-      if self.ctes.contains(bare) {
-         return ControlFlow::Continue(());
-      }
-      push_relation(&mut self.tables, &mut self.seen_tables, &parts);
+      self.reference(&parts);
       ControlFlow::Continue(())
    }
 
@@ -163,6 +199,76 @@ impl Visitor for AstTableExtractor {
       }
       ControlFlow::Continue(())
    }
+}
+
+impl AstTableExtractor {
+   // A schema-qualified name is never a CTE.
+   fn reference(&mut self, parts: &[String]) {
+      if let [name] = parts
+         && self
+            .cte_scopes
+            .last()
+            .is_some_and(|visible| visible.contains(name))
+      {
+         return;
+      }
+      push_relation(&mut self.tables, &mut self.seen_tables, parts);
+   }
+
+   // `TABLE x` names its relation as plain text, which the visitor skips.
+   fn table_commands(&mut self, body: &SetExpr) {
+      match body {
+         SetExpr::Table(table) => {
+            let parts: Vec<String> = table
+               .schema_name
+               .iter()
+               .chain(&table.table_name)
+               .map(|part| part.to_ascii_lowercase())
+               .collect();
+            self.reference(&parts);
+         }
+         SetExpr::SetOperation { left, right, .. } => {
+            self.table_commands(left);
+            self.table_commands(right);
+         }
+         _ => {}
+      }
+   }
+}
+
+// `ONLY` before a relation limits a statement to that table. The parser would
+// read it as the table's name, so it is blanked first.
+fn parse_statements(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
+   if !sql
+      .as_bytes()
+      .windows(4)
+      .any(|word| word.eq_ignore_ascii_case(b"only"))
+   {
+      return Parser::parse_sql(dialect, sql);
+   }
+   let mut tokens = Tokenizer::new(dialect, sql).tokenize()?;
+   let mut previous: Option<Token> = None;
+   for token in &mut tokens {
+      if matches!(token, Token::Whitespace(_)) {
+         continue;
+      }
+      let is_only = matches!(token, Token::Word(word)
+         if word.quote_style.is_none() && word.keyword == Keyword::ONLY);
+      let names_relation = match &previous {
+         Some(Token::Comma) => true,
+         Some(Token::Word(word)) => matches!(
+            word.keyword,
+            Keyword::FROM | Keyword::JOIN | Keyword::UPDATE | Keyword::TRUNCATE | Keyword::TABLE
+         ),
+         _ => false,
+      };
+      if is_only && names_relation {
+         *token = Token::Whitespace(Whitespace::Space);
+      } else {
+         previous = Some(token.clone());
+      }
+   }
+   Parser::new(dialect).with_tokens(tokens).parse_statements()
 }
 
 // Registers both the qualified and bare name so unqualified writes still evict
@@ -225,9 +331,8 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
    let normalized = normalize_sql(trimmed);
    let fingerprint = compute_fingerprint(&normalized);
 
-   let dialect = PostgreSqlDialect {};
-   let ast = Parser::parse_sql(&dialect, trimmed)
-      .or_else(|_| Parser::parse_sql(&GenericDialect {}, trimmed));
+   let ast = parse_statements(&PostgreSqlDialect {}, trimmed)
+      .or_else(|_| parse_statements(&GenericDialect {}, trimmed));
 
    if let Ok(statements) = ast
       && !statements.is_empty()
@@ -271,6 +376,7 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
             savepoint: None, ..
          } => QueryKind::Rollback,
          Statement::Rollback { .. } => QueryKind::Other,
+         Statement::Savepoint { .. } => QueryKind::Savepoint,
          Statement::Set { .. } => QueryKind::Set,
          Statement::CreateTable { .. }
          | Statement::Drop { .. }
@@ -287,10 +393,15 @@ pub fn parse_sql(raw: &str) -> ParsedQuery {
          && !extractor
             .tables
             .iter()
-            .any(|table| is_system_relation(table));
+            // A `U&"..."` name arrives undecoded, so writes could not match it.
+            .any(|table| is_system_relation(table) || table.starts_with("u&\""));
       let writes = extractor.has_writes;
 
+      note_identity_changes(trimmed, &mut session_changes);
+
       let catalog_independent = is_cacheable && extractor.functions.is_empty();
+      push_temporary_change(trimmed, &mut session_changes);
+
       return ParsedQuery {
          kind,
          tables: extractor.tables,
@@ -343,6 +454,204 @@ fn session_change_for(statement: &Statement, normalized: &str) -> Option<Session
       } => Some(SessionChange::DiscardAll),
       _ => None,
    }
+}
+
+/// Adds what a text may do to who the session is. It reads tokens, so it holds
+/// for every spelling, and for statements the parser does not know.
+fn note_identity_changes(sql: &str, changes: &mut Vec<SessionChange>) {
+   let lower = sql.to_ascii_lowercase();
+   let words = [
+      "role",
+      "authorization",
+      "set_config",
+      "do",
+      "call",
+      "execute",
+      "u&",
+   ];
+   if !words.iter().any(|word| lower.contains(word)) {
+      return;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      changes.extend([SessionChange::Identity, SessionChange::Execute]);
+      return;
+   };
+
+   let (mut switches, mut executes) = (false, false);
+   let (mut other_set, mut other_reset) = (false, false);
+   // Words in lower case, quoted ones with a leading quote.
+   let mut statement: Vec<String> = Vec::new();
+   for token in tokens.into_iter().chain([Token::SemiColon]) {
+      match token {
+         Token::Whitespace(_) => {}
+         Token::Word(word) => {
+            let mut text = word.value.to_ascii_lowercase();
+            if word.quote_style.is_some() {
+               text.insert(0, '"');
+            }
+            statement.push(text);
+         }
+         Token::Period => statement.push(".".to_string()),
+         Token::Ampersand => statement.push("&".to_string()),
+         Token::SemiColon => {
+            // A `U&"..."` name arrives undecoded, so it may be any name.
+            let escaped = statement
+               .windows(3)
+               .any(|w| w[0] == "u" && w[1] == "&" && w[2].starts_with('"'));
+            switches |= escaped
+               || statement
+                  .iter()
+                  .any(|word| word.trim_start_matches('"') == "set_config");
+            executes |= statement.iter().any(|word| word == "execute");
+            match statement.first().map(String::as_str) {
+               Some("do" | "call") => switches = true,
+               Some(verb @ ("set" | "reset")) => {
+                  let mut rest = statement[1..]
+                     .iter()
+                     .skip_while(|word| matches!(word.as_str(), "session" | "local"));
+                  let name = rest.next().map(|word| word.trim_start_matches('"'));
+                  // With a period it is a custom setting of that prefix.
+                  let identity = matches!(
+                     name,
+                     Some("role" | "authorization" | "session_authorization")
+                  ) && rest.next().is_none_or(|word| word != ".");
+                  switches |= identity;
+                  if !identity {
+                     if verb == "set" {
+                        other_set = true;
+                     } else {
+                        other_reset = true;
+                     }
+                  }
+               }
+               _ => {}
+            }
+            statement.clear();
+         }
+         _ => statement.push("?".to_string()),
+      }
+   }
+
+   if switches {
+      // The probe shows what these did, so they need no mark in the history.
+      changes.retain(|change| match change {
+         SessionChange::Set { .. } => other_set,
+         SessionChange::Reset => other_reset,
+         _ => true,
+      });
+      changes.push(SessionChange::Identity);
+   }
+   if executes {
+      changes.push(SessionChange::Execute);
+   }
+}
+
+fn push_temporary_change(sql: &str, changes: &mut Vec<SessionChange>) {
+   if is_only_discard_all(sql) {
+      changes.push(SessionChange::DiscardedTemporary);
+   } else if may_create_relations(sql) {
+      changes.push(SessionChange::Temporary);
+   }
+}
+
+// `DISCARD ALL`, with nothing around it but comments, space and semicolons.
+fn is_only_discard_all(sql: &str) -> bool {
+   if !sql.to_ascii_lowercase().contains("discard") {
+      return false;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      return false;
+   };
+   let mut words = ["discard", "all"].into_iter();
+   tokens.into_iter().all(|token| match token {
+      Token::Whitespace(_) => true,
+      // Only after both words.
+      Token::SemiColon => words.len() == 0,
+      Token::Word(word) => {
+         word.quote_style.is_none()
+            && words
+               .next()
+               .is_some_and(|expected| word.value.eq_ignore_ascii_case(expected))
+      }
+      _ => false,
+   }) && words.len() == 0
+}
+
+// Whether running `sql` may leave a relation behind in the session. A temporary one needs no `TEMP`, so whatever
+// creates, selects into or runs code counts; taking too many costs only that session its caching.
+fn may_create_relations(sql: &str) -> bool {
+   let lower = sql.to_ascii_lowercase();
+   let words = ["create", "into", "do", "call", "import"];
+   if !words.iter().any(|word| lower.contains(word)) {
+      return false;
+   }
+   let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+      return true;
+   };
+   let mut verb = None;
+   // The two tokens before this one, and where the statement stands.
+   let (mut last, mut before) = (String::new(), String::new());
+   let (mut depth, mut selected) = (0usize, false);
+   for token in tokens {
+      let current = match token {
+         Token::Whitespace(_) => continue,
+         Token::SemiColon => {
+            (verb, depth, selected) = (None, 0, false);
+            String::new()
+         }
+         Token::LParen => {
+            depth += 1;
+            "(".to_string()
+         }
+         Token::RParen => {
+            depth = depth.saturating_sub(1);
+            ")".to_string()
+         }
+         Token::Period => ".".to_string(),
+         Token::Word(word) => {
+            // A quoted word is a name, never a keyword.
+            let word = match word.quote_style {
+               None => word.value.to_ascii_lowercase(),
+               Some(_) => "\"".to_string(),
+            };
+            // After `AS` as a label or after `name.` as a column, `into` and `create` are just that name. `as` itself can be
+            // that column or label, ahead of a real keyword.
+            let named = match last.as_str() {
+               "as" => before != "." && before != "as",
+               "." => before.starts_with(|c: char| c.is_alphabetic() || "_\")".contains(c)),
+               _ => false,
+            };
+            let word = match word.as_str() {
+               "into" | "create" if named => "\"".to_string(),
+               _ => word,
+            };
+            let verb = verb.get_or_insert_with(|| word.clone()).as_str();
+            // `insert` and `merge` can also name a column, so their `INTO` is excused only where they can be the statement:
+            // opening a parenthesis, or ahead of any `SELECT` after a `WITH` list, `EXPLAIN` or `PREPARE .. AS`.
+            let writes = matches!(last.as_str(), "insert" | "merge")
+               && (before == "("
+                  || !selected
+                     && depth == 0
+                     && (matches!(before.as_str(), ")" | "explain" | "analyze" | "verbose")
+                        || before == "as" && verb == "prepare"));
+            let into = word == "into" && !writes;
+            let creates = match verb {
+               "create" | "do" | "call" | "import" => true,
+               "select" | "with" | "prepare" => into,
+               "explain" => into || word == "create",
+               _ => false,
+            };
+            if creates {
+               return true;
+            }
+            selected |= depth == 0 && word == "select";
+            word
+         }
+         _ => "?".to_string(),
+      };
+      before = std::mem::replace(&mut last, current);
+   }
+   false
 }
 
 // Locking or side-effecting SELECTs (FOR UPDATE/SHARE, data-modifying CTEs)
@@ -414,11 +723,32 @@ fn is_schema_change(stmt: &Statement) -> bool {
    )
 }
 
+/// `BEGIN`, `START TRANSACTION` or `SAVEPOINT`, for the forms the parser does
+/// not read. Words are taken from the tokens, so comments change nothing.
+fn transaction_opener(sql: &str) -> Option<QueryKind> {
+   let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+   let mut words = tokens
+      .into_iter()
+      .filter(|token| !matches!(token, Token::Whitespace(_)));
+   let mut word = || match words.next()? {
+      Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_lowercase()),
+      _ => None,
+   };
+   match word()?.as_str() {
+      "begin" => Some(QueryKind::Begin),
+      "start" => (word()? == "transaction").then_some(QueryKind::Begin),
+      "savepoint" => Some(QueryKind::Savepoint),
+      _ => None,
+   }
+}
+
 // Fallback scanner for non-standard statements or custom vendor syntax.
 fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> ParsedQuery {
    let lower = trimmed.to_ascii_lowercase();
 
-   let kind = if lower.starts_with("select") || lower.starts_with("with") {
+   let kind = if let Some(kind) = transaction_opener(trimmed) {
+      kind
+   } else if lower.starts_with("select") || lower.starts_with("with") {
       QueryKind::Select
    } else if lower.starts_with("insert") {
       QueryKind::Insert
@@ -426,8 +756,6 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
       QueryKind::Update
    } else if lower.starts_with("delete") {
       QueryKind::Delete
-   } else if lower.starts_with("begin") || lower.starts_with("start transaction") {
-      QueryKind::Begin
    } else if lower.starts_with("commit") {
       QueryKind::Commit
    } else if lower.starts_with("rollback") {
@@ -439,22 +767,16 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
    };
 
    let tables = extract_tables_fallback(&lower, kind);
-   let single_statement = count_statements(trimmed) == 1;
-   let data_modifying = (kind == QueryKind::Select
-      && (lower.contains(" insert ") || lower.contains(" update ") || lower.contains(" delete ")))
-      || lower.contains("for update")
-      || lower.contains("for share");
-   let is_cacheable = kind == QueryKind::Select
-      && !tables.is_empty()
-      && !tables.iter().any(|table| is_system_relation(table))
-      && single_statement
-      && !data_modifying
-      && !has_volatile_keyword(&lower);
+   // This scanner sees at most one name after each `FROM` and `JOIN`, so it may miss tables. It is only used to
+   // invalidate; nothing it reads is cached.
+   let is_cacheable = false;
    let writes = matches!(
       kind,
       QueryKind::Insert | QueryKind::Update | QueryKind::Delete | QueryKind::Ddl
    ) || has_write_keyword(trimmed);
-   let session_changes = fallback_session_changes(&normalized);
+   let mut session_changes = fallback_session_changes(&normalized);
+   note_identity_changes(trimmed, &mut session_changes);
+   push_temporary_change(trimmed, &mut session_changes);
 
    ParsedQuery {
       kind,
@@ -465,9 +787,12 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
       writes,
       functions: Vec::new(),
       session_changes,
+      // A refresh replaces a materialized view's contents; it is treated as a
+      // definition change because the scanner cannot name it reliably.
       schema_change: lower.starts_with("create ")
          || lower.starts_with("alter ")
-         || lower.starts_with("drop "),
+         || lower.starts_with("drop ")
+         || lower.starts_with("refresh materialized view "),
       mutates_session: lower.contains("set_config("),
       // Fallback path never extracts functions, so always catalog_independent.
       catalog_independent: is_cacheable,
@@ -477,15 +802,23 @@ fn fallback_parse_sql(trimmed: &str, normalized: String, fingerprint: u64) -> Pa
 fn fallback_session_changes(normalized: &str) -> Vec<SessionChange> {
    let mut changes = Vec::new();
    for stmt in split_top_level(normalized) {
-      let stmt = stmt.trim();
-      if stmt.starts_with("set ") {
+      let mut words = stmt.split_ascii_whitespace();
+      let command = words.next().unwrap_or_default();
+      if command.eq_ignore_ascii_case("set") {
          changes.push(SessionChange::Set {
             statement: normalized.to_string(),
-            local: stmt.starts_with("set local "),
+            local: words
+               .next()
+               .is_some_and(|word| word.eq_ignore_ascii_case("local")),
          });
-      } else if stmt.starts_with("reset ") {
+      } else if command.eq_ignore_ascii_case("reset") {
          changes.push(SessionChange::Reset);
-      } else if stmt == "discard all" {
+      } else if command.eq_ignore_ascii_case("discard")
+         && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("all"))
+         && words.next().is_none()
+      {
          changes.push(SessionChange::DiscardAll);
       }
    }
@@ -565,47 +898,12 @@ fn has_write_keyword(sql: &str) -> bool {
    wlen > 0 && WRITE_KEYWORDS.contains(&unsafe { std::str::from_utf8_unchecked(&word[..wlen]) })
 }
 
-fn has_volatile_keyword(lower: &str) -> bool {
-   [
-      "now(",
-      "random(",
-      "nextval(",
-      "currval(",
-      "current_timestamp",
-      "current_user",
-      "pg_backend_pid(",
-   ]
-   .iter()
-   .any(|needle| lower.contains(needle))
-}
-
-// Counts top-level statement terminators outside string/identifier literals.
-fn count_statements(sql: &str) -> usize {
-   let mut count = 1;
-   let mut in_quote = false;
-   let mut quote_char = 0u8;
-   for &b in sql.as_bytes() {
-      if in_quote {
-         if b == quote_char {
-            in_quote = false;
-         }
-         continue;
-      }
-      if b == b'\'' || b == b'"' {
-         in_quote = true;
-         quote_char = b;
-      } else if b == b';' {
-         count += 1;
-      }
-   }
-   if sql.trim_end().ends_with(';') {
-      count -= 1;
-   }
-   count.max(1)
-}
-
 // Normalizes SQL whitespace and lowercases keywords while preserving literal values.
 pub fn normalize_sql(sql: &str) -> String {
+   let sql = sql.trim();
+   if sql.contains(['$', '\\', '\r', '\n']) || sql.contains("--") || sql.contains("/*") {
+      return sql.to_owned();
+   }
    let bytes = sql.as_bytes();
    let mut out = Vec::with_capacity(bytes.len());
    let mut in_str = false;
@@ -638,8 +936,7 @@ pub fn normalize_sql(sql: &str) -> String {
    }
    // SAFETY: ASCII bytes are lowercased (still ASCII); multi-byte UTF-8 sequences
    // (bytes ≥ 0x80) pass through unchanged, so output is valid UTF-8.
-   let s = unsafe { String::from_utf8_unchecked(out) };
-   s.trim().to_string()
+   unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn extract_tables_fallback(lower: &str, kind: QueryKind) -> Vec<String> {

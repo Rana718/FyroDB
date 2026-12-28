@@ -595,6 +595,38 @@ fn test_copy_merge_and_savepoint_classification() {
    );
 }
 
+/// Comments are not part of a command, in the forms the parser reads and in
+/// those left to the fallback scanner (`DEFERRABLE` is one).
+#[test]
+fn test_opening_a_transaction_is_recognized_around_comments() {
+   for sql in [
+      "BEGIN",
+      "/* trace */ BEGIN",
+      "-- trace\nBEGIN DEFERRABLE",
+      "START /* trace */ TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE",
+   ] {
+      assert_eq!(parse_sql(sql).kind, QueryKind::Begin, "{sql}");
+   }
+   for sql in [
+      "SAVEPOINT here",
+      "-- trace\nSAVEPOINT/* of /* the */ request */here",
+      "/* of /* the */ request */ SAVEPOINT -- here\n here",
+   ] {
+      assert_eq!(parse_sql(sql).kind, QueryKind::Savepoint, "{sql}");
+   }
+   for sql in [
+      "-- BEGIN\nSET work_mem = '8MB'",
+      "/* SAVEPOINT */ SET work_mem = '8MB'",
+      "RELEASE SAVEPOINT here",
+   ] {
+      let kind = parse_sql(sql).kind;
+      assert!(
+         !matches!(kind, QueryKind::Begin | QueryKind::Savepoint),
+         "{sql}: {kind:?}"
+      );
+   }
+}
+
 fn text_row(values: &[&str]) -> DbRow {
    DbRow {
       values: values
@@ -724,6 +756,7 @@ fn test_external_write_detection_invalidates_changed_tables() {
          inserts: 7,
          updates: 0,
          deletes: 0,
+         schema: 1,
       },
    )];
    assert!(manager.apply_external_counters(baseline).is_empty());
@@ -740,6 +773,7 @@ fn test_external_write_detection_invalidates_changed_tables() {
          inserts: 7,
          updates: 1,
          deletes: 0,
+         schema: 1,
       },
    )];
    let changed_tables = manager.apply_external_counters(changed);
@@ -756,6 +790,299 @@ fn test_external_write_detection_invalidates_changed_tables() {
          .load(Ordering::Relaxed),
       1
    );
+}
+
+#[test]
+fn test_external_ddl_and_vanished_tables_invalidate() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let result = probe_result();
+   let queries = ["users", "orders", "items"].map(|table| {
+      let parsed = parse_sql(&format!("SELECT id FROM {table}"));
+      manager.store_cached_query("db:", &parsed.tables, parsed.fingerprint, &result, 60_000);
+      (table, parsed.fingerprint)
+   });
+   let rows = |tables: &[(&str, u64)]| {
+      tables
+         .iter()
+         .map(|&(table, schema)| {
+            let counters = TableCounters {
+               schema,
+               ..TableCounters::default()
+            };
+            (table.to_string(), counters)
+         })
+         .collect::<Vec<_>>()
+   };
+   manager.apply_external_counters(rows(&[("users", 1), ("orders", 1), ("items", 1)]));
+
+   // `users` was truncated or altered, `orders` dropped, `audit` created.
+   let mut changed =
+      manager.apply_external_counters(rows(&[("users", 2), ("items", 1), ("audit", 1)]));
+   changed.sort();
+   assert_eq!(changed, ["audit", "orders", "users"]);
+   for (table, fingerprint) in queries {
+      assert_eq!(
+         manager
+            .get_cached_query("db:", table, fingerprint)
+            .is_some(),
+         table == "items",
+         "{table}"
+      );
+   }
+}
+
+/// `(view, base relation)` rows as `CATALOG_VIEWS_SQL` returns them; `regclass`
+/// keeps the quotes of a mixed-case name.
+fn views(rows: &[(&str, &str)]) -> CatalogSnapshot {
+   let rows: Vec<DbRow> = rows
+      .iter()
+      .map(|(view, base)| DbRow {
+         values: [view, &"select 1", base]
+            .map(|text| DbValue::Text(text.to_string()))
+            .to_vec(),
+      })
+      .collect();
+   CatalogSnapshot::from_rows(&[], &rows)
+}
+
+/// Starts a fill of `sql` and returns what finishes it, as a session does.
+fn begin_fill<'a>(manager: &'a DbCacheManager, sql: &str) -> impl FnOnce() -> bool + 'a {
+   let parsed = parse_sql(sql);
+   let tables = manager.expanded_tables(&parsed);
+   let versions = manager.table_versions(&tables);
+   move || {
+      manager.store_cached_query_versioned(
+         "db:",
+         &tables,
+         parsed.fingerprint,
+         &probe_result(),
+         60_000,
+         &versions,
+      )
+   }
+}
+
+fn is_cached(manager: &DbCacheManager, sql: &str) -> bool {
+   let parsed = parse_sql(sql);
+   manager
+      .get_encoded("db:", &parsed.tables[0], parsed.fingerprint)
+      .is_some()
+}
+
+fn counters(rows: &[(&str, u64)]) -> Vec<(String, TableCounters)> {
+   rows
+      .iter()
+      .map(|&(table, schema)| {
+         let counters = TableCounters {
+            schema,
+            ..TableCounters::default()
+         };
+         (table.to_string(), counters)
+      })
+      .collect()
+}
+
+#[test]
+fn test_a_poll_rejects_fills_whatever_the_spelling_of_the_table() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(views(&[("v", "\"Users\"")]));
+   for (write, read) in [
+      (
+         "UPDATE public.users SET id = 1",
+         "SELECT id FROM public.users",
+      ),
+      ("UPDATE v SET id = 1", "SELECT id FROM v"),
+   ] {
+      // An earlier write through the proxy has versioned every spelling.
+      manager.invalidate_tables(&manager.expanded_tables(&parse_sql(write)));
+      let finish = begin_fill(&manager, read);
+      manager.invalidate_tables(&["users".to_string()]);
+      assert!(!finish(), "stale fill stored: {read}");
+   }
+}
+
+#[test]
+fn test_a_flush_rejects_fills_in_flight() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let finish = begin_fill(&manager, "SELECT id FROM users");
+   // A schema change through the proxy flushes while the query still runs.
+   manager.flush_all("db:");
+   assert!(!finish());
+}
+
+#[test]
+fn test_nothing_is_cached_against_a_view_definition_that_changed() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let read = "SELECT id FROM v";
+   manager.install_catalog(views(&[("v", "a")]));
+   manager.apply_external_counters(counters(&[("v", 1), ("a", 1), ("b", 1)]));
+   assert!(begin_fill(&manager, read)());
+
+   // `v` was redefined directly to read `b`; the catalog is not reloaded yet.
+   manager.apply_external_counters(counters(&[("v", 2), ("a", 1), ("b", 1)]));
+   assert!(!is_cached(&manager, read));
+   assert!(!begin_fill(&manager, read)(), "registered against `a`");
+
+   // Nor does a fill started before the reload slip in after it.
+   let finish = begin_fill(&manager, read);
+   manager.install_catalog(views(&[("v", "b")]));
+   assert!(!finish());
+
+   assert!(begin_fill(&manager, read)());
+   manager.invalidate_tables(&["b".to_string()]);
+   assert!(!is_cached(&manager, read));
+}
+
+#[test]
+fn test_a_catalog_refresh_overtaken_by_a_change_stays_stale() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   assert!(manager.try_begin_catalog_refresh());
+   // The definitions change while the refresh is reading them.
+   manager.mark_catalog_stale();
+   manager.install_catalog(views(&[("v", "a")]));
+   assert!(!begin_fill(&manager, "SELECT id FROM v")());
+}
+
+#[test]
+fn test_results_filled_without_a_view_dependency_are_dropped_when_it_loads() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   let read = "SELECT id FROM v";
+   assert!(begin_fill(&manager, read)());
+   manager.install_catalog(views(&[("v", "a"), ("v", "b")]));
+   assert!(!is_cached(&manager, read), "registered without `a` and `b`");
+
+   // Reloading the same definitions keeps the cache, in any row order and
+   // however another `search_path` makes `regclass` spell the bases.
+   assert!(begin_fill(&manager, read)());
+   manager.install_catalog(views(&[("v", "b"), ("v", "a")]));
+   manager.install_catalog(views(&[("v", "public.a"), ("v", "b")]));
+   assert!(is_cached(&manager, read));
+}
+
+#[test]
+fn test_a_list_expanded_under_a_replaced_catalog_is_not_cached() {
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(views(&[("v", "a")]));
+   manager.mark_catalog_stale();
+   let parsed = parse_sql("SELECT id FROM v");
+   let tables = manager.expanded_tables(&parsed);
+
+   // Another session reloads between this one's expansion and its capture.
+   manager.install_catalog(views(&[("v", "b")]));
+   let versions = manager.table_versions(&tables);
+   assert!(!manager.store_cached_query_versioned(
+      "db:",
+      &tables,
+      parsed.fingerprint,
+      &probe_result(),
+      60_000,
+      &versions,
+   ));
+   assert!(begin_fill(&manager, "SELECT id FROM v")());
+}
+
+/// Expansion stops after eight views, and a result whose tables are not all
+/// known is not cached.
+#[test]
+fn test_views_are_cached_up_to_eight_deep() {
+   for (depth, cached) in [(8, true), (9, false)] {
+      let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+      let names: Vec<String> = (1..=depth).map(|level| format!("v{level}")).collect();
+      let chain: Vec<(&str, &str)> = names
+         .iter()
+         .enumerate()
+         .map(|(level, view)| {
+            let base = names.get(level + 1).map_or("t", String::as_str);
+            (view.as_str(), base)
+         })
+         .collect();
+      manager.install_catalog(views(&chain));
+      assert_eq!(
+         begin_fill(&manager, "SELECT id FROM v1")(),
+         cached,
+         "{depth}"
+      );
+   }
+}
+
+#[test]
+fn test_every_table_a_select_reads_is_a_dependency() {
+   for (sql, expected) in [
+      ("SELECT id FROM ONLY parent", &["parent"][..]),
+      ("SELECT id FROM a, ONLY b", &["a", "b"]),
+      (
+         "WITH t AS (SELECT id FROM public.t) SELECT id FROM t",
+         &["public.t", "t"],
+      ),
+      (
+         "WITH u AS (SELECT id FROM u) SELECT id FROM u, o",
+         &["u", "o"],
+      ),
+      (
+         "SELECT id FROM (WITH u AS (SELECT 1) SELECT * FROM u) x, u",
+         &["u"],
+      ),
+      ("SELECT id FROM a UNION TABLE b", &["a", "b"]),
+      (
+         "SELECT id FROM a WHERE id IN (TABLE s.b)",
+         &["a", "s.b", "b"],
+      ),
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(parsed.is_cacheable, "{sql}");
+      let mut tables = parsed.tables.clone();
+      let mut expected = expected.to_vec();
+      tables.sort();
+      expected.sort();
+      assert_eq!(tables, expected, "{sql}");
+   }
+   for (sql, table) in [
+      ("UPDATE ONLY users SET a = 1", "users"),
+      ("DELETE FROM ONLY users", "users"),
+      ("TRUNCATE ONLY users", "users"),
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(parsed.writes, "{sql}");
+      assert_eq!(parsed.tables, [table], "{sql}");
+   }
+   assert!(parse_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv").schema_change);
+   // Where the names cannot be known, nothing is cached.
+   for sql in [
+      "SELECT * FROM ROWS FROM (generate_series(1, 2)), a",
+      "SELECT id FROM U&\"d\\0061ta\"",
+   ] {
+      assert!(!parse_sql(sql).is_cacheable, "{sql}");
+   }
+}
+
+#[test]
+fn test_volatile_functions_are_found_whatever_their_spelling() {
+   let text = |values: &[&str]| DbRow {
+      values: values
+         .iter()
+         .map(|v| DbValue::Text(v.to_string()))
+         .collect(),
+   };
+   let manager = DbCacheManager::new(Arc::new(MemoryStorage::default()));
+   manager.install_catalog(CatalogSnapshot::from_rows(
+      &[text(&["app", "MyFn"])],
+      &[
+         // Two schemas each have a view `same`; only the second is volatile.
+         text(&["same", "select 1", "a"]),
+         text(&["same", "select app.\"MyFn\"()", "b"]),
+         text(&["calls", "select \"MyFn\"() from a", "a"]),
+      ],
+   ));
+   for sql in [
+      "SELECT MyFn() FROM t",
+      "SELECT \"MyFn\"() FROM t",
+      "SELECT app.\"MyFn\"() FROM t",
+      "SELECT id FROM same",
+      "SELECT id FROM calls",
+   ] {
+      assert!(!manager.is_cacheable(&parse_sql(sql)), "{sql}");
+   }
+   assert!(manager.is_cacheable(&parse_sql("SELECT id FROM t")));
 }
 
 #[test]
@@ -943,6 +1270,38 @@ fn test_bus_propagates_invalidations_between_managers() {
 
    // Keep the publishers alive until the assertions complete.
    drop((bus_a, bus_b));
+}
+
+/// Sessions and pooled connections may predate a change that a broker relayed
+/// before this process could join it, whether or not anything is cached.
+#[cfg(unix)]
+#[test]
+fn test_a_first_join_of_the_bus_moves_the_context_epoch() {
+   use std::os::unix::net::UnixListener;
+   use std::time::Duration;
+
+   let directory = std::env::temp_dir().join(format!("fyrodb-late-{}", std::process::id()));
+   let staging = directory.with_extension("staging");
+   let _ = std::fs::remove_dir_all(&directory);
+   let _ = std::fs::remove_dir_all(&staging);
+   let manager = Arc::new(DbCacheManager::new(Arc::new(MemoryStorage::default())));
+   let epoch = manager.context_epoch();
+   // Nothing can be reached or bound until the directory exists.
+   let path = directory.join("bus.sock");
+   let _bus = fyro_dbcache::bus::start(
+      path.to_str().unwrap(),
+      Arc::clone(&manager),
+      "db:".to_string(),
+   )
+   .expect("start bus");
+
+   std::fs::create_dir(&staging).unwrap();
+   let _broker = UnixListener::bind(staging.join("bus.sock")).unwrap();
+   std::fs::rename(&staging, &directory).unwrap();
+   assert!(wait_until(Duration::from_secs(5), || {
+      manager.context_epoch() != epoch
+   }));
+   std::fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
@@ -1223,6 +1582,30 @@ fn test_fingerprint_normalizes_keyword_case() {
    let a = parse_sql("SELECT id FROM users WHERE id = 1;");
    let b = parse_sql("select id from users where id = 1;");
    assert_eq!(a.fingerprint, b.fingerprint);
+}
+
+#[test]
+fn fingerprint_preserves_postgres_literal_and_line_comment_semantics() {
+   for (left, right) in [
+      (
+         "SELECT $$Mixed Case$$ FROM users",
+         "SELECT $$mixed  case$$ FROM users",
+      ),
+      (
+         "SELECT $tag$Mixed Case$tag$ FROM users",
+         "SELECT $tag$mixed  case$tag$ FROM users",
+      ),
+      (
+         "SELECT E'It\\'s A' FROM users",
+         "SELECT E'It\\'s a' FROM users",
+      ),
+      (
+         "SELECT 1 -- note\nFROM users",
+         "SELECT 1 -- note FROM users",
+      ),
+   ] {
+      assert_ne!(parse_sql(left).fingerprint, parse_sql(right).fingerprint);
+   }
 }
 
 #[test]
@@ -1560,4 +1943,204 @@ fn test_invalidation_retires_connection_copies_before_deleting() {
       !stale_during_delete.load(std::sync::atomic::Ordering::SeqCst),
       "a copy taken before the invalidation still validated while entries were being deleted"
    );
+}
+
+/// What can switch the role or session authorization is probed again, however it
+/// is written; other statements are not.
+#[test]
+fn every_spelling_of_a_role_switch_is_probed_again() {
+   for sql in [
+      "SET ROLE reader",
+      "set role 'reader'",
+      "SET ROLE NONE",
+      "SET SESSION ROLE reader",
+      "SET LOCAL ROLE reader",
+      "SET role = reader",
+      "SET role TO DEFAULT",
+      "SET \"role\" TO DEFAULT",
+      "SET \"ROLE\" = 'reader'",
+      "/* a */ SeT /* b /* c */ */ -- d\n RoLe reader",
+      "SET SESSION AUTHORIZATION reader",
+      "SET SESSION AUTHORIZATION DEFAULT",
+      "SET LOCAL SESSION AUTHORIZATION reader",
+      "SET SESSION SESSION AUTHORIZATION reader",
+      "SET session_authorization = 'reader'",
+      "SET U&\"r\\006Fle\" = 'reader'",
+      "RESET ROLE",
+      "RESET \"Role\"",
+      "RESET SESSION AUTHORIZATION",
+      "RESET session_authorization",
+      "BEGIN; SET ROLE reader; COMMIT",
+      "SELECT 1; SET ROLE reader",
+      "DO $$ BEGIN SET ROLE reader; END $$",
+      "CALL switch_roles()",
+      "SELECT \"set_config\" ('role', 'reader', false)",
+      "SELECT U&\"set\\005Fconfig\"('role', 'reader', false)",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   // A switch alone leaves the history alone: the probe shows what it did.
+   for sql in ["SET ROLE reader", "RESET SESSION AUTHORIZATION"] {
+      assert_eq!(
+         parse_sql(sql).session_changes,
+         [SessionChange::Identity],
+         "{sql}"
+      );
+   }
+   let both = parse_sql("SET ROLE reader; SET app.tenant = 'a'");
+   assert!(matches!(both.session_changes[0], SessionChange::Set { .. }));
+   assert_eq!(both.session_changes.last(), Some(&SessionChange::Identity));
+
+   for sql in [
+      "SET search_path = role",
+      "SET timezone = 'UTC'",
+      "SET role.name = 'custom'",
+      "SET app.role = 'x'",
+      "RESET ALL",
+      "RESET search_path",
+      "SELECT role FROM users",
+      "UPDATE users SET role = 'reader'",
+      "SELECT body FROM docs WHERE body = 'SET ROLE reader'",
+      "DISCARD ALL",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         !parsed.session_changes.contains(&SessionChange::Identity),
+         "{sql}"
+      );
+   }
+
+   for sql in [
+      "EXECUTE p",
+      "CREATE TABLE t AS EXECUTE p",
+      "EXPLAIN ANALYZE EXECUTE p",
+   ] {
+      let parsed = parse_sql(sql);
+      assert!(
+         parsed.session_changes.contains(&SessionChange::Execute),
+         "{sql}"
+      );
+   }
+}
+
+#[test]
+fn statements_that_may_create_a_relation_cost_the_session_its_caching() {
+   let marked = |sql: &str| {
+      parse_sql(sql)
+         .session_changes
+         .contains(&SessionChange::Temporary)
+   };
+   for sql in [
+      "CREATE TEMP TABLE t (a int)",
+      "CREATE TABLE t (a int)",
+      "-- note\nCREATE TEMPORARY VIEW v AS SELECT 1",
+      "SELECT 1 INTO TEMP t",
+      "SELECT 1 INTO \"pg_temp\".t",
+      "SELECT 1 INTO t UNION ALL SELECT 2",
+      "(SELECT 1 INTO t) ORDER BY 1",
+      "WITH x AS (SELECT 1) SELECT * INTO t FROM x",
+      "BEGIN; CREATE TEMP TABLE t (a int); COMMIT; SELECT 1/0",
+      "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
+      "DO $$ BEGIN CREATE TEMP TABLE t (a int); END $$",
+      "CALL prepare_work()",
+      "IMPORT FOREIGN SCHEMA s FROM SERVER r INTO pg_temp",
+      // `insert` and `merge` also name columns.
+      "SELECT 'x' insert INTO TEMP t",
+      "SELECT a, merge INTO TEMP t FROM u",
+      "SELECT count(*) merge INTO TEMP t FROM u",
+      "WITH q AS (SELECT 1) SELECT max(a) insert INTO TEMP t FROM q",
+      "WITH q AS (SELECT 1) (SELECT max(a) insert INTO TEMP t FROM q)",
+      "PREPARE p AS SELECT 1 INTO TEMP t",
+      // Each of these `INTO`s follows something that only looks like a name's
+      // place.
+      "SELECT t.as INTO TEMP u FROM t",
+      "SELECT 1 AS as INTO TEMP u",
+      "SELECT 1 AS into INTO TEMP u",
+      "SELECT 1. INTO TEMP u",
+   ] {
+      assert!(marked(sql), "{sql}");
+   }
+   for sql in [
+      "SELECT created, done, called FROM t",
+      "SELECT a FROM t WHERE note = 'copied into temp'",
+      "SELECT \"into\" FROM t",
+      "INSERT INTO t VALUES (1)",
+      "WITH x AS (INSERT INTO t VALUES (1) RETURNING a) SELECT a FROM x",
+      "EXPLAIN INSERT INTO t VALUES (1)",
+      "UPDATE t SET docs = 1",
+      "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DO NOTHING",
+      "WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s",
+      "WITH s AS (MERGE INTO t USING u ON true WHEN MATCHED THEN DO NOTHING RETURNING a) SELECT a FROM s",
+      "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
+      "PREPARE p AS INSERT INTO t VALUES (1)",
+   ] {
+      assert!(!marked(sql), "{sql}");
+   }
+}
+
+#[test]
+fn a_column_named_into_creates_nothing() {
+   for sql in [
+      "SELECT id AS into FROM public.items",
+      "SELECT t.into FROM t",
+      "SELECT (t).into, \"t\".into FROM t",
+      "WITH q AS (SELECT 1 AS into) SELECT q.into AS into FROM q",
+      "EXPLAIN SELECT a AS into FROM t",
+   ] {
+      let changes = parse_sql(sql).session_changes;
+      assert!(!changes.contains(&SessionChange::Temporary), "{sql}");
+   }
+}
+
+#[test]
+fn a_column_named_create_creates_nothing() {
+   for sql in [
+      "EXPLAIN SELECT body AS create FROM public.items",
+      "EXPLAIN SELECT t.create FROM t",
+      "EXPLAIN (VERBOSE) SELECT 1 AS create",
+   ] {
+      let changes = parse_sql(sql).session_changes;
+      assert!(!changes.contains(&SessionChange::Temporary), "{sql}");
+   }
+}
+
+#[test]
+fn a_merge_after_a_with_list_creates_nothing() {
+   let sql =
+      "WITH s AS (SELECT 1 AS a) MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DO NOTHING";
+   let changes = parse_sql(sql).session_changes;
+   assert!(!changes.contains(&SessionChange::Temporary), "{changes:?}");
+}
+
+#[test]
+fn only_a_bare_discard_all_says_temporary_state_is_gone() {
+   let discarded = |sql: &str| {
+      parse_sql(sql)
+         .session_changes
+         .contains(&SessionChange::DiscardedTemporary)
+   };
+   for sql in [
+      "DISCARD ALL",
+      "discard  all ;",
+      "-- bye\nDISCARD ALL",
+      "/* bye */ DISCARD /* all of it */ ALL; -- done",
+   ] {
+      assert!(discarded(sql), "{sql}");
+   }
+   for sql in [
+      "DISCARD TEMP",
+      "DISCARD ALL; SELECT 1",
+      "SELECT 1; DISCARD ALL",
+      "; DISCARD ALL",
+      "DO $$ BEGIN /* ; DISCARD ALL; */ END $$",
+      "SELECT ';DISCARD ALL;'",
+      "\"discard\" all",
+   ] {
+      assert!(!discarded(sql), "{sql}");
+   }
 }

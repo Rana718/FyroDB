@@ -75,7 +75,7 @@ JSON.CLEAR user:1 .tags       # empty array/object, zero number
 - **`JSON.SET` validation**: Invalid JSON returns `ERR invalid JSON`.
 - **Path syntax**: Paths are simple (`$.a`, `.a`, array index `.a.[0]`). Advanced JSONPath syntax such as `$.a[0]`, `$..a`, `$.*`, and filter expressions is not supported (returns `nil`).
 - **Reply format**: Single-path replies return the bare value (for example `[1,2]`), not wrapped in an outer array. Passing two or more paths to `JSON.GET` returns a JSON object keyed by path (with `null` for missing paths).
-- **Type & missing commands**: `TYPE` returns `ReJSON-RL`. `JSON.MERGE` is not supported.
+- **Type & missing commands**: `TYPE` returns `ReJSON-RL`. `JSON.MERGE` and `JSON.MSET` are not supported.
 
 ## Use cases
 

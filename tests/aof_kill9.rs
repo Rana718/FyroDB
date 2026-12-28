@@ -48,6 +48,63 @@ impl Drop for Server {
    }
 }
 
+#[test]
+fn an_aof_write_failure_closes_the_connection_without_acknowledging() {
+   let dir = std::env::temp_dir().join(format!("fyro-aof-write-fault-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = start(&dir, "always");
+   let mut client = Client::new(server.1);
+   assert_eq!(client.run(&["PING"]), "PONG");
+   std::fs::rename(dir.join("aof"), dir.join("original-aof")).unwrap();
+   std::fs::File::create(dir.join("aof")).unwrap();
+   client
+      .0
+      .get_mut()
+      .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+      .unwrap();
+   let mut reply = String::new();
+   let result = client.0.read_line(&mut reply);
+   assert!(
+      matches!(result, Ok(0))
+         || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+      "{reply:?}"
+   );
+   let status = server.0.wait().unwrap();
+   std::fs::remove_dir_all(dir).unwrap();
+   assert!(!status.success());
+}
+
+#[test]
+fn sorted_set_changes_survive_a_kill() {
+   let dir = std::env::temp_dir().join(format!("fyro-aof-zset-{}", std::process::id()));
+   std::fs::create_dir_all(&dir).unwrap();
+   let read = |client: &mut Client| {
+      ["a", "b", "c"].map(|key| client.run(&["ZRANGE", key, "0", "-1", "WITHSCORES"]))
+   };
+   let mut server = start(&dir, "always");
+   let mut client = Client::new(server.1);
+   for parts in [
+      &["ZADD", "a", "1", "x", "2", "y", "3", "z", "4", "w"][..],
+      &["ZINCRBY", "a", "5", "x"],
+      &["ZREM", "a", "y"],
+      &["ZINCRBY", "b", "1.5", "only"],
+      &["ZADD", "c", "1", "x", "2", "y", "3", "z"],
+      &["ZPOPMIN", "c"],
+      &["ZPOPMAX", "c"],
+      &["ZINCRBY", "a", "bad", "x"],
+   ] {
+      client.run(parts);
+   }
+   let before = read(&mut client);
+   assert_eq!(before, ["w=4,x=6,z=3", "only=1.5", "y=2"]);
+   server.0.kill().unwrap();
+   server.0.wait().unwrap();
+   let server = start(&dir, "always");
+   assert_eq!(read(&mut Client::new(server.1)), before);
+   drop(server);
+   std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Client(BufReader<TcpStream>);
 
 impl Client {
@@ -73,7 +130,7 @@ impl Client {
 
    fn run(&mut self, parts: &[&str]) -> String {
       self
-         .pipeline(&[parts.iter().map(|p| p.to_string()).collect()])
+         .pipeline(&[parts.iter().map(std::string::ToString::to_string).collect()])
          .remove(0)
    }
 
@@ -259,6 +316,65 @@ fn every_kind_of_write_is_logged() {
          want,
          "{case}"
       );
+   }
+   drop(server);
+   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_pipeline_of_one_write_to_many_keys_is_logged_for_each_of_them() {
+   let dir = std::env::temp_dir().join(format!("fyro-aof-runs-{}", std::process::id()));
+   let _ = std::fs::remove_dir_all(&dir);
+   std::fs::create_dir_all(&dir).unwrap();
+   let mut server = start(&dir, "everysec");
+   let mut c = Client::new(server.1);
+   let to_all = |line: &str| -> Vec<Vec<String>> {
+      let command = |key: usize| line.replace('#', &key.to_string());
+      (0..100)
+         .map(|key| command(key).split(' ').map(str::to_string).collect())
+         .collect()
+   };
+   for write in [
+      "HSET h# a 1 b 2 c 3",
+      "HINCRBY h# a 41",
+      "HDEL h# b",
+      "HSETNX h# d 4",
+      "RPUSH l# 1 2 3 4",
+      "LPUSH l# 0",
+      "LPOP l#",
+      "RPOP l#",
+      "LSET l# 1 two",
+      "SADD s# 1 2 3 x",
+      "SREM s# 2",
+      "SADD gone# m",
+      "SPOP gone#",
+      "PFADD p# a b",
+      "JSON.SET j# $ {\"a\":[1,2]}",
+   ] {
+      let replies = c.pipeline(&to_all(write));
+      assert!(!replies.iter().any(|r| r.starts_with("ERR")), "{write}");
+   }
+   let reads = [
+      ("HMGET h# a b c d", "3=4,42=-1"),
+      ("LRANGE l# 0 -1", "1,two,3"),
+      ("SCARD s#", "3"),
+      ("SISMEMBER s# 2", "0"),
+      ("EXISTS gone#", "0"),
+      ("PFCOUNT p#", "2"),
+      ("JSON.GET j# $.a", "[1,2]"),
+   ];
+   let mut before = Vec::new();
+   for (read, _) in reads {
+      before.push(c.pipeline(&to_all(read)));
+   }
+   server.0.kill().unwrap();
+   server.0.wait().unwrap();
+   let server = start(&dir, "everysec");
+   let mut c = Client::new(server.1);
+   for ((read, want), before) in reads.iter().zip(before) {
+      let after = c.pipeline(&to_all(read));
+      assert_eq!(after, before, "{read}");
+      assert_eq!(after, vec![want.to_string(); 100], "{read}");
    }
    drop(server);
    let _ = std::fs::remove_dir_all(&dir);

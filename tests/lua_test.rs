@@ -49,7 +49,6 @@ fn test_lua_keys_and_argv() {
 fn test_lua_redis_call_set_get_incr() {
    let store = Arc::new(Store::new());
 
-   // SET and GET via redis.call
    let script = r#"
       redis.call('SET', KEYS[1], ARGV[1])
       return redis.call('GET', KEYS[1])
@@ -170,7 +169,6 @@ fn test_lua_redis_pcall() {
 fn test_lua_status_and_error_replies() {
    let store = Arc::new(Store::new());
 
-   // status_reply
    assert_eq!(
       run_cmd(&store, &["EVAL", "return redis.status_reply('PONG')", "0"]),
       "+PONG\r\n"
@@ -204,7 +202,6 @@ fn test_lua_sha1hex() {
 fn test_lua_cjson() {
    let store = Arc::new(Store::new());
 
-   // cjson.decode and encode
    let script = r#"
       local doc = cjson.decode('{"name":"rana","score":100}')
       return {doc.name, doc.score}
@@ -356,8 +353,7 @@ fn test_lua_precompiled_bytecode_reuse_and_throughput() {
    // 5,000 in-memory Redis calls inside Lua scripts should execute under 250ms
    assert!(
       elapsed.as_millis() < 250,
-      "5,000 iterations took {:?}",
-      elapsed
+      "5,000 iterations took {elapsed:?}"
    );
 }
 
@@ -372,13 +368,11 @@ fn test_lua_uppercase_sha1_and_normalization() {
       .trim_end_matches("\r\n");
    let sha_upper = sha.to_ascii_uppercase();
 
-   // SCRIPT EXISTS with uppercase SHA
    assert_eq!(
       run_cmd(&store, &["SCRIPT", "EXISTS", &sha_upper]),
       "*1\r\n:1\r\n"
    );
 
-   // EVALSHA with uppercase SHA
    assert_eq!(run_cmd(&store, &["EVALSHA", &sha_upper, "0"]), ":999\r\n");
 }
 
@@ -436,4 +430,92 @@ fn test_non_scripting_paths_unaffected() {
       "*2\r\n$4\r\nval1\r\n$4\r\nval2\r\n"
    );
    assert_eq!(run_cmd(&store, &["PING"]), "+PONG\r\n");
+}
+
+#[test]
+fn replies_become_the_same_lua_values_as_ever() {
+   let store = Arc::new(Store::new());
+   let eval = |script: &str| run_cmd(&store, &["EVAL", script, "0"]);
+   assert_eq!(
+      eval("return redis.call('SET', 'n', 1.5, 'NX').ok"),
+      "$2\r\nOK\r\n"
+   );
+   assert_eq!(
+      eval("return type(redis.call('GET', 'none'))"),
+      "$7\r\nboolean\r\n"
+   );
+   // More arguments than fit on the stack buffer, of every type a command takes.
+   assert_eq!(
+      eval("return redis.call('RPUSH', 'l', 1, 2.5, 'x', true, false, nil, -7, 'long enough', 9)"),
+      ":9\r\n"
+   );
+   assert_eq!(
+      eval("return table.concat(redis.call('LRANGE', 'l', 0, -1), ',')"),
+      "$29\r\n1,2.5,x,1,0,,-7,long enough,9\r\n"
+   );
+   assert_eq!(
+      eval("redis.call('XADD', 's', '1-1', 'f', 'v') return redis.call('XRANGE', 's', '-', '+')"),
+      "*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n"
+   );
+   // An error of `call` is an object, one of `pcall` a table.
+   let caught = eval(
+      "local ok, e = pcall(redis.call, 'LPUSH', 'n', 1) return {tostring(ok), type(e), tostring(e)}",
+   );
+   assert!(
+      caught.starts_with("*3\r\n$5\r\nfalse\r\n$8\r\nuserdata\r\n"),
+      "{caught}"
+   );
+   assert!(caught.contains("runtime error: WRONGTYPE"), "{caught}");
+   assert_eq!(
+      eval("return redis.pcall('LPUSH', 'n', 1).err"),
+      "$65\r\nWRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+   );
+   // Both raise what is no reply, and the next call works again.
+   assert!(eval("return redis.pcall('GET', {})").contains("Invalid argument type"));
+   assert_eq!(
+      eval("local f = coroutine.wrap(function() return redis.call('GET', 'n') end) return f()"),
+      "$3\r\n1.5\r\n"
+   );
+}
+
+#[test]
+fn a_finalizer_cannot_call_in_the_middle_of_a_reply() {
+   let store = Arc::new(Store::new());
+   run_cmd(&store, &["SET", "k", "value"]);
+   let script = r#"
+      for i = 1, 20000 do
+         setmetatable({}, { __gc = function() pcall(redis.call, 'SET', 'other', 'x') end })
+         local got = redis.call('MGET', 'k', 'k', 'k')
+         if got[1] ~= 'value' or got[2] ~= 'value' or got[3] ~= 'value' then return 'bad' end
+      end
+      return 'good'
+   "#;
+   assert_eq!(run_cmd(&store, &["EVAL", script, "0"]), "$4\r\ngood\r\n");
+   assert_eq!(run_cmd(&store, &["GET", "k"]), "$5\r\nvalue\r\n");
+}
+
+#[test]
+fn scripts_found_by_source_follow_flushes_and_stay_apart() {
+   let store = Arc::new(Store::new());
+   for round in 0..3 {
+      // More of them than the cache by source holds.
+      for i in 0..40 {
+         let script = format!("return {i}");
+         let want = format!(":{i}\r\n");
+         assert_eq!(run_cmd(&store, &["EVAL", &script, "0"]), want, "{round}");
+         assert_eq!(run_cmd(&store, &["EVAL", &script, "0"]), want, "{round}");
+      }
+   }
+   let sha = fyro_db::scripting::compute_sha1_hex(b"return 0");
+   assert_eq!(run_cmd(&store, &["EVALSHA", &sha, "0"]), ":0\r\n");
+   run_cmd(&store, &["SCRIPT", "FLUSH"]);
+   assert!(run_cmd(&store, &["EVALSHA", &sha, "0"]).starts_with("-NOSCRIPT"));
+   assert_eq!(run_cmd(&store, &["EVAL", "return 0", "0"]), ":0\r\n");
+   // The run after a flush puts the script back for every worker.
+   assert_eq!(run_cmd(&store, &["SCRIPT", "EXISTS", &sha]), "*1\r\n:1\r\n");
+   let broken = run_cmd(&store, &["EVAL", "return return", "0"]);
+   assert!(
+      broken.starts_with("-ERR Error compiling script"),
+      "{broken}"
+   );
 }

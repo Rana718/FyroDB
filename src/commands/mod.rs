@@ -274,11 +274,12 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
    {
       return;
    }
-   let _guard = if matches!(
+   let _guard = if matches!(cmd, ComdType::EVAL | ComdType::EVALSHA) {
+      // Takes the exclusive guard itself, only while the script runs.
+      None
+   } else if matches!(
       cmd,
-      ComdType::EVAL
-         | ComdType::EVALSHA
-         | ComdType::MSET
+      ComdType::MSET
          | ComdType::MSETNX
          | ComdType::SAVE
          | ComdType::BGSAVE
@@ -287,9 +288,9 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
          | ComdType::FLUSH
    ) || (cmd == ComdType::CLUSTER && !cluster_reads_only(parts))
    {
-      store.atomic_command_guard()
+      Some(store.atomic_command_guard())
    } else {
-      store.command_guard(usize::MAX)
+      Some(store.command_guard(usize::MAX))
    };
    match cmd {
       ComdType::Exec if parts[0].eq_ignore_ascii_case("EXEC") => transaction::exec_empty(out),
@@ -315,7 +316,7 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
       ComdType::AUTH => connection::auth(parts, out),
       ComdType::RESET => connection::reset(out),
       ComdType::CLIENT => connection::client_cmd(parts, out),
-      ComdType::CONFIG => connection::config_cmd(parts, out),
+      ComdType::CONFIG => connection::config_cmd(parts, store, out),
       ComdType::SLOWLOG => connection::slowlog_cmd(parts, out),
       ComdType::ACL => connection::acl_cmd(parts, out),
       ComdType::OBJECT => connection::object_cmd(parts, store, out),
@@ -537,6 +538,7 @@ pub fn execute(parts: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
 pub mod ai;
 pub mod args;
 pub mod batch;
+pub mod binary;
 pub mod bitmap;
 pub mod connection;
 pub mod counter;
