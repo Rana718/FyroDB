@@ -2,13 +2,17 @@ use mlua::LuaSerdeExt;
 use mlua::prelude::*;
 use sha1::{Digest, Sha1};
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use crate::storage::key_str;
 use crate::storage::store::Store;
 use crate::storage::value::SmallStr;
 use crate::utils::resp;
+
+mod call;
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 const STACK_ARGS_CAP: usize = 8;
@@ -209,7 +213,8 @@ fn format_lua_number<'a>(f: f64, buf: &'a mut [u8; 32], rbuf: &mut ryu::Buffer) 
 
 struct ScratchBuffers {
    resp_buf: Vec<u8>,
-   num_strings: Vec<SmallStr>,
+   /// Arguments that were no strings, with their place.
+   num_strings: Vec<(std::ffi::c_int, SmallStr)>,
 }
 
 impl ScratchBuffers {
@@ -235,35 +240,41 @@ impl ScratchBuffers {
    }
 }
 
+/// A script as one worker runs it.
+struct Compiled {
+   func: LuaFunction,
+   /// Its recency in the shared cache, which a run here does not reach.
+   used: Option<Arc<AtomicU64>>,
+   /// It could run unboundedly, so it needs the time limit.
+   loops: bool,
+}
+
+type Scripts = foldhash::HashMap<Box<str>, Rc<Compiled>>;
+
 thread_local! {
    static LUA: Lua = {
       let lua = Lua::new();
       setup_lua_env(&lua).expect("failed to setup lua environment");
       lua
    };
-   static SCRIPTS_TABLE: std::cell::RefCell<Option<LuaTable>> = const { std::cell::RefCell::new(None) };
-   static REUSABLE_KEYS: std::cell::RefCell<Option<LuaTable>> = const { std::cell::RefCell::new(None) };
-   static REUSABLE_ARGV: std::cell::RefCell<Option<LuaTable>> = const { std::cell::RefCell::new(None) };
+   /// Compiled scripts by SHA-1.
+   static COMPILED: RefCell<Scripts> = RefCell::default();
+   /// Some of them by source, which saves `EVAL` the hashing.
+   static BY_SOURCE: RefCell<Scripts> = RefCell::default();
+   static SOURCE_MISSES: Cell<u32> = const { Cell::new(0) };
+   static REUSABLE_KEYS: RefCell<Option<LuaTable>> = const { RefCell::new(None) };
+   static REUSABLE_ARGV: RefCell<Option<LuaTable>> = const { RefCell::new(None) };
    static LAST_KEYS_LEN: Cell<usize> = const { Cell::new(0) };
    static LAST_ARGV_LEN: Cell<usize> = const { Cell::new(0) };
    static CURRENT_STORE: Cell<*const Arc<Store>> = const { Cell::new(std::ptr::null()) };
-   static CACHED_SCRIPTS: Cell<usize> = const { Cell::new(0) };
    static LOCAL_STORE_ID: Cell<u64> = const { Cell::new(0) };
    static LOCAL_SCRIPT_EPOCH: Cell<u64> = const { Cell::new(0) };
-   /// SHA-1s of cached scripts that could run unboundedly.
-   /// Recency counters of the scripts compiled on this worker, bumped on every execution.
-   static RECENCY: std::cell::RefCell<foldhash::HashMap<Box<str>, Arc<std::sync::atomic::AtomicU64>>> = std::cell::RefCell::new(Default::default());
-   static LOOPING: std::cell::RefCell<foldhash::HashSet<Box<str>>> = std::cell::RefCell::new(Default::default());
-   static SCRATCH: std::cell::RefCell<ScratchBuffers> = std::cell::RefCell::new(ScratchBuffers::new());
+   static SCRATCH: RefCell<ScratchBuffers> = RefCell::new(ScratchBuffers::new());
 }
 
 fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
    // Configure Lua 5.4 generational garbage collection for minimal memory footprint and fast sweeps
    lua.gc_set_mode(LuaGcMode::Generational(LuaGcGenParams::default()));
-
-   let scripts_table = lua.create_table()?;
-   lua.set_named_registry_value("_fyro_scripts", scripts_table.clone())?;
-   SCRIPTS_TABLE.with_borrow_mut(|opt| *opt = Some(scripts_table));
 
    let keys_table = lua.create_table_with_capacity(8, 0)?;
    lua.globals().raw_set("KEYS", keys_table.clone())?;
@@ -275,13 +286,7 @@ fn setup_lua_env(lua: &Lua) -> LuaResult<()> {
 
    let redis_table = lua.create_table()?;
 
-   let call_fn =
-      lua.create_function(|lua, args: LuaMultiValue| execute_redis_call(lua, args, false))?;
-   redis_table.set("call", call_fn)?;
-
-   let pcall_fn =
-      lua.create_function(|lua, args: LuaMultiValue| execute_redis_call(lua, args, true))?;
-   redis_table.set("pcall", pcall_fn)?;
+   call::install(lua, &redis_table)?;
 
    let error_reply_fn = lua.create_function(|lua, msg: String| {
       let table = lua.create_table_with_capacity(0, 1)?;
@@ -384,120 +389,6 @@ fn disallowed_in_script(command: &[u8]) -> bool {
    }
 }
 
-fn execute_redis_call(lua: &Lua, args: LuaMultiValue, is_pcall: bool) -> LuaResult<LuaValue> {
-   let store_ptr = CURRENT_STORE.get();
-   if store_ptr.is_null() {
-      return Err(LuaError::RuntimeError(
-         "redis.call() invoked without active store".into(),
-      ));
-   }
-   let store = unsafe { &*store_ptr };
-
-   let args_len = args.len();
-   if args_len == 0 {
-      if is_pcall {
-         let t = lua.create_table_with_capacity(0, 1)?;
-         t.raw_set("err", "ERR wrong number of arguments for 'redis.call'")?;
-         return Ok(LuaValue::Table(t));
-      } else {
-         return Err(LuaError::RuntimeError(
-            "ERR wrong number of arguments for 'redis.call'".into(),
-         ));
-      }
-   }
-
-   SCRATCH.with_borrow_mut(|scratch| {
-      scratch.prepare_for_cmd();
-      let ScratchBuffers {
-         resp_buf,
-         num_strings,
-         ..
-      } = scratch;
-      if let (2, Some(LuaValue::String(a)), Some(LuaValue::String(b))) =
-         (args_len, args.front(), args.get(1))
-      {
-         let (a, b) = (a.as_bytes(), b.as_bytes());
-         return run_command(lua, store, &[key_str(&a), key_str(&b)], is_pcall, resp_buf);
-      }
-      if let (3, Some(LuaValue::String(a)), Some(LuaValue::String(b)), Some(LuaValue::String(c))) =
-         (args_len, args.front(), args.get(1), args.get(2))
-      {
-         let (a, b, c) = (a.as_bytes(), b.as_bytes(), c.as_bytes());
-         let parts = [key_str(&a), key_str(&b), key_str(&c)];
-         return run_command(lua, store, &parts, is_pcall, resp_buf);
-      }
-
-      let mut strings: SmallVec<[Option<mlua::BorrowedBytes>; STACK_ARGS_CAP]> = SmallVec::new();
-      let (mut digits, mut float) = ([0u8; 32], ryu::Buffer::new());
-      for value in &args {
-         strings.push(None);
-         match value {
-            LuaValue::String(s) => {
-               strings.pop();
-               strings.push(Some(s.as_bytes()));
-            }
-            LuaValue::Integer(n) => num_strings.push(SmallStr::new(format_i64(*n, &mut digits))),
-            LuaValue::Number(f) => {
-               num_strings.push(SmallStr::new(format_lua_number(
-                  *f,
-                  &mut digits,
-                  &mut float,
-               )));
-            }
-            LuaValue::Boolean(b) => num_strings.push(SmallStr::new(if *b { "1" } else { "0" })),
-            LuaValue::Nil => num_strings.push(SmallStr::default()),
-            _ => {
-               return Err(LuaError::RuntimeError(
-                  "Invalid argument type for redis command".into(),
-               ));
-            }
-         }
-      }
-      let mut numbers = num_strings.iter();
-      let parts: SmallVec<[&str; STACK_ARGS_CAP]> = strings
-         .iter()
-         .map(|string| match string {
-            Some(bytes) => key_str(bytes),
-            None => numbers.next().map_or("", SmallStr::as_str),
-         })
-         .collect();
-      run_command(lua, store, &parts, is_pcall, resp_buf)
-   })
-}
-
-/// Runs one command of a script and turns its reply into a Lua value.
-#[inline]
-fn run_command(
-   lua: &Lua,
-   store: &Arc<Store>,
-   parts: &[&str],
-   is_pcall: bool,
-   reply: &mut Vec<u8>,
-) -> LuaResult<LuaValue> {
-   let refused = if disallowed_in_script(parts[0].as_bytes()) {
-      Some("ERR This Redis command is not allowed from scripts")
-   } else if !parts
-      .iter()
-      .all(|part| std::str::from_utf8(part.as_bytes()).is_ok())
-      && !crate::commands::binary::accepts(parts)
-   {
-      Some("ERR invalid UTF-8 in request")
-   } else {
-      None
-   };
-   if let Some(message) = refused {
-      if !is_pcall {
-         return Err(LuaError::RuntimeError(message.into()));
-      }
-      let t = lua.create_table_with_capacity(0, 1)?;
-      t.raw_set("err", message)?;
-      return Ok(LuaValue::Table(t));
-   }
-   crate::commands::execute(parts, store, reply);
-   crate::handler::dispatch::record_mutation(store, parts, reply);
-   parse_resp(lua, &mut &reply[..], is_pcall)
-}
-
 #[inline(always)]
 fn read_crlf_line<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
    let bytes = *input;
@@ -555,131 +446,6 @@ fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
       n = n.checked_mul(10)?.checked_add((b - b'0') as i64)?;
    }
    Some(if neg { -n } else { n })
-}
-
-pub fn parse_resp(lua: &Lua, input: &mut &[u8], is_pcall: bool) -> LuaResult<LuaValue> {
-   if input.is_empty() {
-      return Ok(LuaValue::Nil);
-   }
-
-   let prefix = input[0];
-   *input = &input[1..];
-
-   match prefix {
-      b'+' => {
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of status reply".into()))?;
-         let t = lua.create_table_with_capacity(0, 1)?;
-         if line == b"OK" {
-            t.raw_set("ok", "OK")?;
-         } else {
-            let status = std::str::from_utf8(line).unwrap_or("");
-            t.raw_set("ok", status)?;
-         }
-         Ok(LuaValue::Table(t))
-      }
-      b'-' => {
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of error reply".into()))?;
-         let err_msg = std::str::from_utf8(line).unwrap_or("ERR unknown");
-         if is_pcall {
-            let t = lua.create_table_with_capacity(0, 1)?;
-            t.raw_set("err", err_msg)?;
-            Ok(LuaValue::Table(t))
-         } else {
-            Err(LuaError::RuntimeError(err_msg.to_string()))
-         }
-      }
-      b':' => {
-         let bytes = *input;
-         if bytes.len() >= 3 && bytes[0].is_ascii_digit() && bytes[1] == b'\r' && bytes[2] == b'\n'
-         {
-            *input = &bytes[3..];
-            return Ok(LuaValue::Integer((bytes[0] - b'0') as i64));
-         }
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of integer reply".into()))?;
-         let n = parse_i64_fast(line).unwrap_or(0);
-         Ok(LuaValue::Integer(n))
-      }
-      b'$' => {
-         let bytes = *input;
-         if bytes.len() >= 4
-            && bytes[0] == b'-'
-            && bytes[1] == b'1'
-            && bytes[2] == b'\r'
-            && bytes[3] == b'\n'
-         {
-            *input = &bytes[4..];
-            return Ok(LuaValue::Boolean(false));
-         }
-         if bytes.len() >= 3 && bytes[0].is_ascii_digit() && bytes[1] == b'\r' && bytes[2] == b'\n'
-         {
-            let len = (bytes[0] - b'0') as usize;
-            let total = 3 + len + 2;
-            if bytes.len() >= total && bytes[3 + len] == b'\r' && bytes[3 + len + 1] == b'\n' {
-               let data = &bytes[3..3 + len];
-               *input = &bytes[total..];
-               return Ok(LuaValue::String(lua.create_string(data)?));
-            }
-         }
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of bulk string header".into()))?;
-         let len = parse_i64_fast(line).unwrap_or(-1);
-         if len < 0 {
-            // In Redis, null bulk string is boolean false in Lua
-            Ok(LuaValue::Boolean(false))
-         } else {
-            let len = len as usize;
-            if input.len() < len + 2 {
-               return Err(LuaError::RuntimeError(
-                  "unexpected end of bulk string data".into(),
-               ));
-            }
-            let data = &input[..len];
-            *input = &input[len + 2..];
-            Ok(LuaValue::String(lua.create_string(data)?))
-         }
-      }
-      b'*' => {
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of array header".into()))?;
-         let count = parse_i64_fast(line).unwrap_or(-1);
-         if count < 0 {
-            Ok(LuaValue::Boolean(false))
-         } else {
-            let count_usize = count as usize;
-            let t = lua.create_table_with_capacity(count_usize, 0)?;
-            for i in 1..=count_usize {
-               let elem = parse_resp(lua, input, is_pcall)?;
-               t.raw_seti(i, elem)?;
-            }
-            Ok(LuaValue::Table(t))
-         }
-      }
-      b'_' => {
-         read_crlf_line(input);
-         Ok(LuaValue::Boolean(false))
-      }
-      b'#' => {
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of boolean reply".into()))?;
-         Ok(LuaValue::Boolean(line == b"t"))
-      }
-      b',' => {
-         let line = read_crlf_line(input)
-            .ok_or_else(|| LuaError::RuntimeError("unexpected end of float reply".into()))?;
-         let f = std::str::from_utf8(line)
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-         Ok(LuaValue::Number(f))
-      }
-      _ => {
-         read_crlf_line(input);
-         Ok(LuaValue::Nil)
-      }
-   }
 }
 
 pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
@@ -748,6 +514,11 @@ pub fn lua_to_resp(val: LuaValue, out: &mut Vec<u8>) {
 
 /// Compiled scripts kept per worker before the cache starts over.
 const MAX_CACHED_SCRIPTS: usize = 4096;
+/// Scripts found by their source, and the longest of them.
+const MAX_BY_SOURCE: usize = 16;
+const MAX_SOURCE_LEN: usize = 4096;
+/// Misses after which those scripts make room for others.
+const MAX_SOURCE_MISSES: u32 = 1024;
 const HOOK_EVERY: u32 = 10_000;
 
 /// `FYRODB_SCRIPT_TIME_LIMIT_MS` (default 10 s, 0 = unlimited).
@@ -804,11 +575,41 @@ pub fn eval_script(
    store: &Arc<Store>,
    out: &mut Vec<u8>,
 ) {
+   forget_old_scripts(store);
+   let known = (script.len() <= MAX_SOURCE_LEN)
+      .then(|| BY_SOURCE.with_borrow(|map| map.get(script).cloned()))
+      .flatten();
+   if let Some(compiled) = known {
+      if let Some(used) = &compiled.used {
+         store.touch_script(used);
+      }
+      return run(&compiled, keys, argv, store, out);
+   }
    let mut buf = [0u8; 40];
    let sha1 = compute_sha1_hex_buf(script.as_bytes(), &mut buf);
-   eval_internal(Some(script), sha1, keys, argv, store, out);
+   if let Some(compiled) = compiled(Some(script), sha1, store, out) {
+      if script.len() <= MAX_SOURCE_LEN {
+         remember_source(script, &compiled);
+      }
+      run(&compiled, keys, argv, store, out);
+   }
 }
 
+fn remember_source(script: &str, compiled: &Rc<Compiled>) {
+   BY_SOURCE.with_borrow_mut(|map| {
+      if map.len() >= MAX_BY_SOURCE {
+         let misses = SOURCE_MISSES.get() + 1;
+         SOURCE_MISSES.set(misses % MAX_SOURCE_MISSES);
+         if misses < MAX_SOURCE_MISSES {
+            return;
+         }
+         map.clear();
+      }
+      map.insert(Box::from(script), Rc::clone(compiled));
+   });
+}
+
+/// Runs a cached script; `false` if there is none with this SHA-1.
 pub fn eval_sha(
    sha1: &str,
    keys: &[&str],
@@ -818,119 +619,88 @@ pub fn eval_sha(
 ) -> bool {
    let mut buf = [0u8; 40];
    let norm_sha1 = normalize_sha1(sha1, &mut buf);
-   eval_internal(None, norm_sha1, keys, argv, store, out)
+   forget_old_scripts(store);
+   let at = out.len();
+   match compiled(None, norm_sha1, store, out) {
+      Some(compiled) => run(&compiled, keys, argv, store, out),
+      // It is known, but does not compile.
+      None if out.len() != at => {}
+      None => return false,
+   }
+   true
 }
 
-fn eval_internal(
+/// Drops the compiled scripts after a change of store or `SCRIPT FLUSH`.
+fn forget_old_scripts(store: &Store) {
+   let epoch = store
+      .script_epoch
+      .load(std::sync::atomic::Ordering::Acquire);
+   if LOCAL_STORE_ID.get() != store.store_id || LOCAL_SCRIPT_EPOCH.get() != epoch {
+      clear_scripts();
+      LOCAL_STORE_ID.set(store.store_id);
+      LOCAL_SCRIPT_EPOCH.set(epoch);
+   }
+}
+
+fn clear_scripts() {
+   COMPILED.with_borrow_mut(|map| map.clear());
+   BY_SOURCE.with_borrow_mut(|map| map.clear());
+}
+
+/// The compiled script of `sha1`, from `script` or the shared cache if this worker has not
+/// run it yet. `None` if it is unknown, or if it does not compile and `out` says so.
+fn compiled(
    script: Option<&str>,
    sha1: &str,
-   keys: &[&str],
-   argv: &[&str],
    store: &Arc<Store>,
    out: &mut Vec<u8>,
-) -> bool {
-   LUA.with(|lua| {
-      // Clear cached bytecode only on store change or SCRIPT FLUSH.
-      let store_epoch = store
-         .script_epoch
-         .load(std::sync::atomic::Ordering::Acquire);
-      if LOCAL_STORE_ID.get() != store.store_id || LOCAL_SCRIPT_EPOCH.get() != store_epoch {
-         SCRIPTS_TABLE.with_borrow_mut(|opt| {
-            if let Some(t) = opt {
-               let _ = t.clear();
-            }
-         });
-         LOOPING.with_borrow_mut(|set| set.clear());
-         RECENCY.with_borrow_mut(|map| map.clear());
-         CACHED_SCRIPTS.set(0);
-         LOCAL_STORE_ID.set(store.store_id);
-         LOCAL_SCRIPT_EPOCH.set(store_epoch);
-      }
-
-      let cached_func: Option<LuaFunction> =
-         SCRIPTS_TABLE.with_borrow(|opt| opt.as_ref().and_then(|t| t.raw_get(sha1).ok()));
+) -> Option<Rc<Compiled>> {
+   if let Some(compiled) = COMPILED.with_borrow(|map| map.get(sha1).cloned()) {
       // A compiled hit never reaches the source cache, so refresh its recency here.
-      if cached_func.is_some() {
-         RECENCY.with_borrow(|map| {
-            if let Some(used) = map.get(sha1) {
-               store.touch_script(used);
-            }
-         });
+      if let Some(used) = &compiled.used {
+         store.touch_script(used);
       }
-
-      let func: LuaFunction = match cached_func {
-         Some(f) => f,
-         None => {
-            let scripts_table = match SCRIPTS_TABLE.with_borrow(|opt| opt.clone()) {
-               Some(t) => t,
-               None => {
-                  let t = match lua.named_registry_value::<LuaTable>("_fyro_scripts") {
-                     Ok(t) => t,
-                     Err(_) => {
-                        let t = match lua.create_table() {
-                           Ok(t) => t,
-                           Err(e) => {
-                              resp::write_err(
-                                 out,
-                                 &format!("ERR failed to access script cache: {e}"),
-                              );
-                              return true;
-                           }
-                        };
-                        let _ = lua.set_named_registry_value("_fyro_scripts", t.clone());
-                        t
-                     }
-                  };
-                  SCRIPTS_TABLE.with_borrow_mut(|opt| *opt = Some(t.clone()));
-                  t
-               }
-            };
-
-            if CACHED_SCRIPTS.get() >= MAX_CACHED_SCRIPTS {
-               let _ = scripts_table.clear();
-               LOOPING.with_borrow_mut(|set| set.clear());
-               RECENCY.with_borrow_mut(|map| map.clear());
-               CACHED_SCRIPTS.set(0);
-            }
-            let compile = |src: &str| {
-               if may_run_long(src) {
-                  LOOPING.with_borrow_mut(|set| set.insert(Box::from(sha1)));
-               }
-               lua.load(src).into_function()
-            };
-            let compile_res = if let Some(src) = script {
-               store.ensure_script_cached(sha1, src);
-               compile(src)
-            } else {
-               match store.with_script(sha1, compile) {
-                  Some(res) => res,
-                  None => return false,
-               }
-            };
-
-            match compile_res {
-               Ok(f) => {
-                  let _ = scripts_table.raw_set(sha1, f.clone());
-                  if let Some(used) = store.script_recency(sha1) {
-                     store.touch_script(&used);
-                     RECENCY.with_borrow_mut(|map| map.insert(Box::from(sha1), used));
-                  }
-                  CACHED_SCRIPTS.set(CACHED_SCRIPTS.get() + 1);
-                  f
-               }
-               Err(err) => {
-                  let err_msg = err.to_string();
-                  out.extend_from_slice(b"-ERR Error compiling script: ");
-                  resp::write_line_bytes(out, err_msg.as_bytes());
-                  out.extend_from_slice(b"\r\n");
-                  return true;
-               }
-            }
+      return Some(compiled);
+   }
+   if COMPILED.with_borrow(|map| map.len()) >= MAX_CACHED_SCRIPTS {
+      clear_scripts();
+   }
+   let compile = |src: &str| {
+      LUA.with(|lua| lua.load(src).into_function())
+         .map(|func| (func, may_run_long(src)))
+   };
+   let result = match script {
+      Some(src) => {
+         store.ensure_script_cached(sha1, src);
+         compile(src)
+      }
+      None => store.with_script(sha1, compile)?,
+   };
+   match result {
+      Ok((func, loops)) => {
+         let used = store.script_recency(sha1);
+         if let Some(used) = &used {
+            store.touch_script(used);
          }
-      };
+         let compiled = Rc::new(Compiled { func, used, loops });
+         COMPILED.with_borrow_mut(|map| map.insert(Box::from(sha1), Rc::clone(&compiled)));
+         Some(compiled)
+      }
+      Err(err) => {
+         let err_msg = err.to_string();
+         out.extend_from_slice(b"-ERR Error compiling script: ");
+         resp::write_line_bytes(out, err_msg.as_bytes());
+         out.extend_from_slice(b"\r\n");
+         None
+      }
+   }
+}
 
+fn run(script: &Compiled, keys: &[&str], argv: &[&str], store: &Arc<Store>, out: &mut Vec<u8>) {
+   LUA.with(|lua| {
       CURRENT_STORE.set(store as *const Arc<Store>);
       let _guard = ScopeGuard;
+      call::reset();
 
       let keys_len = keys.len();
       let last_klen = LAST_KEYS_LEN.get();
@@ -964,17 +734,16 @@ fn eval_internal(
          LAST_ARGV_LEN.set(argv_len);
       }
 
-      let limit =
-         time_limit().filter(|_| LOOPING.with_borrow(|set| !set.is_empty() && set.contains(sha1)));
+      let limit = time_limit().filter(|_| script.loops);
       // Compiling above and encoding the reply below touch no keys.
       let isolation = store.atomic_command_guard();
       let result: LuaResult<LuaValue> = match limit {
          Some(limit) => {
-            let result = arm_time_limit(lua, limit).and_then(|_| func.call(()));
+            let result = arm_time_limit(lua, limit).and_then(|_| script.func.call(()));
             lua.remove_global_hook();
             result
          }
-         None => func.call(()),
+         None => script.func.call(()),
       };
       drop(isolation);
 
@@ -989,7 +758,5 @@ fn eval_internal(
             out.extend_from_slice(b"\r\n");
          }
       }
-
-      true
    })
 }

@@ -47,17 +47,18 @@ impl Store {
             }
             let left = count - found;
             let mut read = 0;
-            let (next, slots) = self
-               .data
-               .scan_group(shard, position, left, &mut group, |k, v| {
-                  read += 1;
-                  let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
-                  if live {
-                     emit(k);
-                     found += 1;
-                  }
-                  live
-               });
+            let (next, slots) =
+               self
+                  .data
+                  .scan_group(shard, position, left, work, &mut group, |k, v| {
+                     read += 1;
+                     let live = !v.is_expired() && pattern.is_none_or(|p| glob_match(p, k));
+                     if live {
+                        emit(k);
+                        found += 1;
+                     }
+                     live
+                  });
             work = work.saturating_sub(slots + read * KEY_WORK);
             position = next;
          }

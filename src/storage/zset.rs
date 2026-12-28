@@ -1,5 +1,5 @@
 use crate::storage::store::Store;
-use crate::storage::value::{FyroDB, SmallStr, StoreValue, ZSetData};
+use crate::storage::value::{FyroDB, SmallStr, StoreValue, ZRun, ZSetData};
 
 /// ZADD modifiers, bundled so the flag set has one name at every call site.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -233,14 +233,8 @@ impl Store {
    /// Wakes connections blocked on `key` after a successful write.
    pub fn zincrby(&self, key: &str, increment: f64, member: &str) -> Result<f64, &'static str> {
       self.write_zset(key, 1, |z| {
-         if increment.is_nan()
-            || z
-               .get_score(member)
-               .is_some_and(|old| (old + increment).is_nan())
-         {
-            return Err("resulting score is not a number (NaN)");
-         }
-         Ok(z.incr(member, increment))
+         z.incr(member, increment)
+            .ok_or("resulting score is not a number (NaN)")
       })
    }
 
@@ -294,7 +288,7 @@ impl Store {
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
          let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
-         write_entries(out, end - s, withscores, z.range_by_rank(s, end))
+         write_entries(out, withscores, z.rank_run(s, end - s, false))
       })
    }
 
@@ -308,7 +302,7 @@ impl Store {
    ) -> Result<usize, &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
          let (s, end) = zset_range_bounds(start, stop, z.len()).map_or((0, 0), |(s, e)| (s, e + 1));
-         write_entries(out, end - s, withscores, z.iter_rev().skip(s).take(end - s))
+         write_entries(out, withscores, z.rank_run(s, end - s, true))
       })
    }
 
@@ -322,9 +316,9 @@ impl Store {
          let Some((s, e_idx)) = zset_range_bounds(start, stop, z.len()) else {
             return vec![];
          };
-         z.iter_rev()
-            .skip(s)
-            .take(e_idx - s + 1)
+         let end = z.len() - s;
+         z.range_by_rank(end - (e_idx - s + 1), end)
+            .rev()
             .map(|entry| (entry.member.to_string(), entry.score))
             .collect()
       })
@@ -359,16 +353,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let (start, end) = z.score_ranks(min, max);
-         let offset = offset.min(end - start);
-         let rest = end - start - offset;
-         let n = if count == 0 { rest } else { rest.min(count) };
-         write_entries(
-            out,
-            n,
-            withscores,
-            z.range_by_rank(start + offset, start + offset + n),
-         )
+         let run = z.score_run(min, max, offset, unlimited(count), false);
+         write_entries(out, withscores, run)
       })?;
       Ok(())
    }
@@ -403,16 +389,8 @@ impl Store {
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
       self.with_zset_or_empty(key, out, |z, out| {
-         let (start, end) = z.score_ranks(min, max);
-         let offset = offset.min(end - start);
-         let rest = end - start - offset;
-         let n = if count == 0 { rest } else { rest.min(count) };
-         write_entries(
-            out,
-            n,
-            withscores,
-            z.range_by_rank(end - offset - n, end - offset).rev(),
-         )
+         let run = z.score_run(min, max, offset, unlimited(count), true);
+         write_entries(out, withscores, run)
       })?;
       Ok(())
    }
@@ -953,22 +931,18 @@ fn parse_lex_range<'a>(
    })
 }
 
+/// Writes the entries as one array and returns how many there are.
 #[inline]
-/// Writes `n` entries as one array and returns `n`.
-fn write_entries<'a>(
-   out: &mut Vec<u8>,
-   n: usize,
-   withscores: bool,
-   entries: impl Iterator<Item = &'a crate::storage::value::ZEntry>,
-) -> usize {
+fn write_entries(out: &mut Vec<u8>, withscores: bool, entries: ZRun<'_>) -> usize {
+   let n = entries.len();
    out.reserve(n * if withscores { 32 } else { 20 });
    crate::utils::resp::write_array_header(out, if withscores { n * 2 } else { n });
-   for entry in entries {
+   entries.for_each(|entry| {
       entry.member.write_resp(out);
       if withscores {
          crate::utils::resp::write_float(out, entry.score);
       }
-   }
+   });
    n
 }
 

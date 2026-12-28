@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
-
 ## [0.8.0] - 2026-12-28
 
 ### Security
@@ -47,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Faster transactions and scripts in a pipeline**: commands after `MULTI`, `EXEC`, `EVAL`, `EVALSHA` or `MSETNX` no longer make the server read the rest of the pipeline again. An `MSETNX` refused by an existing key no longer stops the other workers.
 - **`SCAN` with a `MATCH` that finds little returns sooner**, with a cursor to go on from, where one call could walk most of the keyspace and hold up a worker. Empty parts of the keyspace are passed faster.
 - **`PFCOUNT`** sums a dense HyperLogLog with vector instructions.
+- **Many commands cost far less CPU in pipelines**: 40-75% less for `SET` with options, `SETNX`, `SETEX`, `GETSET`, `APPEND`, `EXPIRE`, `HINCRBY` and `SREM`, and 20-45% less for `INCR`, `LPUSH`, `RPOP`, `LRANGE`, `HGETALL`, `ZINCRBY`, `ZRANK`, `ZRANGEBYSCORE`, `XADD`, `XRANGE`, `EVAL`, `JSON.SET` and `JSON.GET`. String commands and writes to hashes, lists and sets run in batches of up to 64.
+- **`ZREVRANGE` no longer walks from the end of the set** to its first member, which took 28 us in a set of 100,000 and now takes less than 1 us.
+- **5-10% less CPU without pipelining** when many clients are connected: their keys are loaded from memory together. New connections go to the worker with the fewest.
+- **Profile-guided Docker image**: the build trains the server with a command mix and compiles it again with the result. Most commands take a further 5-20% fewer instructions. The image build takes about a minute longer; `--build-arg PGO=0` turns it off, and `scripts/pgo_build.sh` does the same outside Docker.
+- **Faster image builds**: a changed `Cargo.lock` no longer downloads every crate again. `--build-arg PGO=0 --build-arg PROFILE=dev` builds an unoptimized image for tests in well under a minute once the downloads are cached.
 
 ### Fixed
 - **Frozen or unplugged primaries** are replaced. Only a crash was noticed.
@@ -83,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DB cache proxy: upstream connections** no longer wait forever for the TLS negotiation (15 s limit).
 - **DB cache proxy: tables missing from a result's dependencies**: `FROM ONLY t`, a CTE sharing a table's name, `TABLE t` inside a query and mixed-case volatile functions were mishandled, and DDL inside a transaction could leave old view definitions loaded. A `SELECT` that cannot be fully parsed is no longer cached, and `REFRESH MATERIALIZED VIEW` now flushes the cache.
 - **Proxy documentation**: examples no longer set `FYRODB_PROXY_TRUST_AUTH=true`, which disables the password check, and the bare `docker run` example now sets `FYRODB_PROXY_PORT=5432` to match its port mapping (the default is `5433`).
+- **Counters on an expired key start again**: `INCR`, `DECR`, `INCRBY` and `DECRBY` added to the old value when the key had expired but was not yet removed, and the result was then lost.
+- **`WATCH` on a key that is not UTF-8** missed changes by other clients, so `EXEC` ran when it should not have.
+- **A script could stop the server**: a Lua `__gc` finalizer that called `redis.call` while another call was reading its reply aborted the process. It now gets an error.
 
 ## [0.7.0] - 2026-12-06
 

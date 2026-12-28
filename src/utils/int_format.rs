@@ -45,7 +45,8 @@ pub fn write_i64_into(out: &mut [u8; 23], n: i64) -> usize {
       digits[d_pos] = b'-';
    }
    let len = 20 - d_pos;
-   out[..len].copy_from_slice(&digits[d_pos..]);
+   // SAFETY: `digits` ends `len` bytes after `d_pos`, and `out` is longer than `digits`.
+   unsafe { customhash::copy_short(digits.as_ptr().add(d_pos), out.as_mut_ptr(), len) };
    len
 }
 

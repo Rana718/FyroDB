@@ -136,14 +136,12 @@ pub fn format_usize_digits(mut n: usize, buf: &mut [u8]) -> &[u8] {
       let rem = (n - q * 100) * 2;
       n = q;
       i -= 2;
-      buf[i] = crate::utils::int_format::DIGITS100[rem];
-      buf[i + 1] = crate::utils::int_format::DIGITS100[rem + 1];
+      buf[i..i + 2].copy_from_slice(&crate::utils::int_format::DIGITS100[rem..rem + 2]);
    }
    if n >= 10 {
       let rem = n * 2;
       i -= 2;
-      buf[i] = crate::utils::int_format::DIGITS100[rem];
-      buf[i + 1] = crate::utils::int_format::DIGITS100[rem + 1];
+      buf[i..i + 2].copy_from_slice(&crate::utils::int_format::DIGITS100[rem..rem + 2]);
    } else {
       i -= 1;
       buf[i] = b'0' + n as u8;
@@ -181,9 +179,31 @@ pub fn format_bulk_header(len: usize, out: &mut [u8; 24]) -> usize {
    }
 }
 
+/// Copies without a call for the short strings that most fields and members are.
+///
+/// # Safety
+/// As for `copy_nonoverlapping`.
 #[inline(always)]
-pub(crate) fn format_u64_digits(n: u64, buf: &mut [u8]) -> &[u8] {
-   format_usize_digits(n as usize, buf)
+unsafe fn copy_short(src: *const u8, dst: *mut u8, len: usize) {
+   unsafe {
+      if len > 16 {
+         std::ptr::copy_nonoverlapping(src, dst, len);
+      } else if len >= 8 {
+         let (head, tail) = (src.cast::<u64>(), src.add(len - 8).cast::<u64>());
+         let (head, tail) = (head.read_unaligned(), tail.read_unaligned());
+         dst.cast::<u64>().write_unaligned(head);
+         dst.add(len - 8).cast::<u64>().write_unaligned(tail);
+      } else if len >= 4 {
+         let (head, tail) = (src.cast::<u32>(), src.add(len - 4).cast::<u32>());
+         let (head, tail) = (head.read_unaligned(), tail.read_unaligned());
+         dst.cast::<u32>().write_unaligned(head);
+         dst.add(len - 4).cast::<u32>().write_unaligned(tail);
+      } else if len > 0 {
+         *dst = *src;
+         *dst.add(len / 2) = *src.add(len / 2);
+         *dst.add(len - 1) = *src.add(len - 1);
+      }
+   }
 }
 
 /// # Safety
@@ -196,7 +216,7 @@ pub unsafe fn write_bulk_raw(dst: *mut u8, s: &[u8]) -> usize {
          let total = 6 + len;
          let header = 0x0A0D_3024u32 | ((len as u32) << 8);
          dst.cast::<u32>().write_unaligned(header);
-         std::ptr::copy_nonoverlapping(s.as_ptr(), dst.add(4), len);
+         copy_short(s.as_ptr(), dst.add(4), len);
          dst.add(4 + len).cast::<u16>().write_unaligned(CRLF_U16);
          total
       } else if len < 100 {
@@ -206,7 +226,7 @@ pub unsafe fn write_bulk_raw(dst: *mut u8, s: &[u8]) -> usize {
          let header = 0x0D00_0024u32 | ((d1 as u32) << 8) | ((d2 as u32) << 16);
          dst.cast::<u32>().write_unaligned(header);
          *dst.add(4) = b'\n';
-         std::ptr::copy_nonoverlapping(s.as_ptr(), dst.add(5), len);
+         copy_short(s.as_ptr(), dst.add(5), len);
          dst.add(5 + len).cast::<u16>().write_unaligned(CRLF_U16);
          total
       } else {
@@ -251,12 +271,10 @@ pub fn write_bulk(out: &mut Vec<u8>, s: &str) {
 pub fn write_float(out: &mut Vec<u8>, f: f64) {
    // Redis d2string semantics: integral doubles print without a decimal
    // point (9.0 -> "9"); otherwise shortest-roundtrip (ryu).
-   if f.is_finite() && f == f.trunc() && f.abs() < 9.007_199_254_740_992e15 {
+   let whole = f as i64;
+   if whole as f64 == f && f.abs() < 9.007_199_254_740_992e15 {
       let mut buf = [0u8; 20];
-      write_bulk(
-         out,
-         crate::utils::int_format::write_i64_to(&mut buf, f as i64),
-      );
+      write_bulk(out, crate::utils::int_format::write_i64_to(&mut buf, whole));
    } else {
       let mut buffer = ryu::Buffer::new();
       write_bulk(out, buffer.format(f));
@@ -326,6 +344,42 @@ pub(crate) fn reserve_resp(out: &mut Vec<u8>, total: usize) -> bool {
    true
 }
 
+/// `write_bulk` of an integer's digits.
+#[inline(always)]
+pub fn write_bulk_int(out: &mut Vec<u8>, n: i64) {
+   if !(1..1_000_000_000).contains(&n) {
+      let mut digits = [0u8; 20];
+      return write_bulk(out, crate::utils::int_format::write_i64_to(&mut digits, n));
+   }
+   // Straight into the reply: copying digits just written has to wait for them.
+   let mut left = n as u32;
+   let mut at = left.ilog10() as usize + 1;
+   let total = 4 + at + 2;
+   let old_len = out.len();
+   if out.capacity() - old_len < total && !reserve_resp(out, total) {
+      return;
+   }
+   // SAFETY: there is room for `total` bytes, and `at` is the number of digits, below ten.
+   unsafe {
+      let p = out.as_mut_ptr().add(old_len);
+      p.cast::<u32>()
+         .write_unaligned(*RESP_BULK_HEADERS.get_unchecked(at));
+      let digits = p.add(4);
+      digits.add(at).cast::<u16>().write_unaligned(CRLF_U16);
+      while left >= 10 {
+         let pair = (left % 100) as usize * 2;
+         left /= 100;
+         at -= 2;
+         let pair = DIGITS100.as_ptr().add(pair).cast::<[u8; 2]>();
+         digits.add(at).cast::<[u8; 2]>().write(*pair);
+      }
+      if at == 1 {
+         *digits = b'0' + left as u8;
+      }
+      out.set_len(old_len + total);
+   }
+}
+
 #[inline(always)]
 pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
    let len = s.len();
@@ -339,7 +393,7 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
          let p = out.as_mut_ptr().add(old_len);
          p.cast::<u32>()
             .write_unaligned(*RESP_BULK_HEADERS.get_unchecked(len));
-         std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(4), len);
+         customhash::copy_short(s.as_ptr(), p.add(4), len);
          p.add(4 + len).cast::<u16>().write_unaligned(CRLF_U16);
          out.set_len(old_len + total);
       }
@@ -360,7 +414,11 @@ pub fn write_bulk_bytes(out: &mut Vec<u8>, s: &[u8]) {
          p.add(3)
             .cast::<u16>()
             .write_unaligned(u16::from_ne_bytes(*b"\r\n"));
-         std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(5), len);
+         if len <= 24 {
+            customhash::copy_short(s.as_ptr(), p.add(5), len);
+         } else {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(5), len);
+         }
          p.add(5 + len)
             .cast::<u16>()
             .write_unaligned(u16::from_ne_bytes(*b"\r\n"));
@@ -472,7 +530,7 @@ fn write_header(out: &mut Vec<u8>, prefix: u8, digits: &[u8]) {
    unsafe {
       let p = out.as_mut_ptr().add(at);
       p.write(prefix);
-      std::ptr::copy_nonoverlapping(digits.as_ptr(), p.add(1), digits.len());
+      customhash::copy_short(digits.as_ptr(), p.add(1), digits.len());
       p.add(1 + digits.len())
          .cast::<u16>()
          .write_unaligned(CRLF_U16);
@@ -503,6 +561,10 @@ pub fn write_opt_bulk_ref(out: &mut Vec<u8>, v: Option<&str>) {
 
 #[inline]
 pub fn write_array_header(out: &mut Vec<u8>, len: usize) {
+   if len < 10 {
+      out.extend_from_slice(&[b'*', b'0' + len as u8, b'\r', b'\n']);
+      return;
+   }
    let mut digits = [0u8; 20];
    write_header(out, b'*', format_usize_digits(len, &mut digits));
 }

@@ -532,7 +532,7 @@ impl BlockingOp for ZPop {
 }
 
 struct XRead {
-   req: crate::commands::stream::XReadReq,
+   req: crate::commands::stream::XReadReq<String>,
 }
 
 impl BlockingOp for XRead {
@@ -551,7 +551,7 @@ impl BlockingOp for XRead {
       self.req.group.is_some()
    }
    fn keys(&self) -> Vec<String> {
-      self.req.keys.clone()
+      self.req.keys.to_vec()
    }
    fn timeout_reply(&self, out: &mut Vec<u8>) {
       out.extend_from_slice(b"*-1\r\n");
@@ -575,7 +575,8 @@ pub(super) fn is_blocking_stream_read(cmd: &[u8], raw: &[(*const u8, usize)]) ->
 }
 
 pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize)]) {
-   let args: Vec<&str> = raw.iter().map(|&part| part_key(part)).collect();
+   let args: SmallVec<[&str; 16]> = raw.iter().map(|&part| part_key(part)).collect();
+   use crate::commands::stream::ReadFrom;
    let grouped = args[0].eq_ignore_ascii_case("XREADGROUP");
    let mut req = match crate::commands::stream::parse_xread(&args, grouped) {
       Ok(r) => r,
@@ -583,7 +584,7 @@ pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize
    };
    req.resolve_dollar(conn.store);
    let timeout = req.block.filter(|ms| *ms > 0).map(Duration::from_millis);
-   let history = grouped && req.ids.iter().any(|id| id != ">");
+   let history = grouped && req.from.iter().any(|from| *from != ReadFrom::New);
    if history {
       req.serve(conn.store, &mut conn.parser.wbuf, true);
       if conn.store.has_replication() {
@@ -593,7 +594,12 @@ pub(super) fn dispatch_stream_read(conn: &mut Conn<'_>, raw: &[(*const u8, usize
       }
       return;
    }
-   conn.start_blocking(Box::new(XRead { req }), timeout);
+   conn.start_blocking(
+      Box::new(XRead {
+         req: req.into_owned(),
+      }),
+      timeout,
+   );
 }
 
 /// Commands this module blocks for; everything else dispatches normally.

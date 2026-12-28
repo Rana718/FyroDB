@@ -34,6 +34,7 @@ A cluster can be upgraded from 0.7.0 one node at a time; see [Upgrading a cluste
 - **`ZRANGE`, `ZRANGESTORE` and `SORT`** take all their options.
 - **Any bytes** are accepted in keys and in the contents of lists, sets, hashes, sorted sets and streams.
 - **Fixed**: exclusive score bounds such as `(5` returned the excluded score, some lex ranges and `LIMIT` counts gave wrong members, and commands sent just before a close or a malformed frame got no reply.
+- **Fixed**: a script whose `__gc` finalizer called `redis.call` could stop the server, `INCR` and `DECR` added to the value of an expired key, and `WATCH` missed changes to keys that are not UTF-8.
 
 ## Cluster and failover
 
@@ -55,6 +56,9 @@ A cluster can be upgraded from 0.7.0 one node at a time; see [Upgrading a cluste
 
 ## Performance
 
+- **Pipelines cost far less CPU**: 40-75% less for `SET` with options, `SETNX`, `SETEX`, `GETSET`, `EXPIRE`, `HINCRBY` and `SREM`, and 20-45% less for `INCR`, `LPUSH`, `LRANGE`, `HGETALL`, `ZRANK`, `XADD`, `EVAL` and `JSON.GET`, among others.
+- **Without pipelining**, 5-10% less CPU per command when many clients are connected.
+- **The Docker image** is trained with a command mix when it is built (profile-guided optimization), which makes most commands cheaper still.
 - **Pipelined `DEL`** runs in batches: 33% less CPU per key and 45% more deletes per second at 128 per pipeline in our tests. A single `DEL` takes as long as before.
 - **Fewer commands stop every worker**: `MSET` of up to 64 distinct keys and `EXEC` with a single one-key command normally run beside other traffic.
 - **No client freezes the others**: slow commands and long pipelines take turns.

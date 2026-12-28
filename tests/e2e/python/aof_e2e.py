@@ -39,6 +39,50 @@ def main(binary):
                     assert 0 < ttl <= 60, f"aof:k:{i}: expected 0 < TTL <= 60, got {ttl}"
         check(True, "all 100 AOF keys and TTLs survived kill -9 restart")
 
+        # Runs of string commands log each change, and only changes.
+        string_run = [("SET", "s:a", "1", "EX", "1000"), ("INCRBY", "s:a", "4"), ("APPEND", "s:a", "0"),
+                      ("SETNX", "s:b", "first"), ("SETNX", "s:b", "second"), ("EXPIRE", "s:b", "500"),
+                      ("GETSET", "s:c", "old"), ("GETSET", "s:c", "new"), ("SETRANGE", "s:c", "4", "xy"),
+                      ("SET", "s:d", "v", "NX", "PX", "900000"), ("SET", "s:d", "w", "XX", "KEEPTTL")]
+        run_env = {**aof_env, "FYRODB_AOF_DIR": str(work / "aof-runs")}
+        state = [("GET", f"s:{key}") for key in "abcd"]
+        with start_server(binary, work, extra_env=run_env, kill_on_exit=True) as (proc, port):
+            with Client(port=port, timeout=10) as c:
+                c.send_pipeline(string_run + state)
+                before = [c.read() for _ in string_run + state][-4:]
+            proc.kill()
+            proc.wait()
+        assert before == ["50", "first", "new\0xy", "w"], before
+        with start_server(binary, work, extra_env=run_env) as (_proc, port):
+            with Client(port=port, timeout=10) as c:
+                assert [c.call(*get) for get in state] == before
+                ttls = [c.call("TTL", f"s:{key}") for key in "abcd"]
+                assert 900 < ttls[0] <= 1000 and 400 < ttls[1] <= 500 and ttls[2] == -1 and 800 < ttls[3] <= 900, ttls
+        check(True, "a run of string commands survived kill -9 restart")
+
+
+def check_streams_survive_a_kill(binary):
+    # XREADGROUP changes the group although it reads, and scripts record on their own.
+    state = [("XRANGE", "s", "-", "+"), ("XPENDING", "s", "g"), ("XINFO", "GROUPS", "s"), ("XLEN", "t"), ("GET", "n")]
+    with tempfile.TemporaryDirectory(prefix="fyro-stream-aof-e2e-") as tmp:
+        env = {"FYRODB_AOF": "1", "FYRODB_AOF_DIR": str(Path(tmp) / "aof"), "FYRODB_AOF_FSYNC": "always"}
+        with start_server(binary, tmp, extra_env=env, kill_on_exit=True) as (_proc, port), \
+                Client(port=port, timeout=10) as c:
+            for i in range(1, 251):
+                assert c.call("XADD", "s", "MAXLEN", "=", "200", f"{i}-0", "n", str(i)) == f"{i}-0"
+            assert c.call("XGROUP", "CREATE", "s", "g", "0") == "OK"
+            read = c.call("XREADGROUP", "GROUP", "g", "c", "COUNT", "150", "STREAMS", "s", ">")[0][1]
+            assert [entry[0] for entry in read] == [f"{i}-0" for i in range(51, 201)]
+            assert c.call("XACK", "s", "g", *(entry[0] for entry in read[:140])) == 140
+            script = "redis.call('XADD', KEYS[1], '1-1', 'f', 'v') return redis.call('INCR', KEYS[2])"
+            assert [c.call("EVAL", script, "2", "t" if i == 0 else f"t{i}", "n") for i in range(3)] == [1, 2, 3]
+            before = [c.call(*command) for command in state]
+        with start_server(binary, tmp, extra_env=env) as (_proc, port), Client(port=port, timeout=10) as c:
+            assert [c.call(*command) for command in state] == before
+            left = c.call("XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">")[0][1]
+            assert [entry[0] for entry in left] == [f"{i}-0" for i in range(201, 251)]
+    check(True, "streams, groups and what scripts wrote survive a kill")
+
 
 def check_save_that_cannot_start(binary):
     # The user may start no more threads. That has to be reported, and must not
@@ -320,6 +364,7 @@ def check_kills_are_no_damage(binary, lanes=12, kills=12):
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("CARGO_TARGET_DIR", "target"), "release", "fyro_db")
     main(str(Path(bin_path).resolve()))
+    check_streams_survive_a_kill(str(Path(bin_path).resolve()))
     check_save_that_cannot_start(str(Path(bin_path).resolve()))
     check_log_starts_over(str(Path(bin_path).resolve()))
     check_log_starts_over_after_recovery(str(Path(bin_path).resolve()))

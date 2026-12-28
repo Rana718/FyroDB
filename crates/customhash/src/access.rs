@@ -228,6 +228,10 @@ impl Access {
 }
 
 impl ReadEpochGuard<'_> {
+   pub(crate) fn guards(&self, access: &Access) -> bool {
+      std::ptr::eq(self.access, access)
+   }
+
    /// A scheduling hint only. The epoch still protects all reads until dropped.
    #[inline]
    pub fn writer_waiting(&self) -> bool {

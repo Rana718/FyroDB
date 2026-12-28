@@ -212,6 +212,20 @@ impl ListValue {
       }
    }
 
+   /// Passes the values of `range` to `f`.
+   #[inline]
+   pub fn for_range(&self, start: usize, count: usize, f: impl FnMut(&str)) {
+      match self {
+         Self::Small(v) => {
+            let end = start.saturating_add(count).min(v.len());
+            v.range(start.min(end)..end)
+               .map(SmallStr::as_str)
+               .for_each(f);
+         }
+         Self::Packed(q) => q.for_range(start, count, f),
+      }
+   }
+
    pub fn set(&mut self, idx: usize, value: &str) -> bool {
       match self {
          Self::Small(v) => match v.get_mut(idx) {

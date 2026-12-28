@@ -131,48 +131,25 @@ impl Store {
       })
    }
 
-   /// Nil for missing fields; truncation keeps seqlock retries idempotent.
+   /// Nil for missing fields.
    pub fn hmget_to_buf(
       &self,
       key: &str,
       fields: &[&str],
       out: &mut Vec<u8>,
    ) -> Result<(), &'static str> {
-      let start_len = out.len();
-      let result = self.data.read_consistent(key, |val| {
-         out.truncate(start_len);
+      let result: Option<Result<bool, &'static str>> = self.data.read_consistent(key, |val| {
          if val.is_expired() {
-            crate::utils::resp::write_array_header(out, fields.len());
-            for _ in fields {
-               crate::utils::resp::write_nil(out);
-            }
-            return Ok(());
+            return Ok(false);
          }
-         match val.value.as_hash() {
-            Some(h) => {
-               out.reserve(fields.len() * 32);
-               crate::utils::resp::write_array_header(out, fields.len());
-               for f in fields {
-                  match h.get(f) {
-                     Some(v) => v.write_resp(out),
-                     None => crate::utils::resp::write_nil(out),
-                  }
-               }
-               Ok(())
-            }
-            None => Err("WRONGTYPE"),
-         }
+         let h = val.value.as_hash().ok_or("WRONGTYPE")?;
+         write_hash_values(Some(h), fields, out);
+         Ok(true)
       });
-      match result {
-         Some(r) => r,
-         None => {
-            crate::utils::resp::write_array_header(out, fields.len());
-            for _ in fields {
-               crate::utils::resp::write_nil(out);
-            }
-            Ok(())
-         }
+      if !result.unwrap_or(Ok(false))? {
+         write_hash_values(None, fields, out);
       }
+      Ok(())
    }
 
    pub fn hgetall(&self, key: &str) -> Result<Vec<(String, String)>, &'static str> {
@@ -209,14 +186,7 @@ impl Store {
             return Ok(0);
          }
          let h = val.value.as_hash().ok_or("WRONGTYPE")?;
-         let now = crate::storage::value::approx_now_ms();
-         let n = h.len_at(now);
-         out.reserve(n * (8 + 12 * per_field));
-         crate::utils::resp::write_array_header(out, n * per_field);
-         for (k, v) in h.iter_at(now) {
-            write(k, v, out);
-         }
-         Ok(n)
+         Ok(write_hash_parts(h, out, per_field, &write))
       });
       result.unwrap_or_else(|| {
          out.truncate(start_len);
@@ -226,10 +196,7 @@ impl Store {
    }
 
    pub fn hgetall_to_buf(&self, key: &str, out: &mut Vec<u8>) -> Result<usize, &'static str> {
-      self.hash_to_buf(key, out, 2, |k, v, out| {
-         k.write_resp(out);
-         v.write_resp(out);
-      })
+      self.hash_to_buf(key, out, 2, write_pair)
    }
 
    pub fn hdel(&self, key: &str, fields: &[&str]) -> Result<usize, &'static str> {
@@ -324,14 +291,8 @@ impl Store {
          match val.value.as_hash_mut() {
             Some(h) => {
                if let Some(v) = h.get_mut(field) {
-                  let n = match v
-                     .try_as_str()
-                     .ok()
-                     .and_then(|s| s.parse::<i64>().ok())
-                     .ok_or(())
-                  {
-                     Ok(n) => n,
-                     Err(_) => return Err("value is not an integer or out of range"),
+                  let Ok(n) = v.as_str().parse::<i64>() else {
+                     return Err("value is not an integer or out of range");
                   };
 
                   let (new, overflow) = n.overflowing_add(by);
@@ -419,6 +380,52 @@ impl Store {
                self.hincrbyfloat(key, field, by)
             }
          }
+      }
+   }
+}
+
+fn write_pair(field: &SmallStr, value: &SmallStr, out: &mut Vec<u8>) {
+   field.write_resp(out);
+   value.write_resp(out);
+}
+
+/// Writes `per_field` replies for each live field; returns the number of fields.
+#[inline(always)]
+fn write_hash_parts(
+   h: &HashInner,
+   out: &mut Vec<u8>,
+   per_field: usize,
+   write: impl Fn(&SmallStr, &SmallStr, &mut Vec<u8>),
+) -> usize {
+   let now = crate::storage::value::approx_now_ms();
+   let n = h.len_at(now);
+   out.reserve(n * (8 + 12 * per_field));
+   crate::utils::resp::write_array_header(out, n * per_field);
+   if let HashInner::Compact(pairs) = h {
+      for [k, v] in pairs.as_chunks::<2>().0 {
+         write(k, v, out);
+      }
+   } else {
+      for (k, v) in h.iter_at(now) {
+         write(k, v, out);
+      }
+   }
+   n
+}
+
+/// The `HGETALL` reply.
+pub(crate) fn write_hash(h: &HashInner, out: &mut Vec<u8>) {
+   write_hash_parts(h, out, 2, write_pair);
+}
+
+/// The `HMGET` reply; `None` for a missing key.
+pub(crate) fn write_hash_values(h: Option<&HashInner>, fields: &[&str], out: &mut Vec<u8>) {
+   out.reserve(fields.len() * 32);
+   crate::utils::resp::write_array_header(out, fields.len());
+   for field in fields {
+      match h.and_then(|h| h.get(field)) {
+         Some(v) => v.write_resp(out),
+         None => crate::utils::resp::write_nil(out),
       }
    }
 }

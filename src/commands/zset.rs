@@ -483,7 +483,7 @@ fn parse_score_range(min: &str, max: &str) -> Option<(f64, f64)> {
          Some(digits) => (digits, true),
          None => (s, false),
       };
-      let score = digits.parse::<f64>().ok().filter(|score| !score.is_nan())?;
+      let score = resp::fast_parse_f64(digits).filter(|score| !score.is_nan())?;
       let outermost = exclusive && next(score) == score;
       Some((if exclusive { next(score) } else { score }, outermost))
    };

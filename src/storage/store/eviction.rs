@@ -187,7 +187,7 @@ impl Store {
    }
 
    #[inline(always)]
-   pub(super) fn limits_memory(&self) -> bool {
+   pub(crate) fn limits_memory(&self) -> bool {
       self.maxmemory() != 0
    }
 

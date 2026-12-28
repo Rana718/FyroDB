@@ -234,9 +234,12 @@ impl Store {
          }
          return removed;
       }
-      let was_persistent = self.data.update_if_bytes(key, admits, |val| {
-         std::mem::replace(&mut val.expires_ms, abs_ms) == 0
-      });
+      let hash = self.data.locate_bytes(key).0;
+      let was_persistent = self
+         .data
+         .update_if_at(key, hash, std::ptr::null(), admits, |val| {
+            std::mem::replace(&mut val.expires_ms, abs_ms) == 0
+         });
       if was_persistent == Some(true) {
          self.add_ttl();
       }
@@ -251,23 +254,26 @@ impl Store {
       if abs_ms <= now_ms() {
          return self.del_bytes(key);
       }
-      let found = self.data.update_with_hinted_bytes(key, None, |val| {
-         if val.is_expired() {
-            return None;
-         }
-         let was_persistent = val.expires_ms == 0;
-         val.expires_ms = abs_ms;
-         Some(was_persistent)
+      let found = self.expire_at(key, self.data.locate_bytes(key).0, std::ptr::null(), abs_ms);
+      if found {
+         // The logged value carries the new deadline.
+         self.record_current_value_bytes(key);
+      }
+      found
+   }
+
+   /// Sets a deadline that has not passed and logs nothing: whether the key exists.
+   /// See `getset_to_buf` for `hash` and `entry`.
+   #[inline]
+   pub(crate) fn expire_at(&self, key: &[u8], hash: u64, entry: *const (), abs_ms: u64) -> bool {
+      let found = self.data.update_at(key, hash, entry, |val| {
+         (!val.is_expired()).then(|| std::mem::replace(&mut val.expires_ms, abs_ms))
       });
-      let Some(was_persistent) = found.flatten() else {
-         return false;
-      };
-      if was_persistent {
+      let old = found.flatten();
+      if old == Some(0) {
          self.add_ttl();
       }
-      // The logged value carries the new deadline.
-      self.record_current_value_bytes(key);
-      true
+      old.is_some()
    }
 
    pub fn persist(&self, key: &str) -> bool {

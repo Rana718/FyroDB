@@ -870,11 +870,7 @@ impl SetMemberRef<'_> {
    pub fn write_bulk_to(self, out: &mut Vec<u8>) {
       match self {
          Self::String(s) => s.write_resp(out),
-         Self::Integer(n) => {
-            let mut buf = [0u8; 20];
-            let s = crate::utils::int_format::write_i64_to(&mut buf, n);
-            crate::utils::resp::write_bulk(out, s);
-         }
+         Self::Integer(n) => crate::utils::resp::write_bulk_int(out, n),
       }
    }
 }

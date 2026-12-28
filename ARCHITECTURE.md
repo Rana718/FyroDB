@@ -757,7 +757,7 @@ crates/rust-zmalloc/src/
 bench/                      Go load generator: KV/mix, latency histograms (closed/open loop),
                             memory per key, ANN recall (SIFT/GIST or synthetic), vector/realworld suites
 benches/core.rs             Criterion micro-benchmarks (parser, keyspace, kernels, HNSW)
-scripts/                    bench_local.sh, bench_compare.py, pgo_train.sh, test.sh
+scripts/                    bench_local.sh, bench_compare.py, pgo_build.sh, test.sh
 ```
 
 Cluster sources:

@@ -36,8 +36,8 @@ macro_rules! parse_float {
 #[macro_export]
 macro_rules! parse_score {
    ($out:expr, $s:expr) => {
-      match $s.parse::<f64>() {
-         Ok(n) if !n.is_nan() => n,
+      match $crate::utils::resp::fast_parse_f64($s) {
+         Some(n) if !n.is_nan() => n,
          _ => {
             $crate::utils::resp::write_err($out, "value is not a float");
             return;

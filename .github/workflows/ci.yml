@@ -72,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [units, integration 1, integration 2]
+        part: [crates, server, integration 1, integration 2, integration 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -80,8 +80,11 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # The crates need fewer dependencies, so their cache would not do for the others.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part == 'crates' && 'crates' || 'server' }}
 
       - name: Run Tests
         run: scripts/test_part.sh ${{ matrix.part }}
@@ -142,10 +145,12 @@ jobs:
       fail-fast: false
       matrix:
         server: [default, io-uring]
-        # Two halves that take about as long as each other.
+        # Parts that take about as long as each other. The last has every suite not named here.
         part:
-          - { name: cluster, suites: cluster }
-          - { name: other suites, suites: -cluster }
+          - { name: cluster 1, suites: "cluster:1" }
+          - { name: cluster 2, suites: "cluster:2" }
+          - { name: isolation, suites: isolation integrity }
+          - { name: other suites, suites: -cluster -isolation -integrity }
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

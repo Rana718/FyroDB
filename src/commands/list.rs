@@ -11,6 +11,18 @@ pub fn lpush(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    }
 }
 
+/// `lpush` that leaves waking blocked clients to the caller.
+pub(crate) fn lpush_unsignalled(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let pushed = store.push_unsignalled(parts[1], &parts[2..], true);
+   resp::write_integer(out, wt!(out, pushed) as i64)
+}
+
+/// `rpush` that leaves waking blocked clients to the caller.
+pub(crate) fn rpush_unsignalled(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
+   let pushed = store.push_unsignalled(parts[1], &parts[2..], false);
+   resp::write_integer(out, wt!(out, pushed) as i64)
+}
+
 pub fn rpush(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
       [_, key, values @ ..] if !values.is_empty() => {

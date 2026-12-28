@@ -213,6 +213,15 @@ def wait_caught_up(primary, replica):
 
 
 def check_unusual_changes_replicate(a, replica):
+    a.send_pipeline([("SET", "n{bar}", "1", "EX", "1000"), ("INCRBY", "n{bar}", "4"), ("APPEND", "n{bar}", "0"),
+                     ("SETNX", "s{bar}", "first"), ("SETNX", "s{bar}", "second"), ("GETSET", "s{bar}", "third"),
+                     ("SETRANGE", "s{bar}", "5", "!"), ("EXPIRE", "s{bar}", "500"), ("INCR", "n{bar}")])
+    assert [a.read() for _ in range(9)] == ["OK", 5, 2, 1, 0, b"first", 6, 1, 51]
+    wait_caught_up(a, replica)
+    replica.call("READONLY")
+    assert [replica.call("GET", key) for key in ("n{bar}", "s{bar}")] == [b"51", b"third!"]
+    assert replica.call("TTL", "n{bar}") > 900 and 400 < replica.call("TTL", "s{bar}") <= 500
+    replica.call("READWRITE")
     # A key that is not text used to stop replication, and FLUSHALL never reached it.
     assert a.call("SET", b"\xff\xfe{bar}", b"\x00") == "OK"
     assert a.call("SET", "next{bar}", "v") == "OK"
@@ -224,6 +233,20 @@ def check_unusual_changes_replicate(a, replica):
     wait_caught_up(a, replica)
     assert replica.call("DBSIZE") == 1
     print("ok   binary keys and FLUSHALL reach the replica")
+
+
+def check_streams_replicate(a, replica):
+    for i in range(1, 121):
+        assert a.call("XADD", "s", "MAXLEN", "~", "1000", f"{i}-0", "n", str(i)) == b"%d-0" % i
+    assert a.call("XGROUP", "CREATE", "s", "g", "0") == "OK"
+    assert len(a.call("XREADGROUP", "GROUP", "g", "c", "COUNT", "110", "STREAMS", "s", ">")[0][1]) == 110
+    assert a.call("XACK", "s", "g", "1-0", "2-0") == 2
+    assert a.call("EVAL", "return redis.call('XADD', KEYS[1], '200-0', 'f', 'v')", "1", "s") == b"200-0"
+    wait_caught_up(a, replica)
+    assert replica.call("READONLY") == "OK"
+    for command in ("XRANGE", "s", "-", "+"), ("XPENDING", "s", "g"), ("XINFO", "GROUPS", "s"):
+        assert replica.call(*command) == a.call(*command), command
+    print("ok   stream entries, reads of groups and acknowledgements reach the replica")
 
 
 def check_restarts_keep_replicas_complete(binary, root):
@@ -1312,74 +1335,85 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, n
         yield clients, ports[:count], stop
 
 
-def main(binary):
-    primaries = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383")]
-    with tempfile.TemporaryDirectory(prefix="fyro-cluster-e2e-") as tmp:
-        root = Path(tmp)
-        with cluster(binary, root / "routing", primaries) as ((a, b), ports, _):
-            check_routing(a, b, ports)
-            check_overlapping_reads(a, ports[0])
-            assert b.call("DEL", "value{foo}") == 1
-            check_reads_during_handoff(a, b, ports)
-            check_migration(a, b, ports)
+PRIMARIES = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383")]
 
-        with cluster(binary, root / "replication", PAIR) as ((a, replica), _, _stops):
-            values = check_replication(a, replica)
 
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
-        snapshot = root / "replication" / "r" / "dump.rdb"
-        assert snapshot.is_file()
-        with node(binary, root / "restored", port, {"FYRODB_RDB_PATH": str(snapshot)}), \
-                Client(port=port, binary=True, timeout=5) as client:
-            assert client.call("DBSIZE") == len(values)
-            assert client.call("GET", "row:1{bar}") is None
-            assert all(client.call("GET", key) == value for key, value in values.items())
-        print("ok   replica rejects writes and restores every acknowledged binary row and deletion")
+def first_half(binary, root):
+    with cluster(binary, root / "routing", PRIMARIES) as ((a, b), ports, _):
+        check_routing(a, b, ports)
+        check_overlapping_reads(a, ports[0])
+        assert b.call("DEL", "value{foo}") == 1
+        check_reads_during_handoff(a, b, ports)
+        check_migration(a, b, ports)
 
-        with cluster(binary, root / "unusual", PAIR) as ((a, replica), _, _stops):
-            check_unusual_changes_replicate(a, replica)
-        check_restarts_keep_replicas_complete(binary, root / "restarts")
-        check_replicate_at_runtime(binary, root / "replicate")
-        check_replica_leaves_the_aof_alone(binary, root / "aof")
-        check_slot_move(binary, root / "move")
-        check_commands_follow_their_slot(binary, root / "follow")
-        check_replica_reads(binary, root / "reads")
-        check_failover_and_back(binary, root / "back")
-        check_unsynced_replica_is_not_promoted(binary, root / "unsynced")
-        check_silent_primary_is_replaced(binary, root / "silent")
-        check_cut_off_primary_stops(binary, root / "cutoff")
-        check_split_has_one_primary(binary, root / "split")
-        check_wait(binary, root)
-        check_restarted_replica_follows_soon(binary, root / "soon")
-        check_wait_never_overstates(binary, root / "honest")
-        check_full_disk(binary, root / "full")
-        check_killed_primary_keeps_its_writes(binary, root / "killed")
-        check_primary_without_its_writes_is_replaced(binary, root / "lost")
-        check_pair_gets_its_writes_back(binary, root / "lost-pair")
-        check_writes_that_cannot_be_kept_are_refused(binary, root / "refused")
-        check_journal_is_saved_before_it_is_dropped(binary, root / "long")
-        check_rejected_record_is_not_sent_forever(binary, root / "rejected")
+    with cluster(binary, root / "replication", PAIR) as ((a, replica), _, _stops):
+        values = check_replication(a, replica)
 
-        timeout_ms = 6000
-        with cluster(binary, root / "startup", [*primaries, ("r", "slave a", "")],
-                     FYRODB_CLUSTER_SUSPECT_MS=str(timeout_ms)) as (clients, _, stop):
-            check_healthy_startup(*clients)
-            check_primary_loss(clients[1], clients[2], stop[0], timeout_ms)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    snapshot = root / "replication" / "r" / "dump.rdb"
+    assert snapshot.is_file()
+    with node(binary, root / "restored", port, {"FYRODB_RDB_PATH": str(snapshot)}), \
+            Client(port=port, binary=True, timeout=5) as client:
+        assert client.call("DBSIZE") == len(values)
+        assert client.call("GET", "row:1{bar}") is None
+        assert all(client.call("GET", key) == value for key, value in values.items())
+    print("ok   replica rejects writes and restores every acknowledged binary row and deletion")
 
-        # After a topology change too: every bus frame used to carry the startup epoch, so the
-        # first change silently stopped replication, heartbeats and failover.
-        timeout_ms = 3000
-        with cluster(binary, root / "changed", [*primaries, ("r", "slave a", "")],
-                     FYRODB_CLUSTER_SUSPECT_MS=str(timeout_ms)) as (clients, ports, stop):
-            check_healthy_startup(*clients)
-            check_topology_change_keeps_the_cluster_alive(*clients, ports)
-            check_primary_loss(clients[1], clients[2], stop[0], timeout_ms)
-            slot = clients[1].call("CLUSTER", "KEYSLOT", "startup{bar}")
-            check_returning_primary_learns_it_was_replaced(
-                lambda: cluster.restart(0), ports[0], slot, b"r")
+    with cluster(binary, root / "unusual", PAIR) as ((a, replica), _, _stops):
+        check_unusual_changes_replicate(a, replica)
+        check_streams_replicate(a, replica)
+    check_restarts_keep_replicas_complete(binary, root / "restarts")
+    check_replicate_at_runtime(binary, root / "replicate")
+    check_replica_leaves_the_aof_alone(binary, root / "aof")
+    check_slot_move(binary, root / "move")
+    check_commands_follow_their_slot(binary, root / "follow")
+    check_replica_reads(binary, root / "reads")
+    check_failover_and_back(binary, root / "back")
+    check_unsynced_replica_is_not_promoted(binary, root / "unsynced")
+    check_silent_primary_is_replaced(binary, root / "silent")
+    check_cut_off_primary_stops(binary, root / "cutoff")
+    check_split_has_one_primary(binary, root / "split")
+    check_wait(binary, root)
+    check_restarted_replica_follows_soon(binary, root / "soon")
+    check_wait_never_overstates(binary, root / "honest")
+
+
+def second_half(binary, root):
+    check_full_disk(binary, root / "full")
+    check_killed_primary_keeps_its_writes(binary, root / "killed")
+    check_primary_without_its_writes_is_replaced(binary, root / "lost")
+    check_pair_gets_its_writes_back(binary, root / "lost-pair")
+    check_writes_that_cannot_be_kept_are_refused(binary, root / "refused")
+    check_journal_is_saved_before_it_is_dropped(binary, root / "long")
+    check_rejected_record_is_not_sent_forever(binary, root / "rejected")
+
+    timeout_ms = 6000
+    with cluster(binary, root / "startup", [*PRIMARIES, ("r", "slave a", "")],
+                 FYRODB_CLUSTER_SUSPECT_MS=str(timeout_ms)) as (clients, _, stop):
+        check_healthy_startup(*clients)
+        check_primary_loss(clients[1], clients[2], stop[0], timeout_ms)
+
+    # After a topology change too: every bus frame used to carry the startup epoch, so the
+    # first change silently stopped replication, heartbeats and failover.
+    timeout_ms = 3000
+    with cluster(binary, root / "changed", [*PRIMARIES, ("r", "slave a", "")],
+                 FYRODB_CLUSTER_SUSPECT_MS=str(timeout_ms)) as (clients, ports, stop):
+        check_healthy_startup(*clients)
+        check_topology_change_keeps_the_cluster_alive(*clients, ports)
+        check_primary_loss(clients[1], clients[2], stop[0], timeout_ms)
+        slot = clients[1].call("CLUSTER", "KEYSLOT", "startup{bar}")
+        check_returning_primary_learns_it_was_replaced(
+            lambda: cluster.restart(0), ports[0], slot, b"r")
+
+
+def main(binary, half=None):
+    for number, checks in (("1", first_half), ("2", second_half)):
+        if half in (None, number):
+            with tempfile.TemporaryDirectory(prefix="fyro-cluster-e2e-") as tmp:
+                checks(binary, Path(tmp))
 
 
 if __name__ == "__main__":
-    main(str(Path(sys.argv[1]).resolve()))
+    main(str(Path(sys.argv[1]).resolve()), *sys.argv[2:])

@@ -12,6 +12,18 @@ fn random_members(set: &SetInner, count: i64) -> Vec<SetMemberRef<'_>> {
    }
 }
 
+/// The `SMEMBERS` reply.
+pub(crate) fn write_members(set: &SetInner, out: &mut Vec<u8>) {
+   out.reserve(set.len() * 20);
+   crate::utils::resp::write_array_header(out, set.len());
+   match set {
+      SetInner::Integers(v) => v
+         .iter()
+         .for_each(|&n| crate::utils::resp::write_bulk_int(out, n)),
+      _ => set.iter().for_each(|m| m.write_bulk_to(out)),
+   }
+}
+
 impl Store {
    /// Single-member SADD run under one lock, writes per-command `:1\r\n` / `:0\r\n` directly to `out`.
    pub fn sadd_added_flags_into(
@@ -153,13 +165,8 @@ impl Store {
          }
          match val.value.as_set() {
             Some(s) => {
-               let n = s.len();
-               out.reserve(n * 20);
-               crate::utils::resp::write_array_header(out, n);
-               for m in s.iter() {
-                  m.write_bulk_to(out);
-               }
-               Ok(n)
+               write_members(s, out);
+               Ok(s.len())
             }
             None => Err("WRONGTYPE"),
          }

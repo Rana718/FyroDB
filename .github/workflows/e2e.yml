@@ -48,6 +48,10 @@ jobs:
           context: .
           load: true
           tags: fyrodb-test:latest
+          # The dev build, as in the rest of CI. Only releases and benchmarks are optimized.
+          build-args: |
+            PGO=0
+            PROFILE=dev
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -89,12 +89,7 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
          get,
          cond,
       );
-      let (stored, old) = wt!(out, set);
-      match (get, old) {
-         (true, Some(old)) => old.write_resp(out),
-         (false, _) if stored => resp::write_ok(out),
-         _ => resp::write_nil(out),
-      }
+      write_set_if(out, get, set);
       return;
    }
 
@@ -106,6 +101,24 @@ pub fn set(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       Ok(_) => resp::write_ok(out),
       Err(e) => resp::write_err(out, &e.to_string()),
    }
+}
+
+/// Writes the reply to a `SET` with options: whether it was stored.
+pub(crate) fn write_set_if(
+   out: &mut Vec<u8>,
+   get: bool,
+   set: Result<(bool, Option<SmallStr>), &'static str>,
+) -> bool {
+   let Ok((stored, old)) = set else {
+      resp::write_wrong_type(out);
+      return false;
+   };
+   match (get, old) {
+      (true, Some(old)) => old.write_resp(out),
+      (false, _) if stored => resp::write_ok(out),
+      _ => resp::write_nil(out),
+   }
+   stored
 }
 
 /// `DELIFEQ key value` (Valkey 9): deletes the key if it holds exactly this string.
@@ -193,10 +206,14 @@ pub fn getdel(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 
 pub fn getset(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    match parts {
-      [_, key, value] => match wt!(out, store.try_getset(key, value.as_bytes())) {
-         Some(s) => s.write_resp(out),
-         None => resp::write_nil(out),
-      },
+      [_, key, value] => {
+         let hash = store.data.locate_key(key).0;
+         let (key, value) = (key.as_bytes(), value.as_bytes());
+         wt!(
+            out,
+            store.getset_to_buf(key, hash, std::ptr::null(), value, out)
+         );
+      }
       _ => resp::write_wrong_args(out, "getset"),
    }
 }

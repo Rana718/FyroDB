@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::handler::Conn;
 use crate::handler::conn::ConnMode;
-use crate::handler::net::{Listener, Stream};
+use crate::handler::net::{Arrival, Listener, Stream};
 use crate::pubsub::{PubSub, WorkerNotifier};
 use crate::storage::store::Store;
 use crate::storage::value::tick_clock;
@@ -17,6 +17,7 @@ use crate::utils::resp3::append_messages;
 
 const LISTENER_TOKEN: Token = Token(0);
 const WAKER_TOKEN: Token = Token(usize::MAX);
+const TIMER_TOKEN: Token = Token(usize::MAX - 1);
 
 static MAX_CLIENTS: AtomicUsize = AtomicUsize::new(10_000);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -29,6 +30,51 @@ pub fn set_max_clients(n: usize) {
 
 pub fn initiate_shutdown() {
    SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Wakes an idle worker once. A timeout for the poll instead would set and cancel a kernel
+/// timer at every wait of a busy one.
+struct IdleTimer(#[cfg(target_os = "linux")] std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl IdleTimer {
+   fn new(registry: &mio::Registry) -> Option<Self> {
+      use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+      let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+      let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, flags) };
+      if fd < 0 {
+         return None;
+      }
+      // SAFETY: the descriptor is new and nothing else owns it.
+      let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+      registry
+         .register(
+            &mut mio::unix::SourceFd(&fd.as_raw_fd()),
+            TIMER_TOKEN,
+            Interest::READABLE,
+         )
+         .ok()?;
+      Some(Self(fd))
+   }
+
+   /// Fires after `ms`, at least one, and no longer at an earlier time set.
+   fn set(&self, ms: u64) {
+      use std::os::fd::AsRawFd;
+      let ms = ms.max(1);
+      let mut time: libc::itimerspec = unsafe { std::mem::zeroed() };
+      time.it_value.tv_sec = (ms / 1000) as _;
+      time.it_value.tv_nsec = (ms % 1000 * 1_000_000) as _;
+      unsafe { libc::timerfd_settime(self.0.as_raw_fd(), 0, &time, std::ptr::null_mut()) };
+   }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl IdleTimer {
+   fn new(_registry: &mio::Registry) -> Option<Self> {
+      None
+   }
+
+   fn set(&self, _ms: u64) {}
 }
 
 /// Notes a connection that stopped before it was through with its commands.
@@ -90,6 +136,8 @@ fn worker_loop<const BATCH_SEND: bool>(
       .unwrap();
 
    let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+   let seat = store.seats.join(Arc::clone(&waker));
+   let mut arrivals: Vec<Arrival> = Vec::new();
    let notifier = WorkerNotifier::new(waker, worker_index);
 
    let mut conns: Vec<Option<Conn>> = Vec::new();
@@ -116,6 +164,7 @@ fn worker_loop<const BATCH_SEND: bool>(
    const IDLE_COLLECT_MS: u64 = 1_000;
    // Millisecond deadline (process clock), pushed back on every busy pass.
    let mut collect_due_ms: Option<u64> = None;
+   let idle_timer = IdleTimer::new(poll.registry());
    // Connections wait to be accepted; kept set while accepting fails.
    let mut accept_due = false;
    #[cfg(feature = "io-uring")]
@@ -153,7 +202,9 @@ fn worker_loop<const BATCH_SEND: bool>(
       if !unread.is_empty() || !notifier.fanout.is_empty() || !notifier.pending.is_empty() {
          timeout = Some(std::time::Duration::ZERO);
       }
-      if let Some(due) = collect_due_ms {
+      if idle_timer.is_none()
+         && let Some(due) = collect_due_ms
+      {
          let until = std::time::Duration::from_millis(
             due.saturating_sub(crate::storage::value::approx_now_ms()),
          );
@@ -174,8 +225,14 @@ fn worker_loop<const BATCH_SEND: bool>(
       std::mem::swap(&mut unread, &mut resuming);
       tick_clock();
       let now_ms = crate::storage::value::approx_now_ms();
-      if !events.is_empty() || !resuming.is_empty() {
-         collect_due_ms = Some(now_ms + IDLE_COLLECT_MS);
+      let timer_fired = events.iter().any(|event| event.token() == TIMER_TOKEN);
+      if events.iter().nth(timer_fired as usize).is_some() || !resuming.is_empty() {
+         let due = collect_due_ms.replace(now_ms + IDLE_COLLECT_MS);
+         if let Some(timer) = &idle_timer
+            && (due.is_none() || timer_fired)
+         {
+            timer.set(IDLE_COLLECT_MS);
+         }
       } else if collect_due_ms.is_some_and(|due| now_ms >= due) {
          collect_due_ms = None;
          buf_pool.clear();
@@ -194,16 +251,30 @@ fn worker_loop<const BATCH_SEND: bool>(
             &mut expired,
          );
          rust_zmalloc::purge();
+      } else if let (true, Some(timer), Some(due)) = (timer_fired, &idle_timer, collect_due_ms) {
+         timer.set((due - now_ms).min(IDLE_COLLECT_MS));
       }
       if busy_window.is_some() && !events.is_empty() {
          last_active = std::time::Instant::now();
       }
 
-      for event in events.iter() {
+      let several = events.iter().nth(1).is_some();
+      let mut read_to = 0;
+      for (at, event) in events.iter().enumerate() {
+         if at == read_to && several {
+            read_to += READ_TOGETHER;
+            read_together(
+               store,
+               &mut conns,
+               events.iter().skip(at).take(READ_TOGETHER),
+            );
+         }
          match event.token() {
             LISTENER_TOKEN => accept_due = true,
+            TIMER_TOKEN => {}
 
             WAKER_TOKEN => {
+               arrivals.extend(std::iter::from_fn(|| seat.next_arrival()));
                if notifier.take_fanout_overflow() {
                   for id in 0..conns.len() {
                      if conns[id]
@@ -314,46 +385,8 @@ fn worker_loop<const BATCH_SEND: bool>(
       if std::mem::take(&mut accept_due) {
          loop {
             match listener.accept() {
-               Ok(mut stream) => {
-                  let current = store.connected_clients();
-                  let max = MAX_CLIENTS.load(Ordering::Relaxed);
-                  if current >= max {
-                     let _ = std::io::Write::write_all(
-                        &mut stream,
-                        b"-ERR max number of clients reached\r\n",
-                     );
-                     drop(stream);
-                     continue;
-                  }
-
-                  match stream {
-                     Stream::Tcp(ref tcp) => {
-                        let sock_ref = socket2::SockRef::from(tcp);
-                        let _ = sock_ref.set_tcp_nodelay(true);
-                        if let Some(bytes) = socket_buffer_bytes() {
-                           let _ = sock_ref.set_send_buffer_size(bytes);
-                           let _ = sock_ref.set_recv_buffer_size(bytes);
-                        }
-                     }
-                     #[cfg(feature = "unix-sockets")]
-                     Stream::Unix(_) => {}
-                  }
-                  let id = alloc_slot(&mut free, &mut next_token, &mut conns);
-                  let registered =
-                     poll
-                        .registry()
-                        .register(&mut stream, Token(id), Interest::READABLE);
-                  if registered.is_err() {
-                     free.push(id);
-                     continue;
-                  }
-                  let mut conn =
-                     Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
-                  if let Some((rbuf, wbuf)) = buf_pool.pop() {
-                     conn.parser.rbuf = rbuf;
-                     conn.parser.wbuf = wbuf;
-                  }
-                  conns[id] = Some(conn);
+               Ok(stream) => {
+                  arrivals.extend(store.seats.assign(&seat, stream));
                }
                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                // The client gave up, or a signal came: the queue may hold more.
@@ -372,6 +405,45 @@ fn worker_loop<const BATCH_SEND: bool>(
                }
             }
          }
+      }
+
+      for (mut stream, place) in arrivals.drain(..) {
+         let current = store.connected_clients();
+         let max = MAX_CLIENTS.load(Ordering::Relaxed);
+         if current >= max {
+            let _ =
+               std::io::Write::write_all(&mut stream, b"-ERR max number of clients reached\r\n");
+            drop(stream);
+            continue;
+         }
+
+         match stream {
+            Stream::Tcp(ref tcp) => {
+               let sock_ref = socket2::SockRef::from(tcp);
+               let _ = sock_ref.set_tcp_nodelay(true);
+               if let Some(bytes) = socket_buffer_bytes() {
+                  let _ = sock_ref.set_send_buffer_size(bytes);
+                  let _ = sock_ref.set_recv_buffer_size(bytes);
+               }
+            }
+            #[cfg(feature = "unix-sockets")]
+            Stream::Unix(_) => {}
+         }
+         let id = alloc_slot(&mut free, &mut next_token, &mut conns);
+         let registered = poll
+            .registry()
+            .register(&mut stream, Token(id), Interest::READABLE);
+         if registered.is_err() {
+            free.push(id);
+            continue;
+         }
+         let mut conn = Conn::new(stream, store, pubsub, id, &notifier, auth, worker_index);
+         if let Some((rbuf, wbuf)) = buf_pool.pop() {
+            conn.parser.rbuf = rbuf;
+            conn.parser.wbuf = wbuf;
+         }
+         conn.place = Some(place);
+         conns[id] = Some(conn);
       }
 
       crate::handler::conn::park::take_expired_into(&mut expired);
@@ -515,6 +587,43 @@ fn worker_loop<const BATCH_SEND: bool>(
          trim_conn_arena(&mut conns, &mut free, &mut next_token);
       }
    }
+}
+
+/// Connections that read before the first of them runs its commands.
+const READ_TOGETHER: usize = customhash::PREFETCH_BATCH;
+
+/// Reads from the connections that are ready and loads the first key of each, so that
+/// one waits for memory while the others' keys are on their way too.
+fn read_together<'e>(
+   store: &Store,
+   conns: &mut [Option<Conn<'_>>],
+   events: impl Iterator<Item = &'e mio::event::Event> + Clone,
+) {
+   let ready = events
+      .filter(|event| {
+         event.is_readable() && !matches!(event.token(), LISTENER_TOKEN | WAKER_TOKEN | TIMER_TOKEN)
+      })
+      .map(|event| event.token().0);
+   if ready.clone().nth(1).is_none() {
+      return;
+   }
+   for id in ready.clone() {
+      if let Some(Some(conn)) = conns.get_mut(id) {
+         conn.read_early();
+      }
+   }
+   let mut keys: [&[u8]; READ_TOGETHER] = [&[]; READ_TOGETHER];
+   let mut n = 0;
+   for id in ready {
+      if let Some(Some(conn)) = conns.get(id)
+         && let Some(key) = conn.next_key()
+      {
+         keys[n] = key;
+         n += 1;
+      }
+   }
+   let mut hashes = [0; READ_TOGETHER];
+   store.data.prefetch_batch(&keys[..n], &mut hashes);
 }
 
 #[inline]
@@ -984,6 +1093,99 @@ fn sync_write_interest(conns: &mut [Option<Conn>], poll: &mut Poll, id: usize) {
       .is_ok()
    {
       conn.writable_registered = wants_writable;
+   }
+}
+
+#[cfg(test)]
+mod loop_tests {
+   use super::*;
+   use std::io::{Read, Write};
+   use std::time::Duration;
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn the_idle_timer_fires_once_for_each_time_it_is_set() {
+      let mut poll = Poll::new().unwrap();
+      let mut events = Events::with_capacity(4);
+      let timer = IdleTimer::new(poll.registry()).unwrap();
+      let mut fires = |ms| {
+         poll
+            .poll(&mut events, Some(Duration::from_millis(ms)))
+            .unwrap();
+         events.iter().any(|event| event.token() == TIMER_TOKEN)
+      };
+      assert!(!fires(20));
+      for ms in [0, 5] {
+         timer.set(ms);
+         assert!(fires(5_000));
+         assert!(!fires(20), "it is not repeated");
+      }
+   }
+
+   #[test]
+   fn many_ready_clients_each_get_their_own_replies() {
+      const PORT: u16 = 24_817;
+      const CLIENTS: usize = 100;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let pubsub = Arc::new(PubSub::new());
+      for index in 0..2 {
+         let (store, pubsub) = (Arc::clone(&store), Arc::clone(&pubsub));
+         std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(move || run_worker(&store, &pubsub, PORT, "127.0.0.1", None, index))
+            .unwrap();
+      }
+      let connect = || {
+         (0..500)
+            .find_map(|_| {
+               std::thread::sleep(Duration::from_millis(10));
+               std::net::TcpStream::connect(("127.0.0.1", PORT)).ok()
+            })
+            .expect("the server listens")
+      };
+      let mut clients: Vec<_> = (0..CLIENTS).map(|_| connect()).collect();
+      let ask = |clients: &mut [std::net::TcpStream], wire: &dyn Fn(usize) -> String| {
+         for (i, client) in clients.iter_mut().enumerate() {
+            client.write_all(wire(i).as_bytes()).unwrap();
+         }
+      };
+      let expect = |clients: &mut [std::net::TcpStream], reply: &dyn Fn(usize) -> String| {
+         for (i, client) in clients.iter_mut().enumerate() {
+            client
+               .set_read_timeout(Some(Duration::from_secs(10)))
+               .unwrap();
+            let expected = reply(i);
+            let mut got = vec![0; expected.len()];
+            client.read_exact(&mut got).unwrap();
+            assert_eq!(String::from_utf8_lossy(&got), expected, "client {i}");
+         }
+      };
+      for round in 0..20 {
+         // A write, a wrong type, a missing key and a transaction, all ready at once.
+         ask(&mut clients, &|i| match i % 4 {
+            0 => format!("SET k{i} {round}\r\nGET k{i}\r\n"),
+            1 => format!("*3\r\n$5\r\nLPUSH\r\n$4\r\nl{i:03}\r\n$1\r\nx\r\n"),
+            2 => format!("*2\r\n$3\r\nGET\r\n$4\r\nm{i:03}\r\n"),
+            _ => format!(
+               "*1\r\n$5\r\nMULTI\r\n*2\r\n$4\r\nINCR\r\n$4\r\nn{i:03}\r\n*1\r\n$4\r\nEXEC\r\n"
+            ),
+         });
+         expect(&mut clients, &|i| match i % 4 {
+            0 => format!("+OK\r\n${}\r\n{round}\r\n", round.to_string().len()),
+            1 => format!(":{}\r\n", round + 1),
+            2 => "$-1\r\n".into(),
+            _ => format!("+OK\r\n+QUEUED\r\n*1\r\n:{}\r\n", round + 1),
+         });
+      }
+      assert_eq!(store.connected_clients(), CLIENTS);
+      drop(clients);
+      for _ in 0..500 {
+         if store.connected_clients() == 0 {
+            return;
+         }
+         std::thread::sleep(Duration::from_millis(10));
+      }
+      panic!("closed connections are still counted");
    }
 }
 

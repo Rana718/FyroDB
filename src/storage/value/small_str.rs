@@ -46,6 +46,43 @@ pub struct SmallStr {
    len: Tag,
 }
 
+/// A string to compare many `SmallStr`s with. A short one takes three word
+/// compares, without a call.
+pub(super) struct Needle<'a> {
+   bytes: &'a [u8],
+   words: [u64; 3],
+   mask: [u64; 3],
+}
+
+impl<'a> Needle<'a> {
+   #[inline]
+   pub(super) fn new(bytes: &'a [u8]) -> Self {
+      let len = bytes.len().min(SMALL_STR_CAP);
+      let words = SmallStr::from_slice(&bytes[..len]).words();
+      let mask = std::array::from_fn(|i| {
+         let used = len.saturating_sub(8 * i).min(8);
+         let text = if used == 8 {
+            !0
+         } else {
+            (1u64 << (8 * used)) - 1
+         };
+         // The last byte is the length.
+         (text | if i == 2 { 0xFF << 56 } else { 0 }).to_le()
+      });
+      Self { bytes, words, mask }
+   }
+
+   #[inline(always)]
+   pub(super) fn is(&self, s: &SmallStr) -> bool {
+      if self.bytes.len() > SMALL_STR_CAP {
+         return s.as_bytes() == self.bytes;
+      }
+      let words = s.words();
+      let differ = |i: usize| (words[i] ^ self.words[i]) & self.mask[i];
+      differ(0) | differ(1) | differ(2) == 0
+   }
+}
+
 #[inline(never)]
 fn copy_medium_payload(destination: &mut [u8], source: &[u8]) {
    let len = source.len();
@@ -91,6 +128,13 @@ unsafe fn stream_copy(destination: &mut [u8], source: &[u8]) {
 const CRLF_U16: u16 = u16::from_ne_bytes(*b"\r\n");
 
 impl SmallStr {
+   #[inline(always)]
+   fn words(&self) -> [u64; 3] {
+      const { assert!(size_of::<Self>() == size_of::<[u64; 3]>()) };
+      // SAFETY: every byte of the 24 is initialized, and the read is unaligned.
+      unsafe { std::ptr::from_ref(self).cast::<[u64; 3]>().read_unaligned() }
+   }
+
    #[inline]
    fn store_heap_len(data: &mut [u8; SMALL_STR_CAP], len: usize) {
       let lb = (len as u64).to_le_bytes();

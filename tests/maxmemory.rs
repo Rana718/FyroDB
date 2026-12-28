@@ -150,6 +150,38 @@ fn the_limit_holds_under_every_policy() {
       std::thread::sleep(Duration::from_millis(17));
    }
 
+   // So do keys that only commands in a pipeline use, which run in batches.
+   let hot = [
+      "HINCRBY h:1 f 1|HINCRBY h:2 f 1|HINCRBY h:3 f 1",
+      "INCR n:1|INCRBY n:2 1|DECR n:3",
+      "GETRANGE s:1 0 1|GETRANGE s:2 0 1",
+      "SISMEMBER m:1 a|SISMEMBER m:2 a|SISMEMBER m:3 a",
+      "SADD r:1 a|SADD r:1 b|SADD r:1 c",
+      "LPUSH l:1 a|LPUSH l:1 b|LPOP l:1|LPOP l:1",
+   ];
+   c.start("allkeys-lru", 8 * MB);
+   for i in 1..4 {
+      c.one(&format!("SET s:{i} value"));
+      c.one(&format!("SADD m:{i} a"));
+   }
+   c.one("RPUSH l:1 stays");
+   for i in 0..100 {
+      assert_eq!(c.fill("k", i * 200, 200, &[]), 0);
+      for run in &hot {
+         let commands: Vec<Vec<&str>> = run.split('|').map(|c| c.split(' ').collect()).collect();
+         c.all(&commands);
+      }
+      std::thread::sleep(Duration::from_millis(17));
+   }
+   assert_eq!(c.one("HGET h:2 f"), "$3\r\n100\r\n");
+   for key in [
+      "h:1", "h:3", "n:1", "n:2", "n:3", "s:1", "s:2", "m:1", "m:2", "m:3", "r:1", "l:1",
+   ] {
+      assert_eq!(c.one(&format!("EXISTS {key}")), ":1\r\n", "{key}");
+   }
+   // Nothing used this one.
+   assert_eq!(c.one("EXISTS s:3"), ":0\r\n");
+
    // Small values too, whose memory comes back only with their entries. The client's
    // own copy of the keys is in this process, so it comes before the limit.
    let keys: Vec<String> = (0..300_000).map(|i| format!("small:{i}")).collect();

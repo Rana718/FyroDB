@@ -45,7 +45,7 @@ fyro-semcache = { path = "crates/fyro-semcache" }
 rust-zmalloc = { path = "crates/rust-zmalloc" }
 
 libc = "0.2"
-mio = { version = "1.2", features = ["net", "os-poll"] }
+mio = { version = "1.2", features = ["net", "os-ext", "os-poll"] }
 num_cpus = "1.17"
 socket2 = { version = "0.6", features = ["all"] }
 

@@ -1,4 +1,4 @@
-use super::small_str::SmallStr;
+use super::small_str::{Needle, SmallStr};
 use super::table::Table;
 use std::ops::{Deref, DerefMut};
 
@@ -11,12 +11,14 @@ const BLOCK: usize = 64;
 
 type Scores = Table<f64>;
 
-/// Lookup data of a large set: member scores, and the element count of each
-/// block of chunks (empty while one block would hold them all).
+/// Lookup data of a large set: member scores, the element count of each block
+/// of chunks (empty while one block would hold them all) and each chunk's last
+/// score, so that a search reads only the chunk it ends in.
 #[derive(Clone, Default)]
 struct Index {
    scores: Scores,
    sums: Vec<u32>,
+   tops: Vec<f64>,
 }
 
 impl Index {
@@ -24,8 +26,14 @@ impl Index {
       Self {
          scores: Scores::with_capacity(capacity),
          sums: Vec::new(),
+         tops: Vec::new(),
       }
    }
+}
+
+/// The highest score of a chunk; one with no entry yet comes last.
+fn top(chunk: &[ZEntry]) -> f64 {
+   chunk.last().map_or(f64::INFINITY, |e| e.score)
 }
 
 impl Deref for Index {
@@ -39,6 +47,14 @@ impl Deref for Index {
 impl DerefMut for Index {
    fn deref_mut(&mut self) -> &mut Scores {
       &mut self.scores
+   }
+}
+
+/// Room for one more, in steps of an eighth instead of doubling: the slack
+/// saved on the chunk list pays for `Index::tops`.
+fn make_room<T>(list: &mut Vec<T>) {
+   if list.len() == list.capacity() && list.len() >= BLOCK {
+      list.reserve_exact(list.len() / 8);
    }
 }
 
@@ -142,6 +158,75 @@ impl DoubleEndedIterator for ZRange<'_> {
 
 impl ExactSizeIterator for ZRange<'_> {}
 
+/// Up to this many entries, a score range is walked rather than ranked.
+const WALK_MAX: usize = CHUNK_MAX;
+
+/// A run of neighbouring entries, read forwards from `at` or, for `rev`,
+/// backwards from the one before it.
+pub struct ZRun<'a> {
+   chunks: &'a [Vec<ZEntry>],
+   at: (usize, usize),
+   len: usize,
+   rev: bool,
+}
+
+impl ZRun<'_> {
+   #[inline]
+   pub fn len(&self) -> usize {
+      self.len
+   }
+
+   #[inline]
+   pub fn is_empty(&self) -> bool {
+      self.len == 0
+   }
+
+   /// Calls `f` with one slice per chunk, each in ascending order, until it
+   /// returns false.
+   #[inline]
+   fn slices(&self, mut f: impl FnMut(&[ZEntry]) -> bool) {
+      let ((mut ci, mut ei), mut left) = (self.at, self.len);
+      while left > 0 {
+         let part = if self.rev {
+            if ei == 0 {
+               if ci == 0 {
+                  return;
+               }
+               ci -= 1;
+               ei = self.chunks[ci].len();
+            }
+            let from = ei.saturating_sub(left);
+            let part = &self.chunks[ci][from..ei];
+            ei = 0;
+            part
+         } else {
+            let Some(chunk) = self.chunks.get(ci) else {
+               return;
+            };
+            let part = &chunk[ei..(ei + left).min(chunk.len())];
+            (ci, ei) = (ci + 1, 0);
+            part
+         };
+         left -= part.len();
+         if !f(part) {
+            return;
+         }
+      }
+   }
+
+   #[inline]
+   pub fn for_each(&self, mut f: impl FnMut(&ZEntry)) {
+      self.slices(|part| {
+         if self.rev {
+            part.iter().rev().for_each(&mut f);
+         } else {
+            part.iter().for_each(&mut f);
+         }
+         true
+      });
+   }
+}
+
 impl ZSetData {
    pub fn new() -> Self {
       Self {
@@ -162,12 +247,14 @@ impl ZSetData {
       } else {
          None
       };
-      Self {
+      let mut set = Self {
          chunks,
          index,
          len: 0,
          fingerprint: 0,
-      }
+      };
+      set.rebuild_chunk_data();
+      set
    }
 
    pub fn reserve(&mut self, additional: usize) {
@@ -198,8 +285,33 @@ impl ZSetData {
       (ci, self.chunks[ci].partition_point(&pred))
    }
 
+   /// `bound` for a `pred` that holds below `score` and does not above it.
+   #[inline]
+   fn bound_near(&self, score: f64, pred: impl Fn(&ZEntry) -> bool) -> (usize, usize) {
+      let Some(ix) = &self.index else {
+         return self.bound(pred);
+      };
+      let mut ci = ix.tops.partition_point(|&t| t < score);
+      if ix.tops.get(ci) == Some(&score) {
+         let ties = ix.tops[ci..].partition_point(|&t| t <= score);
+         let below = |c: &Vec<ZEntry>| c.last().is_some_and(&pred);
+         ci += self.chunks[ci..ci + ties].partition_point(below);
+      }
+      let ei = self.chunks.get(ci).map_or(0, |c| c.partition_point(&pred));
+      (ci, ei)
+   }
+
    fn sums(&self) -> &[u32] {
       self.index.as_ref().map_or(&[], |ix| &ix.sums)
+   }
+
+   /// Reads the lookup data of all chunks again.
+   fn rebuild_chunk_data(&mut self) {
+      if let Some(ix) = &mut self.index {
+         ix.tops.clear();
+         ix.tops.extend(self.chunks.iter().map(|c| top(c)));
+      }
+      self.rebuild_sums();
    }
 
    fn rebuild_sums(&mut self) {
@@ -214,10 +326,11 @@ impl ZSetData {
    /// One element was added to (`true`) or taken from chunk `ci`.
    #[inline]
    fn resized(&mut self, ci: usize, grew: bool) {
-      if let Some(ix) = &mut self.index
-         && let Some(sum) = ix.sums.get_mut(ci / BLOCK)
-      {
-         *sum = if grew { *sum + 1 } else { *sum - 1 };
+      if let Some(ix) = &mut self.index {
+         ix.tops[ci] = top(&self.chunks[ci]);
+         if let Some(sum) = ix.sums.get_mut(ci / BLOCK) {
+            *sum = if grew { *sum + 1 } else { *sum - 1 };
+         }
       }
    }
 
@@ -228,6 +341,15 @@ impl ZSetData {
       let Some(ix) = &mut self.index else {
          return;
       };
+      if inserted {
+         make_room(&mut ix.tops);
+         ix.tops.insert(at, top(&self.chunks[at]));
+      } else {
+         ix.tops.remove(at);
+      }
+      if let Some(before) = at.checked_sub(1) {
+         ix.tops[before] = top(&self.chunks[before]);
+      }
       if blocks <= 1 || ix.sums.is_empty() {
          return self.rebuild_sums();
       }
@@ -343,51 +465,31 @@ impl ZSetData {
 
    #[inline]
    fn score_of(&self, member: &str) -> Option<f64> {
-      match &self.index {
-         Some(ix) => ix.get(member).copied(),
-         None => {
-            let m_bytes = member.as_bytes();
-            if (self.fingerprint & member_bloom_bit(m_bytes)) == 0 {
-               return None;
-            }
-            if self.chunks.len() == 1 {
-               self.chunks[0]
-                  .iter()
-                  .find(|e| e.member.as_bytes() == m_bytes)
-                  .map(|e| e.score)
-            } else {
-               self
-                  .chunks
-                  .iter()
-                  .flatten()
-                  .find(|e| e.member.as_bytes() == m_bytes)
-                  .map(|e| e.score)
-            }
-         }
+      if let Some(ix) = &self.index {
+         return ix.get(member).copied();
       }
+      let (ci, ei) = self.locate_member(member)?;
+      Some(self.chunks[ci][ei].score)
    }
 
    fn locate_member(&self, member: &str) -> Option<(usize, usize)> {
-      if self.index.is_none() {
-         let m_bytes = member.as_bytes();
-         if (self.fingerprint & member_bloom_bit(m_bytes)) == 0 {
-            return None;
-         }
-         if self.chunks.len() == 1 {
-            return self.chunks[0]
-               .iter()
-               .position(|e| e.member.as_bytes() == m_bytes)
-               .map(|ei| (0, ei));
-         }
-         for (ci, c) in self.chunks.iter().enumerate() {
-            if let Some(ei) = c.iter().position(|e| e.member.as_bytes() == m_bytes) {
-               return Some((ci, ei));
-            }
-         }
+      if let Some(ix) = &self.index {
+         return self.locate_scored(member, *ix.get(member)?);
+      }
+      let bytes = member.as_bytes();
+      if (self.fingerprint & member_bloom_bit(bytes)) == 0 {
          return None;
       }
-      let score = self.score_of(member)?;
-      let (ci, ei) = self.bound(|e| before(e, score, member.as_bytes()));
+      let needle = Needle::new(bytes);
+      let in_chunk = |c: &Vec<ZEntry>| c.iter().position(|e| needle.is(&e.member));
+      let mut chunks = self.chunks.iter().enumerate();
+      chunks.find_map(|(ci, c)| Some((ci, in_chunk(c)?)))
+   }
+
+   /// The place of a member whose score is `score`.
+   #[inline]
+   fn locate_scored(&self, member: &str, score: f64) -> Option<(usize, usize)> {
+      let (ci, ei) = self.bound_near(score, |e| before(e, score, member.as_bytes()));
       let e = self.chunks.get(ci)?.get(ei)?;
       (e.member.as_bytes() == member.as_bytes()).then_some((ci, ei))
    }
@@ -399,6 +501,7 @@ impl ZSetData {
             ix.insert(e.member.clone(), e.score);
          }
          self.index = Some(Box::new(ix));
+         self.rebuild_chunk_data();
       } else if self.index.is_some() && self.len < INDEX_OFF {
          self.index = None;
       }
@@ -426,13 +529,14 @@ impl ZSetData {
          let mut c = Vec::with_capacity(4);
          c.push(entry);
          self.chunks.push(c);
-         return;
+         return self.rechunked(0, true);
       };
       if last.is_empty() || last.last().is_some_and(|e| before(e, score, member)) {
          let full = last.len() == CHUNK_MAX;
          if full {
             let mut next = Vec::with_capacity(CHUNK_MAX);
             next.push(entry);
+            make_room(&mut self.chunks);
             self.chunks.push(next);
          } else {
             last.push(entry);
@@ -444,7 +548,7 @@ impl ZSetData {
          };
       }
 
-      let (ci, ei) = self.bound(|e| before(e, score, member));
+      let (ci, ei) = self.bound_near(score, |e| before(e, score, member));
       let chunk = &mut self.chunks[ci];
       if chunk.len() < CHUNK_MAX {
          chunk.insert(ei, entry);
@@ -457,16 +561,24 @@ impl ZSetData {
       } else {
          tail.insert(ei - mid, entry);
       }
+      make_room(&mut self.chunks);
       self.chunks.insert(ci + 1, tail);
       self.rechunked(ci + 1, true);
    }
 
    fn remove_at(&mut self, ci: usize, ei: usize) -> ZEntry {
-      let e = self.chunks[ci].remove(ei);
-      self.len -= 1;
+      let e = self.take_at(ci, ei);
       if let Some(ix) = &mut self.index {
          ix.remove(e.member.as_str());
       }
+      self.len -= 1;
+      self.sync_index();
+      e
+   }
+
+   /// Takes an entry out of its chunk only; `len` and the scores still have it.
+   fn take_at(&mut self, ci: usize, ei: usize) -> ZEntry {
+      let e = self.chunks[ci].remove(ei);
       self.resized(ci, false);
       if self.chunks[ci].is_empty() {
          self.chunks.remove(ci);
@@ -478,16 +590,18 @@ impl ZSetData {
          self.chunks[ci].extend(next);
          self.rechunked(ci + 1, false);
       }
-      self.sync_index();
       e
    }
 
    pub fn insert(&mut self, score: f64, member: &str) -> bool {
       if let Some(ix) = self.index.as_deref_mut() {
-         let (old, fresh) = ix.get_or_insert_with(member, || score);
+         let (slot, fresh) = ix.get_or_insert_with(member, || score);
          if !fresh {
-            if *old != score {
-               self.relocate(member, score);
+            if *slot != score {
+               let old = std::mem::replace(slot, score);
+               if let Some(at) = self.locate_scored(member, old) {
+                  self.rescore(at, score);
+               }
             }
             return false;
          }
@@ -499,10 +613,10 @@ impl ZSetData {
          });
          return true;
       }
-      match self.score_of(member) {
-         Some(old) => {
-            if old != score {
-               self.relocate(member, score);
+      match self.locate_member(member) {
+         Some((ci, ei)) => {
+            if self.chunks[ci][ei].score != score {
+               self.rescore((ci, ei), score);
             }
             false
          }
@@ -513,44 +627,48 @@ impl ZSetData {
       }
    }
 
-   fn relocate(&mut self, member: &str, score: f64) {
-      let Some((ci, ei)) = self.locate_member(member) else {
-         return;
-      };
-      let bytes = member.as_bytes();
+   /// Gives an entry its new score and place. The index has the score already.
+   fn rescore(&mut self, (ci, ei): (usize, usize), score: f64) {
       let c = &self.chunks[ci];
-      let prev_ok = if ei > 0 {
-         before(&c[ei - 1], score, bytes)
+      let (old, bytes) = (c[ei].score, c[ei].member.as_bytes());
+      let earlier = |e: &ZEntry| before(e, score, bytes);
+      let to = if score > old {
+         ei + c[ei + 1..].partition_point(earlier)
       } else {
-         ci == 0
-            || self.chunks[ci - 1]
-               .last()
-               .is_some_and(|p| before(p, score, bytes))
+         c[..ei].partition_point(earlier)
       };
-      let next_ok = if ei + 1 < c.len() {
-         !before(&c[ei + 1], score, bytes)
-      } else {
-         ci + 1 >= self.chunks.len()
-            || self.chunks[ci + 1]
-               .first()
-               .is_some_and(|n| !before(n, score, bytes))
-      };
-      if prev_ok && next_ok {
-         self.chunks[ci][ei].score = score;
-         if let Some(ix) = &mut self.index
-            && let Some(s) = ix.get_mut(member)
-         {
-            *s = score;
-         }
-         return;
+      let after_previous = to > 0 || ci == 0 || self.chunks[ci - 1].last().is_some_and(earlier);
+      let before_next = to + 1 < c.len()
+         || (self.chunks.get(ci + 1)).is_none_or(|n| n.first().is_some_and(|e| !earlier(e)));
+      if !(after_previous && before_next) {
+         let mut entry = self.take_at(ci, ei);
+         entry.score = score;
+         return self.place(entry);
       }
-      self.remove_at(ci, ei);
-      self.insert_new(score, member);
+      let c = &mut self.chunks[ci];
+      c[ei].score = score;
+      if to > ei {
+         c[ei..=to].rotate_left(1);
+      } else {
+         c[to..=ei].rotate_right(1);
+      }
+      if let Some(ix) = &mut self.index {
+         ix.tops[ci] = top(c);
+      }
    }
 
    pub fn remove(&mut self, member: &str) -> Option<f64> {
-      let (ci, ei) = self.locate_member(member)?;
-      Some(self.remove_at(ci, ei).score)
+      let (ci, ei) = match &mut self.index {
+         Some(ix) => {
+            let score = ix.remove(member)?;
+            self.locate_scored(member, score)?
+         }
+         None => self.locate_member(member)?,
+      };
+      let score = self.take_at(ci, ei).score;
+      self.len -= 1;
+      self.sync_index();
+      Some(score)
    }
 
    #[inline]
@@ -572,13 +690,57 @@ impl ZSetData {
       self.chunks.get(ci)?.get(ei)
    }
 
+   /// `n` entries after the first `skip`, both counted from the end for `rev`.
+   pub fn rank_run(&self, skip: usize, n: usize, rev: bool) -> ZRun<'_> {
+      let skip = skip.min(self.len);
+      ZRun {
+         chunks: &self.chunks,
+         at: self.locate_rank(if rev { self.len - skip } else { skip }),
+         len: n.min(self.len - skip),
+         rev,
+      }
+   }
+
+   /// The entries scored within `min..=max`, from the highest down for `rev`,
+   /// after `offset` of them and at most `count`.
+   pub fn score_run(&self, min: f64, max: f64, offset: usize, count: usize, rev: bool) -> ZRun<'_> {
+      if offset == 0 && count <= WALK_MAX {
+         let at = match rev {
+            false => self.bound_near(min, |e| e.score < min),
+            true => self.bound_near(max, |e| e.score <= max),
+         };
+         let chunks = &self.chunks;
+         let mut run = ZRun {
+            chunks,
+            at,
+            len: count,
+            rev,
+         };
+         let mut found = 0;
+         run.slices(|part| {
+            let hits = match rev {
+               false => part.partition_point(|e| e.score <= max),
+               true => part.len() - part.partition_point(|e| e.score < min),
+            };
+            found += hits;
+            hits == part.len()
+         });
+         run.len = found;
+         return run;
+      }
+      let (start, end) = self.score_ranks(min, max);
+      let offset = offset.min(end - start);
+      let skip = if rev { self.len - end } else { start };
+      self.rank_run(skip + offset, count.min(end - start - offset), rev)
+   }
+
    pub fn range_by_rank(&self, start: usize, end: usize) -> ZRange<'_> {
       self.span(start, end)
    }
 
    pub fn range_by_score(&self, min: f64, max: f64) -> ZRange<'_> {
-      let a = self.bound(|e| e.score < min);
-      let b = self.bound(|e| e.score <= max);
+      let a = self.bound_near(min, |e| e.score < min);
+      let b = self.bound_near(max, |e| e.score <= max);
       self.span_pos(a, b)
    }
 
@@ -638,7 +800,7 @@ impl ZSetData {
          len,
          fingerprint,
       };
-      set.rebuild_sums();
+      set.rebuild_chunk_data();
       set
    }
 
@@ -769,8 +931,8 @@ impl ZSetData {
 
    /// Ranks `start..end` of the members scored within `min..=max`.
    pub fn score_ranks(&self, min: f64, max: f64) -> (usize, usize) {
-      let a = self.bound(|e| e.score < min);
-      let b = self.bound(|e| e.score <= max);
+      let a = self.bound_near(min, |e| e.score < min);
+      let b = self.bound_near(max, |e| e.score <= max);
       let start = self.rank_of(a.0, a.1);
       (start, self.rank_of(b.0, b.1).max(start))
    }
@@ -857,21 +1019,29 @@ impl ZSetData {
          }
       }
       self.sync_index();
-      self.rebuild_sums();
+      self.rebuild_chunk_data();
    }
 
-   pub fn incr(&mut self, member: &str, increment: f64) -> f64 {
-      match self.score_of(member) {
-         Some(old) => {
-            let new_score = old + increment;
-            self.relocate(member, new_score);
-            new_score
+   /// The new score, or `None` and no change where that is not a number.
+   pub fn incr(&mut self, member: &str, increment: f64) -> Option<f64> {
+      let number = |score: f64| Some(score).filter(|score| !score.is_nan());
+      if let Some(ix) = &mut self.index {
+         if let Some(slot) = ix.get_mut(member) {
+            let new = number(*slot + increment)?;
+            let old = std::mem::replace(slot, new);
+            if let Some(at) = self.locate_scored(member, old) {
+               self.rescore(at, new);
+            }
+            return Some(new);
          }
-         None => {
-            self.insert_new(increment, member);
-            increment
-         }
+      } else if let Some((ci, ei)) = self.locate_member(member) {
+         let new = number(self.chunks[ci][ei].score + increment)?;
+         self.rescore((ci, ei), new);
+         return Some(new);
       }
+      let new = number(increment)?;
+      self.insert_new(new, member);
+      Some(new)
    }
 
    pub fn shrink_to_fit(&mut self) {
@@ -881,6 +1051,7 @@ impl ZSetData {
       self.chunks.shrink_to_fit();
       if let Some(ix) = &mut self.index {
          ix.shrink_to_fit();
+         ix.tops.shrink_to_fit();
       }
    }
 }
@@ -905,6 +1076,10 @@ mod tests {
       want.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
       assert_eq!(z.len(), want.len());
       assert_eq!(ordered(z), want);
+      if let Some(ix) = &z.index {
+         let tops: Vec<f64> = z.chunks.iter().map(|c| top(c)).collect();
+         assert_eq!(ix.tops, tops);
+      }
       if z.chunks.len() > BLOCK {
          let sums: Vec<u32> = z.chunks.chunks(BLOCK).map(count).collect();
          assert_eq!(z.sums(), sums);
@@ -945,7 +1120,7 @@ mod tests {
             5 | 6 => assert_eq!(z.remove(&m), model.remove(&m)),
             7 => {
                let inc = next(20) as f64 - 10.0;
-               let got = z.incr(&m, inc);
+               let got = z.incr(&m, inc).unwrap();
                let e = model.entry(m).or_insert(0.0);
                *e += inc;
                assert_eq!(got, *e);
@@ -1047,6 +1222,78 @@ mod tests {
          }
       }
       check(&z, &model);
+   }
+
+   #[test]
+   fn runs_match_a_plain_filter_in_both_directions() {
+      for count in [0, 5, 100, 700, 9000] {
+         let mut z = ZSetData::new();
+         for i in 0..count {
+            // Few distinct scores, so that ties span whole chunks.
+            z.insert((i * 7919 % 13) as f64, &format!("m{i}"));
+         }
+         let names = |run: ZRun<'_>| {
+            let mut got = Vec::new();
+            run.for_each(|e| got.push(e.member.to_string()));
+            assert_eq!((got.len(), got.is_empty()), (run.len(), run.is_empty()));
+            got
+         };
+         let all = ordered(&z);
+         for rev in [false, true] {
+            for (skip, n) in [(0, 10), (3, 64), (63, 200), (count, 5), (0, usize::MAX)] {
+               let want = |list: Vec<(f64, String)>| -> Vec<String> {
+                  let kept = list.into_iter().skip(skip).take(n);
+                  kept.map(|(_, m)| m).collect()
+               };
+               let mut list = all.clone();
+               if rev {
+                  list.reverse();
+               }
+               assert_eq!(names(z.rank_run(skip, n, rev)), want(list.clone()));
+               for (min, max) in [
+                  (2.0, 5.0),
+                  (4.0, 4.0),
+                  (-1.0, 99.0),
+                  (5.0, 2.0),
+                  (50.0, 60.0),
+               ] {
+                  let mut hits = list.clone();
+                  hits.retain(|(s, _)| (min..=max).contains(s));
+                  assert_eq!(names(z.score_run(min, max, skip, n, rev)), want(hits));
+               }
+            }
+         }
+      }
+   }
+
+   #[test]
+   fn members_of_every_length_are_told_apart_without_an_index() {
+      let mut z = ZSetData::new();
+      let members: Vec<String> = (0..60).map(|n| "a".repeat(n)).collect();
+      for (i, m) in members.iter().enumerate() {
+         assert!(z.insert(i as f64, m));
+      }
+      for (i, m) in members.iter().enumerate() {
+         assert_eq!(z.get_score(m), Some(i as f64));
+         if let Some(short) = m.strip_suffix('a') {
+            assert_eq!(z.get_score(&format!("{short}b")), None);
+         }
+      }
+   }
+
+   #[test]
+   fn an_increment_to_nan_changes_nothing() {
+      for count in [3, 300] {
+         let mut z = ZSetData::new();
+         for i in 0..count {
+            z.insert(i as f64, &format!("m{i}"));
+         }
+         assert_eq!(z.incr("m1", f64::INFINITY), Some(f64::INFINITY));
+         assert_eq!(z.incr("m1", f64::NEG_INFINITY), None);
+         assert_eq!(z.incr("new", f64::NAN), None);
+         assert_eq!(z.get_score("m1"), Some(f64::INFINITY));
+         assert_eq!((z.rank("m1"), z.len()), (Some(count - 1), count));
+      }
    }
 
    #[test]

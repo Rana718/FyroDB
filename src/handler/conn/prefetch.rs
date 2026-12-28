@@ -28,7 +28,7 @@ fn read_int(buf: &[u8], mut i: usize) -> Option<(usize, usize)> {
 }
 
 #[inline(always)]
-fn names_key(c: &[u8]) -> bool {
+pub(super) fn names_key(c: &[u8]) -> bool {
    // Length and first letter of every entry below, so most names skip the list.
    let listed = match c.first().map_or(0, |b| b | 0x20) {
       b'p' => matches!(c.len(), 4 | 7 | 10 | 12),
@@ -128,9 +128,21 @@ pub(super) fn scan_keys<'a>(buf: &'a [u8], out: &mut [&'a [u8]; BATCH]) -> (usiz
    (count, pos)
 }
 
-/// Whether the first two frames are the same run command, which prefetches for itself.
+/// The commonest frames, `GET key` and `SET key value`, load their own keys.
+#[inline(always)]
+fn starts_get_or_set(buf: &[u8]) -> bool {
+   let Some(head) = buf.first_chunk::<12>() else {
+      return false;
+   };
+   let is =
+      |name: &[u8; 12]| head[..8] == name[..8] && head[8..12].eq_ignore_ascii_case(&name[8..]);
+   is(b"*2\r\n$3\r\nGET\r") || is(b"*3\r\n$3\r\nSET\r")
+}
+
+/// Whether hints would be no use for the first frame: nothing whole follows it, it starts a
+/// run, which prefetches for itself, or it names many keys, which it does too.
 #[inline]
-fn starts_read_run(buf: &[u8]) -> bool {
+fn needs_no_hints(buf: &[u8]) -> bool {
    let (Some((argc, name)), b'*') = (read_int(buf, 1), buf[0]) else {
       return false;
    };
@@ -138,11 +150,17 @@ fn starts_read_run(buf: &[u8]) -> bool {
       return false;
    };
    let head = body + len + 2;
-   if !matches!(argc, 2 | 3)
-      || buf
-         .get(body..head - 2)
-         .is_none_or(|cmd| cmd_id(cmd).read_run_arity() != argc)
-   {
+   let Some(id) = buf.get(body..head - 2).map(cmd_id) else {
+      return false;
+   };
+   if matches!(id, CmdId::Mget | CmdId::Mset) {
+      return true;
+   }
+   let runs = id.fits_read_run(argc)
+      || id.is_collection_write(argc)
+      || id.is_string_op()
+      || argc == 2 && matches!(id, CmdId::Get | CmdId::Del);
+   if argc < 2 || argc > 6 && !runs {
       return false;
    }
    let mut at = head;
@@ -152,8 +170,10 @@ fn starts_read_run(buf: &[u8]) -> bool {
       };
       at = body + len + 2;
    }
-   buf.get(at..)
-      .is_some_and(|rest| rest.starts_with(&buf[..head]))
+   if at >= buf.len() {
+      return true;
+   }
+   runs && buf[at..].starts_with(&buf[..head])
 }
 
 pub(super) fn peek_cmd_key(buf: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -229,41 +249,7 @@ impl Conn<'_> {
          }
          return p.filled;
       }
-      if buf.len() >= 20 {
-         const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
-         const H_GET_UPPER: u64 = u64::from_ne_bytes(*b"$3\r\nGET\r");
-         const H_GET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nget\r");
-         const H_DEL_UPPER: u64 = u64::from_ne_bytes(*b"$3\r\nDEL\r");
-         const H_DEL_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\ndel\r");
-         let tag = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const u32) };
-         if tag == T2 {
-            let w8 = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4) as *const u64) };
-            if matches!(w8, H_GET_UPPER | H_GET_LOWER | H_DEL_UPPER | H_DEL_LOWER) {
-               if let Some(pf) = self.prefetch.as_mut() {
-                  pf.hint_n = 0;
-                  pf.hint_idx = 0;
-               }
-               return p.pos;
-            }
-         }
-      }
-      if buf.len() >= 24 {
-         const T3: u32 = u32::from_ne_bytes(*b"*3\r\n");
-         const H_SET_UPPER: u64 = u64::from_ne_bytes(*b"$3\r\nSET\r");
-         const H_SET_LOWER: u64 = u64::from_ne_bytes(*b"$3\r\nset\r");
-         let tag = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const u32) };
-         if tag == T3 {
-            let w8 = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4) as *const u64) };
-            if w8 == H_SET_UPPER || w8 == H_SET_LOWER {
-               if let Some(pf) = self.prefetch.as_mut() {
-                  pf.hint_n = 0;
-                  pf.hint_idx = 0;
-               }
-               return p.pos;
-            }
-         }
-      }
-      if starts_read_run(buf) {
+      if starts_get_or_set(buf) || needs_no_hints(buf) {
          if let Some(pf) = self.prefetch.as_mut() {
             pf.hint_n = 0;
             pf.hint_idx = 0;
@@ -373,10 +359,7 @@ impl Conn<'_> {
          {
             return false;
          }
-         if &k_hdr[5..5 + key_len] != cur_key || k_hdr[5 + key_len] != b'\r' || k_hdr[6] != b'\n' {
-            return false;
-         }
-         true
+         k_hdr[5..5 + key_len] == *cur_key && k_hdr[5 + key_len..].starts_with(b"\r\n")
       } else {
          let Some((cmd, key)) = peek_cmd_key(buf) else {
             return false;

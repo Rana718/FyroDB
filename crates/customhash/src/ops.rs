@@ -19,6 +19,8 @@ fn prefetch(ptr: *const u8) {
 
 /// Buckets a scan takes at once: one cache line of slots.
 const GROUP_BITS: u32 = 3;
+/// Groups a scan fetches at once, before it needs them.
+const AHEAD: u64 = 8;
 /// Position of a scan that has finished its shard.
 pub const SCAN_END: u64 = 1 << 32;
 
@@ -508,13 +510,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       Some((entry.key.as_str().to_owned(), read.clone()))
    }
 
-   /// Visits entries from `position` on, at most one group and `limit` that `visit` counts.
-   /// Returns the next position and the slots the group has; `found` is scratch space.
+   /// Visits entries of the first group in use from `position` on, `limit` that `visit` counts.
+   /// Returns the next position and the slots passed, about `max_slots`; `found` is scratch space.
    pub fn scan_group(
       &self,
       shard: usize,
       position: u64,
       limit: usize,
+      max_slots: usize,
       found: &mut Vec<(u32, usize)>,
       mut visit: impl FnMut(&str, &V) -> bool,
    ) -> (u64, usize) {
@@ -526,27 +529,49 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          .saturating_sub(GROUP_BITS)
          .min(32 - GROUP_BITS);
       let width = 32 - bits;
-      let nth = (position >> width) as u32;
-      let end = (u64::from(nth) + 1) << width;
-      let group = if bits == 0 {
-         0
-      } else {
-         nth.reverse_bits() >> width
+      let groups = t.slots().as_chunks::<{ 1 << GROUP_BITS }>().0;
+      let group_at = |nth: u64| match bits {
+         0 => 0,
+         _ => (nth as u32).reverse_bits() as usize >> width,
       };
-      let start = (group as usize) << GROUP_BITS;
+      let mut nth = position >> width;
+      let mut group = group_at(nth);
+      let mut passed = 0;
+      // The order jumps through the table, so the processor cannot see what comes next.
+      let line = loop {
+         if nth.is_multiple_of(AHEAD) && nth + AHEAD < groups.len() as u64 {
+            let first = group_at(nth + AHEAD);
+            for i in 0..AHEAD as usize {
+               prefetch(
+                  groups[first + i * (groups.len() / AHEAD as usize)]
+                     .as_ptr()
+                     .cast(),
+               );
+            }
+         }
+         let line = &groups[group];
+         passed += group_slots;
+         if !TaggedSlot::all_empty(line) {
+            break line;
+         }
+         // A probe that starts here takes the first empty slot, so nothing did.
+         nth += 1;
+         if nth == groups.len() as u64 || passed >= max_slots {
+            return (nth << width, passed);
+         }
+         // Counts up in the reversed number: its leading ones carry into the next bit.
+         let high = (group as u32) << width;
+         let ones = high.leading_ones();
+         group = ((high << ones >> ones | 1 << 31 >> ones) >> width) as usize;
+      };
+      let start = group << GROUP_BITS;
       let slots = t.slots();
-      let line = &slots[start..(start + group_slots).min(slots.len())];
-      let mut empty = true;
+      let end = (nth + 1) << width;
       for slot in line {
          let entry = slot.load(Ordering::Relaxed);
          if !entry.is_null() {
-            empty = false;
             prefetch(entry.cast::<u8>());
          }
-      }
-      // A probe that starts here takes the first empty slot, so nothing did.
-      if empty {
-         return (end, line.len());
       }
       // A slot never empties within a table, so past the group's own slots the first
       // empty one ends every probe that started in it.
@@ -565,9 +590,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
          let hash = stored_hash(state) as u32;
          let at = scan_position(hash);
          let home = hash as usize & t.mask;
-         if home >> GROUP_BITS == group as usize
-            && state & STATE_OCCUPIED != 0
-            && u64::from(at) >= position
+         if home >> GROUP_BITS == group && state & STATE_OCCUPIED != 0 && u64::from(at) >= position
          {
             found.push((at, p as usize));
          }
@@ -580,14 +603,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       for (i, &(at, p)) in found.iter().enumerate() {
          // Entries of one position go out together.
          if !all && counted >= limit && found[i - 1].0 != at {
-            return (u64::from(at), line.len());
+            return (u64::from(at), passed);
          }
          let entry = unsafe { &*(p as *const Entry<V>) };
          if let Some(read) = entry.read() {
             counted += usize::from(visit(entry.key.as_str(), &read));
          }
       }
-      (end, line.len())
+      (end, passed)
    }
 
    /// Shows `f` the slot, hash and value of the entries in up to `max_slots` slots from
@@ -741,6 +764,31 @@ mod tests {
       assert_eq!(total_rebuilt, 200);
       for i in 0..200 {
          assert_eq!(map.get(&format!("key-{i}")), Some(vec![i; 4]));
+      }
+   }
+
+   #[test]
+   fn a_scan_in_steps_of_any_size_visits_every_key_once() {
+      for (slots, keys) in [(8, 3), (16, 9), (64, 2), (1_024, 700), (8_192, 40)] {
+         let map = CustomMap::with_initial_capacity(1, usize::MAX, Some(slots));
+         for i in 0..keys {
+            map.insert(format!("key-{i}"), i);
+         }
+         for (limit, max_slots) in [(1, 1), (3, 100), (10, usize::MAX)] {
+            let (mut position, mut seen, mut found) = (0, Vec::new(), Vec::new());
+            while position < super::SCAN_END {
+               let (next, passed) =
+                  map.scan_group(0, position, limit, max_slots, &mut found, |_, &i| {
+                     seen.push(i);
+                     true
+                  });
+               assert!(next > position && passed <= max_slots.max(8).saturating_add(7));
+               position = next;
+            }
+            assert_eq!(position, super::SCAN_END);
+            seen.sort_unstable();
+            assert_eq!(seen, (0..keys).collect::<Vec<_>>(), "{slots} {limit}");
+         }
       }
    }
 

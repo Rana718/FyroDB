@@ -28,6 +28,41 @@ impl<'a> Conn<'a> {
       }
    }
 
+   const READ_EARLY_MAX: usize = 256;
+
+   /// One read into the parser: the bytes taken and the room there was.
+   #[inline]
+   fn receive(&mut self) -> io::Result<(usize, usize)> {
+      let (ptr, cap) = self.parser.read_spare();
+      let n = self.recv_raw(ptr, cap)?;
+      self.parser.did_fill(n);
+      self.last_read = n;
+      Ok((n, cap))
+   }
+
+   /// Reads before the connection's turn, so that the keys of all that are ready can be
+   /// loaded together. The next `do_read_with` goes on from here. A client that sends more
+   /// at once is left out: its pipeline loads its own keys.
+   #[inline]
+   pub(crate) fn read_early(&mut self) {
+      if self.early.is_none()
+         && self.last_read <= Self::READ_EARLY_MAX
+         && self.parser.pending() == 0
+         && self.park.is_none()
+      {
+         self.early = Some(self.receive());
+      }
+   }
+
+   /// The key of the first command that waits in the buffer.
+   #[inline]
+   pub(crate) fn next_key(&self) -> Option<&[u8]> {
+      let waiting = &self.parser.rbuf[self.parser.pos..self.parser.filled];
+      prefetch::peek_cmd_key(waiting)
+         .filter(|(cmd, _)| prefetch::names_key(cmd))
+         .map(|(_, key)| key)
+   }
+
    pub fn do_read(&mut self) -> bool {
       self.do_read_with::<false>()
    }
@@ -50,19 +85,17 @@ impl<'a> Conn<'a> {
          }
       }
       loop {
-         let (ptr, cap) = self.parser.read_spare();
-         let n = match self.recv_raw(ptr, cap) {
+         let got = self.early.take().unwrap_or_else(|| self.receive());
+         let (n, cap) = match got {
             // What came before the close is still to be answered.
-            Ok(0) => {
+            Ok((0, _)) => {
                self.peer_closed = true;
                break;
             }
-            Ok(n) => n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(got) => got,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(_) => return false,
          };
-         self.parser.did_fill(n);
          if !raw_only
             && self.parser.pending() >= Self::MAX_READ_AHEAD
             && self.parser.filled >= self.parser.min_needed
@@ -215,9 +248,12 @@ impl<'a> Conn<'a> {
                if self.resp3 {
                   self.expect_reply_to(raw);
                }
-               read_only &= matches!(id, CmdId::Get | CmdId::JsonGet | CmdId::Hget | CmdId::Ping);
+               let after = self.parser.pos;
+               read_only &= matches!(id, CmdId::Get | CmdId::JsonGet | CmdId::Ping)
+                  || id.fits_read_run(raw.len());
                if self.authenticated
-                  && (id == CmdId::Other || id == CmdId::Quit || self.mode.in_transaction())
+                  && (matches!(id, CmdId::Other | CmdId::Quit | CmdId::Mset)
+                     || self.mode.in_transaction())
                   && (self.resp3 || !matches!(self.mode, ConnMode::Subscribed { .. }))
                   && !raw.is_empty()
                {
@@ -228,9 +264,8 @@ impl<'a> Conn<'a> {
                   if multi_key.is_some() && transaction::is_atomic(cmd) {
                      drop(multi_key.take());
                   }
-                  if id == CmdId::Other
-                     && matches!(self.mode, ConnMode::Normal)
-                     && (cmd.eq_ignore_ascii_case(b"MSET") && try_mset_shared(self, raw)
+                  if matches!(self.mode, ConnMode::Normal)
+                     && (id == CmdId::Mset && try_mset_shared(self, raw)
                         || cmd.eq_ignore_ascii_case(b"MSETNX") && msetnx_refused(self, raw))
                   {
                      continue;
@@ -265,7 +300,9 @@ impl<'a> Conn<'a> {
                   && !is_null_store()
                {
                   dispatch_del_run::<false>(self, raw[1], &pin);
-                  prefetched = self.parser.pos;
+                  if self.parser.pos != after {
+                     prefetched = self.parser.pos;
+                  }
                   continue;
                }
                if self.authenticated
@@ -275,7 +312,10 @@ impl<'a> Conn<'a> {
                {
                   if id == CmdId::Get && raw.len() == 2 {
                      dispatch_get_run::<STREAM_IO, false>(self, raw[1], read_only, &pin);
-                     prefetched = self.parser.pos;
+                     // What was read ahead still helps after a run of one.
+                     if self.parser.pos != after {
+                        prefetched = self.parser.pos;
+                     }
                      continue;
                   }
                   if id == CmdId::Set && raw.len() == 3 {
@@ -287,11 +327,22 @@ impl<'a> Conn<'a> {
                         }
                      }
                      dispatch_set_run::<false>(self, raw[1], raw[2], &pin);
-                     prefetched = self.parser.pos;
+                     if self.parser.pos != after {
+                        prefetched = self.parser.pos;
+                     }
                      continue;
                   }
-                  // The runs below neither note the use of keys nor have one RESP3 shape.
-                  if self.store.tracks_use() || self.resp3 {
+                  // All replies of a run have one RESP3 shape: that of its first command.
+                  let tracks_use = self.store.tracks_use();
+                  if id.is_string_op()
+                     && !(id == CmdId::Incr && self.next_is_same_write(raw))
+                     && !is_null_store()
+                     && dispatch_string_run(self, id, raw, &pin)
+                  {
+                     continue;
+                  }
+                  // The other runs do not note the use of keys.
+                  if tracks_use && !id.is_noted_run(raw.len()) {
                      dispatch_raw_id(self, raw, id);
                      continue;
                   }
@@ -299,12 +350,12 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
-                  if id.read_run_arity() == raw.len() && !is_null_store() {
-                     dispatch_read_run(self, id, raw, &pin);
-                     continue;
-                  }
                   if id == CmdId::JsonGet && dispatch_json_get_run(self, raw, read_only) {
                      prefetched = self.parser.pos;
+                     continue;
+                  }
+                  if id.fits_read_run(raw.len()) && !is_null_store() {
+                     dispatch_read_run(self, id, raw, read_only, &pin);
                      continue;
                   }
 
@@ -320,7 +371,9 @@ impl<'a> Conn<'a> {
                      continue;
                   }
 
-                  if id.is_queue() && is_coalescible_queue(raw, id) {
+                  if id.is_queue() && is_coalescible_queue(raw, id) && self.next_is_same_write(raw)
+                  {
+                     note_run_key(self, raw);
                      dispatch_queue_run(self, raw);
                      continue;
                   }
@@ -332,7 +385,12 @@ impl<'a> Conn<'a> {
                      && is_write_run(raw)
                      && self.next_is_same_write(raw)
                   {
+                     note_run_key(self, raw);
                      dispatch_write_run(self, raw);
+                     continue;
+                  }
+                  if id.is_collection_write(raw.len()) && !is_null_store() {
+                     dispatch_collection_run(self, id, raw);
                      continue;
                   }
                }
@@ -620,6 +678,31 @@ pub(super) mod tests {
    }
 
    #[test]
+   fn a_second_write_to_the_same_key_is_seen_for_every_key_length() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      for len in [1, 2, 9, 10, 11, 42, 99, 100, 130] {
+         let key = vec![b'k'; len];
+         let other = [&key[1..], b"x"].concat();
+         let same = frame(&[b"SADD", &key, b"m"]);
+         let raw: Vec<_> = [&b"SADD"[..], &key, b"m"]
+            .iter()
+            .map(|part| (part.as_ptr(), part.len()))
+            .collect();
+         let sees = |wire: &[u8]| {
+            with_conn(&store, |conn, _peer| {
+               conn.parser.filled = wire.len();
+               conn.parser.rbuf = wire.to_vec();
+               conn.next_is_same_write(&raw)
+            })
+         };
+         assert!(sees(&same), "{len}");
+         assert!(!sees(&frame(&[b"SADD", &other, b"m"])), "{len}");
+         let key_ends = same.len() - b"$1\r\nm\r\n".len();
+         assert!(!sees(&same[..key_ends - 1]), "{len}");
+      }
+   }
+
+   #[test]
    fn streamed_get_releases_epoch_for_an_unrelated_writer() {
       use std::io::Read;
       use std::time::{Duration, Instant};
@@ -708,6 +791,50 @@ pub(super) mod tests {
       assert_eq!(store.get("a").as_deref(), Some("1"));
       assert_eq!(store.get("b").as_deref(), Some("2"));
       assert!(store.pttl("b").is_some());
+   }
+
+   #[test]
+   fn an_early_read_loses_no_input_and_no_close() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let big = vec![b'v'; 100_000];
+      let last = frame(&[b"INCR", b"n"]);
+      let wire = [frame(&[b"SET", b"k", &big]), last.clone()].concat();
+      with_conn(&store, |conn, mut peer| {
+         conn.read_early();
+         assert!(conn.next_key().is_none());
+         assert!(conn.do_read() && !conn.peer_closed, "nothing to read yet");
+
+         peer.write_all(&wire[..30]).unwrap();
+         conn.read_early();
+         conn.read_early();
+         assert_eq!(conn.parser.pending(), 30);
+         assert_eq!(
+            conn.next_key(),
+            Some(&b"k"[..]),
+            "its value is not here yet"
+         );
+         assert!(conn.do_read());
+
+         // More than one read's worth, and then the close.
+         peer.write_all(&wire[30..]).unwrap();
+         assert!(conn.do_read());
+
+         peer.write_all(&last.repeat(20)).unwrap();
+         assert!(conn.do_read());
+         peer.write_all(&last).unwrap();
+         conn.read_early();
+         assert!(conn.next_key().is_none(), "it sent a pipeline before");
+         assert!(conn.do_read());
+         peer.write_all(&last).unwrap();
+         conn.read_early();
+         assert_eq!(conn.next_key(), Some(&b"n"[..]));
+         peer.shutdown(std::net::Shutdown::Write).unwrap();
+         assert!(conn.do_read());
+         conn.read_early();
+         assert!(conn.do_read() && conn.peer_closed && !conn.in_use());
+      });
+      assert_eq!(store.get("k").unwrap().len(), big.len());
+      assert_eq!(store.get("n").as_deref(), Some("23"));
    }
 
    #[test]

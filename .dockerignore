@@ -6,7 +6,9 @@ ARCHITECTURE.md
 .git
 .gitignore
 .github/
-scripts/
+scripts/*
+!scripts/pgo_build.sh
+!scripts/pgo_train.py
 tests/
 ./fyrodb.rdb.rdb
 temp/

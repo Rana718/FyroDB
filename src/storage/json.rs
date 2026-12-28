@@ -23,6 +23,32 @@ fn parse_at(
    }
 }
 
+/// Writes the value at `path` as `JSON.GET` does; false when there is none.
+pub(crate) fn write_path(raw: &str, path: &str, out: &mut Vec<u8>) -> Result<bool, &'static str> {
+   if json_scan::is_root(path) {
+      crate::utils::resp::write_bulk(out, raw);
+      return Ok(true);
+   }
+   // A short whole number or a string without escapes comes back as it is stored.
+   if let Some(range) = json_scan::locate(raw, path) {
+      let text = &raw[range];
+      let as_stored = match text.as_bytes() {
+         [b'1'..=b'9', rest @ ..] => rest.len() < 15 && rest.iter().all(u8::is_ascii_digit),
+         [b'"', rest @ ..] => rest.iter().all(|&b| b >= b' ' && b != b'\\'),
+         _ => false,
+      };
+      if as_stored {
+         crate::utils::resp::write_bulk(out, text);
+         return Ok(true);
+      }
+   }
+   let Some((_, value)) = parse_at(raw, path)? else {
+      return Ok(false);
+   };
+   crate::utils::resp::write_bulk(out, &value.to_resp_string());
+   Ok(true)
+}
+
 fn splice(raw: &str, range: std::ops::Range<usize>, with: &str) -> FyroDB {
    let mut doc = String::with_capacity(raw.len() - range.len() + with.len());
    doc.push_str(&raw[..range.start]);
@@ -234,13 +260,7 @@ impl Store {
                return Ok(true);
             }
             if let [path] = paths {
-               return Ok(match parse_at(raw, path)? {
-                  Some((_, v)) => {
-                     crate::utils::resp::write_bulk(out, &v.to_resp_string());
-                     true
-                  }
-                  None => false,
-               });
+               return write_path(raw, path, out);
             }
             let mut result = String::from("{");
             for (i, &p) in paths.iter().enumerate() {

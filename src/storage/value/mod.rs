@@ -16,7 +16,7 @@ pub type ListInner = ListValue;
 pub use json_value::JsonValue;
 pub(crate) use json_value::write_json_string;
 pub use small_str::SmallStr;
-pub use zset_data::{ZEntry, ZSetData};
+pub use zset_data::{ZEntry, ZRun, ZSetData};
 
 use foldhash::{HashMap, HashSet};
 use std::collections::VecDeque;

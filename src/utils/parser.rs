@@ -219,6 +219,13 @@ impl RespParser {
       self.filled - self.pos
    }
 
+   /// Goes back to the frame at `pos`, which was parsed in this same buffer.
+   pub(crate) fn rewind(&mut self, pos: usize) {
+      self.partial = None;
+      self.min_needed = 0;
+      self.pos = pos;
+   }
+
    #[inline]
    pub fn peek_remaining(&self, max: usize) -> &[u8] {
       let avail = self.filled - self.pos;
@@ -465,7 +472,8 @@ impl RespParser {
    ) -> Option<(RawSlice, RawSlice)> {
       let (key_len, key_at) = Self::json_key(buf, avail, b"*4\r\n", [b"JSON.SET", b"json.set"])?;
       let path = key_at + key_len;
-      if avail < path + 16 || unsafe { load::<[u8; 9]>(buf, path) } != *b"\r\n$1\r\n.\r\n" {
+      const ROOTS: [[u8; 9]; 2] = [*b"\r\n$1\r\n.\r\n", *b"\r\n$1\r\n$\r\n"];
+      if avail < path + 16 || !ROOTS.contains(&unsafe { load(buf, path) }) {
          return None;
       }
       let (val_len, val_at) = unsafe { bulk_at(buf, path + 9, avail) }?;
@@ -554,7 +562,7 @@ impl RespParser {
       buf: *const u8,
       avail: usize,
    ) -> Option<ParseResult> {
-      if avail < [16, 20, 24, 30][N - 2] {
+      if avail < [16, 20, 24, 30, 36][N - 2] {
          return None;
       }
       let digit = unsafe { *buf.add(5) };
@@ -631,6 +639,7 @@ impl RespParser {
             b"*4\r\n" => (self.try_fast_hash_at::<4>(buf, avail, b"$4\r\nhset"))
                .or_else(|| self.try_fast_parse_at::<4>(buf, avail)),
             b"*5\r\n" => self.try_fast_parse_at::<5>(buf, avail),
+            b"*6\r\n" => self.try_fast_parse_at::<6>(buf, avail),
             _ => None,
          };
          if let Some(result) = fast {
@@ -717,7 +726,7 @@ impl RespParser {
          self.parts_raw.reserve(count.min(MAX_PREALLOC_PARTS));
       }
 
-      for i in 0..count {
+      for i in self.parse_whole_bulks(count)..count {
          let elem_start = self.pos;
          match self.parse_bulk() {
             Ok(Some(part)) => self.parts_raw.push(part),
@@ -733,6 +742,29 @@ impl RespParser {
       }
 
       ParseResult::Complete
+   }
+
+   /// Takes over the elements that are whole and sound, up to `count`, and says how many.
+   #[inline]
+   fn parse_whole_bulks(&mut self, count: usize) -> usize {
+      let avail = self.filled - self.pos;
+      let buf = unsafe { self.rbuf.as_ptr().add(self.pos) };
+      let mut at = 0;
+      let mut taken = 0;
+      while taken < count && at + 4 <= avail {
+         let Some((len, body)) = (unsafe { bulk_at(buf, at, avail) }) else {
+            break;
+         };
+         let end = body + len + 2;
+         if avail < end || !unsafe { ends_line(buf, end) } {
+            break;
+         }
+         self.parts_raw.push((unsafe { buf.add(body) }, len));
+         at = end;
+         taken += 1;
+      }
+      self.pos += at;
+      taken
    }
 
    /// One `$len\r\n<bytes>\r\n` element at `self.pos`; `Ok(None)` when it
@@ -1161,6 +1193,30 @@ mod tests {
          parsed += 1;
       }
       assert_eq!(parsed, 64);
+   }
+
+   #[test]
+   fn a_command_of_any_size_parses_wherever_it_is_cut() {
+      for count in [1, 2, 5, 6, 7, 21, 70] {
+         let args: Vec<String> = (0..count).map(|i| "x".repeat(i * 7 % 120)).collect();
+         let mut wire = format!("*{count}\r\n").into_bytes();
+         for arg in &args {
+            wire.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+         }
+         for cut in 1..wire.len() {
+            let mut parser = RespParser::new();
+            feed(&mut parser, &wire[..cut]);
+            assert!(matches!(parser.parse_one(), ParseResult::Incomplete));
+            feed(&mut parser, &wire[cut..]);
+            assert!(matches!(parser.parse_one(), ParseResult::Complete));
+            assert_eq!(parts_of(&parser), args, "{count} arguments cut at {cut}");
+         }
+         // The last argument is a byte longer than it says.
+         wire.insert(wire.len() - 2, b'x');
+         let mut parser = RespParser::new();
+         feed(&mut parser, &wire);
+         assert!(matches!(parser.parse_one(), ParseResult::Error));
+      }
    }
 
    #[test]

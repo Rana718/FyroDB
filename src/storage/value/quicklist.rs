@@ -386,6 +386,27 @@ impl QuickList {
          .take(count)
    }
 
+   /// Passes the values of `range` to `f`, a chunk at a time.
+   #[inline]
+   pub fn for_range(&self, start: usize, count: usize, mut f: impl FnMut(&str)) {
+      let Some((ci, mut j)) = self.locate(start) else {
+         return;
+      };
+      let mut left = count;
+      for c in self.chunks.range(ci..) {
+         let n = left.min(c.len() - j);
+         let first = c.head + j;
+         for ends in c.offs[first..first + n + 1].windows(2) {
+            f(key_str(&c.data[ends[0] as usize..ends[1] as usize]));
+         }
+         left -= n;
+         if left == 0 {
+            return;
+         }
+         j = 0;
+      }
+   }
+
    fn rewrite_chunk(&mut self, ci: usize, items: Vec<String>) {
       let before = self.chunks[ci].len();
       self.len = self.len - before + items.len();

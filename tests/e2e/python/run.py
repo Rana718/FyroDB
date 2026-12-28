@@ -14,13 +14,15 @@ if not binary.is_file():
 suites = ["blocking", "stream", "search", "text", "isolation", "integrity", "cluster", "cluster_join",
           "aof", "pubsub", "expiry", "types"]
 # `run.py <binary> cluster` runs only that suite, `run.py <binary> -cluster` all others.
+# `cluster:1` and `cluster:2` are its halves, which take about as long as each other.
 chosen = sys.argv[2:]
-unknown = {name.removeprefix("-") for name in chosen} - set(suites)
+unknown = {name.removeprefix("-") for name in chosen} - {*suites, "cluster:1", "cluster:2"}
 if unknown:
     raise SystemExit(f"Unknown suites: {', '.join(sorted(unknown))}")
 only = [name for name in chosen if not name.startswith("-")]
 for name in [name for name in only or suites if f"-{name}" not in chosen]:
-    print(f"=== Running {name}_e2e.py ===", flush=True)
+    name, *half = name.split(":")
+    print(" ".join([f"=== Running {name}_e2e.py", *half, "==="]), flush=True)
     with tempfile.TemporaryDirectory(prefix="fyrodb-e2e-") as work:
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -41,7 +43,7 @@ for name in [name for name in only or suites if f"-{name}" not in chosen]:
                             time.sleep(0.05)
                     else:
                         raise RuntimeError("server did not become ready")
-                subprocess.run([sys.executable, str(Path(__file__).with_name(f"{name}_e2e.py")), str(binary)], env=env, cwd=root, check=True, timeout=300)
+                subprocess.run([sys.executable, str(Path(__file__).with_name(f"{name}_e2e.py")), str(binary), *half], env=env, cwd=root, check=True, timeout=300)
             finally:
                 if server is not None:
                     server.terminate()

@@ -35,6 +35,8 @@ docker logs -f fyrodb
 
 Restart the container with `docker restart fyrodb`. The named volume retains `/data` across container replacement. To build the image from this checkout, run `docker build -t fyrodb:local .` and substitute `fyrodb:local` in the commands above.
 
+The build trains the binary with a short command mix and compiles it a second time (profile-guided optimization). Add `--build-arg PGO=0` for a faster build of a binary that uses about 10% more CPU per command. For tests, add `--build-arg PROFILE=dev` as well: that build is the fastest, but the server is much slower.
+
 ## Optional io_uring sends
 
 The Linux image built from this checkout uses ordinary socket writes by default. To request io_uring batched sends, set this environment variable on the FyroDB service and recreate the container:

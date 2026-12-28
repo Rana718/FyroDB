@@ -77,17 +77,21 @@ const RETAINED_WRITE_BUFFER: usize = 18 * 1024;
 
 mod bulk;
 mod coalesce;
+mod collection_run;
 pub(crate) mod fast_path;
 mod migrate;
 pub mod park;
 mod prefetch;
 mod read_run;
 mod sock;
+mod string_ops;
 mod transaction;
 
 use coalesce::*;
+use collection_run::*;
 use fast_path::*;
 use read_run::dispatch_read_run;
+use string_ops::*;
 
 pub enum ConnMode {
    Normal,
@@ -143,6 +147,12 @@ pub struct Conn<'a> {
    pub peer_closed: bool,
    /// The last read stopped at its budget, so the socket may hold more.
    pub read_again: bool,
+   /// Counts it for its worker.
+   pub(crate) place: Option<crate::handler::net::Place>,
+   /// What `read_early` got from the socket, until the connection has its turn.
+   early: Option<io::Result<(usize, usize)>>,
+   /// Bytes of the last read that got any.
+   last_read: usize,
    output_limit: usize,
    /// Passed the output limit once: replies may be missing, so it must close.
    over_limit: bool,
@@ -151,8 +161,6 @@ pub struct Conn<'a> {
    pub uid: u64,
    /// Set while the current command waits off-worker or on a key.
    pub park: Option<park::Parked>,
-   /// Reusable scratch for element pops to build RESP replies outside entry lock.
-   pub(crate) pop_scratch: String,
    pub(crate) prefetch: Option<Box<prefetch::PrefetchState>>,
    local_primary: bool,
    local_index: usize,
@@ -197,12 +205,14 @@ impl<'a> Conn<'a> {
          reply_shape: crate::utils::resp3::Shape::Plain,
          peer_closed: false,
          read_again: false,
+         place: None,
+         early: None,
+         last_read: 0,
          output_limit: OUTPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
          over_limit: false,
          worker,
          uid: park::next_uid(),
          park: None,
-         pop_scratch: String::new(),
          prefetch: None,
          local_primary: false,
          local_index: usize::MAX,

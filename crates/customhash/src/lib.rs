@@ -280,10 +280,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    #[inline(always)]
    pub fn touched_bytes(&self, bytes: &[u8]) {
-      if self.observing()
-         && let Ok(key) = std::str::from_utf8(bytes)
-      {
-         self.notify(key);
+      if self.observing() {
+         // SAFETY: as `CompactKey::as_str`: a key may be any bytes, and nobody decodes it.
+         self.notify(unsafe { std::str::from_utf8_unchecked(bytes) });
       }
    }
 
@@ -614,16 +613,42 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       self.update_entry(key, hash, |_| true, f, || self.touched_bytes(key))
    }
 
-   /// Runs `f` only if `admits` agrees, under the same lock. A refused update
-   /// changes nothing and no observer hears of it.
+   /// `update_with_hinted_bytes` that tries `entry` first: null, or probed for this key
+   /// under a pin that the caller still holds.
    #[inline]
-   pub fn update_if_bytes<R>(
+   pub fn update_at<R>(
       &self,
       key: &[u8],
-      admits: impl FnOnce(&V) -> bool,
+      hash: u64,
+      entry: *const (),
       f: impl FnMut(&mut V) -> R,
    ) -> Option<R> {
-      self.update_entry(key, None, admits, f, || self.touched_bytes(key))
+      self.update_if_at(key, hash, entry, |_| true, f)
+   }
+
+   /// `update_at` that runs `f` only if `admits` agrees, under the same lock. A refused
+   /// update changes nothing and no observer hears of it.
+   #[inline]
+   pub fn update_if_at<R>(
+      &self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      admits: impl FnOnce(&V) -> bool,
+      mut f: impl FnMut(&mut V) -> R,
+   ) -> Option<R> {
+      let _write_epoch = self.write_epoch();
+      let Some((e, locked)) = self.lock_hinted(key, hash, entry) else {
+         return self.update_entry(key, Some(hash), admits, f, || self.touched_bytes(key));
+      };
+      if !admits(unsafe { (*e.value.get()).assume_init_ref() }) {
+         state_unlock(&e.state);
+         return None;
+      }
+      let result = f(unsafe { (*e.value.get()).assume_init_mut() });
+      unlock_write(&e.state, locked, true);
+      self.touched_bytes(key);
+      Some(result)
    }
 
    #[inline(always)]
@@ -884,6 +909,27 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       } else {
          None
       }
+   }
+
+   /// The value of an entry that still holds `key`, read without its lock: the epoch
+   /// keeps every writer out.
+   ///
+   /// # Safety
+   /// `entry` was probed under `epoch` and a pin that is still held.
+   #[inline(always)]
+   pub unsafe fn read_in_epoch<'g>(
+      &self,
+      key: &[u8],
+      hash: u64,
+      entry: *const (),
+      epoch: &'g ReadEpochGuard<'_>,
+   ) -> Option<&'g V> {
+      assert!(epoch.guards(&self.access));
+      let e = unsafe { entry.cast::<Entry<V>>().as_ref()? };
+      let state = e.state.load(Ordering::Acquire);
+      let matches =
+         state & STATE_MATCH_MASK & !STATE_LOCK == (u64::from(hash as u32) << 32) | STATE_OCCUPIED;
+      (matches && e.key.eq_bytes(key)).then(|| unsafe { (*e.value.get()).assume_init_ref() })
    }
 
    #[inline]
@@ -1229,7 +1275,9 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       if is_new {
          self.bump(idx, true);
       }
-      touch();
+      if is_new || overwrite {
+         touch();
+      }
       is_new
    }
 
@@ -1277,11 +1325,11 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
 
    /// The entry behind `hint` with its lock held, if it is the key's and free.
    #[inline(always)]
-   fn lock_hinted(&self, key: &str, hash: u64, hint: *const ()) -> Option<(&Entry<V>, u64)> {
+   fn lock_hinted(&self, key: &[u8], hash: u64, hint: *const ()) -> Option<(&Entry<V>, u64)> {
       let e = unsafe { hint.cast::<Entry<V>>().as_ref() }?;
       let current = e.state.load(Ordering::Relaxed);
       let expected = ((hash as u32 as u64) << 32) | STATE_OCCUPIED;
-      if (current & STATE_MATCH_MASK) != expected || !e.key.eq_str(key) {
+      if (current & STATE_MATCH_MASK) != expected || !e.key.eq_bytes(key) {
          return None;
       }
       Some((e, self.try_lock_entry(e, current)?))
@@ -1290,7 +1338,7 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    #[inline(always)]
    pub fn set_with_hint(&self, key: &str, hash: u64, entry_hint: *const (), value: V) -> bool {
       let _write_epoch = self.write_epoch();
-      if let Some((e, locked)) = self.lock_hinted(key, hash, entry_hint) {
+      if let Some((e, locked)) = self.lock_hinted(key.as_bytes(), hash, entry_hint) {
          unsafe { (*e.value.get()).assume_init_drop() };
          unsafe { (*e.value.get()).write(value) };
          unlock_write(&e.state, locked, true);
@@ -1310,15 +1358,17 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
       f: impl FnOnce(&mut V) -> R,
    ) -> Option<R> {
       let _write_epoch = self.write_epoch();
-      let (e, locked) = self.lock_hinted(key, hash, entry_hint).or_else(|| {
-         let shard = unsafe { self.shards.get_unchecked(self.shard_of(hash)) };
-         let e = shard.find(key, hash)?;
-         let current = e.state.load(Ordering::Relaxed);
-         if (current & (STATE_OCCUPIED | STATE_LOCK)) != STATE_OCCUPIED {
-            return None;
-         }
-         Some((e, self.try_lock_entry(e, current)?))
-      })?;
+      let (e, locked) = self
+         .lock_hinted(key.as_bytes(), hash, entry_hint)
+         .or_else(|| {
+            let shard = unsafe { self.shards.get_unchecked(self.shard_of(hash)) };
+            let e = shard.find(key, hash)?;
+            let current = e.state.load(Ordering::Relaxed);
+            if (current & (STATE_OCCUPIED | STATE_LOCK)) != STATE_OCCUPIED {
+               return None;
+            }
+            Some((e, self.try_lock_entry(e, current)?))
+         })?;
       let res = f(unsafe { (*e.value.get()).assume_init_mut() });
       unlock_write(&e.state, locked, true);
       self.touched(key);

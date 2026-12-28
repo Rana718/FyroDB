@@ -11,8 +11,12 @@ WORKDIR /app
 
 ARG TARGET_CPU=x86-64-v3
 ARG FEATURES=""
+# Profile-guided build: about 10% less CPU per command for a longer build. 0 turns it off.
+ARG PGO=1
 ENV CARGO_BUILD_RUSTFLAGS="-C link-self-contained=no" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no -C target-cpu=${TARGET_CPU}"
+
+RUN [ "$PGO" = 0 ] || { apk add --no-cache python3 && rustup component add llvm-tools; }
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/customhash/Cargo.toml crates/customhash/
@@ -22,18 +26,39 @@ COPY crates/fyro-dbcache/Cargo.toml crates/fyro-dbcache/
 COPY crates/fyro-semcache/Cargo.toml crates/fyro-semcache/
 COPY benches ./benches
 
-# Cache registry dependencies separately from workspace source changes.
-RUN mkdir src && touch src/lib.rs src/main.rs \
+# The downloads in a layer of their own, and in a cache that a changed Cargo.lock keeps.
+RUN --mount=type=cache,id=fyrodb-crates,target=/crates \
+    mkdir src && touch src/lib.rs src/main.rs \
     && for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs"; done \
-    && cargo build --locked --release --lib --features "io-uring $FEATURES" \
-    && cargo clean --release -p fyro_db -p customhash -p fyro-vector -p rust-zmalloc -p fyro-dbcache
+    && CARGO_HOME=/crates cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" \
+    && mkdir -p "$CARGO_HOME/registry" \
+    && cp -r /crates/registry/index /crates/registry/cache "$CARGO_HOME/registry/"
+
+# `dev` builds much faster, for tests. It needs PGO=0.
+ARG PROFILE=release
+ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+RUN [ "$PGO" = 0 ] || [ "$PROFILE" = release ] || { echo "PROFILE=$PROFILE needs PGO=0" >&2; exit 1; }
+
+# A profile-guided build compiles the dependencies with its own flags.
+RUN [ "$PGO" != 0 ] || { \
+        cargo build --locked --profile "$PROFILE" --lib --features "io-uring $FEATURES" \
+        && cargo clean --profile "$PROFILE" -p fyro_db -p customhash -p fyro-vector -p rust-zmalloc -p fyro-dbcache; \
+    }
 
 COPY crates ./crates
-RUN cargo build --locked --release --lib --features "io-uring $FEATURES" \
-    && cargo clean --release -p fyro_db
+RUN if [ "$PGO" = 0 ]; then \
+        cargo build --locked --profile "$PROFILE" --lib --features "io-uring $FEATURES" \
+        && cargo clean --profile "$PROFILE" -p fyro_db; \
+    fi
 
 COPY src ./src
-RUN cargo build --locked --release --bin fyro_db --features "io-uring $FEATURES"
+COPY scripts/pgo_build.sh scripts/pgo_train.py ./scripts/
+RUN if [ "$PGO" = 0 ]; then \
+        cargo build --locked --profile "$PROFILE" --bin fyro_db --features "io-uring $FEATURES" \
+        && if [ "$PROFILE" = dev ]; then mkdir -p target/release && mv target/debug/fyro_db target/release/; fi; \
+    else \
+        scripts/pgo_build.sh --features "io-uring $FEATURES"; \
+    fi
 
 FROM alpine:3.24 AS runtime-root
 

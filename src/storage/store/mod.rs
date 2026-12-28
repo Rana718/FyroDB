@@ -54,6 +54,7 @@ pub struct Store {
    pub(crate) replication: OnceLock<crate::cluster::ReplicationCoordinator>,
 
    pub(crate) connected_clients: AtomicUsize,
+   pub(crate) seats: crate::handler::net::Seats,
    ttl: TtlCounters,
    replica_applied_offset: AtomicU64,
    replica_installing: std::sync::atomic::AtomicBool,
@@ -203,6 +204,7 @@ impl Store {
             OnceLock::new()
          },
          connected_clients: AtomicUsize::new(0),
+         seats: Default::default(),
          ttl: TtlCounters::new(),
          replica_applied_offset: AtomicU64::new(0),
          replica_meta_path: ArcSwapOption::const_empty(),

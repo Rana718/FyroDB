@@ -141,6 +141,14 @@ impl BlockRegistry {
       }
    }
 
+   /// `signal_many` for the pushes of a batch, all of them published, with one fence.
+   pub(crate) fn signal_each<'k>(&self, pushes: impl Iterator<Item = (&'k str, usize)>) {
+      fence(Ordering::SeqCst);
+      if self.queued.load(Ordering::Relaxed) != 0 {
+         pushes.for_each(|(key, count)| self.signal_many(key, count));
+      }
+   }
+
    pub fn blocked_clients(&self) -> usize {
       if self.queued.load(Ordering::Relaxed) == 0 {
          return 0;
