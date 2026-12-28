@@ -2296,8 +2296,8 @@ fn a_database_name_holding_an_at_sign_is_kept() {
 
 /// What each listener says when asked to start with `config`.
 fn start_errors(config: &DbCacheConfig) -> [Option<String>; 2] {
-   let config = |port| DbCacheConfig {
-      listen_addr: format!("127.0.0.1:{port}"),
+   let config = || DbCacheConfig {
+      listen_addr: "127.0.0.1:0".into(),
       sync_interval_ms: 0,
       bus_path: None,
       proxy_workers: 1,
@@ -2305,10 +2305,10 @@ fn start_errors(config: &DbCacheConfig) -> [Option<String>; 2] {
    };
    let manager = || Arc::new(DbCacheManager::new(Arc::new(Store::new())));
    [
-      start_proxy_listener(config(free_port()), manager())
+      start_proxy_listener(config(), manager())
          .err()
          .map(|error| error.to_string()),
-      fyro_dbcache::start_proxy_listener_mio(config(free_port()), manager())
+      fyro_dbcache::start_proxy_listener_mio(config(), manager())
          .err()
          .map(|error| error.to_string()),
    ]

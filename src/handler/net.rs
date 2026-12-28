@@ -7,6 +7,7 @@ use mio::{Interest, Registry, Token};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Listener {
@@ -264,6 +265,26 @@ impl Seats {
       });
       self.seats.lock().push(Arc::clone(&seat));
       seat
+   }
+
+   /// The worker of `seat` runs no more commands.
+   pub fn leave(&self, seat: &Arc<Seat>) {
+      self.seats.lock().retain(|other| !Arc::ptr_eq(other, seat));
+   }
+
+   /// Wakes the workers and waits, for at most `limit`, until all have left.
+   pub fn wait_until_empty(&self, limit: Duration) -> bool {
+      let end = Instant::now() + limit;
+      for seat in self.seats.lock().iter() {
+         let _ = seat.waker.wake();
+      }
+      while !self.seats.lock().is_empty() {
+         if Instant::now() >= end {
+            return false;
+         }
+         std::thread::sleep(Duration::from_millis(1));
+      }
+      true
    }
 
    /// Hands `stream` to the worker with the fewest connections, or returns it if no
