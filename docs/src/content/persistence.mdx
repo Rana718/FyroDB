@@ -11,7 +11,7 @@ FyroDB supports two durability mechanisms:
 1. **RDB snapshots** (`fyrodb.rdb` by default)
    - **On startup** — loads `FYRODB_RDB_PATH` if it exists
    - **Periodic** — automatic background save every `FYRODB_RDB_INTERVAL` seconds (default `300`)
-   - **On shutdown** — saves on `SIGTERM` or `Ctrl+C` after draining client writes
+   - **On shutdown** — on `SIGTERM` or `Ctrl+C`, waits until the workers have stopped and then saves, so every confirmed write is in the file. A command that is still running gets up to 5 seconds
    - **Manual** — `SAVE` or `BGSAVE`
 2. **Append-Only File (AOF)** (`FYRODB_AOF=1`)
    - Stores CRC-protected records in `FYRODB_AOF_DIR` (default `aof` next to the RDB file)

@@ -32,6 +32,13 @@ pub fn initiate_shutdown() {
    SHUTDOWN.store(true, Ordering::Release);
 }
 
+/// Stops the workers of `store`, so that no command is confirmed after this. False if one
+/// still runs after `limit`.
+pub fn stop_workers(store: &Store, limit: std::time::Duration) -> bool {
+   initiate_shutdown();
+   store.seats.wait_until_empty(limit)
+}
+
 /// Wakes an idle worker once. A timeout for the poll instead would set and cancel a kernel
 /// timer at every wait of a busy one.
 struct IdleTimer(#[cfg(target_os = "linux")] std::os::fd::OwnedFd);
@@ -183,6 +190,7 @@ fn worker_loop<const BATCH_SEND: bool>(
                let _ = std::fs::remove_file(path);
             }
          }
+         store.seats.leave(&seat);
          return;
       }
 

@@ -485,16 +485,20 @@ impl Store {
       if max_len == 0 {
          return Ok(Vec::new());
       }
+      if matches!(op, BitOp::Not) {
+         return Ok(slices[0].iter().map(|b| !b).collect());
+      }
       let mut result = Vec::with_capacity(max_len);
       result.extend_from_slice(slices[0]);
       result.resize(max_len, 0);
       match op {
          BitOp::And => {
+            // Bytes that one of the values lacks are zero.
+            let common = slices.iter().map(|s| s.len()).min().unwrap_or(0);
             for other in &slices[1..] {
-               let common = other.len().min(max_len);
                combine(&mut result[..common], other, |a, b| a & b);
-               result[common..].fill(0);
             }
+            result[common..].fill(0);
          }
          BitOp::Or => {
             for other in &slices[1..] {
@@ -506,9 +510,7 @@ impl Store {
                combine(&mut result, other, |a, b| a ^ b);
             }
          }
-         BitOp::Not => {
-            result.iter_mut().for_each(|b| *b = !*b);
-         }
+         BitOp::Not => unreachable!("answered above"),
       }
 
       Ok(result)

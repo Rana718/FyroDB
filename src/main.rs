@@ -5,7 +5,7 @@ use fyro_db::{
       store::{self, Policy, Store},
    },
    utils::util::parse_memory_size,
-   worker::{check_address, claim_address, initiate_shutdown, run_worker, set_max_clients},
+   worker::{check_address, claim_address, run_worker, set_max_clients, stop_workers},
 };
 use rust_zmalloc::Zmalloc;
 use std::env;
@@ -827,8 +827,15 @@ fn signal_loop(store: &Arc<Store>, rdb_path: &str) {
       .stack_size(64 << 20)
       .spawn(write_profile)
       .map(|h| h.join());
-   initiate_shutdown();
-   std::thread::sleep(Duration::from_millis(100));
+   // A write confirmed after the save began would be lost. The limit leaves time to save
+   // before the 10 seconds that Docker gives.
+   if !stop_workers(store, Duration::from_secs(5)) {
+      eprintln!("fyrodb: a command still runs after 5 seconds, saving anyway");
+   }
+   if store.cluster.enabled {
+      // For the last writes to reach the replicas.
+      std::thread::sleep(Duration::from_millis(100));
+   }
    match rdb::save(store, rdb_path) {
       Ok(()) => store.note_clean_shutdown(),
       Err(e) => eprintln!("fyrodb: save failed: {e}"),

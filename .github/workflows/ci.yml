@@ -135,7 +135,7 @@ jobs:
           retention-days: 1
           compression-level: 1
     env:
-      RELEASED: v0.7.0
+      RELEASED: v0.8.0
 
   protocol:
     name: Protocol (${{ matrix.server }}, ${{ matrix.part.name }})
