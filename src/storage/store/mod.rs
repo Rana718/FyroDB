@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod cluster;
+mod collection_edit;
 mod dbcache;
 mod eviction;
 mod fence;

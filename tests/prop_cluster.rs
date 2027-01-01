@@ -298,13 +298,13 @@ proptest! {
    fn mutation_codec_round_trip(
       offset in proptest::num::u64::ANY,
       slot_raw in 0u16..HASH_SLOTS as u16,
-      kind_index in 0u8..4,
+      kind_index in 0u8..5,
       key in key_strategy(),
       value in key_strategy(),
       expire in proptest::num::u64::ANY,
    ) {
       proptest::prop_assume!(!key.is_empty(), "empty keys are invalid on the wire");
-      let kind = [MutationKind::Set, MutationKind::Delete, MutationKind::Expire, MutationKind::Replace]
+      let kind = [MutationKind::Set, MutationKind::Delete, MutationKind::Expire, MutationKind::Replace, MutationKind::Edit]
          [kind_index as usize];
       let value = match kind {
          MutationKind::Delete | MutationKind::Expire => Vec::new(),

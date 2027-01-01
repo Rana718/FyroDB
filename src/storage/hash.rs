@@ -59,7 +59,13 @@ impl Store {
       key: &str,
       fields: &[(&str, &[u8])],
    ) -> Result<smallvec::SmallVec<[bool; 32]>, &'static str> {
-      self.write_hash(key, fields.len(), |h| {
+      // Repeated fields need only one slot when creating the hash.
+      let capacity = if self.cluster.enabled {
+         1
+      } else {
+         fields.len()
+      };
+      self.write_hash(key, capacity, |h| {
          fields.iter().map(|(f, v)| h.insert_bytes(f, v)).collect()
       })
    }

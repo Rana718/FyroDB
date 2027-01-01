@@ -428,7 +428,7 @@ pub(super) fn next_is(conn: &Conn<'_>, parts: &[u8; 4], name: &[u8; 8]) -> bool 
    }
 }
 
-/// A plain GET followed by SET or vice versa, outside a cluster or transaction.
+/// A plain GET followed by SET or vice versa, outside a transaction.
 /// Only the probes run ahead. A GET must see earlier writes, even when its
 /// key was missing at probe time. False leaves the first frame to the caller.
 #[inline(never)]
@@ -450,34 +450,37 @@ pub(super) fn dispatch_mixed_run(
    }
 
    let most = flush_at(conn);
-   let parser = &mut conn.parser;
    // The fast parsers only advance the cursor. All slices stay in rbuf
    // until the batch is finished, including empty SET payloads.
    let bytes = |part| unsafe { part_bytes(part) };
    let mut keys = smallvec::SmallVec::<[&[u8]; RUN]>::new();
    let mut commands = smallvec::SmallVec::<[(Option<&[u8]>, usize); RUN]>::new();
    keys.push(bytes(first[1]));
-   commands.push((first.get(2).copied().map(bytes), parser.pos));
+   commands.push((first.get(2).copied().map(bytes), conn.parser.pos));
    while keys.len() < RUN {
-      let avail = parser.pending();
-      let buf = parser.rbuf.as_ptr().wrapping_add(parser.pos);
-      let (key, value) = match parser.peek_remaining(4) {
+      let avail = conn.parser.pending();
+      let buf = conn.parser.rbuf.as_ptr().wrapping_add(conn.parser.pos);
+      let (key, value) = match conn.parser.peek_remaining(4) {
          b"*2\r\n" => {
-            let Some(key) = parser.try_fast_get_key_at(buf, avail) else {
+            let Some(key) = conn.parser.try_fast_get_key_at(buf, avail) else {
                break;
             };
             (key, None)
          }
          b"*3\r\n" => {
-            let Some((key, value)) = parser.try_fast_set_key_val_at(buf, avail) else {
+            let Some((key, value)) = conn.parser.try_fast_set_key_val_at(buf, avail) else {
                break;
             };
             (key, Some(bytes(value)))
          }
          _ => break,
       };
+      if store.cluster.enabled && !conn.serves(bytes(key)) {
+         conn.parser.rewind(commands.last().unwrap().1);
+         break;
+      }
       keys.push(bytes(key));
-      commands.push((value, parser.pos));
+      commands.push((value, conn.parser.pos));
    }
    let n = keys.len();
    if n == 1 {
@@ -491,7 +494,7 @@ pub(super) fn dispatch_mixed_run(
    store.probe_and_prefetch_entries_write(&tables[..n], &hashes[..n], &mut entries[..n]);
    let _epoch = store.data.write_epoch();
    for (i, &(value, end)) in commands.iter().enumerate() {
-      let out = &mut parser.wbuf;
+      let out = &mut conn.parser.wbuf;
       if let Some(value) = value {
          store.set_string_auto_bytes_pinned(keys[i], Some(hashes[i]), entries[i], value, 0, pin);
          out.extend_from_slice(b"+OK\r\n");
@@ -499,7 +502,7 @@ pub(super) fn dispatch_mixed_run(
          crate::utils::resp::write_nil(out);
       }
       if i + 1 < n && (out.len() >= most || crate::utils::resp::ReplyCap::overflowed()) {
-         parser.rewind(end);
+         conn.parser.rewind(end);
          break;
       }
    }
@@ -2164,6 +2167,11 @@ fn try_simple(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) -> boo
       CmdId::Ping if raw.len() == 2 => {
          crate::utils::resp::write_bulk_bytes(out, unsafe { part_bytes(raw[1]) });
       }
+      CmdId::Zadd if raw.len() == 4 && conn.store.replication.get().is_some() => {
+         return with_text_parts(raw, |parts| {
+            collection_run::run_one(crate::commands::zset::zadd, parts, conn.store, out);
+         });
+      }
       _ if id.is_collection_write(raw.len()) => write_collection(conn.store, id, raw, out),
       _ if id.is_zset() => return run_zset(conn.store, id, raw, out),
       _ => return false,
@@ -2518,6 +2526,62 @@ fn cluster_admits(
    true
 }
 
+/// A mixed run may start with a read and contain writes. Hold the handoff
+/// ticket before checking ownership. On any refusal, route the first command
+/// normally so a later write never turns a successful read into an error.
+#[inline(never)]
+pub(super) fn dispatch_cluster_mixed(
+   conn: &mut Conn<'_>,
+   id: CmdId,
+   first: &[(*const u8, usize)],
+   read_only: &mut bool,
+   pin: &customhash::Guard,
+) -> bool {
+   let strings = matches!(id, CmdId::Get | CmdId::Set);
+   let mixed = match (id, first.len()) {
+      (CmdId::Get, 2) => next_is(conn, b"*3\r\n", b"$3\r\nset\r"),
+      (CmdId::Set, 3) => next_is(conn, b"*2\r\n", b"$3\r\nget\r"),
+      _ => read_run::starts_mixed(
+         id,
+         first.len(),
+         &conn.parser.rbuf[conn.parser.pos..conn.parser.filled],
+      ),
+   };
+   if !mixed {
+      return false;
+   }
+   let store = conn.store;
+   if store.tracks_use() || store.limits_memory() || store.data.capacity_limit() != usize::MAX {
+      return false;
+   }
+   let writes = strings || id.is_collection_write(first.len());
+   let _ticket = writes.then(|| store.begin_write(conn.worker));
+   conn.refresh_topology();
+   if !conn.local_primary
+      || store.replica_installing()
+      || !conn.serves(unsafe { part_bytes(first[1]) })
+   {
+      return false;
+   }
+   if writes
+      && (store.has_replication()
+         || crate::storage::persistence::aof::is_full()
+         || !store.holds_write_lease()
+         || !store.has_enough_replicas())
+   {
+      return false;
+   }
+   if strings {
+      if !dispatch_mixed_run(conn, first, pin) {
+         return false;
+      }
+      *read_only = false;
+   } else {
+      read_run::dispatch_mixed(conn, id, first, read_only, pin, writes);
+   }
+   true
+}
+
 pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
    conn: &mut Conn<'_>,
    first: &[(*const u8, usize)],
@@ -2583,6 +2647,24 @@ pub(super) fn dispatch_cluster_run(
    }
    if let Some(refusal) = store.refusal(cmd, false) {
       conn.parser.wbuf.extend_from_slice(refusal);
+      return true;
+   }
+   // At most one bounded integer or error reply per command. Keep the
+   // per-command results in the inline flag buffers.
+   const HOT_RUN: usize = 32;
+   const MAX_REPLY: usize = 128;
+   // The coalescer consumes only identical keys. Never carry admission
+   // across a migrating slot, a capacity boundary or a reply limit.
+   if matches!(id, CmdId::Incr | CmdId::Hset | CmdId::Sadd)
+      && is_write_run(first)
+      && conn.next_is_same_write(first)
+      && conn.parser.wbuf.len().saturating_add(HOT_RUN * MAX_REPLY) <= flush_at(conn)
+      && store.data.capacity_limit() == usize::MAX
+      && !store.limits_memory()
+      && !store.tracks_use()
+      && conn.serves(unsafe { part_bytes(first[1]) })
+   {
+      dispatch_write_run::<HOT_RUN>(conn, first);
       return true;
    }
    if id.is_string_op() {

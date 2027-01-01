@@ -57,8 +57,13 @@ impl Topology {
    }
 
    pub fn is_complete(&self) -> bool {
-      // One bit per Redis hash slot: 16,384 bits = 2 KiB on the stack.
-      // Cluster INFO can call this frequently, so avoid a heap allocation.
+      matches!(self.primary_coverage(), Ok(n) if n == HASH_SLOTS as usize)
+   }
+
+   /// Count assigned slots or return the first duplicate and its second
+   /// claimant. Only an invalid configuration needs to look up the first.
+   pub(super) fn primary_coverage(&self) -> Result<usize, (Slot, &NodeInfo)> {
+      // One bit per slot keeps startup and CLUSTER INFO off the heap.
       let mut covered = [0u64; HASH_SLOTS as usize / 64];
       let mut count = 0usize;
       for node in self
@@ -72,14 +77,14 @@ impl Topology {
                let word = index / 64;
                let bit = 1u64 << (index % 64);
                if covered[word] & bit != 0 {
-                  return false;
+                  return Err((Slot(slot), node));
                }
                covered[word] |= bit;
                count += 1;
             }
          }
       }
-      count == HASH_SLOTS as usize
+      Ok(count)
    }
 
    /// Order-independent merge of concurrent same-epoch topologies; higher

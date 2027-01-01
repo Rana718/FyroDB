@@ -1390,6 +1390,40 @@ def cluster(binary, root, members, binaries=None, files=None, member_env=None, n
 PRIMARIES = [("a", "master -", "0-8191"), ("b", "master -", "8192-16383")]
 
 
+def check_collection_edits(binary, root):
+    files = {name: str(root / f"{name}.rdb") for name in "ar"}
+    with cluster(binary, root, PAIR, files=files) as ((a, r), _, _):
+        assert r.call("READONLY") == "OK"
+        fields = [(str(i), "old" * 32) for i in range(128)]
+        assert a.call("HSET", "h", *(x for pair in fields for x in pair)) == 128
+        assert a.call("RPUSH", "l", *[v for _, v in fields]) == 128
+        assert a.call("ZADD", "z", *(x for i, _ in fields for x in (i, i))) == 128
+        assert a.call("WAIT", 1, 5000) == 1
+        assert a.call("SAVE") == "OK"
+        journal = Path(files["a"] + ".repllog")
+        cases = [
+            (lambda i: ("HSET", "h", "0", i), ("HGET", "h", "0"), 0),
+            (lambda i: ("LSET", "l", -1, i), ("LINDEX", "l", -1), "OK"),
+            (lambda i: ("ZADD", "z", i, "0"), ("ZSCORE", "z", "0"), 0),
+        ]
+        for update, read, reply in cases:
+            assert a.call(*update(100)) == reply
+            start = journal.stat().st_size
+            for i in range(101, 117):
+                assert a.call(*update(i)) == reply
+            assert a.call("WAIT", 1, 5000) == 1
+            assert r.call(*read) == b"116"
+            # Allow a full record if a background save crosses the run.
+            assert 0 < journal.stat().st_size - start < 32000
+        cluster.kill(0)
+        with cluster.restart(0) as restarted:
+            for _, read, _ in cases:
+                assert restarted.call(*read) == b"116"
+            assert restarted.call("HGET", "h", "1") == b"old" * 32
+            assert restarted.call("LLEN", "l") == restarted.call("ZCARD", "z") == 128
+    print("ok   collection overwrites reach a replica and survive a primary crash")
+
+
 def first_half(binary, root):
     with cluster(binary, root / "routing", PRIMARIES) as ((a, b), ports, _):
         check_routing(a, b, ports)
@@ -1417,6 +1451,7 @@ def first_half(binary, root):
     with cluster(binary, root / "unusual", PAIR) as ((a, replica), _, _stops):
         check_unusual_changes_replicate(a, replica)
         check_streams_replicate(a, replica)
+    check_collection_edits(binary, root / "edits")
     check_restarts_keep_replicas_complete(binary, root / "restarts")
     check_replicate_at_runtime(binary, root / "replicate")
     check_replica_leaves_the_aof_alone(binary, root / "aof")

@@ -170,7 +170,11 @@ impl Store {
             }
             if let Some(log) = log {
                let expiry = Some(value.expires_ms).filter(|expiry| live && *expiry != 0);
-               let _ = log.append(Self::mutation_record(key, encoded, expiry));
+               let count = (live && Self::can_edit_value(&value) && encoded.is_some())
+                  .then(|| self.write_count())
+                  .flatten();
+               log.lock_append()
+                  .append_collection(Self::mutation_record(key, encoded, expiry), count);
             }
             // The read guard is released only after both numbers are assigned.
             drop(value);
@@ -316,6 +320,7 @@ impl Store {
          return Err(crate::cluster::ApplyError::WrongSlot);
       }
       match record.kind {
+         crate::cluster::MutationKind::Edit => self.apply_collection_edit(record)?,
          crate::cluster::MutationKind::Replace => {
             let value = crate::storage::rdb::decode_single_value(&record.value)
                .map_err(|_| crate::cluster::ApplyError::InvalidValue)?;

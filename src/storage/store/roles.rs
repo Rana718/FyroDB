@@ -358,7 +358,7 @@ impl Store {
       if !self.is_primary() || self.replica_identity().is_some() {
          return None;
       }
-      let offset = log.next_offset() - 1;
+      let offset = log.snapshot_offset();
       Some((log.identity()?, offset))
    }
 

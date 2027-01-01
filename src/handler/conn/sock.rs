@@ -379,7 +379,7 @@ impl<'a> Conn<'a> {
                      && store.data.capacity_limit() == usize::MAX
                      && !store.has_replication()
                   {
-                     read_run::dispatch_mixed(self, id, raw, &mut read_only, &pin);
+                     read_run::dispatch_mixed(self, id, raw, &mut read_only, &pin, true);
                      prefetched = self.parser.pos;
                      continue;
                   }
@@ -415,7 +415,7 @@ impl<'a> Conn<'a> {
                      && self.next_is_same_write(raw)
                   {
                      note_run_key(self, raw);
-                     dispatch_write_run(self, raw);
+                     dispatch_write_run::<QUEUE_RUN_MAX>(self, raw);
                      continue;
                   }
                   if id.is_collection_write(raw.len()) && !is_null_store() {
@@ -428,6 +428,15 @@ impl<'a> Conn<'a> {
                   && matches!(self.mode, ConnMode::Normal)
                   && !is_null_store()
                {
+                  if !self.resp3
+                     && !self.asking
+                     && (self.parser.pending() >= read_run::MIXED_MIN_BYTES
+                        || matches!(id, CmdId::Get | CmdId::Set) && self.parser.pending() >= 12)
+                     && dispatch_cluster_mixed(self, id, raw, &mut read_only, &pin)
+                  {
+                     prefetched = self.parser.pos;
+                     continue;
+                  }
                   if id == CmdId::Get && raw.len() == 2 {
                      dispatch_cluster_strings::<false, STREAM_IO>(self, raw, read_only, &pin);
                      prefetched = self.parser.pos;
@@ -1369,6 +1378,139 @@ pub(super) mod tests {
       store.cluster.local_id = "a".into();
       store.cluster.topology = topology.clone();
       assert!(store.cluster_state().replace_topology(topology));
+   }
+
+   #[test]
+   fn mixed_cluster_runs_stop_before_redirects_and_preserve_reply_order() {
+      let mut store = Store::with_config_workers(2, usize::MAX, 2);
+      join_cluster(&mut store, 8191);
+      let store = Arc::new(store);
+      let command = |s: &str| frame(&s.split(' ').map(str::as_bytes).collect::<Vec<_>>());
+      for (first_id, local, remote, expected) in [
+         (CmdId::Set, "SET s{bar} x", "SET s{foo} bad", "+OK $1 x "),
+         (
+            CmdId::Hset,
+            "HSET h{bar} f x",
+            "HSET h{foo} f bad",
+            ":1 $1 x ",
+         ),
+         (CmdId::Hget, "HGET h{bar} f", "HEXISTS h{foo} f", "$1 x :1 "),
+      ] {
+         let next = match first_id {
+            CmdId::Set => "GET s{bar}",
+            CmdId::Hset => "HGET h{bar} f",
+            _ => "HEXISTS h{bar} f",
+         };
+         let mut wire = [command(local), command(next)].concat();
+         let end = wire.len();
+         wire.extend(command(remote));
+         wire.extend(frame(&[b"SET", b"pad{bar}", &[0; 1024]]));
+         with_conn(&store, |conn, _| {
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(matches!(conn.parser.parse_one(), ParseResult::Complete));
+            let first = conn.parser.parts_raw.to_vec();
+            let mut reads = first_id == CmdId::Hget;
+            assert!(dispatch_cluster_mixed(
+               conn,
+               first_id,
+               &first,
+               &mut reads,
+               &customhash::pin()
+            ));
+            assert_eq!(conn.parser.pos, end);
+            assert_eq!(reads, first_id == CmdId::Hget);
+            assert!(conn.process_buffered());
+            assert_eq!(
+               String::from_utf8_lossy(&conn.parser.wbuf).replace("\r\n", " "),
+               format!("{expected}-MOVED 12182 b:8000 +OK ")
+            );
+         });
+      }
+      assert!(!store.exists("h{foo}") && !store.exists("s{foo}"));
+   }
+
+   #[test]
+   fn repeated_cluster_writes_preserve_partial_overflow_and_wrong_type() {
+      let mut store = Store::with_config_workers(2, usize::MAX, 2);
+      join_cluster(&mut store, 8191);
+      let store = Arc::new(store);
+      let mut wire = frame(&[b"SET", b"n{bar}", b"9223372036854775806"]);
+      wire.extend(frame(&[b"INCR", b"n{bar}"]).repeat(3));
+      wire.extend(frame(&[b"SADD", b"n{bar}", b"m"]).repeat(3));
+      wire.extend(frame(&[b"INCR", b"n{foo}"]));
+      wire.extend(frame(&[b"SADD", b"s{bar}", b"m"]).repeat(65));
+      let (ok, replies) = run(&store, wire);
+      assert!(ok);
+      assert!(replies.starts_with(b"+OK\r\n:9223372036854775807\r\n"));
+      let text = String::from_utf8(replies).unwrap();
+      assert_eq!(text.matches("overflow").count(), 2);
+      assert_eq!(text.matches("-WRONGTYPE").count(), 3);
+      assert!(text.contains("-MOVED 12182 b:8000\r\n:1\r\n"));
+      assert!(text.ends_with(&":0\r\n".repeat(64)));
+      assert!(!store.exists("n{foo}"));
+   }
+
+   #[test]
+   fn replicated_overwrites_require_a_current_base_and_a_capable_replica() {
+      use crate::cluster::{
+         MutationKind, ReplicationCoordinator, decode_mutation, encode_mutation,
+      };
+      let mut store = Store::with_config_workers(2, usize::MAX, 2);
+      join_cluster(&mut store, 16383);
+      let log = ReplicationCoordinator::new(128);
+      store.replication = log.clone().into();
+      let store = Arc::new(store);
+      let replica = Store::with_config(2, usize::MAX);
+      let fields = (0..32).map(|i| i.to_string()).collect::<Vec<_>>();
+      let args = fields.iter().map(String::as_str).collect::<Vec<_>>();
+      store.rpush("l", &args).unwrap();
+      for field in args {
+         store.hset("h", &[(field, "old")]).unwrap();
+         store
+            .zadd("z", &[(1.0, field)], Default::default())
+            .unwrap();
+      }
+      let write = |s: &str| {
+         let (ok, reply) = run(
+            &store,
+            frame(&s.split(' ').map(str::as_bytes).collect::<Vec<_>>()),
+         );
+         assert!(ok && matches!(&reply[..], b":0\r\n" | b"+OK\r\n"));
+         log.record_at(log.next_offset() - 1).unwrap().unwrap()
+      };
+      log.note_edit_support(true);
+      for (key, text) in [
+         ("h", "HSET h 0 new"),
+         ("l", "LSET l -1 last"),
+         ("z", "ZADD z 42 0"),
+      ] {
+         store.record_current_value(key);
+         let base = log.record_at(log.next_offset() - 1).unwrap().unwrap();
+         assert_eq!(base.kind, MutationKind::Replace);
+         let record = write(text);
+         assert_eq!(record.kind, MutationKind::Edit);
+         assert!(record.value.len() < base.value.len());
+         let mut edit = decode_mutation(&encode_mutation(&record).unwrap()).unwrap();
+         assert!(replica.apply_replica_mutation(&edit).is_err());
+         replica.apply_replica_mutation(&base).unwrap();
+         edit.value.push(1);
+         assert!(replica.apply_replica_mutation(&edit).is_err());
+         edit.value.pop();
+         for _ in 0..2 {
+            replica.apply_replica_mutation(&edit).unwrap();
+         }
+         log.snapshot_offset();
+         assert_eq!(write(text).kind, MutationKind::Replace);
+      }
+      assert_eq!(replica.hget("h", "0").unwrap().as_deref(), Some("new"));
+      assert_eq!(replica.lindex("l", -1).unwrap().as_deref(), Some("last"));
+      assert_eq!(replica.zscore("z", "0").unwrap(), Some(42.0));
+      store.hset("h", &[("0", "other")]).unwrap();
+      assert_eq!(write("ZADD z 5 0").kind, MutationKind::Replace);
+      log.note_edit_support(false);
+      log.note_edit_support(true);
+      assert_eq!(write("ZADD z 6 0").kind, MutationKind::Replace);
    }
 
    #[test]

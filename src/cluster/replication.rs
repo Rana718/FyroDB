@@ -11,6 +11,8 @@ pub enum MutationKind {
    Delete = 2,
    Expire = 3,
    Replace = 4,
+   /// An absolute overwrite of one existing collection element.
+   Edit = 5,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +191,8 @@ pub const FLAG_CANNOT_TAKE_OVER: u16 = 1 << 10;
 pub const FLAG_TELLS_UP_TO_DATE: u16 = 1 << 11;
 /// Set in the frame with which a replica has all that its primary had.
 pub const FLAG_UP_TO_DATE: u16 = 1 << 12;
+/// Only replicas advertising this in their Begin reply accept collection edits.
+pub(crate) const FLAG_COLLECTION_EDITS: u16 = 1 << 13;
 /// Hard upper bound for retained encoded mutation payloads per node.
 /// Caps RSS consumption when values are large, independent of Store capacity.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -437,6 +441,10 @@ thread_local! {
 }
 
 struct CoordinatorState {
+   // A legacy follower vetoes edits for the rest of this log's lifetime.
+   edits: Option<bool>,
+   // Map write count at the last eligible record. No per-key state.
+   edit_base: Option<u64>,
    log: MutationLog,
    journal: Option<ReplicationJournal>,
 }
@@ -725,7 +733,27 @@ pub struct AppendGuard<'a> {
 }
 
 impl AppendGuard<'_> {
+   pub(crate) fn can_edit(&self, key: &[u8], before: u64) -> bool {
+      self.state.edits == Some(true)
+         && self.state.edit_base == Some(before)
+         && self
+            .state
+            .log
+            .records
+            .back()
+            .is_some_and(|last| last.key == key)
+   }
+
+   pub(crate) fn append_collection(&mut self, record: MutationRecord, count: Option<u64>) {
+      // The coordinator assigns the next offset while holding this guard.
+      self
+         .append(record)
+         .expect("coordinator assigned the offset");
+      self.state.edit_base = count;
+   }
+
    pub fn append(&mut self, mut record: MutationRecord) -> Result<u64, LogError> {
+      self.state.edit_base = None;
       record.offset = self.state.log.next_offset();
       if let Some(journal) = self.state.journal.as_mut() {
          write_journal_entry(journal, &record);
@@ -739,6 +767,8 @@ impl ReplicationCoordinator {
    pub fn new(capacity: usize) -> Self {
       Self {
          state: Arc::new(Mutex::new(CoordinatorState {
+            edits: None,
+            edit_base: None,
             log: MutationLog::new(capacity),
             journal: None,
          })),
@@ -749,6 +779,19 @@ impl ReplicationCoordinator {
 
    pub fn append(&self, record: MutationRecord) -> Result<u64, LogError> {
       self.lock_append().append(record)
+   }
+
+   pub(crate) fn note_edit_support(&self, supported: bool) {
+      let mut state = self.state.lock();
+      state.edits = Some(supported && state.edits != Some(false));
+   }
+
+   /// Snapshots may already contain changes after their offset. Make the
+   /// first record after it self-contained before emitting any more edits.
+   pub(crate) fn snapshot_offset(&self) -> u64 {
+      let mut state = self.state.lock();
+      state.edit_base = None;
+      state.log.next_offset() - 1
    }
 
    /// Hold the log while the caller decides what to append, so the offset is
@@ -823,6 +866,7 @@ impl ReplicationCoordinator {
    /// Forgets every record and the journal; offsets start over.
    pub fn restart(&self) {
       let mut state = self.state.lock();
+      state.edit_base = None;
       state.log = MutationLog::new(state.log.capacity);
       state.journal = None;
    }
@@ -1451,6 +1495,7 @@ pub fn decode_mutation(mut input: &[u8]) -> Result<MutationRecord, ReplicationCo
       2 => MutationKind::Delete,
       3 => MutationKind::Expire,
       4 => MutationKind::Replace,
+      5 => MutationKind::Edit,
       _ => return Err(ReplicationCodecError::Invalid),
    };
    let key_len = u32::from_be_bytes(take(&mut input, 4)?.try_into().unwrap()) as usize;

@@ -460,7 +460,7 @@ fn range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
 }
 
 #[inline]
-fn normalize_index(index: i64, len: usize) -> Option<usize> {
+pub(crate) fn normalize_index(index: i64, len: usize) -> Option<usize> {
    let i = if index < 0 {
       let adjusted = len as i64 + index;
       if adjusted < 0 {

@@ -16,6 +16,7 @@ const RUN: usize = 64;
 const ARGS: usize = 2 * RUN;
 /// Shorter runs lock each entry, so that they do not hold up writers.
 const EPOCH_MIN: usize = 32;
+pub(super) const MIXED_MIN_BYTES: usize = 1024;
 
 impl CmdId {
    /// Bounded scalar replies, with at most two arguments after the key.
@@ -66,7 +67,7 @@ impl CmdId {
 pub(super) fn starts_mixed(id: CmdId, parts: usize, next: &[u8]) -> bool {
    // Avoid building a batch for short pipelines. A typical run of 32
    // single-key frames has about a KiB left after its first command.
-   if next.len() < 1024 || !id.fits_mixed(parts) {
+   if next.len() < MIXED_MIN_BYTES || !id.fits_mixed(parts) {
       return false;
    }
    let [
@@ -90,8 +91,8 @@ pub(super) fn starts_mixed(id: CmdId, parts: usize, next: &[u8]) -> bool {
    other != id && other.fits_mixed(usize::from(argc - b'0'))
 }
 
-/// The caller has admitted the first command for an unlimited standalone
-/// store without logging. Only lookups run ahead, never the commands.
+/// The first command is admitted. Only lookups run ahead, never commands.
+/// A primary with a log can batch reads but must stop before any write.
 #[inline(never)]
 pub(super) fn dispatch_mixed(
    conn: &mut Conn<'_>,
@@ -99,6 +100,7 @@ pub(super) fn dispatch_mixed(
    raw: &[(*const u8, usize)],
    read_only: &mut bool,
    pin: &customhash::Guard,
+   can_write: bool,
 ) {
    const LIMIT: usize = 32;
    struct Command<'a> {
@@ -111,7 +113,6 @@ pub(super) fn dispatch_mixed(
    let mut commands = SmallVec::<[Command<'_>; LIMIT]>::new();
    let mut writes = false;
    let most = flush_at(conn);
-   let p = &mut conn.parser;
    let (mut id, mut frame) = (first, raw);
    loop {
       // Copy the descriptors before parse_one reuses parts_raw. The bytes
@@ -126,26 +127,32 @@ pub(super) fn dispatch_mixed(
          id,
          args,
          argc: (frame.len() - 2) as u8,
-         end: p.pos,
+         end: conn.parser.pos,
       });
       if commands.len() == LIMIT
-         || !matches!(p.peek_remaining(4), [b'*', b'2'..=b'4', b'\r', b'\n'])
+         || !matches!(
+            conn.parser.peek_remaining(4),
+            [b'*', b'2'..=b'4', b'\r', b'\n']
+         )
       {
          break;
       }
-      let start = p.pos;
-      match p.parse_one() {
+      let start = conn.parser.pos;
+      match conn.parser.parse_one() {
          ParseResult::Complete => {
-            frame = &p.parts_raw;
+            frame = &conn.parser.parts_raw;
             id = cmd_id(unsafe { part_bytes(frame[0]) });
-            if !id.fits_mixed(frame.len()) {
-               p.rewind(start);
+            if !id.fits_mixed(frame.len())
+               || !can_write && id.is_collection_write(frame.len())
+               || conn.store.cluster.enabled && !conn.serves(unsafe { part_bytes(frame[1]) })
+            {
+               conn.parser.rewind(start);
                break;
             }
          }
          ParseResult::Incomplete => break,
          ParseResult::Error => {
-            p.rewind(start);
+            conn.parser.rewind(start);
             break;
          }
       }
@@ -166,7 +173,7 @@ pub(super) fn dispatch_mixed(
    let _writer = writes.then(|| store.data.write_epoch());
    for (i, cmd) in commands.iter().enumerate() {
       let key = crate::storage::key_str(keys[i]);
-      let out = &mut p.wbuf;
+      let out = &mut conn.parser.wbuf;
       let argc = usize::from(cmd.argc);
       if cmd.id.is_collection_write(argc + 2) {
          let parts = ["", key, cmd.args[0], cmd.args[1]];
@@ -188,7 +195,7 @@ pub(super) fn dispatch_mixed(
          }
       }
       if i + 1 < count && (out.len() >= most || resp::ReplyCap::overflowed()) {
-         p.rewind(cmd.end);
+         conn.parser.rewind(cmd.end);
          break;
       }
    }

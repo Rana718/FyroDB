@@ -59,12 +59,27 @@ impl CmdId {
 
 /// Runs the command and logs what it changed, going by the reply.
 #[inline]
-fn run_one(handler: Handler, parts: &[&str], store: &Store, out: &mut Vec<u8>) -> bool {
+pub(super) fn run_one(handler: Handler, parts: &[&str], store: &Store, out: &mut Vec<u8>) -> bool {
+   let before = (parts.len() == 4
+      && store.replication.get().is_some()
+      && !crate::storage::persistence::aof::enabled()
+      && ["HSET", "ZADD", "LSET"]
+         .iter()
+         .any(|name| parts[0].eq_ignore_ascii_case(name)))
+   .then(|| store.write_count())
+   .flatten();
    let start = out.len();
    handler(parts, store, out);
    // A reply over the output limit is left out, but what it answers was done.
    let done = out.get(start) != Some(&b'-');
    if done && store.has_replication() && out[start..] != *crate::utils::resp::NIL {
+      let reply = &out[start..];
+      if let Some(before) = before
+         && matches!(reply, crate::utils::resp::ZERO | crate::utils::resp::OK)
+         && store.record_collection_edit(parts, before)
+      {
+         return done;
+      }
       crate::handler::dispatch::record_collection_change(store, parts);
    }
    done

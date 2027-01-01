@@ -67,6 +67,18 @@ pub struct ReadStamp {
    versions: [u64; WRITE_STRIPES],
 }
 
+impl ReadStamp {
+   /// Total number of outer write epochs started on this map. Never wraps.
+   /// Only comparable between stamps from the same map.
+   pub fn write_count(&self) -> Option<u64> {
+      self
+         .versions
+         .iter()
+         .copied()
+         .try_fold(0u64, u64::checked_add)
+   }
+}
+
 pub(crate) struct Access {
    readers: CachePadded<ReadState>,
    writers: Box<[CachePadded<WriterStripe>; WRITE_STRIPES]>,
