@@ -263,6 +263,7 @@ impl Store {
       let now = now_ms();
       let requeued = self.requeue_expired(&leased_k, &meta_k, &ready_k, now)?;
       let popped = self.zpopmin(&ready_k, count.max(1))?;
+      let removed = popped.len();
       let deadline = now.saturating_add(lease_ms.max(1));
       let mut out = Vec::with_capacity(popped.len());
       for (id, _) in popped {
@@ -287,8 +288,13 @@ impl Store {
             lease_deadline_ms: deadline,
          });
       }
-      if !out.is_empty() || requeued > 0 {
+      if requeued > 0 || removed != out.len() {
          self.touch_board_keys(&[&ready_k, &leased_k, &meta_k]);
+      } else if !out.is_empty() {
+         self.record_task_changes(
+            [&ready_k, &leased_k, &meta_k],
+            out.iter().map(|task| task.id.as_str()),
+         );
       }
       Ok(out)
    }
@@ -332,7 +338,7 @@ impl Store {
       self.zrem(&leased_k, &[id])?;
       self.hdel(&data_k, &[id])?;
       self.hdel(&meta_k, &[id])?;
-      self.touch_board_keys(&[&leased_k, &data_k, &meta_k]);
+      self.record_task_changes([&leased_k, &data_k, &meta_k], std::iter::once(id));
       Ok(true)
    }
 
@@ -352,7 +358,7 @@ impl Store {
       }
       self.zrem(&leased_k, &[id])?;
       let ok = self.requeue(&meta_k, &ready_k, id)?;
-      self.touch_board_keys(&[&ready_k, &leased_k, &meta_k]);
+      self.record_task_changes([&ready_k, &leased_k, &meta_k], std::iter::once(id));
       Ok(ok)
    }
 
@@ -372,7 +378,7 @@ impl Store {
       }
       let deadline = now.saturating_add(lease_ms.max(1));
       self.zadd(&leased_k, &[(deadline as f64, id)], ZAddOptions::default())?;
-      self.record_current_value(&leased_k);
+      self.record_member(&leased_k, id);
       Ok(true)
    }
 

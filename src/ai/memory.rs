@@ -66,7 +66,7 @@ impl Store {
       let turn = format_turn_json(role, content, now_ms());
       // Keep the initial full record ahead of any dependent append on a
       // different worker. Reuse the existing stripes, with no session cache.
-      let aof = self.standalone_aof();
+      let aof = self.standalone_aof(&[&key]);
       let _session = aof.map(|_| self.ai().lock_board(session));
       let mut logged = false;
       let len = loop {
@@ -194,7 +194,7 @@ impl Store {
       let key = facts_key(session);
       let n = self.vrem(&key, ids)?;
       if n > 0 {
-         self.record_current_value(&key);
+         self.record_members(&key, ids.iter().copied());
       }
       Ok(n)
    }

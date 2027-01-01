@@ -65,11 +65,7 @@ fn run_one(handler: Handler, parts: &[&str], store: &Store, out: &mut Vec<u8>) -
    // A reply over the output limit is left out, but what it answers was done.
    let done = out.get(start) != Some(&b'-');
    if done && store.has_replication() && out[start..] != *crate::utils::resp::NIL {
-      if parts.len() == 4 && parts[0].eq_ignore_ascii_case("HSET") {
-         store.record_member(parts[1], parts[2]);
-      } else {
-         store.record_current_value(parts[1]);
-      }
+      crate::handler::dispatch::record_collection_change(store, parts);
    }
    done
 }

@@ -72,13 +72,22 @@ impl Store {
 
    fn defer_record(&self, key: &[u8]) -> bool {
       DEFERRED.with_borrow_mut(|keys| {
-         keys.contains(key)
-            || (self
-               .data
-               .get_ref_bytes(key)
-               .is_some_and(|v| v.value.is_bulky())
-               && keys.insert(key.into()))
+         let Some(value) = self.data.get_ref_bytes(key) else {
+            // Publish a deletion before any later edit can reuse the key.
+            keys.remove(key);
+            return false;
+         };
+         keys.contains(key) || (value.value.is_bulky() && keys.insert(key.into()))
       })
+   }
+
+   /// A pending full image may introduce a key or change its type. An edit
+   /// cannot precede that image in the log. Let settlement cover both.
+   pub(crate) fn has_deferred_image(&self, keys: &[&str]) -> bool {
+      DEFER_RECORDS.get()
+         && DEFERRED.with_borrow(|pending| {
+            !pending.is_empty() && keys.iter().any(|key| pending.contains(key.as_bytes()))
+         })
    }
 
    pub fn cluster_state(&self) -> crate::cluster::ClusterState {

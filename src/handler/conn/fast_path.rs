@@ -1802,7 +1802,7 @@ pub(super) fn dispatch_raw_id(conn: &mut Conn<'_>, raw: &[(*const u8, usize)], i
                match conn.store.zadd(key, &[(score, member)], Default::default()) {
                   Ok(n) => {
                      if conn.store.has_replication() {
-                        conn.store.record_current_value(key);
+                        conn.store.record_member(key, member);
                      }
                      crate::utils::resp::write_integer(out, n as i64)
                   }
@@ -2216,7 +2216,7 @@ fn run_zset(store: &Store, id: CmdId, raw: &[(*const u8, usize)], out: &mut Vec<
          return false;
       }
    } else if writes && store.has_replication() {
-      store.record_current_value(parts[1]);
+      crate::handler::dispatch::record_collection_change(store, parts);
    }
    true
 }

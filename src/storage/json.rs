@@ -29,23 +29,30 @@ pub(crate) fn write_path(raw: &str, path: &str, out: &mut Vec<u8>) -> Result<boo
       crate::utils::resp::write_bulk(out, raw);
       return Ok(true);
    }
-   // A short whole number or a string without escapes comes back as it is stored.
-   if let Some(range) = json_scan::locate(raw, path) {
-      let text = &raw[range];
-      let as_stored = match text.as_bytes() {
-         [b'1'..=b'9', rest @ ..] => rest.len() < 15 && rest.iter().all(u8::is_ascii_digit),
-         [b'"', rest @ ..] => rest.iter().all(|&b| b >= b' ' && b != b'\\'),
-         _ => false,
+   let Some(range) = json_scan::locate(raw, path) else {
+      return if json_scan::is_valid(raw) {
+         Ok(false)
+      } else {
+         Err(ERR_CORRUPT)
       };
-      if as_stored {
-         crate::utils::resp::write_bulk(out, text);
-         return Ok(true);
-      }
-   }
-   let Some((_, value)) = parse_at(raw, path)? else {
-      return Ok(false);
    };
-   crate::utils::resp::write_bulk(out, &value.to_resp_string());
+   let text = &raw[range];
+   // Only return bytes directly when parsing and re-encoding is identical.
+   // In particular, -0, decimals and exponents need number normalization.
+   let as_stored = match text.as_bytes() {
+      b"0" | b"true" | b"false" | b"null" => true,
+      [b'1'..=b'9', rest @ ..] | [b'-', b'1'..=b'9', rest @ ..] => {
+         rest.len() < 15 && rest.iter().all(u8::is_ascii_digit)
+      }
+      [b'"', rest @ ..] => rest.iter().all(|&b| b >= b' ' && b != b'\\'),
+      _ => false,
+   };
+   if as_stored {
+      crate::utils::resp::write_bulk(out, text);
+   } else {
+      let value = JsonValue::parse(text).ok_or(ERR_CORRUPT)?;
+      crate::utils::resp::write_bulk(out, &value.to_resp_string());
+   }
    Ok(true)
 }
 
@@ -649,6 +656,40 @@ fn json_values_equal(a: &JsonValue, b: &JsonValue) -> bool {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn single_path_replies_match_json_encoding() {
+      for token in [
+         "0",
+         "-0",
+         "123",
+         "-123",
+         "1.00",
+         "2e3",
+         "true",
+         "false",
+         "null",
+         "999999999999999",
+         "9007199254740993",
+         r#""hello""#,
+         r#""a\u0062\n""#,
+         r#"[1, false, null]"#,
+         r#"{"n": 1.0}"#,
+      ] {
+         let doc = format!(r#"{{"prefix":[1,2],"target":{token}}}"#);
+         let mut out = Vec::new();
+         assert!(write_path(&doc, "$.target", &mut out).unwrap());
+         let mut expected = Vec::new();
+         crate::utils::resp::write_bulk(
+            &mut expected,
+            &JsonValue::parse(token).unwrap().to_resp_string(),
+         );
+         assert_eq!(out, expected, "{token}");
+         out.clear();
+         assert!(!write_path(&doc, "$.absent", &mut out).unwrap());
+         assert!(out.is_empty());
+      }
+   }
 
    #[test]
    fn a_corrupt_stored_document_is_an_error_for_every_command() {

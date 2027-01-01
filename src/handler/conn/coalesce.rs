@@ -534,6 +534,9 @@ pub(super) fn execute_write_run(
             for _ in 0..cmds {
                crate::utils::resp::write_store_err(out, e);
             }
+         } else if replication {
+            store.record_members(key, members[..cmds].iter().copied());
+            return;
          }
       }
       WriteOp::Pfadd => {
@@ -574,6 +577,9 @@ pub(super) fn execute_write_run(
             for _ in 0..cmds {
                crate::utils::resp::write_store_err(out, e);
             }
+         } else if replication {
+            store.record_members(key, members[..cmds].iter().map(|&(_, member)| member));
+            return;
          }
       }
       WriteOp::Geoadd => {

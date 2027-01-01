@@ -16,11 +16,11 @@ const SCORE: u8 = 2;
 const FACT: u8 = 3;
 const TURN: u8 = 4;
 
-fn invalid(msg: &str) -> io::Error {
+pub(super) fn invalid(msg: &str) -> io::Error {
    io::Error::new(io::ErrorKind::InvalidData, msg.to_owned())
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
    let n = u32::try_from(bytes.len()).map_err(|_| invalid("oversize edit field"))?;
    out.extend_from_slice(&n.to_le_bytes());
    out.extend_from_slice(bytes);
@@ -28,7 +28,12 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Aof {
-   fn edit(&self, key: &str, kind: u8, encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) {
+   pub(super) fn edit(
+      &self,
+      key: &str,
+      kind: u8,
+      encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+   ) {
       self.with_local(|w| {
          let start = begin_frame(&mut w.buf, self.reserve_seq(), KIND_SET, key.as_bytes());
          w.buf.extend_from_slice(PREFIX);
@@ -101,14 +106,16 @@ impl Aof {
 }
 
 impl Store {
-   pub(crate) fn standalone_aof(&self) -> Option<&'static Aof> {
-      super::get().filter(|_| !self.cluster.enabled && self.replication.get().is_none())
+   pub(crate) fn standalone_aof(&self, keys: &[&str]) -> Option<&'static Aof> {
+      super::get().filter(|_| {
+         !self.cluster.enabled && self.replication.get().is_none() && !self.has_deferred_image(keys)
+      })
    }
 
    /// For a write affecting exactly one field, vector or sorted-set member.
    /// Full images also cover TTLs, replacements, and absent members.
    pub(crate) fn record_member(&self, key: &str, member: &str) {
-      if let Some(aof) = self.standalone_aof()
+      if let Some(aof) = self.standalone_aof(&[key])
          && let Some(value) = self.data.get_ref(key)
          && !value.is_expired()
       {
@@ -122,9 +129,13 @@ impl Store {
 }
 
 pub(super) fn apply(store: &Store, key: &[u8], payload: &[u8]) -> io::Result<()> {
-   let key = crate::storage::key_str(key);
    let mut r = ByteReader::new(payload);
    let kind = r.u8()?;
+   if kind == super::changes::CHANGES {
+      let key = std::str::from_utf8(key).map_err(|_| invalid("invalid collection key"))?;
+      return super::changes::apply(store, key, r);
+   }
+   let key = crate::storage::key_str(key);
    if kind == TURN {
       let window = usize::try_from(r.u64()?).map_err(|_| invalid("bad turn window"))?;
       let turn = std::str::from_utf8(r.bytes()?).map_err(|_| invalid("bad turn text"))?;
