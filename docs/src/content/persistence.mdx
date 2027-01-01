@@ -34,16 +34,17 @@ A crash mid-save never corrupts the existing snapshot.
 [FLDB magic 4 bytes] [version 1 byte (= 5)]
 [type 1b] [ttl_ms 8b] [key_len 4b] [key] [value_payload]
 ...
-[0xFF EOF marker] [CRC-32 4 bytes]
+[0xFF EOF marker] [optional AOF1 + 8-byte sequence] [CRC-32 4 bytes]
 ```
 
 - **Trailing checksum**: RDB v5 ends with a CRC-32 covering everything before it.
+- **AOF replay boundary** — When AOF is active, a restart snapshot includes the first sequence to replay. This prevents duplicate conversation turns after a crash between snapshot replacement and log compaction. Keep snapshots and logs from the same server together.
 - **No fixed 512 MB / 10M caps**: long fields are read piecewise and validated against the actual bytes available in the file.
 - **Backward load compatibility**: old snapshots (v4 and earlier) still load, though they have no trailing checksum so some damage in plain values cannot be detected.
 
 ## Damaged files & recovery (`FYRODB_RECOVER`)
 
-By default, FyroDB refuses to start if an RDB v5 snapshot or AOF file is damaged (truncated, altered, or has trailing bytes after EOF), exiting with code `1` so live data is not overwritten:
+By default, FyroDB refuses to start if an RDB v5 snapshot or AOF file is damaged (truncated, altered, or has an invalid footer), exiting with code `1` so live data is not overwritten:
 
 ```text
 fyrodb: cannot load snapshot <path>: bad index vector dimension
@@ -68,7 +69,8 @@ FYRODB_AOF_DIR=/data/aof        # default: aof next to FYRODB_RDB_PATH
 FYRODB_AOF_FSYNC=everysec       # always | everysec | no
 ```
 
-- **Value-based records**: AOF stores the whole value of a changed key (not Redis commands), so a small edit to a very large collection writes the entire collection.
+- **Incremental records** — Standalone servers can log a single hash field, a task's changed members, a stored fact or a conversation append with its window. This reduces log growth for large collections. Other operations, expiring keys, replicated data and unsupported collection types still use full values. A bulk operation can still write the entire collection.
+- **Upgrades and downgrades** — The current server reads older snapshots and logs. Older servers cannot replay pending incremental records. Before downgrading, stop client writes, run `SAVE` on the current version, confirm success, and stop the server. Back up the snapshot and log directory together. Start the older version with a copy of that complete snapshot and a fresh AOF directory. Do not use recovery mode to skip new records.
 - **One set of files per server**: segment files in `FYRODB_AOF_DIR` are merged by sequence number on startup; each record carries a CRC.
 - **Covered commands**: `EVAL` writes, `BITFIELD`, `JSON.FORGET`, `PSETEX`, `SORT ... STORE`, `SET ... GET`, and `FT.CREATE`/`FT.ALTER`/`FT.DROPINDEX` are all recorded in AOF.
 - **Crash durability**: across all three `FYRODB_AOF_FSYNC` modes (`always`, `everysec`, `no`), acknowledged writes reach the OS before the client reply (`always` also calls `fsync`). In `kill -9` tests (48 runs, 4.80M acknowledged writes, with and without `SAVE`), 0 acknowledged writes were lost. With `everysec`, a power cut can still lose up to about one second of data.

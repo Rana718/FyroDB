@@ -230,6 +230,31 @@ fn overwrites_reuse_bounded_slack_and_preserve_owned_lengths() {
 }
 
 #[test]
+fn variable_overwrites_reuse_only_a_bounded_amount_of_spare_space() {
+   let mut value = SmallStr::from_slice(&[0; 145]);
+   let ptr = value.as_bytes().as_ptr();
+   for n in [128, 145, 128, 144, 128] {
+      value.overwrite_bytes(&vec![n as u8; n]);
+      assert_eq!(value.as_bytes().as_ptr(), ptr);
+      assert_eq!(value.as_bytes(), vec![n as u8; n]);
+   }
+   value.ensure_len(145);
+   assert_eq!(&value.as_bytes()[128..], &[0; 17]);
+   for (cap, len, kept) in [
+      (30, 24, 30),
+      (31, 24, 24),
+      (160, 128, 160),
+      (161, 128, 128),
+      (1168, 1024, 1168),
+      (1169, 1024, 1024),
+   ] {
+      let mut v = SmallStr::from_slice(&vec![0; cap]);
+      v.overwrite_bytes(&vec![1; len]);
+      assert_eq!(v.into_bytes().capacity(), kept);
+   }
+}
+
+#[test]
 fn megabyte_copies_preserve_unaligned_edges() {
    for len in [(1 << 20) - 1, 1 << 20, (1 << 20) + 31] {
       let source: Vec<u8> = (0..len + 1).map(|i| (i % 251) as u8).collect();

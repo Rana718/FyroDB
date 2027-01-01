@@ -128,6 +128,25 @@ unsafe fn stream_copy(destination: &mut [u8], source: &[u8]) {
 const CRLF_U16: u16 = u16::from_ne_bytes(*b"\r\n");
 
 impl SmallStr {
+   /// Prepare the search key once for a series of lexicographic comparisons.
+   /// Inline strings can have stale bytes beyond their length after an overwrite.
+   #[inline]
+   pub(super) fn compare_to(target: &[u8]) -> impl Fn(&Self) -> std::cmp::Ordering + '_ {
+      let len = target.len().min(16);
+      let mut prefix = [0; 16];
+      prefix[..len].copy_from_slice(&target[..len]);
+      let target_word = u128::from_be_bytes(prefix);
+      let mask = u128::MAX.checked_shl(((16 - len) * 8) as u32).unwrap_or(0);
+      move |s| {
+         if target.len() <= 16 && s.len as usize == target.len() {
+            let word = u128::from_be_bytes(*s.data.first_chunk().unwrap());
+            (word & mask).cmp(&target_word)
+         } else {
+            s.as_bytes().cmp(target)
+         }
+      }
+   }
+
    #[inline(always)]
    fn words(&self) -> [u64; 3] {
       const { assert!(size_of::<Self>() == size_of::<[u64; 3]>()) };
@@ -262,7 +281,11 @@ impl SmallStr {
       }
       if self.len == Tag::Heap && len > SMALL_STR_CAP {
          let capacity = self.heap_capacity();
-         if len <= capacity && capacity - len <= len / 8 {
+         // Allow a small size fluctuation without reallocating on every
+         // overwrite. Retain at most 25% slack and at most 16 extra bytes
+         // above the usual 12.5% limit.
+         let slack = len / 8 + (len / 8).min(16);
+         if len <= capacity && capacity - len <= slack {
             Self::store_heap_len(&mut self.data, len);
             let destination = self.as_bytes_mut();
             if (65..=256).contains(&len) {

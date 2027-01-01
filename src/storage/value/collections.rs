@@ -40,11 +40,18 @@ fn compact_find(v: &[SmallStr], field: &str) -> Result<usize, usize> {
       }
       return Err(n);
    }
+   compact_search::<2>(v, target)
+}
+
+/// Hashes interleave keys and values. Sets store only the keys.
+#[inline]
+fn compact_search<const STRIDE: usize>(v: &[SmallStr], target: &[u8]) -> Result<usize, usize> {
+   let compare = SmallStr::compare_to(target);
    let mut lo = 0usize;
-   let mut hi = n;
+   let mut hi = v.len() / STRIDE;
    while lo < hi {
       let mid = lo + (hi - lo) / 2;
-      match unsafe { v.get_unchecked(mid * 2).as_bytes().cmp(target) } {
+      match compare(&v[mid * STRIDE]) {
          std::cmp::Ordering::Less => lo = mid + 1,
          std::cmp::Ordering::Equal => return Ok(mid),
          std::cmp::Ordering::Greater => hi = mid,
@@ -720,7 +727,7 @@ impl SetInner {
             if v.len() <= 8 {
                v.iter().any(|m| m.as_bytes() == m_bytes)
             } else {
-               v.binary_search_by(|m| m.as_bytes().cmp(m_bytes)).is_ok()
+               compact_search::<1>(v, m_bytes).is_ok()
             }
          }
          Self::Full(s) => s.contains(member),
@@ -906,6 +913,39 @@ pub fn canonical_i64(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod allocation_tests {
    use super::*;
+
+   #[test]
+   fn compact_search_preserves_byte_order_and_ignores_unused_bytes() {
+      for len in [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 48] {
+         let mut items = Vec::new();
+         for i in 0..64 {
+            let mut bytes = vec![0x80; len];
+            if len != 0 {
+               bytes[len - 1] = i * 2;
+            }
+            // Shortening an inline value leaves nonzero padding.
+            let mut s = SmallStr::from_slice(&[0xff; 23]);
+            s.overwrite_bytes(&bytes);
+            items.push(s);
+         }
+         items.extend([SmallStr::new(""), SmallStr::new("a"), SmallStr::new("a\0")]);
+         items.sort();
+         items.dedup();
+         let pairs: Vec<_> = items
+            .iter()
+            .flat_map(|k| [k.clone(), SmallStr::new("v")])
+            .collect();
+         for item in &items {
+            let mut missing = item.as_bytes().to_vec();
+            missing.push(0);
+            for key in [item.as_bytes(), &missing] {
+               let expected = items.binary_search_by(|k| k.as_bytes().cmp(key));
+               assert_eq!(compact_search::<1>(&items, key), expected);
+               assert_eq!(compact_search::<2>(&pairs, key), expected);
+            }
+         }
+      }
+   }
 
    #[test]
    fn hash_overwrites_reuse_heap_values_and_preserve_clones() {

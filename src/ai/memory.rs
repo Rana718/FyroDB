@@ -6,6 +6,7 @@ use crate::storage::value::{FyroDB, ListInner, StoreValue, now_ms};
 use crate::storage::vset::{DEFAULT_EF_SEARCH, Filter, QueryShape, QuerySource, VsetParams};
 use fyro_semcache::HashEmbedder;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -63,6 +64,11 @@ impl Store {
       let key = turns_key(session);
       let window = window.max(1);
       let turn = format_turn_json(role, content, now_ms());
+      // Keep the initial full record ahead of any dependent append on a
+      // different worker. Reuse the existing stripes, with no session cache.
+      let aof = self.standalone_aof();
+      let _session = aof.map(|_| self.ai().lock_board(session));
+      let mut logged = false;
       let len = loop {
          let mut expired_had_ttl = false;
          let existing = self.data.update_with(&key, |val| {
@@ -79,6 +85,13 @@ impl Store {
                   l.push_back(turn.as_str());
                   if l.len() > window {
                      l.trim(l.len() - window, window);
+                  }
+                  if l.len() > 1
+                     && val.expires_ms == 0
+                     && let Some(aof) = aof
+                  {
+                     aof.record_turn(&key, &turn, window);
+                     logged = true;
                   }
                   Ok(l.len())
                }
@@ -101,7 +114,12 @@ impl Store {
             break 1;
          }
       };
-      self.record_current_value(&key);
+      if !logged {
+         self.record_current_value(&key);
+         if aof.is_some() && len == 1 {
+            crate::storage::persistence::aof::commit_before_reply();
+         }
+      }
       Ok(len)
    }
 
@@ -110,7 +128,34 @@ impl Store {
       if count == 0 {
          return Ok(Vec::new());
       }
-      self.lrange(&turns_key(session), -(count as i64), -1)
+      self.lrange(
+         &turns_key(session),
+         -i64::try_from(count).unwrap_or(i64::MAX),
+         -1,
+      )
+   }
+
+   pub(crate) fn visit_turns(
+      &self,
+      session: &str,
+      count: usize,
+      mut visit: impl FnMut(usize, &str),
+   ) -> Result<(), &'static str> {
+      if count == 0 {
+         return Ok(());
+      }
+      let Some(entry) = self.data.get_ref(&turns_key(session)) else {
+         return Ok(());
+      };
+      if entry.is_expired() {
+         return Ok(());
+      }
+      let list = entry.value.as_list().ok_or("WRONGTYPE")?;
+      let n = count.min(list.len());
+      for (i, turn) in list.range(list.len() - n, n).enumerate() {
+         visit(i, turn);
+      }
+      Ok(())
    }
 
    /// Stores (or replaces) a fact. `tags` must be a JSON object; its keys
@@ -141,7 +186,7 @@ impl Store {
             VsetParams::default(),
          )
          .map_err(String::from)?;
-      self.record_current_value(&key);
+      self.record_member(&key, id);
       Ok(added)
    }
 
@@ -179,8 +224,16 @@ impl Store {
       halflife_ms: Option<f64>,
       with_attrs: bool,
    ) -> Result<Vec<Recalled>, String> {
+      let key = facts_key(session);
       let q = match query {
-         MemoryQuery::Text(t) => embed_text(t),
+         MemoryQuery::Text(t) => {
+            // Drop the read guard before embedding. Sessions with only conversation
+            // turns need neither an embedding nor a vector search.
+            if self.vcard(&key).map_err(String::from)? == 0 {
+               return Ok(Vec::new());
+            }
+            embed_text(t)
+         }
          MemoryQuery::Vector(v) => v,
       };
       let k = k.max(1);
@@ -192,7 +245,7 @@ impl Store {
       let now = now_ms();
       let mut out: Vec<Recalled> = self
          .vquery(
-            &facts_key(session),
+            &key,
             QuerySource::Vector(&q),
             &QueryShape::Knn { k: fetch_k },
             DEFAULT_EF_SEARCH.max(fetch_k),
@@ -232,6 +285,14 @@ impl Store {
    }
 }
 
+#[derive(serde::Deserialize)]
+struct Turn<'a> {
+   #[serde(borrow)]
+   role: Cow<'a, str>,
+   #[serde(borrow)]
+   content: Cow<'a, str>,
+}
+
 pub fn render_context(memories: &[Recalled], turns: &[String]) -> String {
    let mut out = String::new();
    if !memories.is_empty() {
@@ -242,22 +303,43 @@ pub fn render_context(memories: &[Recalled], turns: &[String]) -> String {
          out.push('\n');
       }
    }
-   if !turns.is_empty() {
+   for (i, t) in turns.iter().enumerate() {
+      render_turn(&mut out, i, t);
+   }
+   out
+}
+
+pub(crate) fn render_turn(out: &mut String, i: usize, t: &str) {
+   if i == 0 {
       if !out.is_empty() {
          out.push('\n');
       }
       out.push_str("### Recent conversation\n");
-      for t in turns {
-         let v: Value = serde_json::from_str(t).unwrap_or(Value::Null);
-         let role = v.get("role").and_then(Value::as_str).unwrap_or("unknown");
-         let content = v.get("content").and_then(Value::as_str).unwrap_or("");
-         out.push_str(role);
-         out.push_str(": ");
-         out.push_str(content);
-         out.push('\n');
-      }
    }
-   out
+   let turn = serde_json::from_str::<Turn>(t)
+      .ok()
+      .filter(|_| t.trim_start().starts_with('{'));
+   let fallback;
+   let (role, content) = if let Some(t) = &turn {
+      (t.role.as_ref(), t.content.as_ref())
+   } else {
+      // The backing list also accepts direct writes, including partial objects.
+      fallback = serde_json::from_str::<Value>(t).unwrap_or(Value::Null);
+      (
+         fallback
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+         fallback
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+      )
+   };
+   out.push_str(role);
+   out.push_str(": ");
+   out.push_str(content);
+   out.push('\n');
 }
 
 #[cfg(test)]

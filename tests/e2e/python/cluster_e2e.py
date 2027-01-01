@@ -165,6 +165,51 @@ def check_reads_during_handoff(a, b, ports):
     print("ok   a slot being handed off keeps serving the keys that are still there")
 
 
+def check_runs(a, b, ports):
+    # Each command of a run is answered as if it had come alone.
+    slot = b.call("CLUSTER", "KEYSLOT", "{foo}")
+    moved, ask = (f"{kind} {slot} 127.0.0.1:{port}" for kind, port in [("MOVED", ports[1]), ("ASK", ports[0])])
+
+    def replies(client, commands):
+        client.send_pipeline(commands)
+        found = [client.read() for _ in commands]
+        return [str(reply) if isinstance(reply, Exception) else reply for reply in found]
+
+    run = [("SETEX", "s{bar}", 100, "5"), ("INCR", "s{bar}"), ("INCR", "s{foo}"), ("INCR", "s{bar}"),
+           ("EXPIRE", "s{bar}", "x"), ("EXPIRE", "s{bar}", 1000), ("GETRANGE", "s{foo}", 0, -1),
+           ("APPEND", "s{bar}", "0"), ("INCR", "s{bar}"), ("PSETEX", "s{foo}", 1000, "v"), ("GETRANGE", "s{bar}", 0, -1)]
+    invalid = "ERR invalid expire time in 'expire' command"
+    assert replies(a, run) == ["OK", 6, moved, 7, invalid, 1, moved, 2, 71, moved, b"71"]
+    assert 900 < a.call("TTL", "s{bar}") <= 1000
+
+    run = [("HSET", "h{bar}", "f", "1"), ("HSET", "h{bar}", "g", "2"), ("HSET", "h{foo}", "f", "1"), ("HSET", "h{bar}", "f", "3"),
+           ("HGET", "h{bar}", "f"), ("HGET", "s{bar}", "f"), ("HGET", "h{foo}", "f"), ("HGET", "h{bar}", "none"), ("HGET", "h{bar}", "g"),
+           ("RPUSH", "l{bar}", "a"), ("RPUSH", "l{bar}", "b", "c"), ("RPUSH", "l{foo}", "a"), ("LRANGE", "l{bar}", 0, -1), ("LRANGE", "l{foo}", 0, -1)]
+    wrong_type = "WRONGTYPE Operation against a key holding the wrong kind of value"
+    assert replies(a, run) == [1, 1, moved, 0, b"3", wrong_type, moved, None, b"2", 1, 3, moved, [b"a", b"b", b"c"], moved]
+
+    assert replies(b, [("SET", "here{foo}", "1"), ("SET", "bye{foo}", "1")]) == ["OK", "OK"]
+    assert b.call("HSET", "hash{foo}", "f", "1") == 1
+    assert a.call("CLUSTER", "SETSLOT", slot, "IMPORTING", "b") == "OK"
+    assert b.call("CLUSTER", "SETSLOT", slot, "MIGRATING", "a") == "OK"
+    run = [("INCR", "here{foo}"), ("INCR", "here{foo}"), ("INCR", "gone{foo}"), ("INCRBY", "here{foo}", 5)]
+    assert replies(b, run) == [2, 3, ask, 8]
+    run = [("HGET", "hash{foo}", "f"), ("HGET", "gone{foo}", "f"), ("HGET", "hash{foo}", "f"),
+           ("HSET", "hash{foo}", "f", "2"), ("HSET", "gone{foo}", "f", "2"), ("HSET", "hash{foo}", "g", "2")]
+    assert replies(b, run) == [b"1", ask, b"1", 0, ask, 1]
+    run = [("ASKING",), ("HSET", "in{foo}", "f", "1"), ("HSET", "in{foo}", "g", "1"), ("ASKING",), ("HGET", "in{foo}", "f"),
+           ("HGET", "in{foo}", "f"), ("ASKING",), ("DEL", "in{foo}")]
+    assert replies(a, run) == ["OK", 1, moved, "OK", b"1", moved, "OK", 1]
+    # ASKING lets in one command, whichever way that one is run.
+    run = [("ASKING",), ("INCR", "in{foo}"), ("INCR", "in{foo}"), ("ASKING",), ("EXPIRE", "in{foo}", -1),
+           ("INCR", "in{foo}"), ("ASKING",), ("SETEX", "in{foo}", 0, "v"), ("APPEND", "in{foo}", "v")]
+    assert replies(a, run) == ["OK", 1, moved, "OK", 1, moved, "OK", "ERR invalid expire time in 'setex' command", moved]
+    for client in (a, b):
+        assert client.call("CLUSTER", "SETSLOT", slot, "STABLE") == "OK"
+    assert b.call("DEL", "here{foo}", "bye{foo}", "hash{foo}") == 3
+    print("ok   runs of commands stop at redirects, moving keys and ASKING")
+
+
 def info_number(client, field):
     info = client.call("INFO").decode()
     return int(dict(line.split(":", 1) for line in info.splitlines() if ":" in line)[field])
@@ -448,6 +493,9 @@ def check_cut_off_primary_stops(binary, root):
             wait_for(lambda: str(a.call("SET", "k{bar}", "x")).startswith("CLUSTERDOWN"),
                      "a cut-off primary kept accepting writes", 3)
             assert a.call("GET", "k{bar}") is not None, "reads go on"
+            a.send_pipeline([("GETRANGE", "k{bar}", 0, -1), ("APPEND", "k{bar}", "x"), ("GETRANGE", "k{bar}", 0, -1)])
+            first, refused, last = [a.read() for _ in range(3)]
+            assert first == last is not None and str(refused).startswith("CLUSTERDOWN"), (first, refused, last)
             assert b"cluster_state:fail" in a.call("CLUSTER", "INFO")
         finally:
             for proc in others:
@@ -1152,6 +1200,10 @@ def check_replica_reads(binary, root):
         wait_for(lambda: r.call("HGET", "h", member) == member, "the replica does not answer reads")
         r.send_pipeline([("GET", "k")] * 50 + [("LRANGE", "l", 0, -1), ("ZSCORE", "z", member), ("MGET", "k")])
         assert [r.read() for _ in range(53)] == [member] * 50 + [[member, b"t"], b"1", [member]]
+        r.send_pipeline([("HGET", "h", member)] * 5 + [("GETRANGE", "k", 0, 0)] * 3 + [("APPEND", "k", "x"), ("GETRANGE", "k", 0, 0)])
+        found = [r.read() for _ in range(10)]
+        assert found[:8] == [member] * 5 + [member[:1]] * 3 and found[9] == member[:1], found
+        expect_error(found[8], "READONLY You can't write against a read only replica.")
         expect_error(r.call("SET", "k", "v"), "READONLY You can't write against a read only replica.")
         assert r.call("READWRITE") == "OK"
         expect_error(r.call("GET", "k"), moved)
@@ -1344,6 +1396,7 @@ def first_half(binary, root):
         check_overlapping_reads(a, ports[0])
         assert b.call("DEL", "value{foo}") == 1
         check_reads_during_handoff(a, b, ports)
+        check_runs(a, b, ports)
         check_migration(a, b, ports)
 
     with cluster(binary, root / "replication", PAIR) as ((a, replica), _, _stops):

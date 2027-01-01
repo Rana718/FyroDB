@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **With an LRU `maxmemory` policy, a pipeline of writes to collections could note the use of the wrong key**, and could read freed memory to do so. It happened when one command was followed by two of the same kind on another key.
+
+### Changed
+- **Cluster mode: pipelines cost less CPU.** Commands on strings, hashes, lists and sets, and most reads of one key, now run in batches there too, as they already did without a cluster. With 16 in a pipeline, `INCR`, `EXPIRE`, `SETEX`, `APPEND`, `GETRANGE` and `EXISTS` take 55-60% less CPU, and `HSET`, `HGET`, `SADD`, `SISMEMBER`, `LRANGE` and `ZSCORE` 20-40% less.
+- **Pipelined `GET` and `SET`** no longer clear buffers they do not use: up to 7% less CPU with 2 to 16 commands in a pipeline.
+
 ## [0.8.1] - 2026-12-29
 
 ### Fixed

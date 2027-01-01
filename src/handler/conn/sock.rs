@@ -311,6 +311,13 @@ impl<'a> Conn<'a> {
                   && (id == CmdId::Get || !self.store.at_key_capacity())
                {
                   if id == CmdId::Get && raw.len() == 2 {
+                     if next_is(self, b"*3\r\n", b"$3\r\nset\r")
+                        && dispatch_mixed_run(self, raw, &pin)
+                     {
+                        read_only = false;
+                        prefetched = self.parser.pos;
+                        continue;
+                     }
                      dispatch_get_run::<STREAM_IO, false>(self, raw[1], read_only, &pin);
                      // What was read ahead still helps after a run of one.
                      if self.parser.pos != after {
@@ -319,6 +326,12 @@ impl<'a> Conn<'a> {
                      continue;
                   }
                   if id == CmdId::Set && raw.len() == 3 {
+                     if next_is(self, b"*2\r\n", b"$3\r\nget\r")
+                        && dispatch_mixed_run(self, raw, &pin)
+                     {
+                        prefetched = self.parser.pos;
+                        continue;
+                     }
                      if is_set_expire_pair(self, raw) {
                         match dispatch_set_expire_pair(self, raw) {
                            PairOutcome::Done => continue,
@@ -337,7 +350,7 @@ impl<'a> Conn<'a> {
                   if id.is_string_op()
                      && !(id == CmdId::Incr && self.next_is_same_write(raw))
                      && !is_null_store()
-                     && dispatch_string_run(self, id, raw, &pin)
+                     && dispatch_string_run::<false>(self, id, raw, &pin)
                   {
                      continue;
                   }
@@ -354,8 +367,24 @@ impl<'a> Conn<'a> {
                      prefetched = self.parser.pos;
                      continue;
                   }
+                  if !self.resp3
+                     && read_run::starts_mixed(
+                        id,
+                        raw.len(),
+                        &self.parser.rbuf[self.parser.pos..self.parser.filled],
+                     )
+                     && !is_null_store()
+                     && !tracks_use
+                     && !store.limits_memory()
+                     && store.data.capacity_limit() == usize::MAX
+                     && !store.has_replication()
+                  {
+                     read_run::dispatch_mixed(self, id, raw, &mut read_only, &pin);
+                     prefetched = self.parser.pos;
+                     continue;
+                  }
                   if id.fits_read_run(raw.len()) && !is_null_store() {
-                     dispatch_read_run(self, id, raw, read_only, &pin);
+                     dispatch_read_run::<false>(self, id, raw, read_only, &pin);
                      continue;
                   }
 
@@ -390,7 +419,7 @@ impl<'a> Conn<'a> {
                      continue;
                   }
                   if id.is_collection_write(raw.len()) && !is_null_store() {
-                     dispatch_collection_run(self, id, raw);
+                     dispatch_collection_run::<false>(self, id, raw);
                      continue;
                   }
                }
@@ -412,6 +441,12 @@ impl<'a> Conn<'a> {
                   if id == CmdId::Del && raw.len() == 2 {
                      dispatch_cluster_del(self, raw, &pin);
                      prefetched = self.parser.pos;
+                     continue;
+                  }
+                  if self.parser.pos < self.parser.filled
+                     && starts_cluster_run(self, id, raw)
+                     && dispatch_cluster_run(self, id, raw, read_only, &pin)
+                  {
                      continue;
                   }
                }
@@ -675,6 +710,191 @@ pub(super) mod tests {
          let ok = conn.process_buffered();
          (ok, std::mem::take(&mut conn.parser.wbuf))
       })
+   }
+
+   #[test]
+   fn mixed_collections_follow_wire_order_without_retaining_hints() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let commands = [
+         "HSET h f 1",
+         "HGET h f",
+         "HINCRBY h f 1",
+         "HEXISTS h f",
+         "HGET h f",
+         "HDEL h f",
+         "HGET h f",
+         "HSETNX h g 3",
+         "HGET h g",
+         "HLEN h",
+         "SADD s m",
+         "SISMEMBER s m",
+         "SREM s m",
+         "SCARD s",
+         "TTL h",
+         "TYPE h",
+      ];
+      let mut wire: Vec<_> = commands
+         .iter()
+         .flat_map(|s| frame(&s.split(' ').map(str::as_bytes).collect::<Vec<_>>()))
+         .collect();
+      // Enough data to batch, followed by a different dispatch path.
+      wire.extend(frame(&[b"SET", b"end", &[0; 1024]]));
+      let replies = b":1\r\n$1\r\n1\r\n:2\r\n:1\r\n$1\r\n2\r\n:1\r\n$-1\r\n:1\r\n$1\r\n3\r\n:1\r\n\
+                      :1\r\n:1\r\n:1\r\n:0\r\n:-1\r\n+hash\r\n+OK\r\n";
+      with_conn(&store, |conn, _| {
+         conn.parser.rbuf = wire;
+         conn.parser.filled = conn.parser.rbuf.len();
+         assert!(conn.process_buffered());
+         assert_eq!(conn.parser.wbuf, replies);
+         assert!(conn.prefetch.is_none());
+         assert!(store.data.try_read_epoch().is_some());
+      });
+   }
+
+   #[test]
+   fn mixed_collection_batches_match_single_commands_at_every_split() {
+      let commands = [
+         "HGET h f",
+         "HSET h f 3",
+         "HLEN h",
+         "HINCRBY h f 2",
+         "HGET h f",
+         "SADD h wrong",
+         "HDEL h f",
+         "HGET h f",
+         "LLEN l",
+         "LINDEX l 0",
+         "LSET l 0 x",
+         "LINDEX l bad",
+         "ZRANK z m",
+         "ZSCORE z m",
+         "TTL h",
+         "TYPE h",
+         "HGET h",
+         "ZADD z 4 m",
+         "ZSCORE z m",
+         "ZRANK z m",
+         "HSET h x 1 y 2",
+         "PING",
+      ];
+      let mut frames: Vec<_> = commands
+         .iter()
+         .map(|s| frame(&s.split(' ').map(str::as_bytes).collect::<Vec<_>>()))
+         .collect();
+      frames.insert(3, frame(&[b"HSET", b"h", b"large", &[0; 1024]]));
+      let wire = frames.concat();
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let expected: Vec<_> = frames.into_iter().flat_map(|f| run(&store, f).1).collect();
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      for cut in 0..=wire.len() {
+         run(&store, frame(&[b"DEL", b"h", b"z"]));
+         with_conn(&store, |conn, _| {
+            for part in [&wire[..cut], &wire[cut..]] {
+               conn.parser.rbuf.truncate(conn.parser.filled);
+               conn.parser.rbuf.extend_from_slice(part);
+               conn.parser.filled = conn.parser.rbuf.len();
+               assert!(conn.process_buffered(), "split {cut}");
+            }
+            assert_eq!(conn.parser.wbuf, expected, "split {cut}");
+         });
+      }
+   }
+
+   #[test]
+   fn mixed_collection_reads_release_the_epoch_and_respect_output_limits() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let field = [b'f'; 48];
+      let wire = [
+         frame(&[b"HGET", b"h", &field]),
+         frame(&[b"HEXISTS", b"h", &field]),
+      ]
+      .concat()
+      .repeat(32);
+      let (ok, out) = run(&store, wire.clone());
+      assert!(ok);
+      assert_eq!(out, b"$-1\r\n:0\r\n".repeat(32));
+      let set = frame(&[b"HSET", b"h", &field, &[1; 512]]);
+      assert_eq!(run(&store, set).1, b":1\r\n");
+      with_conn(&store, |conn, _| {
+         conn.output_limit = 256;
+         conn.parser.rbuf = wire;
+         conn.parser.rbuf.extend(frame(&[b"HDEL", b"h", &field]));
+         conn.parser.filled = conn.parser.rbuf.len();
+         assert!(!conn.process_buffered());
+         assert!(conn.parser.pending() > 0);
+         assert_eq!(store.hlen("h").unwrap(), 1);
+         assert!(store.data.try_read_epoch().is_some());
+      });
+   }
+
+   #[test]
+   fn mixed_get_set_reads_earlier_writes_and_stops_at_options() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let key = b"k\0\xff";
+      let get = frame(&[b"gEt", key]);
+      let set = frame(&[b"SeT", key, b"\xff\r\n"]);
+      let empty = frame(&[b"SET", key, b""]);
+      let nx = frame(&[b"SET", key, b"v", b"NX"]);
+      let batch = [&get, &set, &get, &empty, &get].map(Vec::as_slice).concat();
+      let wire = [batch.as_slice(), &nx, &get].concat();
+      with_conn(&store, |conn, _| {
+         conn.parser.filled = wire.len();
+         conn.parser.rbuf = wire;
+         assert!(matches!(conn.parser.parse_one(), ParseResult::Complete));
+         let first = conn.parser.parts_raw.to_vec();
+         assert!(dispatch_mixed_run(conn, &first, &customhash::pin()));
+         assert_eq!(conn.parser.pos, batch.len());
+         assert!(conn.process_buffered());
+         assert_eq!(
+            conn.parser.wbuf,
+            b"$-1\r\n+OK\r\n$3\r\n\xff\r\n\r\n+OK\r\n$0\r\n\r\n$-1\r\n$0\r\n\r\n"
+         );
+      });
+   }
+
+   #[test]
+   fn mixed_get_set_resumes_at_every_split_and_across_batches() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let pair = [frame(&[b"SET", b"a", b"xyz"]), frame(&[b"GET", b"a"])].concat();
+      let wire = pair.repeat(35);
+      for split in pair.len()..=2 * pair.len() {
+         with_conn(&store, |conn, _| {
+            conn.set_resp3(true);
+            conn.parser.rbuf = wire.clone();
+            conn.parser.filled = split;
+            assert!(conn.process_buffered());
+            let pos = conn.parser.filled;
+            conn.parser.rbuf.truncate(pos);
+            conn.parser.rbuf.extend_from_slice(&wire[split..]);
+            conn.parser.filled = conn.parser.rbuf.len();
+            assert!(conn.process_buffered(), "split {split}");
+            assert_eq!(
+               conn.parser.wbuf,
+               b"+OK\r\n$3\r\nxyz\r\n".repeat(35),
+               "split {split}"
+            );
+         });
+      }
+   }
+
+   #[test]
+   fn mixed_run_rewinds_before_writes_after_a_large_reply() {
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      let set = frame(&[b"SET", b"a", &[b'x'; 128]]);
+      let get = frame(&[b"GET", b"a"]);
+      let last = frame(&[b"SET", b"b", b"v"]);
+      with_conn(&store, |conn, _| {
+         conn.output_limit = 256;
+         conn.parser.rbuf = [set.as_slice(), &get, &last].concat();
+         conn.parser.filled = conn.parser.rbuf.len();
+         assert!(matches!(conn.parser.parse_one(), ParseResult::Complete));
+         let first = conn.parser.parts_raw.to_vec();
+         assert!(dispatch_mixed_run(conn, &first, &customhash::pin()));
+         assert_eq!(conn.parser.pos, set.len() + get.len());
+         assert!(!store.exists("b"));
+         assert!(conn.process_buffered());
+         assert_eq!(store.get("b").as_deref(), Some("v"));
+      });
    }
 
    #[test]
@@ -1133,6 +1353,87 @@ pub(super) mod tests {
       });
       let (_, out) = run(&store, frame(&[b"GET", b"tiny"]));
       assert_eq!(out, b"$1\r\nt\r\n");
+   }
+
+   /// Makes the store a cluster node with the slots up to `last`; another one has the rest.
+   pub(in crate::handler::conn) fn join_cluster(store: &mut Store, last: u16) {
+      use crate::cluster::{NodeInfo, Slot, SlotRange, Topology};
+      let node = |id: &str, from, to| {
+         let slots = SlotRange::new(Slot::new(from)?, Slot::new(to)?)?;
+         let (client, bus) = (format!("{id}:8000"), format!("{id}:18000"));
+         Some(NodeInfo::primary(id, client, bus, 1, vec![slots]))
+      };
+      let nodes = [node("a", 0, last), node("b", last + 1, 16383)];
+      let topology = Topology::new(1, nodes.into_iter().flatten().collect());
+      store.cluster.enabled = true;
+      store.cluster.local_id = "a".into();
+      store.cluster.topology = topology.clone();
+      assert!(store.cluster_state().replace_topology(topology));
+   }
+
+   #[test]
+   fn a_run_in_a_cluster_ends_before_the_key_of_another_node() {
+      let mut store = Store::with_config_workers(2, usize::MAX, 2);
+      join_cluster(&mut store, 8191);
+      let store = Arc::new(store);
+      let command = |text: &str| frame(&text.split(' ').map(str::as_bytes).collect::<Vec<_>>());
+      let runs: [(CmdId, &[&str], &[&str], &str); 4] = [
+         (
+            CmdId::Setex,
+            &[
+               "SETEX n{bar} 100 5",
+               "INCR n{bar}",
+               "INCR n{bar}",
+               "INCR n{bar}",
+               "APPEND n{bar} 0",
+               "GETRANGE n{bar} 0 -1",
+               "EXPIRE none{bar} 10",
+            ],
+            &["INCR n{foo}", "DECR n{bar}", "DECR n{bar}"],
+            "+OK :6 :7 :8 :2 $2 80 :0 -MOVED 12182 b:8000 :79 :78 ",
+         ),
+         (
+            CmdId::Getrange,
+            &["GETRANGE n{bar} 0 0", "GETRANGE n{bar} 1 1"],
+            &["APPEND n{bar} x", "GETRANGE n{bar} 0 -1"],
+            "$1 7 $1 8 :3 $3 78x ",
+         ),
+         (
+            CmdId::Hset,
+            &["HSET h{bar} f 1", "HSET h{bar} g 2", "HSET h{bar} f 3"],
+            &["HSET h{foo} f 1", "HSET h{bar} h 1", "HLEN h{bar}"],
+            ":1 :1 :0 -MOVED 12182 b:8000 :1 :3 ",
+         ),
+         (
+            CmdId::Hget,
+            &["HGET h{bar} f", "HGET n{bar} f", "HGET none{bar} f"],
+            &["HGET h{foo} f", "HGET h{bar} g"],
+            "$1 3 -WRONGTYPE Operation against a key holding the wrong kind of value \
+             $-1 -MOVED 12182 b:8000 $1 2 ",
+         ),
+      ];
+      for (id, here, rest, expected) in runs {
+         let here: Vec<u8> = here.iter().flat_map(|text| command(text)).collect();
+         let mut wire = here.clone();
+         wire.extend(rest.iter().flat_map(|text| command(text)));
+         with_conn(&store, |conn, _peer| {
+            conn.parser.filled = wire.len();
+            conn.parser.rbuf = wire;
+            assert!(matches!(conn.parser.parse_one(), ParseResult::Complete));
+            let first = conn.parser.parts_raw.to_vec();
+            let pin = customhash::pin();
+            let run = super::super::fast_path::dispatch_cluster_run;
+            assert!(run(conn, id, &first, false, &pin));
+            assert_eq!(
+               conn.parser.pos,
+               here.len(),
+               "{id:?}: all of them in one run"
+            );
+            assert!(conn.process_buffered());
+            let replies = String::from_utf8_lossy(&conn.parser.wbuf).replace("\r\n", " ");
+            assert_eq!(replies, expected);
+         });
+      }
    }
 
    #[test]

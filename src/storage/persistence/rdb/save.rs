@@ -120,8 +120,8 @@ fn write_keyspace(
    w: &mut impl Write,
    store: &Store,
    boundary: crate::storage::store::CommandGuard<'_>,
-   on_begin: impl FnOnce(),
-) -> io::Result<()> {
+   on_begin: impl FnOnce() -> Option<u64>,
+) -> io::Result<Option<u64>> {
    let side: std::sync::Arc<parking_lot::Mutex<Vec<u8>>> = Default::default();
    let sink_buf = std::sync::Arc::clone(&side);
    let sink: customhash::SnapSink<StoreValue> =
@@ -132,11 +132,15 @@ fn write_keyspace(
       });
    // A snapshot must not split a multi-key task operation.
    let boards = store.ai().lock_all_boards();
+   // No writer may append to a list between taking the copy-on-write
+   // snapshot and sampling the log sequence. Release before doing any I/O.
+   let pause = crate::storage::persistence::aof::enabled().then(|| store.data.read_epoch());
    if !store.data.begin_snapshot(sink) {
       return Err(io::Error::other("snapshot already in progress"));
    }
    let guard = SnapshotGuard(store);
-   on_begin();
+   let floor = on_begin();
+   drop(pause);
    drop(boards);
    drop(boundary);
    for shard in 0..store.data.shard_count() {
@@ -152,7 +156,8 @@ fn write_keyspace(
    }
    drop(guard);
    let pending = std::mem::take(&mut *side.lock());
-   w.write_all(&pending)
+   w.write_all(&pending)?;
+   Ok(floor)
 }
 
 pub fn save(store: &Store, path: &str) -> io::Result<()> {
@@ -174,10 +179,11 @@ fn save_snapshot(store: &Store, path: &str) -> io::Result<()> {
          logged = aof.logged_bytes();
          aof.rotate()
       });
+      aof_mark.map(|(_, seq)| seq)
    })?;
    store.persist_replica_offset(path, replica_mark);
    store.note_log_position(path, path, log_mark);
-   sync_parent(path);
+   sync_parent(path)?;
    if let (Some(aof), Some((epoch, keep_from))) =
       (crate::storage::persistence::aof::get(), aof_mark)
    {
@@ -197,17 +203,16 @@ pub fn save_copy(
    boundary: crate::storage::store::CommandGuard<'_>,
 ) -> io::Result<()> {
    let _serial = SAVE_LOCK.lock();
-   write_file(store, path, boundary, |_| {}, || {})?;
-   sync_parent(path);
-   Ok(())
+   write_file(store, path, boundary, |_| {}, || None)?;
+   sync_parent(path)
 }
 
-fn sync_parent(path: &str) {
-   if let Some(parent) = Path::new(path).parent()
-      && let Ok(dir) = File::open(parent)
-   {
-      let _ = fsync_file(&dir);
-   }
+fn sync_parent(path: &str) -> io::Result<()> {
+   let parent = Path::new(path)
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or(Path::new("."));
+   fsync_file(&File::open(parent)?)
 }
 
 fn write_file(
@@ -215,7 +220,7 @@ fn write_file(
    path: &str,
    boundary: crate::storage::store::CommandGuard<'_>,
    on_written: impl FnOnce(&str),
-   on_begin: impl FnOnce(),
+   on_begin: impl FnOnce() -> Option<u64>,
 ) -> io::Result<()> {
    let tmp = format!("{path}.tmp");
    write_whole(store, &tmp, boundary, on_begin)
@@ -231,7 +236,7 @@ fn write_whole(
    store: &Store,
    tmp: &str,
    boundary: crate::storage::store::CommandGuard<'_>,
-   on_begin: impl FnOnce(),
+   on_begin: impl FnOnce() -> Option<u64>,
 ) -> io::Result<()> {
    {
       let f = File::create(tmp)?;
@@ -242,11 +247,15 @@ fn write_whole(
       let mut w = BufWriter::with_capacity(1 << 20, out);
       w.write_all(MAGIC)?;
       w.write_all(&[VERSION])?;
-      write_keyspace(&mut w, store, boundary, on_begin)?;
+      let floor = write_keyspace(&mut w, store, boundary, on_begin)?;
       write_search_indexes(&mut w, store)?;
       write_vector_graphs(&mut w, store)?;
       write_semcache_record(&mut w, store)?;
       write_u8(&mut w, TYPE_EOF)?;
+      if let Some(seq) = floor {
+         w.write_all(AOF_MARK)?;
+         write_u64(&mut w, seq)?;
+      }
       w.flush()?;
       let mut out = w.into_inner().map_err(|e| e.into_error())?;
       out.file.write_all(&out.crc.finalize().to_le_bytes())?;

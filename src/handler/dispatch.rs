@@ -449,6 +449,10 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
 
 fn capture_command_mutation(store: &Store, parts: &[&str]) {
    let Some(command) = parts.first() else { return };
+   if parts.len() == 4 && command.eq_ignore_ascii_case("HSET") {
+      store.record_member(parts[1], parts[2]);
+      return;
+   }
    let command = command.as_bytes();
 
    if let Some(key_index) = mutation_key_index(command) {

@@ -16,6 +16,7 @@ pub fn salvage(store: &Store, path: &str) -> io::Result<usize> {
 }
 
 fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
+   store.snapshot_aof_floor.store(0, Ordering::Relaxed);
    if !Path::new(path).exists() {
       return Ok(0);
    }
@@ -67,6 +68,32 @@ fn load_checked(store: &Store, path: &str, verify: bool) -> io::Result<usize> {
       };
 
       if type_byte == TYPE_EOF {
+         if verify && version >= CRC_VERSION {
+            // A rename can reach disk before compaction advances aof-base.
+            // In that case the snapshot itself tells us where to resume.
+            use std::io::Seek;
+            match file_len - r.stream_position()? {
+               4 => {} // Legacy CRC only.
+               16 => {
+                  let mut mark = [0; 4];
+                  r.read_exact(&mut mark)?;
+                  let floor = read_u64(&mut r)?;
+                  if &mark != AOF_MARK || floor == 0 || floor >= u64::MAX - 1 {
+                     return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid AOF snapshot boundary",
+                     ));
+                  }
+                  store.snapshot_aof_floor.store(floor, Ordering::Relaxed);
+               }
+               _ => {
+                  return Err(io::Error::new(
+                     io::ErrorKind::InvalidData,
+                     "invalid RDB footer",
+                  ));
+               }
+            }
+         }
          // Bytes after the end of an old file mean its version was damaged.
          if verify && version < CRC_VERSION && read_u8(&mut r).is_ok() {
             return Err(io::Error::new(

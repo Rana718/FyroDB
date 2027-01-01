@@ -1,6 +1,7 @@
 #![allow(clippy::collapsible_if)]
 
 use super::*;
+use std::mem::MaybeUninit;
 
 // Small mixed runs keep entry guards so they do not delay concurrent writes.
 const READ_EPOCH_MIN: usize = 32;
@@ -415,7 +416,7 @@ thread_local! {
 
 /// Whether another `name` (its `$3` header with it, in lower case) of `parts` parts comes next.
 #[inline(always)]
-fn next_is(conn: &Conn<'_>, parts: &[u8; 4], name: &[u8; 8]) -> bool {
+pub(super) fn next_is(conn: &Conn<'_>, parts: &[u8; 4], name: &[u8; 8]) -> bool {
    const LOWER: u64 = u64::from_ne_bytes(*b"\0\0\0\0   \0");
    let next = &conn.parser.rbuf[conn.parser.pos..conn.parser.filled];
    match next.first_chunk::<12>() {
@@ -425,6 +426,84 @@ fn next_is(conn: &Conn<'_>, parts: &[u8; 4], name: &[u8; 8]) -> bool {
       }
       None => false,
    }
+}
+
+/// A plain GET followed by SET or vice versa, outside a cluster or transaction.
+/// Only the probes run ahead. A GET must see earlier writes, even when its
+/// key was missing at probe time. False leaves the first frame to the caller.
+#[inline(never)]
+pub(super) fn dispatch_mixed_run(
+   conn: &mut Conn<'_>,
+   first: &[(*const u8, usize)],
+   pin: &customhash::Guard,
+) -> bool {
+   const RUN: usize = 64;
+   let store = conn.store;
+   if store.has_replication()
+      || store.data.capacity_limit() != usize::MAX
+      || store.limits_memory()
+      || store.tracks_use()
+      || crate::storage::persistence::aof::is_full()
+      || is_null_store()
+   {
+      return false;
+   }
+
+   let most = flush_at(conn);
+   let parser = &mut conn.parser;
+   // The fast parsers only advance the cursor. All slices stay in rbuf
+   // until the batch is finished, including empty SET payloads.
+   let bytes = |part| unsafe { part_bytes(part) };
+   let mut keys = smallvec::SmallVec::<[&[u8]; RUN]>::new();
+   let mut commands = smallvec::SmallVec::<[(Option<&[u8]>, usize); RUN]>::new();
+   keys.push(bytes(first[1]));
+   commands.push((first.get(2).copied().map(bytes), parser.pos));
+   while keys.len() < RUN {
+      let avail = parser.pending();
+      let buf = parser.rbuf.as_ptr().wrapping_add(parser.pos);
+      let (key, value) = match parser.peek_remaining(4) {
+         b"*2\r\n" => {
+            let Some(key) = parser.try_fast_get_key_at(buf, avail) else {
+               break;
+            };
+            (key, None)
+         }
+         b"*3\r\n" => {
+            let Some((key, value)) = parser.try_fast_set_key_val_at(buf, avail) else {
+               break;
+            };
+            (key, Some(bytes(value)))
+         }
+         _ => break,
+      };
+      keys.push(bytes(key));
+      commands.push((value, parser.pos));
+   }
+   let n = keys.len();
+   if n == 1 {
+      return false;
+   }
+
+   let mut hashes = [0; RUN];
+   let mut tables = [std::ptr::null(); RUN];
+   let mut entries = [std::ptr::null(); RUN];
+   store.prefetch_slots_write(&keys, &mut hashes[..n], &mut tables[..n]);
+   store.probe_and_prefetch_entries_write(&tables[..n], &hashes[..n], &mut entries[..n]);
+   let _epoch = store.data.write_epoch();
+   for (i, &(value, end)) in commands.iter().enumerate() {
+      let out = &mut parser.wbuf;
+      if let Some(value) = value {
+         store.set_string_auto_bytes_pinned(keys[i], Some(hashes[i]), entries[i], value, 0, pin);
+         out.extend_from_slice(b"+OK\r\n");
+      } else if !store.get_to_buf_with_hint_bytes(keys[i], hashes[i], entries[i], out) {
+         crate::utils::resp::write_nil(out);
+      }
+      if i + 1 < n && (out.len() >= most || crate::utils::resp::ReplyCap::overflowed()) {
+         parser.rewind(end);
+         break;
+      }
+   }
+   true
 }
 
 #[inline(always)]
@@ -585,6 +664,21 @@ fn send_large_value(conn: &mut Conn<'_>, payload: &[u8]) {
    conn.write_offset = 0;
 }
 
+/// Room on the stack that costs nothing until it is filled.
+#[inline(always)]
+fn unset<T, const N: usize>() -> [MaybeUninit<T>; N] {
+   [const { MaybeUninit::uninit() }; N]
+}
+
+#[inline(always)]
+fn fill<T: Copy>(space: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
+   for slot in &mut *space {
+      slot.write(value);
+   }
+   // SAFETY: the loop has written every slot.
+   unsafe { space.assume_init_mut() }
+}
+
 #[inline(always)]
 fn same_parts(a: &[u8], b: &[u8]) -> bool {
    let len = a.len();
@@ -686,13 +780,10 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
    pin: &customhash::Guard,
 ) {
    const BATCH: usize = 256;
-   let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
-   let mut hashes = [0u64; BATCH];
-   let mut tables = [std::ptr::null(); BATCH];
-   let mut entries = [std::ptr::null(); BATCH];
+   let mut key_space = unset::<&[u8], BATCH>();
 
    let k0_bytes = unsafe { std::slice::from_raw_parts(first_key.0, first_key.1) };
-   keys[0] = k0_bytes;
+   key_space[0].write(k0_bytes);
    let mut count = 1;
 
    const T2: u32 = u32::from_ne_bytes(*b"*2\r\n");
@@ -713,7 +804,7 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
             conn.parser.pos = start;
             break;
          }
-         keys[count] = key;
+         key_space[count].write(key);
          count += 1;
       } else {
          break;
@@ -741,7 +832,9 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
       return;
    }
 
-   if same_parts(keys[0], keys[1]) && keys[2..count].iter().all(|&key| same_parts(key, keys[0])) {
+   // SAFETY: the first `count` keys were written above.
+   let keys = unsafe { key_space[..count].assume_init_ref() };
+   if same_parts(keys[0], keys[1]) && keys[2..].iter().all(|&key| same_parts(key, keys[0])) {
       dispatch_repeated_get::<STREAM_IO>(conn, keys[0], count, pin);
       return;
    }
@@ -754,15 +847,19 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
       None
    };
 
-   conn
-      .store
-      .prefetch_slots(&keys[..count], &mut hashes[..count], &mut tables[..count]);
+   let (mut hashes, mut tables, mut entries) = (
+      unset::<_, BATCH>(),
+      unset::<_, BATCH>(),
+      unset::<_, BATCH>(),
+   );
+   let hashes = fill(&mut hashes[..count], 0);
+   let tables = fill(&mut tables[..count], std::ptr::null());
+   let entries = fill(&mut entries[..count], std::ptr::null());
+   store.prefetch_slots(keys, hashes, tables);
    if store.tracks_use() {
-      store.note_use_of(&hashes[..count]);
+      store.note_use_of(hashes);
    }
-   conn
-      .store
-      .probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
+   store.probe_and_prefetch_entries(tables, hashes, entries);
    let first_payload_len = if let Some(epoch) = read_epoch.as_ref() {
       unsafe { store.string_payload_len_epoch(hashes[0], entries[0], epoch) }
    } else {
@@ -811,15 +908,7 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
    if STREAM_IO
       && !one_by_one
       && first_payload_len >= stream_floor
-      && unsafe {
-         super::bulk::try_stream_get_run(
-            conn,
-            &keys[..count],
-            &hashes[..count],
-            &entries[..count],
-            &mut read_epoch,
-         )
-      }
+      && unsafe { super::bulk::try_stream_get_run(conn, keys, hashes, entries, &mut read_epoch) }
    {
       if long_batch
          && read_epoch
@@ -829,6 +918,18 @@ fn dispatch_get_batch<const STREAM_IO: bool, const CLUSTER: bool>(
          SKIP_GET_EPOCHS.set(CONTENDED_GET_BACKOFF);
       }
       return;
+   }
+   // Short runs never reach the 16-entry lookahead below. Warm medium
+   // payloads up front, leaving streaming-size replies on their normal path.
+   if count <= 16
+      && (512..super::bulk::MIN_STREAM_BYTES).contains(&first_payload_len)
+      && store.worker_capacity() == 1
+      && let Some(epoch) = &read_epoch
+   {
+      for &entry in entries.iter() {
+         // SAFETY: the pin and read epoch cover all probed entries.
+         unsafe { store.prefetch_string_epoch(entry, epoch) };
+      }
    }
    let mut i = 0;
    while i < count {
@@ -944,15 +1045,12 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
    first_val: (*const u8, usize),
    pin: &customhash::Guard,
 ) {
-   let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
-   let mut vals: [(*const u8, usize); BATCH] = [(std::ptr::null(), 0); BATCH];
-   let mut hashes = [0u64; BATCH];
-   let mut tables = [std::ptr::null(); BATCH];
-   let mut entries = [std::ptr::null(); BATCH];
+   let mut key_space = unset::<&[u8], BATCH>();
+   let mut val_space = unset::<(*const u8, usize), BATCH>();
 
    let k0_bytes = unsafe { std::slice::from_raw_parts(first_key.0, first_key.1) };
-   keys[0] = k0_bytes;
-   vals[0] = first_val;
+   key_space[0].write(k0_bytes);
+   val_space[0].write(first_val);
    let mut count = 1;
 
    const T3: u32 = u32::from_ne_bytes(*b"*3\r\n");
@@ -973,8 +1071,8 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
             conn.parser.pos = start;
             break;
          }
-         keys[count] = key;
-         vals[count] = v_ptr;
+         key_space[count].write(key);
+         val_space[count].write(v_ptr);
          count += 1;
       } else {
          break;
@@ -997,6 +1095,13 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
       return;
    }
 
+   // SAFETY: the first `count` keys and values were written above.
+   let (keys, vals) = unsafe {
+      (
+         key_space[..count].assume_init_ref(),
+         val_space[..count].assume_init_ref(),
+      )
+   };
    let store = conn.store;
    if count >= 4
       && !store.has_replication()
@@ -1015,15 +1120,19 @@ fn dispatch_set_batch<const BATCH: usize, const CLUSTER: bool>(
          return;
       }
    }
-   store.prefetch_slots_write(&keys[..count], &mut hashes[..count], &mut tables[..count]);
-   if store.tracks_use() {
-      store.note_use_of(&hashes[..count]);
-   }
-   store.probe_and_prefetch_entries_write(
-      &tables[..count],
-      &hashes[..count],
-      &mut entries[..count],
+   let (mut hashes, mut tables, mut entries) = (
+      unset::<_, BATCH>(),
+      unset::<_, BATCH>(),
+      unset::<_, BATCH>(),
    );
+   let hashes = fill(&mut hashes[..count], 0);
+   let tables = fill(&mut tables[..count], std::ptr::null());
+   let entries = fill(&mut entries[..count], std::ptr::null());
+   store.prefetch_slots_write(keys, hashes, tables);
+   if store.tracks_use() {
+      store.note_use_of(hashes);
+   }
+   store.probe_and_prefetch_entries_write(tables, hashes, entries);
    let write_epoch = store.data.write_epoch();
    let has_replication = store.has_replication();
    let observing = store.data.observing();
@@ -2436,6 +2545,55 @@ pub(super) fn dispatch_cluster_strings<const SET: bool, const STREAM_IO: bool>(
    } else {
       dispatch_get_run::<STREAM_IO, true>(conn, first[1], read_only, pin);
    }
+}
+
+/// Whether `first` and the next command may make a run for `dispatch_cluster_run`. Kept
+/// small and apart: every command that is not part of a run pays for it.
+#[inline(never)]
+pub(super) fn starts_cluster_run(conn: &Conn<'_>, id: CmdId, first: &[(*const u8, usize)]) -> bool {
+   // `ASKING` lets in only one command.
+   if conn.asking {
+      return false;
+   }
+   if id.is_string_op() {
+      return super::string_ops::next_string_op(&conn.parser).is_some();
+   }
+   (id.fits_read_run(first.len()) || id.is_collection_write(first.len()) && first.len() <= 8)
+      && super::read_run::next_is_same_command(conn, first)
+}
+
+/// Runs `first` and the commands after it that this node serves too. `false`: nothing was
+/// done, and `first` needs the full path.
+#[inline(never)]
+pub(super) fn dispatch_cluster_run(
+   conn: &mut Conn<'_>,
+   id: CmdId,
+   first: &[(*const u8, usize)],
+   read_only: bool,
+   pin: &customhash::Guard,
+) -> bool {
+   let read = id.fits_read_run(first.len());
+   let store = conn.store;
+   let writes = !read && id != CmdId::Getrange;
+   // Held from routing to the last write: a slot handoff waits for it.
+   let _ticket = writes.then(|| store.begin_write(conn.worker));
+   let cmd = unsafe { part_bytes(first[0]) };
+   if !cluster_admits(conn, id, cmd, first, writes) {
+      return true;
+   }
+   if let Some(refusal) = store.refusal(cmd, false) {
+      conn.parser.wbuf.extend_from_slice(refusal);
+      return true;
+   }
+   if id.is_string_op() {
+      return super::string_ops::dispatch_string_run::<true>(conn, id, first, pin);
+   }
+   if read {
+      super::read_run::dispatch_read_run::<true>(conn, id, first, read_only, pin);
+   } else {
+      super::collection_run::dispatch_collection_run::<true>(conn, id, first);
+   }
+   true
 }
 
 /// `dispatch_del_run` up to the first key that needs a redirect.

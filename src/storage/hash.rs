@@ -3,7 +3,7 @@ use crate::storage::value::{FyroDB, HashInner, SmallStr, StoreValue};
 
 impl Store {
    #[inline]
-   fn write_hash<R>(
+   pub(crate) fn write_hash<R>(
       &self,
       key: &str,
       count: usize,

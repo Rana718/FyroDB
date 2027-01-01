@@ -2,8 +2,9 @@
 //! Composes `aitask:{b}:{ready,leased,data,meta,seq}` under that board's lock.
 
 use crate::storage::store::Store;
-use crate::storage::value::now_ms;
+use crate::storage::value::{SmallStr, now_ms};
 use crate::storage::zset::ZAddOptions;
+use smallvec::SmallVec;
 
 pub const MAX_PRIORITY: i64 = 1000;
 pub const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -16,7 +17,7 @@ struct TaskMeta {
    owner: Option<String>,
 }
 
-fn decode_meta(raw: &str) -> Option<TaskMeta> {
+fn decode_meta(raw: &str, read_owner: bool) -> Option<TaskMeta> {
    if let Some(rest) = raw.strip_prefix('~') {
       let mut parts = rest.splitn(5, '|');
       let priority = parts.next()?.parse().ok()?;
@@ -24,7 +25,7 @@ fn decode_meta(raw: &str) -> Option<TaskMeta> {
       let attempts = parts.next()?.parse().ok()?;
       let has_owner = parts.next()?;
       let owner_raw = parts.next()?;
-      let owner = if has_owner == "1" {
+      let owner = if read_owner && has_owner == "1" {
          Some(owner_raw.to_owned())
       } else {
          None
@@ -76,9 +77,30 @@ pub struct BoardStats {
    pub expired_leases: usize,
 }
 
+fn with_encoded_meta<R>(
+   priority: i64,
+   seq: u64,
+   attempts: u64,
+   owner: Option<&str>,
+   emit: impl FnOnce(&str) -> R,
+) -> R {
+   use std::io::Write;
+   let has_owner = u8::from(owner.is_some());
+   let owner = owner.unwrap_or("");
+   let mut stack = [0u8; 96];
+   let mut cur = &mut stack[..];
+   if write!(cur, "~{priority}|{seq}|{attempts}|{has_owner}|{owner}").is_ok() {
+      let written = 96 - cur.len();
+      return emit(std::str::from_utf8(&stack[..written]).expect("formatted UTF-8"));
+   }
+   emit(&format!("~{priority}|{seq}|{attempts}|{has_owner}|{owner}"))
+}
+
 impl Store {
    fn task_meta(&self, meta_k: &str, id: &str) -> Result<Option<TaskMeta>, &'static str> {
-      Ok(self.hget(meta_k, id)?.and_then(|raw| decode_meta(&raw)))
+      self.with_hash_ref(meta_k, None, |h| {
+         h.get(id).and_then(|raw| decode_meta(raw.as_str(), true))
+      })
    }
 
    fn put_meta_fields(
@@ -90,22 +112,9 @@ impl Store {
       attempts: u64,
       owner: Option<&str>,
    ) -> Result<(), &'static str> {
-      use std::io::Write;
-      let has_owner = u8::from(owner.is_some());
-      let owner_str = owner.unwrap_or("");
-      // Stack format when <=96B so Store keeps short task meta inline in SmallStr.
-      let mut stack = [0u8; 96];
-      let mut cur = &mut stack[..];
-      if write!(cur, "~{priority}|{seq}|{attempts}|{has_owner}|{owner_str}").is_ok() {
-         let written = 96 - cur.len();
-         if let Ok(encoded) = std::str::from_utf8(&stack[..written]) {
-            self.hset(meta_k, &[(id, encoded)])?;
-            return Ok(());
-         }
-      }
-      let encoded = format!("~{priority}|{seq}|{attempts}|{has_owner}|{owner_str}");
-      self.hset(meta_k, &[(id, encoded.as_str())])?;
-      Ok(())
+      with_encoded_meta(priority, seq, attempts, owner, |encoded| {
+         self.hset(meta_k, &[(id, encoded)]).map(|_| ())
+      })
    }
 
    fn touch_board_keys(&self, keys: &[&str]) {
@@ -156,7 +165,10 @@ impl Store {
             ZAddOptions::default(),
          )
          .map_err(String::from)?;
-      self.touch_board_keys(&[&ready_k, &data_k, &meta_k, &seq_k]);
+      for key in [&ready_k, &data_k, &meta_k] {
+         self.record_member(key, &id);
+      }
+      self.record_current_value(&seq_k);
       Ok(id)
    }
 
@@ -180,12 +192,60 @@ impl Store {
       ready_k: &str,
       now: u64,
    ) -> Result<usize, &'static str> {
-      let expired = self.zrangebyscore(leased_k, f64::NEG_INFINITY, now as f64, 0, usize::MAX)?;
-      for (id, _) in &expired {
-         self.zrem(leased_k, &[id.as_str()])?;
-         self.requeue(meta_k, ready_k, id)?;
+      // No mutation (or WATCH notification) on a board with only live leases.
+      let due = self.with_zset_ref(leased_k, false, |z| {
+         z.get(0).is_some_and(|e| e.score <= now as f64)
+      })?;
+      if !due {
+         return Ok(0);
       }
-      Ok(expired.len())
+
+      // Move IDs out of the leased set. Release each key before touching
+      // the next. All batches must rejoin ready before we choose a winner.
+      const BATCH: usize = 64;
+      let mut total = 0;
+      loop {
+         let mut expired = SmallVec::<[SmallStr; BATCH]>::new();
+         let more = self
+            .update_collection(leased_k, |v| {
+               if v.is_expired() {
+                  return Ok(false);
+               }
+               let z = v.value.as_zset_mut().ok_or("WRONGTYPE")?;
+               while z.get(0).is_some_and(|e| e.score <= now as f64) {
+                  if expired.len() == BATCH {
+                     return Ok(true);
+                  }
+                  expired.push(z.pop_min().unwrap().member);
+               }
+               Ok(false)
+            })
+            .unwrap_or(Ok(false))?;
+         if expired.is_empty() {
+            break;
+         }
+         total += expired.len();
+         let ready = self.write_hash(meta_k, 0, |h| {
+            let mut ready = SmallVec::<[(f64, &str); BATCH]>::new();
+            for id in &expired {
+               let Some(meta) = h.get(id).and_then(|v| decode_meta(v.as_str(), false)) else {
+                  continue;
+               };
+               with_encoded_meta(meta.priority, meta.seq, meta.attempts, None, |encoded| {
+                  h.insert_ref(id, encoded);
+               });
+               ready.push((ready_score(meta.priority, meta.seq), id.as_str()));
+            }
+            ready
+         })?;
+         if !ready.is_empty() {
+            self.zadd(ready_k, &ready, ZAddOptions::default())?;
+         }
+         if !more {
+            break;
+         }
+      }
+      Ok(total)
    }
 
    pub fn task_claim(
@@ -329,6 +389,41 @@ impl Store {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn every_expired_batch_competes_before_the_next_claim() {
+      let store = Store::new();
+      for i in 0..151 {
+         let id = format!("job{i}");
+         store
+            .task_push("b", "payload", i64::from(i >= 148), Some(&id))
+            .unwrap();
+      }
+      assert_eq!(store.task_claim("b", "a|b", 60000, 151).unwrap().len(), 151);
+      // Higher-priority jobs expire in the third batch. Leave one lease live.
+      for i in 0..150 {
+         store
+            .zadd(
+               &k("b", "leased"),
+               &[(i as f64 + 1.0, &format!("job{i}"))],
+               Default::default(),
+            )
+            .unwrap();
+      }
+      let jobs = store.task_claim("b", "next", 60000, 3).unwrap();
+      assert_eq!(
+         jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+         ["job148", "job149", "job0"]
+      );
+      assert!(jobs.iter().all(|j| j.attempts == 2));
+      assert!(!store.task_ack("b", "job148", Some("a|b")).unwrap());
+      assert!(store.task_ack("b", "job150", Some("a|b")).unwrap());
+      let stats = store.task_stats("b").unwrap();
+      assert_eq!(
+         (stats.ready, stats.leased, stats.expired_leases),
+         (147, 3, 0)
+      );
+   }
 
    #[test]
    fn priority_lease_ack_nack_flow() {

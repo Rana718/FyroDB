@@ -186,6 +186,13 @@ impl Store {
       }
    }
 
+   #[cfg(test)]
+   pub(crate) fn last_use_of(&self, key: &str) -> u32 {
+      let used_at = self.eviction.used_at.load_full().unwrap();
+      let place = self.data.locate_bytes(key.as_bytes()).0 as u32 as usize;
+      used_at[place & (used_at.len() - 1)].load(Ordering::Relaxed)
+   }
+
    #[inline(always)]
    pub(crate) fn limits_memory(&self) -> bool {
       self.maxmemory() != 0

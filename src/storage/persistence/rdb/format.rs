@@ -21,6 +21,8 @@ pub(super) const TYPE_SKETCH: u8 = 12;
 pub(super) const TYPE_STREAM3: u8 = 13;
 pub(super) const TYPE_SEMCACHE: u8 = 14;
 pub(super) const TYPE_EOF: u8 = 0xFF;
+/// Optional v5 footer, after EOF and covered by the existing file CRC.
+pub(super) const AOF_MARK: &[u8; 4] = b"AOF1";
 
 /// Longer fields are read piecewise, so a damaged length cannot reserve memory.
 const DIRECT_READ: usize = 1 << 20;

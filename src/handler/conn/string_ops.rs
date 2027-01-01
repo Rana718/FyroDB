@@ -254,7 +254,7 @@ pub(super) fn dispatch_string_op(
 /// The command of the next buffered frame, if it can be part of a run. Its few arguments
 /// also mean that the parser saves no progress on a frame that has not fully arrived.
 #[inline(always)]
-fn next_string_op(parser: &crate::utils::parser::RespParser) -> Option<CmdId> {
+pub(super) fn next_string_op(parser: &crate::utils::parser::RespParser) -> Option<CmdId> {
    match &parser.rbuf[parser.pos..parser.filled] {
       [
          b'*',
@@ -275,7 +275,7 @@ fn next_string_op(parser: &crate::utils::parser::RespParser) -> Option<CmdId> {
 }
 
 /// Runs `raw` and the string commands behind it. `false`: as for `dispatch_string_op`.
-pub(super) fn dispatch_string_run(
+pub(super) fn dispatch_string_run<const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    id: CmdId,
    raw: &[(*const u8, usize)],
@@ -288,6 +288,7 @@ pub(super) fn dispatch_string_run(
    let Some(first) = decode(id, raw, 0) else {
       return false;
    };
+   let first_reads = id == CmdId::Getrange;
    let mut ops = smallvec::SmallVec::<[Op<'_>; RUN]>::new();
    ops.push(first);
    while ops.len() < RUN
@@ -302,8 +303,14 @@ pub(super) fn dispatch_string_run(
          conn.parser.pos = start;
          break;
       };
+      // A run that was let in as reads must stay one.
+      if CLUSTER && (first_reads && id != CmdId::Getrange || !conn.serves(op.key)) {
+         conn.parser.pos = start;
+         break;
+      }
       // Increments of one key are cheaper as a single one.
-      if id == CmdId::Incr
+      if !CLUSTER
+         && id == CmdId::Incr
          && let [_, .., last] = &ops[..]
          && matches!(last.action, Action::Add(1))
          && last.key == op.key

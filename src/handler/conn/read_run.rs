@@ -1,4 +1,4 @@
-//! Runs of the same single-key read, answered like a GET batch: hash and
+//! Runs of single-key commands, answered like a GET batch: hash and
 //! prefetch every key first, then read the entries found.
 
 use super::*;
@@ -16,9 +16,20 @@ const RUN: usize = 64;
 const ARGS: usize = 2 * RUN;
 /// Shorter runs lock each entry, so that they do not hold up writers.
 const EPOCH_MIN: usize = 32;
-const MANY: usize = usize::MAX;
 
 impl CmdId {
+   /// Bounded scalar replies, with at most two arguments after the key.
+   /// Pushes and pops keep their existing wakeup and coalescing paths.
+   #[inline]
+   fn fits_mixed(self, parts: usize) -> bool {
+      match self {
+         CmdId::Hset | CmdId::Hsetnx | CmdId::Hincrby | CmdId::Lset => parts == 4,
+         CmdId::Hdel | CmdId::Sadd | CmdId::Srem => parts == 3,
+         CmdId::Hgetall | CmdId::Smembers | CmdId::Hmget | CmdId::Lrange | CmdId::JsonGet => false,
+         _ => parts <= 3 && self.fits_read_run(parts),
+      }
+   }
+
    /// Whether a run can hold the command, of `parts` parts.
    #[inline(always)]
    pub(super) fn fits_read_run(self, parts: usize) -> bool {
@@ -49,6 +60,140 @@ impl CmdId {
    }
 }
 
+/// Look ahead without consuming the next frame. Identical commands have
+/// their own runs, including a shortcut for repeated reads of the same key.
+#[inline]
+pub(super) fn starts_mixed(id: CmdId, parts: usize, next: &[u8]) -> bool {
+   // Avoid building a batch for short pipelines. A typical run of 32
+   // single-key frames has about a KiB left after its first command.
+   if next.len() < 1024 || !id.fits_mixed(parts) {
+      return false;
+   }
+   let [
+      b'*',
+      argc @ b'2'..=b'4',
+      b'\r',
+      b'\n',
+      b'$',
+      len @ b'3'..=b'9',
+      b'\r',
+      b'\n',
+      rest @ ..,
+   ] = next
+   else {
+      return false;
+   };
+   let Some(name) = rest.get(..usize::from(len - b'0')) else {
+      return false;
+   };
+   let other = cmd_id(name);
+   other != id && other.fits_mixed(usize::from(argc - b'0'))
+}
+
+/// The caller has admitted the first command for an unlimited standalone
+/// store without logging. Only lookups run ahead, never the commands.
+#[inline(never)]
+pub(super) fn dispatch_mixed(
+   conn: &mut Conn<'_>,
+   first: CmdId,
+   raw: &[(*const u8, usize)],
+   read_only: &mut bool,
+   pin: &customhash::Guard,
+) {
+   const LIMIT: usize = 32;
+   struct Command<'a> {
+      id: CmdId,
+      args: [&'a str; 2],
+      argc: u8,
+      end: usize,
+   }
+   let mut keys: [&[u8]; LIMIT] = [&[]; LIMIT];
+   let mut commands = SmallVec::<[Command<'_>; LIMIT]>::new();
+   let mut writes = false;
+   let most = flush_at(conn);
+   let p = &mut conn.parser;
+   let (mut id, mut frame) = (first, raw);
+   loop {
+      // Copy the descriptors before parse_one reuses parts_raw. The bytes
+      // themselves stay in the read buffer through the last reply.
+      keys[commands.len()] = unsafe { part_bytes(frame[1]) };
+      let mut args = [""; 2];
+      for (arg, &part) in args.iter_mut().zip(&frame[2..]) {
+         *arg = part_key(part);
+      }
+      writes |= id.is_collection_write(frame.len());
+      commands.push(Command {
+         id,
+         args,
+         argc: (frame.len() - 2) as u8,
+         end: p.pos,
+      });
+      if commands.len() == LIMIT
+         || !matches!(p.peek_remaining(4), [b'*', b'2'..=b'4', b'\r', b'\n'])
+      {
+         break;
+      }
+      let start = p.pos;
+      match p.parse_one() {
+         ParseResult::Complete => {
+            frame = &p.parts_raw;
+            id = cmd_id(unsafe { part_bytes(frame[0]) });
+            if !id.fits_mixed(frame.len()) {
+               p.rewind(start);
+               break;
+            }
+         }
+         ParseResult::Incomplete => break,
+         ParseResult::Error => {
+            p.rewind(start);
+            break;
+         }
+      }
+   }
+
+   let store = conn.store;
+   let count = commands.len();
+   let keys = &keys[..count];
+   let mut hashes = [0; LIMIT];
+   let mut tables = [std::ptr::null(); LIMIT];
+   let mut entries = [std::ptr::null(); LIMIT];
+   *read_only &= !writes;
+   let mut epoch = (*read_only && count >= EPOCH_MIN)
+      .then(|| store.data.try_read_epoch())
+      .flatten();
+   store.prefetch_slots(keys, &mut hashes[..count], &mut tables[..count]);
+   store.probe_and_prefetch_entries(&tables[..count], &hashes[..count], &mut entries[..count]);
+   let _writer = writes.then(|| store.data.write_epoch());
+   for (i, cmd) in commands.iter().enumerate() {
+      let key = crate::storage::key_str(keys[i]);
+      let out = &mut p.wbuf;
+      let argc = usize::from(cmd.argc);
+      if cmd.id.is_collection_write(argc + 2) {
+         let parts = ["", key, cmd.args[0], cmd.args[1]];
+         cmd.id.collection_handler()(&parts[..argc + 2], store, out);
+      } else {
+         if epoch.as_ref().is_some_and(|e| e.writer_waiting()) {
+            epoch = None;
+         }
+         let args = &cmd.args[..argc];
+         let found = Found {
+            hash: hashes[i],
+            entry: entries[i],
+            epoch: epoch.as_ref(),
+            pin,
+         };
+         if !answer(store, cmd.id, key, args, found, out) {
+            epoch = None;
+            answer_by_key(store, cmd.id, key, args, out);
+         }
+      }
+      if i + 1 < count && (out.len() >= most || resp::ReplyCap::overflowed()) {
+         p.rewind(cmd.end);
+         break;
+      }
+   }
+}
+
 /// These look at a key without using it; see `note_key_use`.
 #[inline]
 fn notes_use(id: CmdId) -> bool {
@@ -57,7 +202,7 @@ fn notes_use(id: CmdId) -> bool {
 
 /// `raw` is a complete frame that `id.fits_read_run`.
 #[inline]
-pub(super) fn dispatch_read_run(
+pub(super) fn dispatch_read_run<const CLUSTER: bool>(
    conn: &mut Conn<'_>,
    id: CmdId,
    raw: &[(*const u8, usize)],
@@ -65,12 +210,7 @@ pub(super) fn dispatch_read_run(
    pin: &customhash::Guard,
 ) {
    if next_is_same_command(conn, raw) {
-      let run = match raw.len() {
-         2 => dispatch_batch::<0>,
-         3 => dispatch_batch::<1>,
-         _ => dispatch_batch::<MANY>,
-      };
-      return run(conn, id, raw, read_only, pin);
+      return dispatch_batch(conn, id, raw, read_only, pin, CLUSTER);
    }
    if notes_use(id) {
       note_run_key(conn, raw);
@@ -94,14 +234,15 @@ pub(super) fn next_is_same_command(conn: &Conn<'_>, raw: &[(*const u8, usize)]) 
             && rest[..cmd.len()].eq_ignore_ascii_case(cmd))
 }
 
-/// `ARGC` is the number of arguments after the key, or `MANY` for any.
+/// Keep one copy of the read loop for all argument counts and routing modes.
 #[inline(never)]
-fn dispatch_batch<const ARGC: usize>(
+fn dispatch_batch(
    conn: &mut Conn<'_>,
    id: CmdId,
    raw: &[(*const u8, usize)],
    read_only: bool,
    pin: &customhash::Guard,
+   cluster: bool,
 ) {
    // SAFETY: frames stay in the read buffer until the run is answered.
    let bytes = |part| unsafe { part_bytes(part) };
@@ -111,7 +252,7 @@ fn dispatch_batch<const ARGC: usize>(
    // Where the frame of each command ends.
    let mut ends = [0; RUN];
    let mut count = 0;
-   let argc = if ARGC == MANY { raw.len() - 2 } else { ARGC };
+   let argc = raw.len() - 2;
    let most = ARGS.checked_div(argc).map_or(RUN, |most| most.min(RUN));
    let mut frame = raw;
    loop {
@@ -130,7 +271,10 @@ fn dispatch_batch<const ARGC: usize>(
       match conn.parser.parse_one() {
          ParseResult::Complete => {
             frame = &conn.parser.parts_raw;
-            if frame.len() != argc + 2 || cmd_id(bytes(frame[0])) != id {
+            if frame.len() != argc + 2
+               || cmd_id(bytes(frame[0])) != id
+               || cluster && !conn.serves(bytes(frame[1]))
+            {
                conn.parser.pos = start;
                break;
             }
