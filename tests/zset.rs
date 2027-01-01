@@ -547,6 +547,22 @@ fn an_exclusive_score_bound_leaves_out_scores_of_any_size() {
    assert_eq!(s.zcard("t").unwrap(), 2);
    assert_eq!(reply(&s, "ZREMRANGEBYSCORE t 0 inf"), ":2\r\n");
    assert_eq!(reply(&s, "EXISTS t"), ":0\r\n");
+
+   let mut add = String::from("ZADD rank");
+   for i in 0..20 {
+      add.push_str(&format!(" {i} m{i}"));
+   }
+   assert_eq!(reply(&s, &add), ":20\r\n");
+   assert_eq!(reply(&s, "ZREMRANGEBYSCORE rank 5 9"), ":5\r\n");
+
+   let expected = (0..20)
+      .filter(|i| !(5..10).contains(i))
+      .fold(String::from("*15\r\n"), |mut response, i| {
+         let member = format!("m{i}");
+         response.push_str(&format!("${}\r\n{member}\r\n", member.len()));
+         response
+      });
+   assert_eq!(reply(&s, "ZRANGE rank 0 -1"), expected);
 }
 
 #[test]
