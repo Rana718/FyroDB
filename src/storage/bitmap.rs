@@ -1,5 +1,6 @@
 use crate::storage::store::Store;
 use crate::storage::value::{FyroDB, SmallStr, StoreValue};
+use customhash::PinnedValueRef;
 
 #[inline]
 pub fn count_ones_fast(slice: &[u8]) -> usize {
@@ -139,8 +140,8 @@ impl BitField {
 }
 
 /// Offset of the first `bit` in `bytes`.
-fn first_bit(bytes: &[u8], bit: u8) -> Option<usize> {
-   let skip = if bit == 1 { 0u8 } else { 0xFF };
+fn first_bit(bytes: &[u8], bit: bool) -> Option<usize> {
+   let skip = if bit { 0u8 } else { 0xFF };
    let (chunks, _) = bytes.as_chunks::<64>();
    let plain = chunks
       .iter()
@@ -280,11 +281,7 @@ impl Store {
                let byte_idx = (offset / 8) as usize;
                let bit_idx = 7 - (offset % 8) as u8;
                let bytes = s.as_bytes();
-               if byte_idx >= bytes.len() {
-                  Ok(0)
-               } else {
-                  Ok((bytes[byte_idx] >> bit_idx) & 1)
-               }
+               Ok(bytes.get(byte_idx).map_or(0, |b| (b >> bit_idx) & 1))
             }
             None => Err("WRONGTYPE"),
          },
@@ -339,10 +336,7 @@ impl Store {
                   } else {
                      end.min(len - 1)
                   } as usize;
-                  if s_idx > e_idx {
-                     return Ok(0);
-                  }
-                  let count = count_ones_fast(&bytes[s_idx..=e_idx]);
+                  let count = bytes.get(s_idx..=e_idx).map_or(0, count_ones_fast);
                   Ok(count)
                }
             }
@@ -354,27 +348,15 @@ impl Store {
    pub fn bitpos(
       &self,
       key: &str,
-      bit: u8,
+      bit: bool,
       start: i64,
       end: i64,
       has_end: bool,
       use_bit: bool,
    ) -> Result<i64, &'static str> {
       match self.data.get_ref(key) {
-         None => {
-            if bit == 0 {
-               Ok(0)
-            } else {
-               Ok(-1)
-            }
-         }
-         Some(e) if e.is_expired() => {
-            if bit == 0 {
-               Ok(0)
-            } else {
-               Ok(-1)
-            }
-         }
+         None => Ok(if bit { -1 } else { 0 }),
+         Some(e) if e.is_expired() => Ok(if bit { -1 } else { 0 }),
          Some(e) => match e.value.as_string() {
             Some(s) => {
                let bytes = s.as_bytes();
@@ -390,7 +372,7 @@ impl Store {
                   }
                   let (s_byte, e_byte) = (s_idx / 8, e_idx / 8);
                   let edge = |i: usize, mask: u8| {
-                     let hit = (if bit == 1 { bytes[i] } else { !bytes[i] }) & mask;
+                     let hit = (if bit { bytes[i] } else { !bytes[i] }) & mask;
                      (hit != 0).then(|| i * 8 + hit.leading_zeros() as usize)
                   };
                   let (from, to) = (0xFF_u8 >> (s_idx % 8), 0xFF_u8 << (7 - e_idx % 8));
@@ -424,11 +406,11 @@ impl Store {
                   if let Some(pos) = window.and_then(|w| first_bit(w, bit)) {
                      return Ok((s_idx * 8 + pos) as i64);
                   }
-                  if bit == 0 && !has_end {
-                     Ok((bytes.len() * 8) as i64)
+                  Ok(if !bit && !has_end {
+                     (bytes.len() * 8) as i64
                   } else {
-                     Ok(-1)
-                  }
+                     -1
+                  })
                }
             }
             None => Err("WRONGTYPE"),
@@ -453,68 +435,79 @@ impl Store {
    }
 
    fn bitop_result(&self, op: BitOp, keys: &[&str]) -> Result<Vec<u8>, &'static str> {
+      if keys.is_empty() {
+         return Ok(Vec::new());
+      }
+
       let mut max_len = 0usize;
+      let mut longest_index = 0usize;
       let guard = customhash::pin();
       let mut refs = Vec::with_capacity(keys.len());
-      for &k in keys {
-         let r = self.data.get_ref_pinned(k, &guard);
-         if let Some(ref e) = r {
+      for (index, &key) in keys.iter().enumerate() {
+         let entry = self.data.get_ref_pinned(key, &guard);
+         if let Some(ref e) = entry {
             if e.is_expired() {
                refs.push(None);
-            } else if e.value.as_string().is_none() {
-               return Err("WRONGTYPE");
+            } else if let Some(value) = e.value.as_string() {
+               let len = value.as_bytes().len();
+               if len > max_len {
+                  max_len = len;
+                  longest_index = index;
+               }
+               refs.push(entry);
             } else {
-               refs.push(r);
+               return Err("WRONGTYPE");
             }
          } else {
             refs.push(None);
          }
       }
 
-      let mut slices: Vec<&[u8]> = Vec::with_capacity(keys.len());
-      for r in &refs {
-         if let Some(e) = r {
-            let b = e.value.as_string().unwrap().as_bytes();
-            max_len = max_len.max(b.len());
-            slices.push(b);
-         } else {
-            slices.push(&[][..]);
-         }
-      }
-
       if max_len == 0 {
          return Ok(Vec::new());
       }
-      if matches!(op, BitOp::Not) {
-         return Ok(slices[0].iter().map(|b| !b).collect());
-      }
-      let mut result = Vec::with_capacity(max_len);
-      result.extend_from_slice(slices[0]);
-      result.resize(max_len, 0);
+
       match op {
          BitOp::And => {
             // Bytes that one of the values lacks are zero.
-            let common = slices.iter().map(|s| s.len()).min().unwrap_or(0);
-            for other in &slices[1..] {
-               combine(&mut result[..common], other, |a, b| a & b);
+            let common = refs
+               .iter()
+               .map(|entry| bitop_source_bytes(entry).len())
+               .min()
+               .unwrap_or(0);
+            let mut result = Vec::with_capacity(max_len);
+            result.extend_from_slice(&bitop_source_bytes(&refs[0])[..common]);
+            for entry in &refs[1..] {
+               combine(&mut result, bitop_source_bytes(entry), |a, b| a & b);
             }
-            result[common..].fill(0);
+            result.resize(max_len, 0);
+            Ok(result)
          }
-         BitOp::Or => {
-            for other in &slices[1..] {
-               combine(&mut result, other, |a, b| a | b);
-            }
-         }
-         BitOp::Xor => {
-            for other in &slices[1..] {
-               combine(&mut result, other, |a, b| a ^ b);
-            }
-         }
-         BitOp::Not => unreachable!("answered above"),
+         BitOp::Or => Ok(bitop_combine_sources::<{ BitOp::Or as u8 }>(
+            Vec::with_capacity(max_len),
+            &refs,
+            longest_index,
+         )),
+         BitOp::Xor => Ok(bitop_combine_sources::<{ BitOp::Xor as u8 }>(
+            Vec::with_capacity(max_len),
+            &refs,
+            longest_index,
+         )),
+         BitOp::Not => Ok(bitop_source_bytes(&refs[0])
+            .iter()
+            .map(|byte| !byte)
+            .collect()),
       }
-
-      Ok(result)
    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum BitOp {
+   And = 0,
+   Or = 1,
+   Xor = 2,
+   Not = 3,
 }
 
 #[inline(always)]
@@ -524,12 +517,38 @@ fn combine(into: &mut [u8], other: &[u8], op: impl Fn(u8, u8) -> u8) {
    }
 }
 
-#[derive(Clone, Copy)]
-pub enum BitOp {
-   And,
-   Or,
-   Xor,
-   Not,
+#[inline(always)]
+fn bitop_source_bytes<'a>(entry: &'a Option<PinnedValueRef<'_, StoreValue>>) -> &'a [u8] {
+   entry
+      .as_ref()
+      .map_or(&[][..], |e| e.value.as_string().unwrap().as_bytes())
+}
+
+#[inline(always)]
+fn combine_sources<const OP: u8>(mut result: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+   for (dst, &src) in result.iter_mut().zip(bytes) {
+      *dst = match OP {
+         x if x == BitOp::Or as u8 => *dst | src,
+         x if x == BitOp::Xor as u8 => *dst ^ src,
+         _ => unreachable!(),
+      };
+   }
+   result
+}
+
+#[inline(always)]
+fn bitop_combine_sources<const OP: u8>(
+   mut result: Vec<u8>,
+   refs: &[Option<PinnedValueRef<'_, StoreValue>>],
+   longest_index: usize,
+) -> Vec<u8> {
+   result.extend_from_slice(bitop_source_bytes(&refs[longest_index]));
+   refs[..longest_index]
+      .iter()
+      .chain(refs[longest_index + 1..].iter())
+      .fold(result, |result, entry| {
+         combine_sources::<OP>(result, bitop_source_bytes(entry))
+      })
 }
 
 #[inline]

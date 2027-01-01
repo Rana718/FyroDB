@@ -138,7 +138,21 @@ pub struct ValueRef<'a, V> {
    _map: PhantomData<&'a CustomMap<V>>,
 }
 
+pub struct PinnedValueRef<'a, V> {
+   read: EntryReadGuard<'a, V>,
+   _guard: &'a ebr::Guard,
+   _map: PhantomData<&'a CustomMap<V>>,
+}
+
 impl<V> Deref for ValueRef<'_, V> {
+   type Target = V;
+   #[inline(always)]
+   fn deref(&self) -> &V {
+      &self.read
+   }
+}
+
+impl<V> Deref for PinnedValueRef<'_, V> {
    type Target = V;
    #[inline(always)]
    fn deref(&self) -> &V {
@@ -834,16 +848,16 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    pub fn get_ref_pinned<'g>(
       &'g self,
       key: &str,
-      _guard: &'g ebr::Guard,
-   ) -> Option<ValueRef<'g, V>> {
+      guard: &'g ebr::Guard,
+   ) -> Option<PinnedValueRef<'g, V>> {
       let (h, idx) = self.locate(key);
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
       let e = Shard::find_fast_bytes(slots, mask, key.as_bytes(), h)?;
       let read = e.read()?;
-      Some(ValueRef {
+      Some(PinnedValueRef {
          read,
-         _guard: ebr::pin(),
+         _guard: guard,
          _map: PhantomData,
       })
    }
@@ -963,14 +977,14 @@ impl<V: Clone + Send + Sync + 'static> CustomMap<V> {
    #[inline]
    pub fn get_ref_bytes(&self, key: &[u8]) -> Option<ValueRef<'_, V>> {
       let (h, idx) = self.locate_bytes(key);
-      let guard = ebr::pin();
+      let _guard = ebr::pin();
       let sf = unsafe { &*self.shard_fast.as_ptr().add(idx) };
       let (slots, mask) = sf.layout();
       let e = Shard::find_fast_bytes(slots, mask, key, h)?;
       let read = e.read()?;
       Some(ValueRef {
          read,
-         _guard: guard,
+         _guard,
          _map: PhantomData,
       })
    }
