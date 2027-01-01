@@ -205,6 +205,38 @@ fn watched_keys_notice_exactly_the_writes_of_a_run() {
 }
 
 #[test]
+fn plain_get_set_runs_respect_types_expiry_and_capacity() {
+   let port = spawn_server(usize::MAX);
+   check(
+      port,
+      &[
+         ("HSET h f 1", ":1"),
+         ("SET a 1 EX 100", "+OK"),
+         ("GET h", WRONG_TYPE),
+         ("SET h new", "+OK"),
+         ("GET h", "$3 new"),
+         ("SET a 2", "+OK"),
+         ("GET a", "$1 2"),
+         ("TTL a", ":-1"),
+      ],
+   );
+   let limited = spawn_server(1);
+   check(
+      limited,
+      &[
+         ("GET a", "$-1"),
+         ("SET a 1", "+OK"),
+         ("GET a", "$1 1"),
+         (
+            "SET b 2",
+            "-OOM command not allowed when used memory > 'maxmemory'.",
+         ),
+         ("GET b", "$-1"),
+      ],
+   );
+}
+
+#[test]
 fn a_run_respects_the_limit_on_keys() {
    let port = spawn_server(4);
    let (mut s, mut r) = conn(port);

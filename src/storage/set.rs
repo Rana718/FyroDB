@@ -37,7 +37,10 @@ impl Store {
          || FyroDB::Set(Box::default()),
          |value| {
             let set = value.as_set_mut().ok_or("WRONGTYPE")?;
-            set.reserve(members.len());
+            // Repeated SADDs can all name an existing member.
+            if !self.cluster.enabled {
+               set.reserve(members.len());
+            }
             Ok(members.iter().map(|m| set.insert_str(m)).collect())
          },
       )?;

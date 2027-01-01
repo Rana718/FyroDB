@@ -61,6 +61,145 @@ def main(binary):
         check(True, "a run of string commands survived kill -9 restart")
 
 
+
+def check_agent_edits(binary):
+    """Replay incremental records alone, across SAVE, and across an interrupted rewrite."""
+    with tempfile.TemporaryDirectory(prefix="fyro-agent-aof-") as tmp:
+        work = Path(tmp)
+        logs = work / "aof"
+        env = dict(FYRODB_AOF="1", FYRODB_AOF_DIR=str(logs), FYRODB_AOF_FSYNC="always",
+                   FYRODB_AOF_REWRITE_MB="0")
+
+        def server():
+            return start_server(binary, work, extra_env=env, kill_on_exit=True)
+
+        def state(c):
+            return [c.call("AI.MEMORY.TURNS", "s", "COUNT", 200),
+                    c.call("VCARD", "aimem:{s}:facts"),
+                    c.call("VGETATTR", "aimem:{s}:facts", "f00"),
+                    c.call("VEMB", "aimem:{s}:facts", "f00"),
+                    c.call("AI.TASK.STATS", "jobs"),
+                    c.call("HLEN", "h"), c.call("HGET", "h", b"\xff"),
+                    c.call("HGET", "h", "f00")]
+
+        with server() as (_, port), Client(port=port, binary=True) as c:
+            for i in range(40):
+                name = f"f{i:02d}"
+                assert c.call("AI.MEMORY.APPEND", "s", "user", name, "WINDOW", 200) == i + 1
+                assert c.call("AI.MEMORY.REMEMBER", "s", name, "fact " + name) == 1
+                assert c.call("AI.TASK.PUSH", "jobs", "payload", "ID", name) == name.encode()
+                assert c.call("HSET", "h", name, name) == 1
+            expected = state(c)
+            assert expected[1] == 40 and expected[4][1] == 40 and expected[5] == 40
+        assert not (work / "dump.rdb").exists()
+        with server() as (_, port), Client(port=port, binary=True) as c:
+            assert state(c) == expected
+            assert c.call("SAVE") == "OK"
+            assert c.call("AI.MEMORY.APPEND", "s", "assistant", "hello", "WINDOW", 200) == 41
+            assert c.call("AI.MEMORY.REMEMBER", "s", "f00", "changed", "TAGS", '{"a":1}') == 0
+            assert c.call("HSET", "h", b"\xff", b"\x00\xfe") == 1
+            assert c.call("HSET", "h", "f00", "changed") == 0
+            assert c.call("AI.TASK.PUSH", "jobs", "priority", "PRIORITY", 5, "ID", "urgent") == b"urgent"
+            expected = state(c)
+            assert b"changed" in expected[2] and expected[-1] == b"changed"
+        overlap = work / "before-compaction"
+        shutil.copytree(logs, overlap)
+        with server() as (_, port), Client(port=port, binary=True) as c:
+            assert state(c) == expected
+            assert c.call("SAVE") == "OK"
+        # The new RDB reached disk before the old segments could be retired.
+        with start_server(binary, work, extra_env={**env, "FYRODB_AOF_DIR": str(overlap)},
+                          kill_on_exit=True) as (_, port), Client(port=port, binary=True) as c:
+            assert state(c) == expected, "snapshot replayed the same append twice"
+            assert c.call("AI.MEMORY.APPEND", "s", "user", "last", "WINDOW", 7) == 7
+            assert c.call("AI.TASK.CLAIM", "jobs", "owner", "LEASE", 60000)[0][:2] == [b"urgent", b"priority"]
+            assert c.call("AI.TASK.ACK", "jobs", "urgent", "CONSUMER", "owner") == 1
+            expected = state(c)
+        with start_server(binary, work, extra_env={**env, "FYRODB_AOF_DIR": str(overlap)},
+                          kill_on_exit=True) as (_, port), Client(port=port, binary=True) as c:
+            assert state(c) == expected
+        check(True, "agent edits survive kills, snapshot overlap and compaction")
+
+
+def check_member_changes(binary):
+    """Single-key edits, coalesced commands and task transitions all survive replay."""
+    with tempfile.TemporaryDirectory(prefix="fyro-member-aof-") as tmp:
+        logs = Path(tmp) / "aof"
+        env = dict(FYRODB_AOF="1", FYRODB_AOF_FSYNC="always", FYRODB_AOF_DIR=str(logs),
+                   FYRODB_AOF_REWRITE_MB="0", FYRODB_WORKERS="1")
+
+        def server():
+            return start_server(binary, tmp, extra_env=env, kill_on_exit=True)
+
+        def size():
+            return sum(f.stat().st_size for f in logs.glob("*.log"))
+
+        def state(c):
+            return [c.call("HLEN", "h"), c.call("HMGET", "h", "0", "1", "2", "3", "4"),
+                    sorted(c.call("SMEMBERS", "s")), c.call("ZRANGE", "z", 0, -1, "WITHSCORES"),
+                    c.call("VCARD", "aimem:{s}:facts"), c.call("VISMEMBER", "aimem:{s}:facts", "0"),
+                    c.call("AI.TASK.STATS", "b"), c.call("ZRANGE", "aitask:{b}:ready", 0, -1),
+                    c.call("ZRANGE", "aitask:{b}:leased", 0, -1, "WITHSCORES"),
+                    c.call("HMGET", "aitask:{b}:meta", "0", "1", "2", "3"),
+                    c.call("HMGET", "aitask:{b}:data", "0", "1", "2", "3")]
+
+        with server() as (_, port), Client(port=port, timeout=10) as c:
+            for i in range(80):
+                assert c.call("HSET", "h", i, "x" * 128) == 1
+                assert c.call("SADD", "s", i) == 1
+                assert c.call("ZADD", "z", i, i) == 1
+                assert c.call("AI.MEMORY.REMEMBER", "s", i, f"fact {i}") == 1
+                assert c.call("AI.TASK.PUSH", "b", "x" * 128, "ID", i) == str(i)
+            assert c.call("SAVE") == "OK"
+            initial = size()
+            assert c.call("AI.MEMORY.FORGET", "s", 0, 1, 2) == 3
+            assert c.call("HDEL", "h", 0, 1, 2, 2) == 3
+            assert c.call("ZADD", "z", "XX", "GT", "CH", 9, 0, -1, 1) == 1
+            assert c.call("ZREM", "z", 4, 5) == 2
+            assert c.call("SREM", "s", 6, 7) == 2
+            c.send_pipeline([("SADD", "s", "a"), ("SADD", "s", "b"),
+                             ("ZADD", "z", 10, "a"), ("ZADD", "z", 20, "b")])
+            assert [c.read() for _ in range(4)] == [1] * 4
+            jobs = c.call("AI.TASK.CLAIM", "b", "worker", "COUNT", 3, "LEASE", 600000)
+            assert [j[0] for j in jobs] == ["0", "1", "2"]
+            assert c.call("AI.TASK.ACK", "b", 0, "CONSUMER", "worker") == 1
+            assert c.call("AI.TASK.NACK", "b", 1, "CONSUMER", "worker") == 1
+            assert size() - initial < 4096, "small changes rewrote whole collections"
+            # A pending list image must not hide a DEL or be replayed after
+            # a relative edit to a different type on the same key.
+            for key, replacement in [
+                ("reuse-s", ("SADD", "reuse-s", *range(21))),
+                ("reuse-z", ("ZADD", "reuse-z", *(n for i in range(21) for n in (i, i)))),
+            ]:
+                assert c.call("RPUSH", key, *range(20)) == 20
+                c.send_pipeline([("RPUSH", key, "next"), ("DEL", key), replacement])
+                assert [c.read() for _ in range(3)] == [21, 1, 21]
+            # The full image of a new list must cover its first deferred append.
+            c.send_pipeline([("RPUSH", "aimem:{raw}:turns", *range(20)),
+                             ("AI.MEMORY.APPEND", "raw", "user", "tail", "WINDOW", 50)])
+            assert [c.read(), c.read()] == [20, 21]
+            expected = state(c)
+        with server() as (_, port), Client(port=port, timeout=10) as c:
+            assert state(c) == expected
+            assert c.call("SCARD", "reuse-s") == c.call("ZCARD", "reuse-z") == 21
+            assert c.call("LLEN", "aimem:{raw}:turns") == 21
+            assert c.call("AI.TASK.ACK", "b", 2, "CONSUMER", "other") == 0
+            assert c.call("AI.TASK.ACK", "b", 2, "CONSUMER", "worker") == 1
+            assert c.call("AI.TASK.CLAIM", "b", "w2", "LEASE", 600000)[0][::2] == ["1", 2]
+            assert c.call("AI.TASK.ACK", "b", 1, "CONSUMER", "w2") == 1
+            assert c.call("SAVE") == "OK"
+            assert c.call("SADD", "s", *range(100, 170)) == 70
+            assert c.call("PEXPIRE", "h", 600000) == 1
+            assert c.call("HDEL", "h", 3) == 1
+            assert c.call("AI.MEMORY.FORGET", "s", *range(3, 80)) == 77
+            expected = state(c)
+        with server() as (_, port), Client(port=port, timeout=10) as c:
+            assert state(c) == expected
+            assert c.call("PTTL", "h") > 0
+            assert c.call("EXISTS", "aimem:{s}:facts", "aitask:{b}:leased") == 0
+        check(True, "member edits, task ownership and fallback records survive kills and compaction")
+
+
 def check_streams_survive_a_kill(binary):
     # XREADGROUP changes the group although it reads, and scripts record on their own.
     state = [("XRANGE", "s", "-", "+"), ("XPENDING", "s", "g"), ("XINFO", "GROUPS", "s"), ("XLEN", "t"), ("GET", "n")]
@@ -364,6 +503,8 @@ def check_kills_are_no_damage(binary, lanes=12, kills=12):
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("CARGO_TARGET_DIR", "target"), "release", "fyro_db")
     main(str(Path(bin_path).resolve()))
+    check_agent_edits(str(Path(bin_path).resolve()))
+    check_member_changes(str(Path(bin_path).resolve()))
     check_streams_survive_a_kill(str(Path(bin_path).resolve()))
     check_save_that_cannot_start(str(Path(bin_path).resolve()))
     check_log_starts_over(str(Path(bin_path).resolve()))

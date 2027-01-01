@@ -203,6 +203,10 @@ impl Partition {
          .filter(|e| !e.blocked && e.expires_ms > now && prompt_norm_eq(&e.prompt, prompt))
    }
 
+   pub(super) fn has_negatives(&self) -> bool {
+      !self.negatives.is_empty()
+   }
+
    fn is_blocked(&self, v: &[f32], threshold: f32) -> bool {
       self
          .negatives

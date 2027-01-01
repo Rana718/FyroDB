@@ -173,7 +173,7 @@ fn needs_no_hints(buf: &[u8]) -> bool {
    if at >= buf.len() {
       return true;
    }
-   runs && buf[at..].starts_with(&buf[..head])
+   runs && (buf[at..].starts_with(&buf[..head]) || read_run::starts_mixed(id, argc, &buf[at..]))
 }
 
 pub(super) fn peek_cmd_key(buf: &[u8]) -> Option<(&[u8], &[u8])> {

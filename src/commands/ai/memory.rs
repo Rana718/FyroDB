@@ -2,7 +2,9 @@
 //! Accepts `VECTOR` in comma-separated or JSON array form (`"0.1,0.2"`, `[0.1, 0.2]`).
 
 use super::{Opts, tri};
-use crate::ai::memory::{DEFAULT_WINDOW, MemoryQuery, Recalled, render_context};
+use crate::ai::memory::{
+   DEFAULT_WINDOW, MemoryQuery, Recalled, render_context, render_turn, turns_key,
+};
 use crate::commands::args;
 use crate::storage::store::Store;
 use crate::storage::vset::Filter;
@@ -31,7 +33,14 @@ pub fn turns(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let o = tri!(out, Opts::parse(rest, &["COUNT"], &[]));
    let count = tri!(out, o.uint("COUNT")).unwrap_or(DEFAULT_TURNS) as usize;
-   resp::write_array(out, &tri!(out, store.memory_turns(session, count)));
+   if count == 0 {
+      return resp::write_array_header(out, 0);
+   }
+   let start = -i64::try_from(count).unwrap_or(i64::MAX);
+   tri!(
+      out,
+      store.lrange_to_buf(&turns_key(session), start, -1, out)
+   );
 }
 
 fn parse_vector(raw: &str) -> Result<Vec<f32>, String> {
@@ -170,11 +179,15 @@ pub fn context(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
    };
    let spec = tri!(out, parse_recall(&o));
    let memories = tri!(out, recall_with(store, session, spec, false));
-   let turns = tri!(out, store.memory_turns(session, turns_n));
    if text_format {
-      return resp::write_bulk(out, &render_context(&memories, &turns));
+      let mut text = render_context(&memories, &[]);
+      tri!(
+         out,
+         store.visit_turns(session, turns_n, |i, t| render_turn(&mut text, i, t))
+      );
+      return resp::write_bulk(out, &text);
    }
-   let mut buf = Vec::with_capacity(64 + memories.len() * 80 + turns.len() * 96);
+   let mut buf = Vec::with_capacity(64 + memories.len() * 80);
    buf.extend_from_slice(br#"{"memories":["#);
    for (i, m) in memories.iter().enumerate() {
       if i > 0 {
@@ -189,17 +202,20 @@ pub fn context(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
       buf.push(b'}');
    }
    buf.extend_from_slice(br#"],"turns":["#);
-   for (i, t) in turns.iter().enumerate() {
-      if i > 0 {
-         buf.push(b',');
-      }
-      let trimmed = t.trim();
-      if trimmed.starts_with('{') && trimmed.ends_with('}') {
-         buf.extend_from_slice(trimmed.as_bytes());
-      } else {
-         buf.extend_from_slice(b"null");
-      }
-   }
+   tri!(
+      out,
+      store.visit_turns(session, turns_n, |i, t| {
+         if i > 0 {
+            buf.push(b',');
+         }
+         let trimmed = t.trim();
+         if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            buf.extend_from_slice(trimmed.as_bytes());
+         } else {
+            buf.extend_from_slice(b"null");
+         }
+      })
+   );
    buf.extend_from_slice(b"]}");
    resp::write_bulk_bytes(out, &buf);
 }
@@ -214,6 +230,68 @@ pub fn clear(parts: &[&str], store: &Store, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn conversation_reads_preserve_order_escaping_and_zero_counts() {
+      let store = Store::new();
+      for i in 0..150 {
+         store
+            .memory_append("s", "user", &format!("hello \"{i}\"\n世界"), 150)
+            .unwrap();
+      }
+      for count in [0, 1, 20, 149, 150, 200] {
+         let items = store.memory_turns("s", count).unwrap();
+         let mut expected = Vec::new();
+         resp::write_array(&mut expected, &items);
+         let reply = run(
+            turns,
+            &["AI.MEMORY.TURNS", "s", "COUNT", &count.to_string()],
+            &store,
+         );
+         assert_eq!(reply.as_bytes(), expected);
+      }
+      let reply = run(
+         context,
+         &[
+            "AI.MEMORY.CONTEXT",
+            "s",
+            "TEXT",
+            "test",
+            "TURNS",
+            "1",
+            "FORMAT",
+            "TEXT",
+         ],
+         &store,
+      );
+      assert!(reply.ends_with("### Recent conversation\nuser: hello \"149\"\n世界\n\r\n"));
+      assert_eq!(
+         run(recall, &["AI.MEMORY.RECALL", "s", "TEXT", "test"], &store),
+         "*0\r\n"
+      );
+      store.set(
+         &crate::ai::memory::facts_key("s"),
+         crate::storage::value::StoreValue::string("bad".into()),
+      );
+      assert!(
+         run(recall, &["AI.MEMORY.RECALL", "s", "TEXT", "test"], &store).starts_with("-WRONGTYPE")
+      );
+   }
+
+   #[test]
+   fn externally_written_turns_keep_their_text_fallbacks() {
+      let turns = [
+         r#"{"role":"r"}"#,
+         r#"{"role":2,"content":"body"}"#,
+         "invalid",
+         r#"["x","y"]"#,
+      ]
+      .map(str::to_owned);
+      assert_eq!(
+         render_context(&[], &turns),
+         "### Recent conversation\nr: \nunknown: body\nunknown: \nunknown: \n"
+      );
+   }
 
    fn run(f: fn(&[&str], &Store, &mut Vec<u8>), parts: &[&str], store: &Store) -> String {
       let mut out = Vec::new();

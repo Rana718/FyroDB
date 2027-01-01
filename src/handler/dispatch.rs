@@ -447,12 +447,50 @@ fn mutation_key_index(command: &[u8]) -> Option<usize> {
    if is_mutation { Some(1) } else { None }
 }
 
+/// Called only after a successful command. ZADD flags precede the pairs,
+/// and final scores come from the stored set, including for NX/XX and GT/LT.
+pub(crate) fn record_collection_change(store: &Store, parts: &[&str]) {
+   let [command, key, args @ ..] = parts else {
+      return;
+   };
+   if args.len() == 2 && command.eq_ignore_ascii_case("HSET") {
+      store.record_member(key, args[0]);
+   } else if command.eq_ignore_ascii_case("ZADD") {
+      let flags = args
+         .iter()
+         .take_while(|arg| {
+            ["NX", "XX", "GT", "LT", "CH"]
+               .iter()
+               .any(|flag| arg.eq_ignore_ascii_case(flag))
+         })
+         .count();
+      store.record_members(
+         key,
+         args[flags..].as_chunks::<2>().0.iter().map(|pair| pair[1]),
+      );
+   } else if ["SADD", "SREM", "HDEL", "ZREM"]
+      .iter()
+      .any(|name| command.eq_ignore_ascii_case(name))
+   {
+      store.record_members(key, args.iter().copied());
+   } else {
+      store.record_current_value(key);
+   }
+}
+
 fn capture_command_mutation(store: &Store, parts: &[&str]) {
    let Some(command) = parts.first() else { return };
    let command = command.as_bytes();
 
    if let Some(key_index) = mutation_key_index(command) {
-      if let Some(key) = parts.get(key_index) {
+      if key_index == 1
+         && matches!(
+            command.first().map(u8::to_ascii_uppercase),
+            Some(b'H' | b'Z' | b'S')
+         )
+      {
+         record_collection_change(store, parts);
+      } else if let Some(key) = parts.get(key_index) {
          store.record_current_value(key);
       }
       return;

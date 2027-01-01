@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod cluster;
+mod collection_edit;
 mod dbcache;
 mod eviction;
 mod fence;
@@ -49,6 +50,8 @@ pub(crate) struct CachedScript {
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
+   /// First AOF sequence not covered by the snapshot loaded on startup.
+   pub(crate) snapshot_aof_floor: AtomicU64,
    pub(crate) data: CustomMap<StoreValue>,
    /// Set once this node has a replica to feed; see `replication_log`.
    pub(crate) replication: OnceLock<crate::cluster::ReplicationCoordinator>,
@@ -197,6 +200,7 @@ impl Store {
       search.hooks.attach(data.observing_handle());
       Self {
          data,
+         snapshot_aof_floor: AtomicU64::new(0),
          cluster: Box::new(cluster),
          replication: if replication_enabled {
             crate::cluster::ReplicationCoordinator::new(replication_log_capacity).into()

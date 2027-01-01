@@ -243,8 +243,14 @@ impl SemanticCache {
       })
    }
 
-   fn exact_in(&self, slot: &Slot, hash: u64, prompt: &str, now: u64) -> Option<Lookup> {
+   fn exact_in(&self, slot: &Slot, hash: u64, prompt: &str, limit: f32) -> Option<Lookup> {
       let part = slot.part.read();
+      // Invalidation marks entries at the configured threshold. At a lower
+      // threshold a negative may apply even if the entry wasn't marked.
+      if limit < self.config.threshold && part.has_negatives() {
+         return None;
+      }
+      let now = now_ms();
       let entry = part.probe_exact(hash, prompt, now)?;
       slot.used_ms.store(now, Ordering::Relaxed);
       Some(self.hit(entry, 1.0, true, now))
@@ -281,7 +287,12 @@ impl SemanticCache {
    /// A normalized exact prompt match, found without computing an embedding.
    pub fn lookup_exact(&self, tenant: &str, scope: u64, prompt: &str) -> Option<Lookup> {
       let slot = self.slot(tenant, scope)?;
-      self.exact_in(&slot, prompt_norm_hash(prompt), prompt, now_ms())
+      self.exact_in(
+         &slot,
+         prompt_norm_hash(prompt),
+         prompt,
+         self.config.threshold,
+      )
    }
 
    /// Lookup with a precomputed embedding; proxy embeds once and reuses it on miss.
@@ -321,10 +332,7 @@ impl SemanticCache {
       };
       let hash = prompt_norm_hash(prompt);
       let limit = threshold.unwrap_or(self.config.threshold);
-      // Entries are only cleared against negatives at the configured threshold.
-      if limit >= self.config.threshold
-         && let Some(hit) = self.exact_in(&slot, hash, prompt, now_ms())
-      {
+      if let Some(hit) = self.exact_in(&slot, hash, prompt, limit) {
          return Ok(hit);
       }
       let v = self.embed(prompt)?;
@@ -638,6 +646,46 @@ mod tests {
       );
       assert_eq!(c.flush(Some("t")), 0);
       assert_eq!(c.stats().partitions, 0);
+   }
+
+   #[test]
+   fn relaxed_exact_hits_only_embed_when_a_negative_may_apply() {
+      struct Counting(Arc<AtomicUsize>);
+      impl Embedder for Counting {
+         fn name(&self) -> &str {
+            "counting"
+         }
+         fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(if text == "blocked" {
+               vec![0.8, 0.6]
+            } else {
+               vec![1.0, 0.0]
+            })
+         }
+      }
+      let calls = Arc::new(AtomicUsize::new(0));
+      let c =
+         SemanticCache::with_embedder(SemCacheConfig::default(), Box::new(Counting(calls.clone())));
+      c.store_vector("t", 1, "prompt", &[1.0, 0.0], &b"answer"[..], None)
+         .unwrap();
+      assert!(matches!(
+         c.lookup("t", 1, "Prompt", Some(0.7)).unwrap(),
+         Lookup::Hit(CacheHit { exact: true, .. })
+      ));
+      assert_eq!(calls.load(Ordering::Relaxed), 0);
+      // The negative is below the configured similarity, but above 0.7.
+      assert_eq!(c.invalidate_prompt("t", 1, "blocked").unwrap(), 0);
+      assert!(matches!(
+         c.lookup("t", 1, "prompt", Some(0.7)).unwrap(),
+         Lookup::Blocked
+      ));
+      assert_eq!(calls.load(Ordering::Relaxed), 2);
+      assert!(matches!(
+         c.lookup("t", 1, "prompt", None).unwrap(),
+         Lookup::Hit(_)
+      ));
+      assert_eq!(calls.load(Ordering::Relaxed), 2);
    }
 
    #[test]

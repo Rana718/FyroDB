@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "customhash"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "fyro-dbcache"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "base64",
  "foldhash",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "fyro-semcache"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "fyro-vector",
  "io-uring",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "fyro-vector"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "fyro_db"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -597,6 +597,7 @@ dependencies = [
  "proptest",
  "rust-zmalloc",
  "ryu",
+ "serde",
  "serde_json",
  "sha1",
  "shuttle",
@@ -1380,7 +1381,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rust-zmalloc"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "jemallocator",
  "libc",

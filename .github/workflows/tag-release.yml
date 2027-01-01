@@ -1,0 +1,36 @@
+name: Tag Release
+
+# After a merge into `main`: once all suites have passed, tags a new version
+# that has a changeset, and starts the release.
+on:
+  workflow_run:
+    workflows: [CI, E2E Container Integration, Verus Formal Verification]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: tag-release-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  tag:
+    name: Tag New Version
+    # A pull request from a fork can have a branch named `main` too.
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Tag and Release
+        run: scripts/tag_release.sh
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}

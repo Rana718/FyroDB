@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+mod changes;
+mod edit;
+
 const KIND_SET: u8 = 0;
 const KIND_DEL: u8 = 1;
 const KIND_FLUSH: u8 = 2;
@@ -654,9 +657,10 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<Replayed
    let files: Vec<PathBuf> = open_all(dir)?.into_iter().map(|(_, p)| p).collect();
    let base = read_base(dir, salvage)?;
    let mut sizes = read_sizes(dir, base, salvage)?;
+   let floor = base.max(store.snapshot_aof_floor.load(Ordering::Relaxed));
    let mut applied = 0usize;
    let (max_seq, ends) = merged(&files, &sizes.files, salvage, |rec| {
-      if rec.seq < base {
+      if rec.seq < floor {
          return Ok(());
       }
       if rec.kind == KIND_FLUSH {
@@ -667,6 +671,14 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<Replayed
       if rec.kind == KIND_INDEXES {
          applied += 1;
          return apply_indexes(store, rec.value().unwrap_or_default());
+      }
+      if let Some(payload) = rec.value().and_then(|v| v.strip_prefix(edit::PREFIX)) {
+         match edit::apply(store, rec.key(), payload) {
+            Ok(()) => applied += 1,
+            Err(e) if salvage => eprintln!("[aof] skipped an unreadable edit: {e}"),
+            Err(e) => return Err(e),
+         }
+         return Ok(());
       }
       match rec.value().map(decode_single_value) {
          Some(Ok(v)) => restore(store, rec.key(), v),
@@ -698,7 +710,7 @@ fn replay_files(store: &Store, dir: &Path, salvage: bool) -> io::Result<Replayed
       }
    }
    Ok(Replayed {
-      max_seq,
+      max_seq: max_seq.max(floor.saturating_sub(1)),
       applied,
       sizes,
       files,

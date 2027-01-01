@@ -494,7 +494,8 @@ fn handle_peer(
                );
                let _ = peer.send(&Frame {
                   message_type: MessageType::ReplicationAck,
-                  flags: super::FLAG_REPLICATION_BATCHES,
+                  flags: super::FLAG_REPLICATION_BATCHES
+                     | super::replication::FLAG_COLLECTION_EDITS,
                   request_id: frame.request_id,
                   source_id: stable_id(ctx.local_id),
                   target_id: frame.source_id,

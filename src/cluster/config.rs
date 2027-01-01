@@ -1,4 +1,4 @@
-use super::{HASH_SLOTS, NodeInfo, NodeRole, Slot, SlotRange, Topology};
+use super::{NodeInfo, NodeRole, Slot, SlotRange, Topology};
 use std::time::Duration;
 
 /// Prune-pin deadline for pending `CLUSTER MEET` handshakes (retries continue with backoff).
@@ -245,23 +245,14 @@ fn env_duration(name: &str, default_ms: u64) -> Result<Duration, ClusterConfigEr
 }
 
 fn validate_primary_ranges(topology: &Topology) -> Result<(), ClusterConfigError> {
-   let mut owners = vec![None::<&str>; HASH_SLOTS as usize];
-   for node in topology
-      .nodes
-      .iter()
-      .filter(|node| node.role == NodeRole::Primary)
-   {
-      for range in &node.slots {
-         for slot in range.start.value()..=range.end.value() {
-            if let Some(existing) = owners[slot as usize] {
-               return Err(ClusterConfigError(format!(
-                  "slot {slot} is assigned to both {existing} and {}",
-                  node.id
-               )));
-            }
-            owners[slot as usize] = Some(&node.id);
-         }
-      }
+   if let Err((slot, node)) = topology.primary_coverage() {
+      let first = topology.owner(slot).expect("duplicate slot has an owner");
+      return Err(ClusterConfigError(format!(
+         "slot {} is assigned to both {} and {}",
+         slot.value(),
+         first.id,
+         node.id
+      )));
    }
    Ok(())
 }
@@ -1185,7 +1176,21 @@ mod tests {
             ),
          ],
       );
-      assert!(validate_primary_ranges(&topology).is_err());
+      assert_eq!(
+         validate_primary_ranges(&topology).unwrap_err().0,
+         "slot 9000 is assigned to both a and b"
+      );
+      let mut partial = topology;
+      partial.nodes.pop();
+      assert!(!partial.is_complete());
+      assert!(validate_primary_ranges(&partial).is_ok());
+      partial.nodes[0]
+         .slots
+         .push(SlotRange::new(Slot(1), Slot(2)).unwrap());
+      assert_eq!(
+         validate_primary_ranges(&partial).unwrap_err().0,
+         "slot 1 is assigned to both a and a"
+      );
    }
 
    #[test]

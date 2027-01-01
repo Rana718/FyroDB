@@ -4,7 +4,9 @@ This directory stores versioned release changelogs for FyroDB.
 
 ## How Releases Work
 
-When a new version tag (e.g. `v0.4.0` or `0.4.0`) is published to GitHub:
+After a pull request is merged into `main`, `.github/workflows/tag-release.yml` waits until CI, the Docker E2E test and the Verus proofs have passed for that commit. If the version in `Cargo.toml` has a changeset here and no tag yet, it pushes the tag `vX.Y.Z` and starts the release. A merge without a new version releases nothing.
+
+For a new version tag, made this way or pushed by hand:
 
 1. The **Release Workflow** (`.github/workflows/release.yml`) activates.
 2. It parses the version from the tag (e.g., `v0.4.0` -> `0.4.0`).
@@ -34,4 +36,4 @@ To prepare release notes for version `X.Y.Z`:
    - Description of performance improvements...
    ```
 3. Commit this file to the repository.
-4. When you push tag `vX.Y.Z`, GitHub Actions automatically publishes the release with these exact notes.
+4. Set the same version in `Cargo.toml` and merge into `main`. Once all tests have passed, GitHub Actions tags `vX.Y.Z` and publishes the release with these exact notes.

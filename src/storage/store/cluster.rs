@@ -72,13 +72,22 @@ impl Store {
 
    fn defer_record(&self, key: &[u8]) -> bool {
       DEFERRED.with_borrow_mut(|keys| {
-         keys.contains(key)
-            || (self
-               .data
-               .get_ref_bytes(key)
-               .is_some_and(|v| v.value.is_bulky())
-               && keys.insert(key.into()))
+         let Some(value) = self.data.get_ref_bytes(key) else {
+            // Publish a deletion before any later edit can reuse the key.
+            keys.remove(key);
+            return false;
+         };
+         keys.contains(key) || (value.value.is_bulky() && keys.insert(key.into()))
       })
+   }
+
+   /// A pending full image may introduce a key or change its type. An edit
+   /// cannot precede that image in the log. Let settlement cover both.
+   pub(crate) fn has_deferred_image(&self, keys: &[&str]) -> bool {
+      DEFER_RECORDS.get()
+         && DEFERRED.with_borrow(|pending| {
+            !pending.is_empty() && keys.iter().any(|key| pending.contains(key.as_bytes()))
+         })
    }
 
    pub fn cluster_state(&self) -> crate::cluster::ClusterState {
@@ -161,7 +170,11 @@ impl Store {
             }
             if let Some(log) = log {
                let expiry = Some(value.expires_ms).filter(|expiry| live && *expiry != 0);
-               let _ = log.append(Self::mutation_record(key, encoded, expiry));
+               let count = (live && Self::can_edit_value(&value) && encoded.is_some())
+                  .then(|| self.write_count())
+                  .flatten();
+               log.lock_append()
+                  .append_collection(Self::mutation_record(key, encoded, expiry), count);
             }
             // The read guard is released only after both numbers are assigned.
             drop(value);
@@ -307,6 +320,7 @@ impl Store {
          return Err(crate::cluster::ApplyError::WrongSlot);
       }
       match record.kind {
+         crate::cluster::MutationKind::Edit => self.apply_collection_edit(record)?,
          crate::cluster::MutationKind::Replace => {
             let value = crate::storage::rdb::decode_single_value(&record.value)
                .map_err(|_| crate::cluster::ApplyError::InvalidValue)?;

@@ -34,16 +34,17 @@ A crash mid-save never corrupts the existing snapshot.
 [FLDB magic 4 bytes] [version 1 byte (= 5)]
 [type 1b] [ttl_ms 8b] [key_len 4b] [key] [value_payload]
 ...
-[0xFF EOF marker] [CRC-32 4 bytes]
+[0xFF EOF marker] [optional AOF1 + 8-byte sequence] [CRC-32 4 bytes]
 ```
 
 - **Trailing checksum**: RDB v5 ends with a CRC-32 covering everything before it.
+- **AOF replay boundary** — When AOF is active, a restart snapshot includes the first sequence to replay. This prevents duplicate conversation turns after a crash between snapshot replacement and log compaction. Keep snapshots and logs from the same server together.
 - **No fixed 512 MB / 10M caps**: long fields are read piecewise and validated against the actual bytes available in the file.
 - **Backward load compatibility**: old snapshots (v4 and earlier) still load, though they have no trailing checksum so some damage in plain values cannot be detected.
 
 ## Damaged files & recovery (`FYRODB_RECOVER`)
 
-By default, FyroDB refuses to start if an RDB v5 snapshot or AOF file is damaged (truncated, altered, or has trailing bytes after EOF), exiting with code `1` so live data is not overwritten:
+By default, FyroDB refuses to start if an RDB v5 snapshot or AOF file is damaged (truncated, altered, or has an invalid footer), exiting with code `1` so live data is not overwritten:
 
 ```text
 fyrodb: cannot load snapshot <path>: bad index vector dimension
@@ -68,17 +69,22 @@ FYRODB_AOF_DIR=/data/aof        # default: aof next to FYRODB_RDB_PATH
 FYRODB_AOF_FSYNC=everysec       # always | everysec | no
 ```
 
-- **Value-based records**: AOF stores the whole value of a changed key (not Redis commands), so a small edit to a very large collection writes the entire collection.
+- **Incremental records** — Standalone servers can log a single hash field, a stored fact or a conversation append with its window. For large collections, `HDEL`, `SADD`, `SREM`, `ZADD`, `ZREM` and `AI.MEMORY.FORGET` can log just the affected members. Replay uses their final state, including the actual scores after conditional updates.
+- **Task transitions** — Eligible claims, acknowledgments and negative acknowledgments log the three affected board keys together in one checksummed record. A claim that also recovers expired leases uses full values. The server also falls back to full values when it cannot obtain a consistent view of the board.
+- **Limits** — A grouped edit holds at most 64 member changes, or 21 tasks with three changes each. Larger batches, non-UTF-8 names, expiring keys, hashes with field deadlines, and replicated data use the existing full-value path. Deleting a collection's last member can log a key deletion.
+- **Upgrades and downgrades** — The current server reads older snapshots and logs. Older servers cannot replay pending incremental records. Before downgrading, stop client writes, run `SAVE` on the current version, confirm success, and stop the server. Back up the snapshot and log directory together. Start the older version with a copy of that complete snapshot and a fresh AOF directory. Do not use recovery mode to skip new records.
 - **One set of files per server**: segment files in `FYRODB_AOF_DIR` are merged by sequence number on startup; each record carries a CRC.
 - **Covered commands**: `EVAL` writes, `BITFIELD`, `JSON.FORGET`, `PSETEX`, `SORT ... STORE`, `SET ... GET`, and `FT.CREATE`/`FT.ALTER`/`FT.DROPINDEX` are all recorded in AOF.
 - **Crash durability**: across all three `FYRODB_AOF_FSYNC` modes (`always`, `everysec`, `no`), acknowledged writes reach the OS before the client reply (`always` also calls `fsync`). In `kill -9` tests (48 runs, 4.80M acknowledged writes, with and without `SAVE`), 0 acknowledged writes were lost. With `everysec`, a power cut can still lose up to about one second of data.
-- **List of segments**: `aof-sizes` in `FYRODB_AOF_DIR` holds the length of each segment that is known to be on disk, with a CRC. A background thread updates it, at most once a second, and only after the segments were synced, so a crash or power cut never leaves less than it says. With `no`, a new segment is synced and listed within about a second and again every 30 seconds. A directory of an older version has no list and gets one; an older version ignores the list and can use the directory. If the list cannot be written, as on a full disk, the server goes on and tries again.
+- **List of segments**: `aof-sizes` in `FYRODB_AOF_DIR` holds the length of each segment that is known to be on disk, with a CRC. A background thread updates it, at most once a second, and only after the segments were synced, so a crash or power cut never leaves less than it says. With `no`, a new segment is synced and listed within about a second and again every 30 seconds. A directory of an older version has no list and gets one; an older version ignores the list. It can only reuse a directory if it understands every pending record. If the list cannot be written, as on a full disk, the server goes on and tries again.
 - **Compaction**: `BGREWRITEAOF` is not supported (unknown command); AOF compaction happens with snapshots (not with those a primary makes for a new replica). A snapshot is also taken when the AOF has grown by the size of the last one and at least `FYRODB_AOF_REWRITE_MB` (default `64`), even with `FYRODB_RDB_INTERVAL=0`.
 
 ## Replication journal (cluster mode)
 
 When a cluster primary has configured replicas, mutations are buffered in `1 MiB` chunks and appended to `<FYRODB_RDB_PATH>.repllog` (flushed on worker loop passes and `SAVE`) so restarted primaries can resume replica sync without a full snapshot:
 
+- **Collection edits in 0.8.5** — With AOF disabled and a compatible replica, consecutive `HSET`, `LSET` or `ZADD` overwrites on the same key can record a single existing field, element or score. This applies to collections with more than 16 entries, no key expiry and no hash field deadlines. Each edit stores the resulting value, so replaying it twice has the same effect as replaying it once.
+- **Full values** — A new key, a snapshot boundary, an intervening write, or an uncertain base can require a full value. A primary that learns a replica lacks edit support stops producing edits. A replica that cannot apply a retained edit can recover from a snapshot.
 - **After a crash**: `<FYRODB_RDB_PATH>.logpos` tells which records the last snapshot has. Without an AOF, a restarted primary applies the later ones, `FLUSHALL` included, so it has the writes since that snapshot again.
 - **Saves by size**: Without an AOF, a primary with replicas also takes a snapshot once the journal has grown by the size of the last one, and by at least `64 MiB`, even with `FYRODB_RDB_INTERVAL=0`. Records that no snapshot has are kept until then, so the journal can get longer than the limit below. While saves fail, the oldest are dropped only if a replica has them. If none does, writes get `MISCONF` once the journal has four times the size of the last snapshot, or `256 MiB` if that is more, until a save works. Reads go on.
 - **If writes are missing**: A primary whose journal is damaged or lacks records does not go on at once. It waits for a little more than twice `FYRODB_CLUSTER_SUSPECT_MS`, so that a replica that has everything can take over, and then follows that one. It votes for this itself, so one primary and one replica are enough. If none takes over, it starts with what it has, and its replicas get a copy of that. A last record that a crash left unfinished does not count as missing, as it was never confirmed.
@@ -92,7 +98,13 @@ When a cluster primary has configured replicas, mutations are buffered in `1 MiB
 
 ## Upgrade note
 
-Files written by this release (RDB v5 snapshots and AOF index records) cannot be read by older FyroDB binaries, and older replicas cannot accept a snapshot from a newer primary. Keep a backup copy of your old files before upgrading if you may need to roll back.
+Back up a consistent set of files from each node before upgrading. Include the snapshot, AOF directory, journal and its sidecar files, and cluster configuration. Keep that backup separate from the upgraded server.
+
+**Version 0.8.1 cannot replay 0.8.5 incremental AOF records or replication journal edits.** Both versions use RDB v5. A matching snapshot version alone does not establish log compatibility.
+
+- **Standalone rollback** — Stop client writes, run `SAVE` on 0.8.5 and confirm success. Shut down cleanly. Test the older binary against a copy of the complete snapshot in an isolated directory with a fresh AOF directory. Check keys, values and expiries before allowing traffic.
+- **Cluster rollback** — A live older replica can receive a fresh snapshot from a newer primary. Do not point the older binary at a primary's newer journal. See [rolling upgrades](/docs/cluster#upgrading-a-cluster) for the replication behavior.
+- **Recovery** — Keep the original files. Restoring a pre-upgrade backup discards writes made since that backup. `FYRODB_RECOVER` is for damaged files and can skip data. Do not use it to convert logs.
 
 ## Known limits
 

@@ -78,6 +78,10 @@ AI.CACHE.FLUSH acme
 AI.CACHE.STATS
 ```
 
+An exact prompt match can return without generating an embedding. If a request lowers the configured similarity threshold and the tenant and scope have blocked prompts, FyroDB still checks the embedding so the lower threshold cannot bypass a block.
+
+For standalone AOF behavior on memory appends, fact updates and task transitions, see [incremental records](/docs/persistence#append-only-file-aof).
+
 ## HTTP semantic cache proxy
 
 FyroDB includes an OpenAI-compatible HTTP proxy (`/v1/chat/completions`, `/v1/completions`), enabled when `FYRODB_SEMCACHE=1` or `FYRODB_SEMCACHE_UPSTREAM` is set.

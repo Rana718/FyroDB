@@ -1,0 +1,36 @@
+---
+title: Changelog v0.8.5
+description: Faster mixed pipelines, smaller replication records and a fix for LRU tracking in collection writes.
+order: 84
+---
+
+January 2, 2027
+
+## Before you upgrade
+
+Back up each node's RDB snapshot, AOF directory, replication journal and cluster configuration together. Verify that the backup can be restored. If you are coming from 0.8.0 or earlier, stop client writes before stopping the old server because of the [shutdown bug fixed in 0.8.1](/docs/changelog-0-8-1).
+
+You can [upgrade a cluster from 0.8.1](/docs/cluster#upgrading-a-cluster) one node at a time. A returning older replica may need a fresh snapshot. **An older server cannot replay the new incremental AOF records or replication journal edits.** Read the [rollback guidance](/docs/persistence#upgrade-note) before replacing a binary.
+
+## Correctness
+
+With an LRU eviction policy, a pipeline could track the wrong key and read freed memory when a collection write was followed by two writes of the same kind to another key. FyroDB now records use of the correct key.
+
+## Pipelines and collections
+
+- Standalone and cluster servers can batch alternating `GET` and `SET` commands and selected mixtures of single-key collection commands. Replies stay in request order. Cluster batches stop before a key that needs a redirect.
+- On a primary, consecutive `INCR`, single-field `HSET` or single-member `SADD` commands of the same kind on one key can share one lock. Each command still gets its own reply.
+- Compact hashes and sets take less work to search. Selected `JSON.GET` paths also avoid repeated parsing.
+- Cluster startup checks slot ownership with a 2 KiB bitmap, removing a temporary 256 KiB table on 64-bit hosts.
+
+## Persistence and agent commands
+
+- A standalone [append-only file](/docs/persistence#append-only-file-aof) can store changed collection members, conversation turns and task transitions. A snapshot taken with AOF enabled records the sequence where replay resumes.
+- A primary with AOF disabled can replicate individual overwrites of an existing hash field, list element or sorted-set score. The first update after a snapshot boundary uses a full value.
+- Agent memory reads avoid intermediate copies. Exact semantic cache hits can skip embedding when the cache can safely answer directly. A lower similarity threshold still checks relevant blocked prompts.
+
+## Measurements
+
+In a two-primary loopback test, six alternating command pairs gained **35–106% throughput** at a pipeline depth of 64. At depth eight, throughput ranged from 1.2% lower to 5.2% higher. In a separate replication test, consecutive overwrites of 1,024-element collections wrote **95.7% fewer journal bytes** per command.
+
+See [benchmark conditions and memory results](/docs/benchmarks#cluster-pipelines-and-replication) for the comparison with the build immediately before the cluster changes.

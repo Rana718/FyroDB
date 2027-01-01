@@ -339,7 +339,10 @@ fn try_fast_tail(
 
 /// Execute a same-key write run with one lock acquisition; any
 /// non-matching command ends the run and dispatches normally.
-pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize)]) {
+pub(super) fn dispatch_write_run<const LIMIT: usize>(
+   conn: &mut Conn<'_>,
+   first: &[(*const u8, usize)],
+) {
    let first_cmd = unsafe { part_bytes(first[0]) };
    let op = WriteOp::parse(first_cmd).expect("is_write_run checked the first command");
 
@@ -347,8 +350,8 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    let key_bytes = key.as_bytes();
 
    let tail_len = op.arity() - 2;
-   let mut parts: [(*const u8, usize); QUEUE_RUN_MAX * 3] =
-      [(std::ptr::null(), 0); QUEUE_RUN_MAX * 3];
+   let mut storage = [[(std::ptr::null::<u8>(), 0usize); LIMIT]; 3];
+   let parts = storage.as_flattened_mut();
    for (i, &p) in first[2..].iter().enumerate() {
       parts[i] = p;
    }
@@ -363,7 +366,7 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
    };
 
    let prefix = &prefix_buf[..prefix_len];
-   while cmds < QUEUE_RUN_MAX {
+   while cmds < LIMIT {
       if can_fast {
          let avail = conn.parser.filled - conn.parser.pos;
          if avail >= prefix_len + tail_len * 4 {
@@ -396,7 +399,7 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
                && unsafe { part_bytes(raw[1]) } == key_bytes;
             if !same {
                let tail = &parts[..cmds * tail_len];
-               execute_write_run(conn, key, op, cmds, tail);
+               execute_write_run::<LIMIT>(conn, key, op, cmds, tail);
                conn.parser.pos = next_start;
                return;
             }
@@ -407,13 +410,13 @@ pub(super) fn dispatch_write_run(conn: &mut Conn<'_>, first: &[(*const u8, usize
          ParseResult::Incomplete => break,
          ParseResult::Error => {
             let tail = &parts[..cmds * tail_len];
-            return execute_write_run(conn, key, op, cmds, tail);
+            return execute_write_run::<LIMIT>(conn, key, op, cmds, tail);
          }
       }
    }
 
    let tail = &parts[..cmds * tail_len];
-   execute_write_run(conn, key, op, cmds, tail);
+   execute_write_run::<LIMIT>(conn, key, op, cmds, tail);
 }
 
 /// The start of a command of `arity` parts, up to where the arguments after the key begin.
@@ -446,7 +449,7 @@ fn run_individually(
    }
 }
 
-pub(super) fn execute_write_run(
+fn execute_write_run<const LIMIT: usize>(
    conn: &mut Conn<'_>,
    key: &str,
    op: WriteOp,
@@ -500,7 +503,7 @@ pub(super) fn execute_write_run(
          }
       }
       WriteOp::Hset => {
-         let mut fields: [(&str, &[u8]); QUEUE_RUN_MAX] = [("", &[]); QUEUE_RUN_MAX];
+         let mut fields: [(&str, &[u8]); LIMIT] = [("", &[]); LIMIT];
          for (i, pair) in parts.chunks_exact(2).enumerate() {
             let f = part_key(pair[0]);
             fields[i] = (f, unsafe { part_bytes(pair[1]) });
@@ -523,7 +526,7 @@ pub(super) fn execute_write_run(
          }
       }
       WriteOp::Sadd => {
-         let mut members: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
+         let mut members: [&str; LIMIT] = [""; LIMIT];
          for (i, &part) in parts.iter().enumerate() {
             let m = part_key(part);
             members[i] = m;
@@ -534,8 +537,32 @@ pub(super) fn execute_write_run(
             for _ in 0..cmds {
                crate::utils::resp::write_store_err(out, e);
             }
+         } else if replication {
+            store.record_members(key, members[..cmds].iter().copied());
+            return;
          }
       }
+      other => return execute_standalone_run(conn, key, other, cmds, parts),
+   }
+   if replication {
+      store.record_current_value(key);
+   }
+}
+
+// Keep the larger temporary arrays of the standalone-only commands out
+// of the cluster write path.
+#[inline(never)]
+fn execute_standalone_run(
+   conn: &mut Conn<'_>,
+   key: &str,
+   op: WriteOp,
+   cmds: usize,
+   parts: &[(*const u8, usize)],
+) {
+   let store = conn.store;
+   let replication = store.has_replication();
+   match op {
+      WriteOp::Set | WriteOp::Incr | WriteOp::Hset | WriteOp::Sadd => unreachable!(),
       WriteOp::Pfadd => {
          let mut elements: [&str; QUEUE_RUN_MAX] = [""; QUEUE_RUN_MAX];
          for (i, &part) in parts.iter().enumerate() {
@@ -574,6 +601,9 @@ pub(super) fn execute_write_run(
             for _ in 0..cmds {
                crate::utils::resp::write_store_err(out, e);
             }
+         } else if replication {
+            store.record_members(key, members[..cmds].iter().map(|&(_, member)| member));
+            return;
          }
       }
       WriteOp::Geoadd => {

@@ -833,6 +833,7 @@ fn start_replication_stream(
                 // Whether this replica accepts batched entries; learned from
                 // its reply to every ReplicationBegin.
                 let mut replica_batches = false;
+                let mut replica_edits = false;
                 let mut last_reply = Instant::now();
                 let mut topology_version = 0;
                 // The offset at which the replica had everything, if it did.
@@ -905,6 +906,8 @@ fn start_replication_stream(
                             continue;
                         }
                         replica_batches = reply.flags & crate::cluster::FLAG_REPLICATION_BATCHES != 0;
+                        replica_edits = reply.flags & crate::cluster::replication::FLAG_COLLECTION_EDITS != 0;
+                        log.note_edit_support(replica_edits);
                         let started_over;
                         let applied = (reply.payload.len() == 24 && reply.payload[..16] == identity)
                             .then(|| u64::from_be_bytes(reply.payload[16..24].try_into().unwrap()));
@@ -950,6 +953,12 @@ fn start_replication_stream(
                         let end = log.next_offset();
                         let (mut batch, behind) =
                             take_replication_batch(&log, next_to_send, max_records, REPLICATION_BATCH_BYTES);
+                        // A reconnect may be a downgrade. Skip retained edits
+                        // with a fresh snapshot before resuming full records.
+                        if !replica_edits && batch.iter().any(|r| r.kind == crate::cluster::MutationKind::Edit) {
+                            fell_behind = true;
+                            break;
+                        }
                         fell_behind = behind;
                         let Some(last) = batch.last().map(|record| record.offset) else {
                             break;
@@ -1207,7 +1216,7 @@ fn send_snapshot(
    let boundary = store.command_guard(usize::MAX);
    // Read first: replaying an entry that is also in the snapshot is harmless, skipping one
    // loses it. A record follows its write, so all up to this one are in the snapshot.
-   let snapshot_offset = log.next_offset().saturating_sub(1);
+   let snapshot_offset = log.snapshot_offset();
    if crate::storage::rdb::save_copy(store, path.to_str().unwrap_or(""), boundary).is_err() {
       return None;
    }

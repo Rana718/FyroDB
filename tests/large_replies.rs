@@ -166,6 +166,13 @@ fn single_core_large_batches_preserve_all_owner_indexes_and_fallbacks() {
 }
 
 #[test]
+fn single_worker_short_get_batches_preserve_missing_and_wrong_type_slots() {
+   for bytes in [511, 512, 1023, 1024, 1025] {
+      exercise_workers_pipeline(1, 16, bytes, 1);
+   }
+}
+
+#[test]
 fn single_core_streaming_boundaries_preserve_queued_values_and_fallback_order() {
    for bytes in [4095, 4096, 4097, 8192, 10240] {
       for mode in [0, 2, 3] {

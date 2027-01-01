@@ -37,7 +37,7 @@ impl CmdId {
 
    /// These take any bytes in every argument; see `commands::binary`.
    #[inline]
-   fn collection_handler(self) -> Handler {
+   pub(super) fn collection_handler(self) -> Handler {
       match self {
          CmdId::Hset => hash::hset,
          CmdId::Hsetnx => hash::hsetnx,
@@ -59,13 +59,28 @@ impl CmdId {
 
 /// Runs the command and logs what it changed, going by the reply.
 #[inline]
-fn run_one(handler: Handler, parts: &[&str], store: &Store, out: &mut Vec<u8>) -> bool {
+pub(super) fn run_one(handler: Handler, parts: &[&str], store: &Store, out: &mut Vec<u8>) -> bool {
+   let before = (parts.len() == 4
+      && store.replication.get().is_some()
+      && !crate::storage::persistence::aof::enabled()
+      && ["HSET", "ZADD", "LSET"]
+         .iter()
+         .any(|name| parts[0].eq_ignore_ascii_case(name)))
+   .then(|| store.write_count())
+   .flatten();
    let start = out.len();
    handler(parts, store, out);
    // A reply over the output limit is left out, but what it answers was done.
    let done = out.get(start) != Some(&b'-');
    if done && store.has_replication() && out[start..] != *crate::utils::resp::NIL {
-      store.record_current_value(parts[1]);
+      let reply = &out[start..];
+      if let Some(before) = before
+         && matches!(reply, crate::utils::resp::ZERO | crate::utils::resp::OK)
+         && store.record_collection_edit(parts, before)
+      {
+         return done;
+      }
+      crate::handler::dispatch::record_collection_change(store, parts);
    }
    done
 }
@@ -100,9 +115,13 @@ pub(super) fn write_collection(
 
 /// Runs `raw`, an `id.is_collection_write`, and those after it that are the same command.
 #[inline]
-pub(super) fn dispatch_collection_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
+pub(super) fn dispatch_collection_run<const CLUSTER: bool>(
+   conn: &mut Conn<'_>,
+   id: CmdId,
+   raw: &[(*const u8, usize)],
+) {
    if raw.len() <= 8 && next_is_same_command(conn, raw) {
-      dispatch_run(conn, id, raw);
+      dispatch_run::<CLUSTER>(conn, id, raw);
    } else {
       note_run_key(conn, raw);
       write_collection(conn.store, id, raw, &mut conn.parser.wbuf);
@@ -110,13 +129,13 @@ pub(super) fn dispatch_collection_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*c
 }
 
 #[inline(never)]
-fn dispatch_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
+fn dispatch_run<const CLUSTER: bool>(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
    // They stay on the stack, and are not cleared for a run that is shorter.
    let mut parts: SmallVec<[&str; PARTS]> = SmallVec::new();
    let mut keys: SmallVec<[&[u8]; RUN]> = SmallVec::new();
    // Where the parts and the frame of each command end.
    let mut ends: SmallVec<[(usize, usize); RUN]> = SmallVec::new();
-   let coalesces = id.is_queue() || id.is_write_run_candidate();
+   let coalesces = !CLUSTER && (id.is_queue() || id.is_write_run_candidate());
    let mut twice;
    let mut frame = raw;
    loop {
@@ -137,7 +156,8 @@ fn dispatch_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
             frame = &conn.parser.parts_raw;
             let fits = frame.len() <= PARTS - parts.len()
                && id.is_collection_write(frame.len())
-               && cmd_id(unsafe { part_bytes(frame[0]) }) == id;
+               && cmd_id(unsafe { part_bytes(frame[0]) }) == id
+               && (!CLUSTER || conn.serves(unsafe { part_bytes(frame[1]) }));
             if !fits {
                conn.parser.pos = start;
                break;
@@ -172,8 +192,8 @@ fn dispatch_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
       if store.tracks_use() {
          store.note_use_of(&hashes[..count]);
       }
-   } else {
-      note_run_key(conn, raw);
+   } else if store.tracks_use() {
+      store.note_use(keys[0]);
    }
    let out = &mut conn.parser.wbuf;
    let push = matches!(id, CmdId::Lpush | CmdId::Rpush);
@@ -211,7 +231,7 @@ fn dispatch_run(conn: &mut Conn<'_>, id: CmdId, raw: &[(*const u8, usize)]) {
 
 #[cfg(test)]
 mod tests {
-   use crate::handler::conn::sock::tests::{frame, run};
+   use crate::handler::conn::sock::tests::{frame, join_cluster, run};
    use crate::storage::store::Store;
    use std::sync::Arc;
    use std::sync::atomic::{AtomicUsize, Ordering};
@@ -225,6 +245,10 @@ mod tests {
       if replicated {
          store.replication = crate::cluster::ReplicationCoordinator::new(4096).into();
       }
+      seeded(store)
+   }
+
+   fn seeded(store: Store) -> Arc<Store> {
       let store = Arc::new(store);
       for i in 0..4 {
          let long = "x".repeat(40);
@@ -369,6 +393,20 @@ mod tests {
          .collect()
    }
 
+   /// The two on `b` have a run of their own, which leaves one for `a`.
+   #[test]
+   fn a_run_cut_to_one_command_notes_the_use_of_its_key() {
+      use crate::storage::store::Policy;
+      let store = Arc::new(Store::with_config_workers(2, usize::MAX, 2));
+      store.set_maxmemory(1 << 40, Policy::AllkeysLru, 5);
+      std::thread::sleep(std::time::Duration::from_millis(40));
+      store.eviction_tick();
+      let wire = ["HSET a f 1", "HSET b f 1", "HSET b f 1 g 2 h 3 i 4 j 5"].map(command);
+      assert_eq!(run(&store, wire.concat()).1, b":1\r\n:1\r\n:4\r\n");
+      assert_eq!(store.last_use_of("a"), store.last_use_of("b"));
+      assert_ne!(store.last_use_of("a"), store.last_use_of("c"));
+   }
+
    /// A pipeline has to answer and change what its commands do one by one, also in a
    /// transaction, and a replica has to end up with the same data.
    #[test]
@@ -398,7 +436,15 @@ mod tests {
             String::from_utf8_lossy(&replies),
             String::from_utf8_lossy(&expected)
          );
+         let mut clustered = Store::with_config_workers(2, usize::MAX, 2);
+         join_cluster(&mut clustered, 16383);
+         let clustered = seeded(clustered);
+         let (ok, replies) = run(&clustered, wire.concat());
+         let replies = sorted(without_pongs(&replies), text);
+         assert!(ok && replies == expected, "{text}: in a cluster");
+
          let data = contents(&alone);
+         assert!(contents(&clustered) == data, "{text}: in a cluster");
          assert!(contents(&batched) == data, "{text}");
 
          let replica = Arc::new(Store::with_config(2, usize::MAX));
