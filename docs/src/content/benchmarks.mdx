@@ -1,8 +1,47 @@
 ---
 title: Benchmarks
-description: Native TCP and in-process throughput, peak memory, and historical worker-scaling results.
+description: Cluster pipelines, replication journal size, native throughput and memory measurements.
 order: 17
 ---
+
+## Cluster pipelines and replication
+
+The [0.8.5 cluster changes](/docs/changelog-0-8-5) helped most when a client alternated commands in a long pipeline. These measurements compare the optimized builds immediately [before and after the cluster changes](https://github.com/Rana718/FyroDB/compare/f7e69ec...4eee6f8). Both already include the standalone pipeline improvements.
+
+### Mixed pipelines
+
+Two primaries ran on a Ryzen 9 9950X over loopback TCP. The measured primary served all 500 test slots with four pinned workers and two clients per worker. Each command family used 16,384 keys. The test alternated the two commands in each row, checked every reply and took the median of seven trials. Throughput is in millions of commands per second. The p99 column measures the round trip for a whole batch.
+
+| Alternating commands | Before, depth 64 | After, depth 64 | Change | Batch p99 at depth 64 (µs) | Change at depth 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `LLEN` / `LINDEX` | 14.28 | 29.38 | +105.8% | 104 → 44 | −1.2% |
+| `HGET` / `HEXISTS` | 15.96 | 28.81 | +80.5% | 95 → 45 | +2.5% |
+| `TTL` / `TYPE` | 17.63 | 30.26 | +71.6% | 76 → 42 | +3.3% |
+| `HSET` / `HGET` | 16.34 | 26.39 | +61.5% | 90 → 45 | +1.3% |
+| `ZSCORE` / `ZRANK` | 17.63 | 27.22 | +54.4% | 86 → 49 | +4.1% |
+| `SET` / `GET` | 23.77 | 32.19 | +35.4% | 50 → 38 | +5.2% |
+
+For comparison, grouping the same commands by type at depth 64 changed throughput by −1.5% to +4.7%. Test your actual command order and pipeline depth. Short batches and grouped commands have less room to benefit.
+
+### Repeated writes to one key
+
+A single client sent batches of 64 commands to one worker. An initial sequential run showed a 25.9% drop even for the unchanged `INCRBY 1` control. To reduce the effect of changing host load, the follow-up alternated the builds over 17 rounds of 3,600 batches per command. Throughput rose 17.4% for `INCR`, 17.5% for `HSET` and 16.0% for `SADD`. The control fell 2.0%. The hash field and set member already existed.
+
+### Replication journal and memory
+
+A primary and one replica ran with AOF disabled. Each trial updated one key 24 times using 64-byte values or members in a collection of 1,024 entries. The journal totals include the full value at the start of a sequence. After each sequence the test ran `WAIT` and verified the value and collection size on the replica.
+
+| Update | Before (bytes per command) | After (bytes per command) |
+| --- | ---: | ---: |
+| `HSET` one field | 77,880 | 3,360 |
+| `LSET` one element | 69,688 | 3,019 |
+| `ZADD` one score | 77,880 | 3,360 |
+
+Median journal growth fell 95.7% across seven trials. For 16-element collections it stayed the same. See [when a full value is required](/docs/persistence#replication-journal-cluster-mode).
+
+In a separate test of 192 overwrites on a 1,024-field hash, the sum of primary and replica resident memory fell from 50.50 to 35.85 MiB across 15 fresh runs and from 52.23 to 37.92 MiB across 17 more. This sum can count shared pages twice. The primary accounted for the saving. The replica alone used more resident memory in both runs.
+
+Memory also varied by workload. With mixed commands on a primary without replicas, the allocator reported 1,032 fewer bytes while median peak resident memory rose by 188 KiB and 416 KiB in the two runs. Measure both `INFO` and process RSS when sizing a deployment.
 
 ## Native benchmark results
 

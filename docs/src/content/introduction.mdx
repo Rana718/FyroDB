@@ -4,7 +4,9 @@ description: What is FyroDB and why it exists.
 order: 1
 ---
 
-**Latest: [v0.8.1](/docs/changelog-0-8-1)** — saves every write that is confirmed while the server stops, and makes pub/sub cheaper. [v0.8.0](/docs/changelog-0-8-0) brought `maxmemory` eviction, RESP3, safer failover with `WAIT` and replica reads, no confirmed write lost when a server is killed, faster pipelined `DEL`, and a stricter DB cache proxy. Read [what to check before upgrading](/docs/changelog-0-8-0#before-you-upgrade).
+**[What’s new in v0.8.5](/docs/changelog-0-8-5)** · Mixed cluster pipelines can batch commands in order. Repeated collection updates can write smaller records to the replication journal or standalone append-only file.
+
+If you already run FyroDB, read the [upgrade notes](/docs/changelog-0-8-5#before-you-upgrade). For older installations, also check the [0.8.1 shutdown fix](/docs/changelog-0-8-1) and [0.8.0 configuration changes](/docs/changelog-0-8-0#before-you-upgrade).
 
 ## What is FyroDB?
 

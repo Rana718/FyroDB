@@ -278,6 +278,22 @@ $ redis-cli -p 8000 mget a b
 
 > **Compatibility warning:** Commands like `MSET` and `DEL` return `CROSSSLOT` across two slots, **but `SUNION`, `EVAL`, `BLPOP`, `BITOP`, `XREAD` and similar commands accept keys in different slots as long as the node that receives them owns every one of those slots**. When it does not, they return `MOVED` or `CROSSSLOT`. Always use `{...}` hash tags on multi-key commands and Lua scripts.
 
+## Pipelining on a primary
+
+Send independent commands to the primary that owns their keys. A pipeline can span several slots on the same node. Each command keeps its own routing decision and reply. Pipelining does not make the commands atomic.
+
+For example, send these three commands together on one connection. The two reads see the preceding write.
+
+```text
+HSET cart{42} status ready
+HGET cart{42} status
+HEXISTS cart{42} status
+```
+
+Eligible mixed RESP2 batches handle plain `GET` and `SET` or a mixture of single-key collection commands. The server stops the batch before a remote or migrating slot and routes that command normally. When a write needs individual logging, capacity or eviction checks, the server uses the ordinary command path. Consecutive `INCR`, single-field `HSET` or single-member `SADD` commands on the same key can share a lock in groups of up to 32.
+
+The [cluster benchmarks](/docs/benchmarks#cluster-pipelines-and-replication) compare short and long pipelines. Choose a depth that fits your application's latency budget.
+
 ## Compatibility notes & limitations
 
 - **Replica reads**: After `READONLY`, a replica answers reads of its primary's slots; `READWRITE` or `RESET` ends that. A replica that does not have all of its primary's data yet, and `XREAD BLOCK`, still get `MOVED`. Replication is asynchronous, so such a read can miss the latest writes.
@@ -290,13 +306,11 @@ $ redis-cli -p 8000 mget a b
 
 ## Upgrading a cluster
 
-Primaries ship replication entries in batches (one frame and one
-acknowledgement per batch instead of per write) to replicas that advertise
-support for them, and single entries to older replicas. Nodes can therefore be
-upgraded in any order.
+For a rolling upgrade from 0.8.1 to 0.8.5, back up each node's data and configuration. Upgrade one node at a time. Check `INFO` for `fyrodb_version:0.8.5` and wait for replication to catch up before restarting another node. Both replica-first and primary-first upgrades are covered by the upgrade suite.
 
-Older nodes cannot tell that a primary is frozen or unplugged, so until most nodes
-are upgraded only a primary that crashed is replaced.
+Replicas advertise support for batches and collection edits when replication starts. Once an older replica connects, the primary sends full values for the rest of that replication coordinator's lifetime. A returning older replica that needs an edit it cannot read receives a full snapshot. During catch-up, a replica can still redirect reads with `MOVED` after `READONLY`.
+
+Mixed-version replication and opening a newer node's files are separate operations. Read [how to roll back safely](/docs/persistence#upgrade-note) before using an older binary with existing data.
 
 ## When a replica gets a full snapshot
 

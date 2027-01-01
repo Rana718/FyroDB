@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.8.5] - 2027-01-02
+
+### Upgrade notes
+
+- Back up snapshots, logs and cluster configuration before upgrading. Older replicas can receive full values during a rolling upgrade from 0.8.1. Older binaries cannot replay the new incremental AOF or replication journal records. See the [release notes](.changeset/0.8.5-changeset.md) for rollback guidance.
 
 ### Fixed
-- **With an LRU `maxmemory` policy, a pipeline of writes to collections could note the use of the wrong key**, and could read freed memory to do so. It happened when one command was followed by two of the same kind on another key.
+
+- Under LRU eviction, a pipeline of collection writes could record activity for the wrong key and read freed memory when a write was followed by two writes of the same kind to another key.
 
 ### Changed
-- **Cluster mode: pipelines cost less CPU.** Commands on strings, hashes, lists and sets, and most reads of one key, now run in batches there too, as they already did without a cluster. With 16 in a pipeline, `INCR`, `EXPIRE`, `SETEX`, `APPEND`, `GETRANGE` and `EXISTS` take 55-60% less CPU, and `HSET`, `HGET`, `SADD`, `SISMEMBER`, `LRANGE` and `ZSCORE` 20-40% less.
-- **Pipelined `GET` and `SET`** no longer clear buffers they do not use: up to 7% less CPU with 2 to 16 commands in a pipeline.
+
+- Cluster servers batch strings, collection writes and single-key reads. With 16 commands per pipeline, earlier tests measured 55–60% less CPU for `INCR`, `EXPIRE`, `SETEX`, `APPEND`, `GETRANGE` and `EXISTS`, and 20–40% less for `HSET`, `HGET`, `SADD`, `SISMEMBER`, `LRANGE` and `ZSCORE`.
+- Pipelined `GET` and `SET` skip clearing unused buffers, saving up to 7% CPU at depths 2–16. Eligible mixed RESP2 pipelines now batch on local cluster slots. Repeated `INCR`, `HSET` and `SADD` commands on one key can share a lock.
+- Cluster startup validates slot ownership with a 2 KiB bitmap. Compatible replicas can receive individual hash, list and sorted-set overwrites when AOF is disabled.
+- Standalone AOF records can store incremental changes to collections, agent memory and task boards. RDB v5 snapshots taken with AOF enabled include the replay boundary.
+- Faster compact hash and set lookups, agent memory reads, exact semantic cache hits and selected JSON reads.
 
 ## [0.8.1] - 2026-12-29
 

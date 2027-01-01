@@ -90,6 +90,14 @@ A writer enters command isolation and map write admission, probes the entry, acq
 
 Unrelated keys still share admission counters, allocator/cache/memory bandwidth and command-isolation machinery. Contended entry operations may spin, back off or yield. There is no wait-free lookup, bounded-retry, starvation-free or linear CPU-scaling guarantee for the complete value path.
 
+### Mixed command batches
+
+The connection parser can look ahead and prefetch entries while execution stays in wire order. A plain `GET`/`SET` batch holds up to 64 commands. A mixed collection batch holds up to 32 and requires at least 1 KiB of buffered input after the first command. The parser can rewind to the first unprocessed frame when a reply reaches the output threshold.
+
+On a cluster primary, the server checks slot ownership before including another key. A batch that can write holds a write ticket so a slot handoff waits for it. A read-only collection batch stops before the first write. The single-command path handles redirects and one-shot `ASKING` requests.
+
+For [replication journal edits](/docs/persistence#replication-journal-cluster-mode), the coordinator checks the last record's key and the map's write count. Only one write epoch may have elapsed since the previous eligible record. This avoids retaining a second copy of each collection. Taking a snapshot boundary clears eligibility until a full record establishes the next base.
+
 ### Retained large-payload algorithms
 
 - **Bounded scatter/gather GET:** eligible string runs use stack RESP headers and IoSlice arrays for up to 256 replies. Each unique entry has one read guard; a fixed 512-slot ownership index resolves duplicate pointers and validates key/hash aliases. The global read epoch is released after entry guards are acquired, while the EBR pin and entry guards retain payload lifetime.

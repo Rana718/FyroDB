@@ -41,6 +41,8 @@
 
 ## 🌟 Overview
 
+**[FyroDB 0.8.5](.changeset/0.8.5-changeset.md)** adds batching for mixed cluster pipelines and smaller records for repeated collection updates. Check the [upgrade and rollback guidance](https://fyrodb.vercel.app/docs/persistence#upgrade-note) before reusing data files with an older binary.
+
 **FyroDB** is a high-performance in-memory database and caching layer built in Rust. It speaks the Redis® RESP2 and RESP3 wire protocols and works with existing Redis clients for the supported command set while offering multi-threaded concurrency and multi-model data structures.
 
 Unlike traditional single-threaded architectures, FyroDB uses a **thread-per-core** model with sharded lock-free hash tables (`customhash`), optimistic zero-copy seqlock reads (`SmallStr`), and epoch-based memory reclamation (EBR).
@@ -298,6 +300,10 @@ Clients log in with the user and password from the upstream URL; other names are
 ---
 
 ## 📊 Performance & Benchmarks
+
+In the [0.8.5 cluster benchmarks](https://fyrodb.vercel.app/docs/benchmarks#cluster-pipelines-and-replication), alternating `HGET` and `HEXISTS` on local slots rose from 15.96M to 28.81M commands/s at pipeline depth 64. At depth eight the same pair gained 2.5%. The comparison isolates the cluster changes between `f7e69ec` and `4eee6f8`.
+
+### Earlier single-node measurements
 
 Measured on a Linux x86-64 laptop (Intel i5-11400H, 6 cores / 12 threads, 15 GB RAM) over loopback with `valkey-benchmark` (50 clients, pipeline 16, 4 workers, 1,000 keys; medians of 5 interleaved runs, 5–10% run-to-run noise):
 
